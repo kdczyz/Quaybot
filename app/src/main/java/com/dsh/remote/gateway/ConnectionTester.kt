@@ -1,0 +1,168 @@
+package com.dsh.remote.gateway
+
+import com.dsh.remote.net.GatewayHttpClient
+import com.dsh.remote.net.GatewayWebSocket
+import com.dsh.remote.net.MemoryCookieJar
+import com.dsh.remote.ssh.RemoteDshBootstrap
+import android.util.Log
+import com.dsh.remote.ssh.SshTunnelConnector
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.launch
+
+/**
+ * 分层 Test（学 Hermes：Test checks HTTP and WebSocket legs；逐腿呈现）。
+ * SSH: SSH 探活 → dsh 解析 → 网关(复用/新启动) → 本地隧道 → token→cookie → WS 腿
+ * Gateway: HTTP 腿 → token→cookie → WS 腿
+ *
+ * 对齐 dsh-Go 的验证语义：
+ * - cookie 兑换以「响应带回 dsh-auth-* cookie」为准（303 是正常路径）；
+ * - WS 腿用同一个 cookieJar + Host 头，验证 /api/remote.mux 升级。
+ */
+class ConnectionTester {
+
+    sealed class Leg {
+        abstract val name: String
+        abstract val ok: Boolean
+        abstract val detail: String
+        data class Step(override val name: String, override val ok: Boolean, override val detail: String) : Leg()
+    }
+
+    data class TestReport(val legs: List<Leg>, val success: Boolean) {
+        val summary: String get() = if (success) "全部通过" else "未通过（见分腿结果）"
+    }
+
+    private val _lastReport = MutableStateFlow<TestReport?>(null)
+    val lastReport: StateFlow<TestReport?> = _lastReport
+
+    suspend fun testSsh(entry: GatewayEntry): TestReport = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+        val legs = mutableListOf<Leg>()
+        val connector = SshTunnelConnector(
+            sshHost = entry.sshHost,
+            dshPath = entry.dshPath,
+            remotePortRequested = entry.remotePort,
+            password = entry.password,
+            keyName = entry.keyName,
+        )
+        try {
+            // Leg 1+2: SSH 会话 + dsh 解析（connector 内部一条会话完成）
+            val logs = mutableListOf<String>()
+            val (localPort, remotePort) = connector.establishTunnel { logs += it }
+            legs += Leg.Step("SSH 探活", true, entry.sshHost)
+            logs.firstOrNull { it.startsWith("dsh resolved") }?.let {
+                legs += Leg.Step("远端 dsh 解析", true, it.removePrefix("dsh resolved: "))
+            }
+            val reused = logs.any { it.contains("reusing existing gateway") }
+            legs += Leg.Step(
+                "网关进程", true,
+                if (reused) "复用远端实例（端口 $remotePort）" else "新启动（本次 Test 在远端拉起了网关，端口 $remotePort）"
+            )
+            legs += Leg.Step("本地隧道", true, "127.0.0.1:$localPort → 远端 :$remotePort")
+
+            // Leg 4: token → cookie（Host 头必须匹配远端 authority）
+            val token = connector.fetchLaunchToken(remotePort)
+            val cookieJar = MemoryCookieJar()
+            val hostHeader = "127.0.0.1:$remotePort"
+            val http = GatewayHttpClient(cookieJar, hostHeader = hostHeader)
+            val localUrl = "http://127.0.0.1:$localPort"
+            val exchanged = token != null && http.exchangeTokenForCookie(localUrl, token, hostHeader)
+            legs += Leg.Step(
+                "launch token → cookie", exchanged,
+                when {
+                    exchanged -> "已兑换 dsh-auth cookie"
+                    token == null -> "未取到 token（${connector.lastFetchDebug}）"
+                    else -> "token 被拒（401 = token 过期/属于其他进程）"
+                }
+            )
+            if (!exchanged) {
+                connector.close()
+                return@withContext TestReport(legs, false).also { _lastReport.value = it }
+            }
+
+            // Leg 5: WS 腿 —— 共享同一 cookieJar 与 Host 头（此前 bug：新建空 jar 必 401）
+                        val wsOk = try {
+                probeWs(http, cookieJar, "ws://127.0.0.1:$localPort/api/remote.mux", hostHeader)
+            } catch (e: Throwable) {
+                android.util.Log.e("DshTest", "probeWs threw", e)
+                false
+            }
+            legs += Leg.Step(
+                "WebSocket 腿", wsOk,
+                if (wsOk) "/api/remote.mux 升级成功" else "升级失败（cookie 未带上或 fence 拒绝）"
+            )
+            connector.close()
+            TestReport(legs, legs.all { it.ok }).also { _lastReport.value = it }
+        } catch (e: Exception) {
+            legs += Leg.Step("异常", false, listOfNotNull(e.message, (e as? SshTunnelConnector.SshTunnelException)?.detail).joinToString(" | ").ifEmpty { e.javaClass.simpleName })
+            connector.close()
+            TestReport(legs, false).also { _lastReport.value = it }
+        }
+    }
+
+    suspend fun testGateway(entry: GatewayEntry): TestReport = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+        val legs = mutableListOf<Leg>()
+        val cookieJar = MemoryCookieJar()
+        val host = runCatching { java.net.URI(entry.url).host }.getOrDefault("")
+        val http = GatewayHttpClient(cookieJar, allowInsecureTls = false)
+
+        val httpLeg = http.probeRoot(entry.url, null, host)
+        legs += Leg.Step("HTTP 腿", httpLeg != GatewayHttpClient.HttpLegResult.UNREACHABLE,
+            when (httpLeg) {
+                GatewayHttpClient.HttpLegResult.OK_WITH_COOKIE -> "已持有效 cookie"
+                GatewayHttpClient.HttpLegResult.NEEDS_TOKEN -> "服务在线（等待 token 兑换）"
+                GatewayHttpClient.HttpLegResult.REJECTED -> "拒绝（检查 URL 与反代）"
+                GatewayHttpClient.HttpLegResult.UNREACHABLE -> "不可达（防火墙/DNS/反代）"
+            })
+        if (httpLeg == GatewayHttpClient.HttpLegResult.UNREACHABLE)
+            return@withContext TestReport(legs, false).also { _lastReport.value = it }
+
+        val exchanged = entry.launchToken.isNotBlank() && http.exchangeTokenForCookie(entry.url, entry.launchToken, host)
+        legs += Leg.Step("launch token → cookie", exchanged,
+            when {
+                exchanged -> "已兑换 dsh-auth cookie"
+                entry.launchToken.isBlank() -> "未提供 token（输入一次性启动 token 以完成配对）"
+                else -> "token 被拒（过期 = 网关重启过，重新获取启动 URL）"
+            })
+
+        val wsUrl = entry.url.trimEnd('/').replaceFirst("https://", "wss://").replaceFirst("http://", "ws://") + "/api/remote.mux"
+        val wsOk = exchanged && probeWs(http, cookieJar, wsUrl, host)
+        legs += Leg.Step("WebSocket 腿", wsOk, when {
+            !exchanged -> "跳过（未完成 cookie 兑换）"
+            wsOk -> "/api/remote.mux 升级成功"
+            else -> "升级失败：HTTP 通但 WS 不通 → 反代未透传 Upgrade；403 → fence 拒绝（trusted-host 未配置）"
+        })
+        TestReport(legs, legs.all { it.ok }).also { _lastReport.value = it }
+    }
+
+    /**
+     * WS 升级探测：复用 HTTP 客户端（同 cookieJar / 同 Host 头拦截器）。
+     * 收到 Opened 即成功；失败（IOException/401/403）即失败。8 秒超时。
+     */
+    private suspend fun probeWs(http: GatewayHttpClient, jar: MemoryCookieJar, wsUrl: String, hostHeader: String?): Boolean {
+        val client = GatewayWebSocket.httpClientWithCookies(http, jar)
+        val ws = GatewayWebSocket(client, wsUrl, hostHeader)
+        return try {
+            // 注意：collect{} 里的 return@collect 只跳出当前 lambda，不会终止收集 →
+            // Opened 之后仍挂到超时。改用 CompletableDeferred：第一个裁定事件即完成。
+            val verdict = kotlinx.coroutines.CompletableDeferred<Boolean>()
+            val job = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.IO).launch {
+                ws.events.collect { ev ->
+                    when (ev) {
+                        is GatewayWebSocket.WsEvent.Opened -> verdict.complete(true)
+                        is GatewayWebSocket.WsEvent.Closed -> verdict.complete(false)
+                        is GatewayWebSocket.WsEvent.Failed -> verdict.complete(false)
+                        else -> {}
+                    }
+                }
+            }
+            try {
+                ws.connect()   // 真正发起 WS 升级（此前缺失：只挂监听不连接，必超时）
+                kotlinx.coroutines.withTimeoutOrNull(8_000) { verdict.await() } ?: false
+            } finally {
+                job.cancel()
+            }
+        } finally {
+            ws.close()
+        }
+    }
+}

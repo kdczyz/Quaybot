@@ -1,0 +1,22 @@
+# systemd 常驻单元（Linux 服务器）。安装：
+#   sudo cp dsh-remote.service /etc/systemd/system/
+#   sudo systemctl daemon-reload && sudo systemctl enable --now dsh-remote
+#   journalctl -u dsh-remote -f
+[Unit]
+Description=DSH Remote Gateway (dsh --profile remote web)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=%i
+# 改成实际用户：systemctl edit dsh-remote
+Environment=DSH_HOME=/home/%i/dsh-remote-home
+ExecStart=/bin/bash -lc '%h/dsh-remote-home/start.sh'
+Restart=on-failure
+RestartSec=5
+# launch token 是进程凭证：日志可能含启动行 URL，限制日志可见性
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=multi-user.target

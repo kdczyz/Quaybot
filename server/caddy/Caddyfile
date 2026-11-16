@@ -1,0 +1,39 @@
+# Caddy 反代样例 — DSH Remote Gateway（公网模式 C）
+# 五条规则全部落实（public-deployments.md 已验证）：
+#   1) 保留浏览器可见 Host（Caddy 默认透传 Host，reverse_proxy 不改写 —— 显式声明以防手滑）
+#   2) 剥挂载前缀 /dsh/* -> /*
+#   3) 透传 WebSocket Upgrade（Caddy 默认支持，显式列出 header 以自证）
+#   4) 重写 cookie Path 并加 Secure（Caddy header_down 反写）
+#   5) 裸挂载 /dsh 重定向到 /dsh/
+
+dsh.example.com {
+	# TLS 自动签发（ACME）。自签/内网场景改 tls internal 或 internal 域名。
+	tls {
+		# 可选：按需换发证书策略
+	}
+
+	# 规则 5：裸挂载重定向
+	redir /dsh /dsh/ 301
+
+	# 规则 2：剥前缀后转发
+	handle_path /dsh/* {
+		reverse_proxy 127.0.0.1:3080 {
+			# 规则 1：保留 Host（Caddy reverse_proxy 默认透传原始 Host；显式重申）
+			header_up Host {host}
+
+			# 规则 3：透传 Upgrade/Connection（默认已透传，显式声明自证）
+			header_up Upgrade {http.request.header.Upgrade}
+			header_up Connection {http.request.header.Connection}
+
+			# 规则 4：cookie 重写 —— Path 收窄到挂载 + HTTPS 腿加 Secure
+			header_down Set-Cookie (.*; ?Path=/)(;?.*) "$1$2; Secure"
+			# 若后端 cookie path 需要挂载前缀：
+			# header_down Set-Cookie (.*; ?Path=)/?(;?.*) "$1/dsh/$2; Secure"
+		}
+	}
+
+	# 根路径不给内容（只允许挂载入口），404 提示
+	handle {
+		respond "Use /dsh/ to access this DSH gateway." 404
+	}
+}

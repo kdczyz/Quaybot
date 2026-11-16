@@ -1,0 +1,1075 @@
+package com.dsh.remote.ui.md
+
+import androidx.compose.foundation.background
+import androidx.compose.runtime.setValue
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.border
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.draw.clip
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontStyle
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextDecoration
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+
+/**
+ * 轻量 Markdown 渲染（对齐 DSH 回复的编码格式）。
+ *
+ * 块级：ATX 标题(#~######)、围栏代码块(```lang)、无序/有序列表（支持一级缩进）、
+ *      表格（| a | b |）、引用(>)、分隔线(---)、段落。
+ * 行内：**粗体**、__粗体__、*斜体*、_斜体_、`行内代码`、~~删除线~~、[文字](链接)、自动链接。
+ */
+object MdBlocks {
+    // ---- 预编译正则（曾经每次 parse 都 new Regex，是 ANR 的直接原因） ----
+    private val RE_TABLE_SEP = Regex("^:?-{1,}:?$")
+    private val RE_HR = Regex("^(-{3,}|\\*{3,}|_{3,})$")
+    private val RE_BULLET = Regex("^[-*+]\\s+.*")
+    private val RE_BULLET_INDENT = Regex("^\\s+[-*+]\\s+.*")
+    private val RE_BULLET_STRIP = Regex("^[-*+]\\s+")
+    private val RE_ORDERED = Regex("^\\d+[.)]\\s+.*")
+    private val RE_ORDERED_STRIP = Regex("^\\d+[.)]\\s+")
+
+    data class Block(
+        val kind: Kind,
+        val text: String = "",
+        val lang: String = "",
+        val level: Int = 0,
+        val items: List<String> = emptyList(),
+        // 表格：(表头, 表体, 列对齐)
+        val header: List<String> = emptyList(),
+        val body: List<List<String>> = emptyList(),
+        val aligns: List<Align> = emptyList(),
+        // Callout：类型 + 标题（可选）+ 内容（text 字段复用）
+        val callout: CalloutKind = CalloutKind.NOTE,
+        // Accordion：summary 标题（text 复用为内容）
+        val summary: String = "",
+        // Accordion 默认是否展开
+        val defaultOpen: Boolean = false,
+    )
+
+    enum class Kind {
+        Heading, Paragraph, Code, BulletList, OrderedList, Table, Quote, Divider, Blank,
+        Callout,     // > [!WARNING] 等告警框
+        Accordion,   // <details><summary> 可折叠面板
+        MathBlock,   // $$ ... $$ / \[ ... \]
+    }
+
+    /** 告警框类型（GitHub Admonitions 语法）。 */
+    enum class CalloutKind { NOTE, TIP, IMPORTANT, WARNING, CAUTION }
+
+    /** GFM 表格列对齐（:--- / :---: / ---:）。 */
+    enum class Align { Start, Center, End }
+
+    /** 分隔行判定：| --- | :---: | ---: | */
+    private fun isTableDelimiter(line: String): Boolean {
+        val t = line.trim()
+        if (!t.startsWith("|")) return false
+        val cells = splitTableRow(t)
+        if (cells.isEmpty()) return false
+        return cells.all { it.isNotEmpty() && it.matches(RE_TABLE_SEP) }
+    }
+
+    /** 按 | 切分一行（支持 \| 转义），去掉首尾空单元。 */
+    private fun splitTableRow(line: String): List<String> {
+        var t = line.trim()
+        if (t.startsWith("|")) t = t.substring(1)
+        if (t.endsWith("|")) t = t.dropLast(1)
+        val out = mutableListOf<String>()
+        val sb = StringBuilder()
+        var i = 0
+        while (i < t.length) {
+            val c = t[i]
+            if (c == '\\' && i + 1 < t.length && t[i + 1] == '|') { sb.append('|'); i += 2; continue }
+            if (c == '|') { out += sb.toString().trim(); sb.clear(); i++; continue }
+            sb.append(c); i++
+        }
+        out += sb.toString().trim()
+        return out
+    }
+
+    private fun parseAligns(delimiterLine: String, cols: Int): List<Align> {
+        val cells = splitTableRow(delimiterLine)
+        return (0 until cols).map { c ->
+            val cell = cells.getOrNull(c) ?: "---"
+            when {
+                cell.startsWith(":") && cell.endsWith(":") -> Align.Center
+                cell.endsWith(":") -> Align.End
+                else -> Align.Start
+            }
+        }
+    }
+
+    private val RE_CALLOUT = Regex("^>\\s*\\[!(NOTE|TIP|IMPORTANT|WARNING|CAUTION)\\]", RegexOption.IGNORE_CASE)
+    private val RE_SUMMARY_INLINE = Regex("<summary[^>]*>(.*?)</summary>", RegexOption.IGNORE_CASE)
+
+    fun parse(md: String, streaming: Boolean = false): List<Block> {
+        val lines = md.split('\n')
+        val out = mutableListOf<Block>()
+        var i = 0
+        while (i < lines.size) {
+            val line = lines[i]
+            val trimmed = line.trimStart()
+
+            // 围栏代码块
+            if (trimmed.startsWith("```")) {
+                val lang = trimmed.removePrefix("```").trim()
+                val buf = StringBuilder()
+                i++
+                while (i < lines.size && !lines[i].trimStart().startsWith("```")) {
+                    buf.appendLine(lines[i]); i++
+                }
+                i++ // 跳过结束围栏
+                out += Block(Kind.Code, buf.toString().trimEnd('\n'), lang)
+                continue
+            }
+            // 可折叠面板：<details><summary>标题</summary> ... </details>
+            if (trimmed.startsWith("<details")) {
+                val open = trimmed.contains("open", ignoreCase = true)
+                var summary = ""
+                val body = StringBuilder()
+                // 同行 summary
+                val inlineSummary = RE_SUMMARY_INLINE.find(trimmed)
+                if (inlineSummary != null) {
+                    summary = inlineSummary.groupValues[1].trim()
+                    val rest = trimmed.substringAfter("</summary>", "")
+                    if (rest.contains("</details>", ignoreCase = true)) {
+                        body.append(rest.substringBefore("</details>", "").trim())
+                        i++
+                        out += Block(Kind.Accordion, body.toString(), summary = summary, defaultOpen = open)
+                        continue
+                    } else if (rest.isNotBlank()) body.appendLine(rest.trim())
+                    i++
+                } else i++
+                while (i < lines.size && !lines[i].contains("</details>", ignoreCase = true)) {
+                    val l = lines[i]
+                    val sm = RE_SUMMARY_INLINE.find(l)
+                    if (sm != null) summary = sm.groupValues[1].trim()
+                    else body.appendLine(l)
+                    i++
+                }
+                // 结束行可能还有内容
+                if (i < lines.size) {
+                    val tail = lines[i].substringBefore("</details>", "").trim()
+                    if (tail.isNotBlank()) body.appendLine(tail)
+                    i++
+                }
+                out += Block(Kind.Accordion, body.toString().trimEnd('\n'), summary = summary.ifBlank { "详情" }, defaultOpen = open)
+                continue
+            }
+            // 可折叠面板：:::details 标题 ... :::
+            if (trimmed.matches(Regex("^:::\\s*(details|accordion)\\s*.*", RegexOption.IGNORE_CASE))) {
+                val summary = trimmed.replaceFirst(Regex("^:::\\s*(details|accordion)\\s*", RegexOption.IGNORE_CASE), "").trim()
+                i++
+                val body = StringBuilder()
+                while (i < lines.size && !lines[i].trimStart().startsWith(":::")) {
+                    body.appendLine(lines[i]); i++
+                }
+                if (i < lines.size) i++
+                out += Block(Kind.Accordion, body.toString().trimEnd('\n'), summary = summary.ifBlank { "详情" })
+                continue
+            }
+            // 数学公式块：$$ ... $$ 或 \[ ... \]
+            if (trimmed.startsWith("$$") || trimmed.startsWith("\\[")) {
+                val (closeTok, openTok) = if (trimmed.startsWith("$$")) "$$" to "$$" else "\\]" to "\\["
+                val buf = StringBuilder()
+                var rest = trimmed.removePrefix(openTok)
+                if (rest.contains(closeTok)) {
+                    buf.append(rest.substringBefore(closeTok)); i++
+                    out += Block(Kind.MathBlock, buf.toString().trim())
+                    continue
+                }
+                if (rest.isNotBlank()) buf.appendLine(rest)
+                i++
+                while (i < lines.size && !lines[i].contains(closeTok)) { buf.appendLine(lines[i]); i++ }
+                if (i < lines.size) {
+                    buf.append(lines[i].substringBefore(closeTok).trimEnd())
+                    i++
+                }
+                out += Block(Kind.MathBlock, buf.toString().trim())
+                continue
+            }
+            // 标题
+            if (trimmed.startsWith("#")) {
+                val level = trimmed.takeWhile { it == '#' }.length
+                if (level in 1..6 && (trimmed.length == level || trimmed[level] == ' ')) {
+                    out += Block(Kind.Heading, trimmed.drop(level).trim(), level = level)
+                    i++; continue
+                }
+            }
+            // 分隔线
+            if (trimmed.matches(RE_HR)) {
+                out += Block(Kind.Divider); i++; continue
+            }
+            // GFM 表格：表头行 + 分隔行(| :--- | ---: |) + 表体行
+            if (trimmed.startsWith("|")) {
+                // 完整表格：表头 + 分隔行 + 数据行
+                if (i + 1 < lines.size && isTableDelimiter(lines[i + 1])) {
+                    val header = splitTableRow(lines[i])
+                    val aligns = parseAligns(lines[i + 1], header.size)
+                    i += 2
+                    val body = mutableListOf<List<String>>()
+                    while (i < lines.size && lines[i].trimStart().startsWith("|")) {
+                        body += splitTableRow(lines[i]); i++
+                    }
+                    out += Block(Kind.Table, header = header, body = body, aligns = aligns)
+                    continue
+                }
+                // 流式中分隔行尚未到达：把连续的 | 行先按表格渲染（首行作表头）
+                if (streaming) {
+                    val rows = mutableListOf<List<String>>()
+                    while (i < lines.size && lines[i].trimStart().startsWith("|")) {
+                        val r = lines[i].trim()
+                        if (!r.matches(Regex("\\|[\\s:|-]+\\|"))) rows += splitTableRow(r)
+                        i++
+                    }
+                    if (rows.isNotEmpty()) {
+                        out += Block(
+                            Kind.Table,
+                            header = rows.first(),
+                            body = rows.drop(1),
+                            aligns = List(rows.first().size) { Align.Start },
+                        )
+                        continue
+                    }
+                }
+            }
+            // 告警框：> [!WARNING] / > [!TIP] ...
+            if (trimmed.startsWith(">")) {
+                val calloutMatch = RE_CALLOUT.find(trimmed)
+                if (calloutMatch != null) {
+                    val kind = runCatching {
+                        CalloutKind.valueOf(calloutMatch.groupValues[1].uppercase())
+                    }.getOrDefault(CalloutKind.NOTE)
+                    i++
+                    val buf = StringBuilder()
+                    while (i < lines.size && lines[i].trimStart().startsWith(">")) {
+                        buf.appendLine(lines[i].trimStart().removePrefix(">").trim()); i++
+                    }
+                    out += Block(Kind.Callout, buf.toString().trimEnd('\n'), callout = kind)
+                    continue
+                }
+            }
+            // 引用
+            if (trimmed.startsWith(">")) {
+                val buf = StringBuilder()
+                while (i < lines.size && lines[i].trimStart().startsWith(">")) {
+                    buf.appendLine(lines[i].trimStart().removePrefix(">").trim()); i++
+                }
+                out += Block(Kind.Quote, buf.toString().trimEnd('\n'))
+                continue
+            }
+            // 无序列表
+            if (trimmed.matches(RE_BULLET) || trimmed.matches(RE_BULLET_INDENT)) {
+                val items = mutableListOf<String>()
+                while (i < lines.size) {
+                    val t = lines[i].trimStart()
+                    if (!(t.matches(RE_BULLET))) break
+                    items += (if (lines[i].startsWith("  ") || lines[i].startsWith("\t")) "    " else "") +
+                        t.replaceFirst(RE_BULLET_STRIP, "")
+                    i++
+                }
+                out += Block(Kind.BulletList, items = items)
+                continue
+            }
+            // 有序列表
+            if (trimmed.matches(RE_ORDERED)) {
+                val items = mutableListOf<String>()
+                while (i < lines.size) {
+                    val t = lines[i].trimStart()
+                    if (!t.matches(RE_ORDERED)) break
+                    items += t.replaceFirst(RE_ORDERED_STRIP, "")
+                    i++
+                }
+                out += Block(Kind.OrderedList, items = items)
+                continue
+            }
+            if (trimmed.isEmpty()) { out += Block(Kind.Blank); i++; continue }
+            // 段落（连续非空行合并）
+            val buf = StringBuilder()
+            while (i < lines.size && lines[i].trimStart().isNotEmpty() &&
+                !lines[i].trimStart().startsWith("#") &&
+                !lines[i].trimStart().startsWith("```") &&
+                !lines[i].trimStart().startsWith("|") &&
+                !lines[i].trimStart().startsWith(">") &&
+                !lines[i].trimStart().matches(RE_BULLET) &&
+                !lines[i].trimStart().matches(RE_ORDERED)
+            ) {
+                if (buf.isNotEmpty()) buf.append(' ')
+                buf.append(lines[i].trim())
+                i++
+            }
+            if (buf.isEmpty()) {
+                // 兜底：当前行不被任何块级规则认领（如单行 "| a |"）→ 当普通段落消费掉，
+                // 否则 while 不前进会造成死循环。
+                out += Block(Kind.Paragraph, lines[i].trim())
+                i++
+            } else {
+                out += Block(Kind.Paragraph, buf.toString())
+            }
+        }
+        return out
+    }
+}
+
+/** 行内 Markdown → AnnotatedString。 */
+fun inlineMarkdown(src: String, codeBg: Color, linkColor: Color): AnnotatedString = buildAnnotatedString {
+    val text = src
+    var i = 0
+    val plain = StringBuilder()
+
+    fun flush() { if (plain.isNotEmpty()) { append(plain.toString()); plain.clear() } }
+
+    while (i < text.length) {
+        // 行内代码
+        if (text[i] == '`') {
+            val end = text.indexOf('`', i + 1)
+            if (end > i + 1) {
+                flush()
+                val code = text.substring(i + 1, end)
+                pushStyle(
+                    SpanStyle(
+                        fontFamily = FontFamily.Monospace,
+                        background = codeBg,
+                        fontSize = 12.5.sp,
+                        color = linkColor,
+                    )
+                )
+                append(code)
+                pop()
+                i = end + 1; continue
+            }
+        }
+        // 粗体 **x** 或 __x__
+        if (i + 1 < text.length && (text.startsWith("**", i) || text.startsWith("__", i))) {
+            val mark = text.substring(i, i + 2)
+            val end = text.indexOf(mark, i + 2)
+            if (end > i + 2) {
+                flush()
+                pushStyle(SpanStyle(fontWeight = FontWeight.Bold))
+                append(inlineMarkdown(text.substring(i + 2, end), codeBg, linkColor))
+                pop()
+                i = end + 2; continue
+            }
+        }
+        // 删除线 ~~x~~
+        if (text.startsWith("~~", i)) {
+            val end = text.indexOf("~~", i + 2)
+            if (end > i + 2) {
+                flush()
+                pushStyle(SpanStyle(textDecoration = TextDecoration.LineThrough))
+                append(text.substring(i + 2, end)); pop()
+                i = end + 2; continue
+            }
+        }
+        // 斜体 *x* 或 _x_
+        if ((text[i] == '*' || text[i] == '_') && i + 1 < text.length && text[i + 1] != text[i]) {
+            val mark = text[i]
+            val end = text.indexOf(mark, i + 1)
+            if (end > i + 1 && end - i < 200) {
+                flush()
+                pushStyle(SpanStyle(fontStyle = FontStyle.Italic))
+                append(text.substring(i + 1, end)); pop()
+                i = end + 1; continue
+            }
+        }
+        // 链接 [t](u)
+        if (text[i] == '[') {
+            val rb = text.indexOf(']', i + 1)
+            if (rb > 0 && rb + 1 < text.length && text[rb + 1] == '(') {
+                val rp = text.indexOf(')', rb + 2)
+                if (rp > rb) {
+                    flush()
+                    pushStyle(SpanStyle(color = linkColor, textDecoration = TextDecoration.Underline))
+                    append(text.substring(i + 1, rb)); pop()
+                    i = rp + 1; continue
+                }
+            }
+        }
+        plain.append(text[i]); i++
+    }
+    flush()
+}
+
+/**
+ * DSH 风格 Markdown 渲染：标题分级、代码块卡片（语言标签）、等宽表格、引用块、列表。
+ */
+@Composable
+fun MarkdownBody(
+    md: String,
+    modifier: Modifier = Modifier,
+    maxBlocks: Int = 200,
+    streaming: Boolean = false,
+) {
+    // 流式文本每帧都变，走缓存会持续 churn（每次新 key）→ 直接解析
+    // streaming=true 时表格解析容忍缺失的分隔行，边收边渲染成表格
+    val allBlocks = if (streaming) {
+        androidx.compose.runtime.remember(md) { MdBlocks.parse(md, streaming = true) }
+    } else {
+        rememberMdBlocks(md)
+    }
+    // 超长消息只渲染前 maxBlocks 块（避免单条消息块数过多拖垮测量）
+    val blocks = if (allBlocks.size <= maxBlocks) allBlocks else allBlocks.take(maxBlocks)
+    val codeBg = MaterialTheme.colorScheme.surface
+    val linkColor = MaterialTheme.colorScheme.primary
+    val muted = MaterialTheme.colorScheme.onSurfaceVariant
+
+    Column(modifier.fillMaxWidth()) {
+        blocks.forEachIndexed { idx, b ->
+            when (b.kind) {
+                MdBlocks.Kind.Heading -> {
+                    if (idx > 0) Spacer(Modifier.height(10.dp))
+                    Text(
+                        text = inlineMarkdown(b.text, codeBg, linkColor),
+                        fontWeight = FontWeight.Bold,
+                        fontSize = when (b.level) { 1 -> 21.sp; 2 -> 18.sp; 3 -> 16.sp; else -> 15.sp },
+                        lineHeight = when (b.level) { 1 -> 28.sp; 2 -> 25.sp; else -> 22.sp },
+                        modifier = Modifier.padding(bottom = 4.dp),
+                    )
+                }
+                MdBlocks.Kind.Paragraph -> {
+                    Text(
+                        text = inlineMarkdown(b.text, codeBg, linkColor),
+                        fontSize = 15.5.sp,
+                        lineHeight = 26.sp,
+                        modifier = Modifier.padding(vertical = 4.dp),
+                    )
+                }
+                MdBlocks.Kind.Code -> CodeCard(b.lang, b.text)
+                MdBlocks.Kind.BulletList -> Column(Modifier.padding(vertical = 2.dp)) {
+                    b.items.forEach { item ->
+                        Row(Modifier.padding(bottom = 3.dp)) {
+                            Text("•", fontSize = 15.5.sp, lineHeight = 26.sp,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.padding(end = 10.dp))
+                            Text(
+                                inlineMarkdown(item.trim(), codeBg, linkColor),
+                                fontSize = 15.5.sp,
+                                lineHeight = 26.sp,
+                            )
+                        }
+                    }
+                }
+                MdBlocks.Kind.OrderedList -> Column(Modifier.padding(vertical = 2.dp)) {
+                    b.items.forEachIndexed { n, item ->
+                        Row(Modifier.padding(bottom = 3.dp)) {
+                            Text("${n + 1}.", fontSize = 15.sp, lineHeight = 23.sp,
+                                color = muted, modifier = Modifier.padding(end = 8.dp))
+                            Text(inlineMarkdown(item, codeBg, linkColor), fontSize = 15.sp, lineHeight = 23.sp)
+                        }
+                    }
+                }
+                MdBlocks.Kind.Table -> TableView(b.header, b.body, b.aligns, codeBg, linkColor)
+                MdBlocks.Kind.Callout -> CalloutView(b.callout, b.text, codeBg, linkColor)
+                MdBlocks.Kind.Accordion -> AccordionView(b.summary, b.text, b.defaultOpen)
+                MdBlocks.Kind.MathBlock -> MathView(b.text)
+                MdBlocks.Kind.Quote -> Row(Modifier.padding(vertical = 4.dp)) {
+                    Box(
+                        Modifier.width(3.dp).fillMaxHeight()
+                            .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.5f), RoundedCornerShape(2.dp))
+                    )
+                    Spacer(Modifier.width(10.dp))
+                    Text(
+                        inlineMarkdown(b.text, codeBg, linkColor),
+                        fontSize = 14.sp, lineHeight = 21.sp, color = muted,
+                    )
+                }
+                MdBlocks.Kind.Divider -> {
+                    Spacer(Modifier.height(6.dp))
+                    Box(Modifier.fillMaxWidth().height(1.dp).background(MaterialTheme.colorScheme.outlineVariant))
+                    Spacer(Modifier.height(6.dp))
+                }
+                MdBlocks.Kind.Blank -> Spacer(Modifier.height(6.dp))
+            }
+        }
+    }
+}
+
+/** 解析结果 LRU 缓存（同一文本多次重组只解析一次；上限 60 篇，防内存膨胀）。 */
+private object MdCache {
+    private val map = object : LinkedHashMap<String, List<MdBlocks.Block>>(64, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, List<MdBlocks.Block>>) = size > 60
+    }
+    /** 锁外解析，避免主线程长持锁（原实现在 synchronized 块内 parse → ANR）。 */
+    fun get(md: String): List<MdBlocks.Block> {
+        synchronized(map) { map[md] }?.let { return it }
+        val parsed = MdBlocks.parse(md)                  // 锁外
+        synchronized(map) { map.put(md, parsed) }
+        return parsed
+    }
+}
+
+@Composable
+private fun rememberMdBlocks(md: String): List<MdBlocks.Block> =
+    androidx.compose.runtime.remember(md) { MdCache.get(md) }
+
+/** 代码块：语言标签 + 语法高亮 / Diff 行着色 / Mermaid 图。 */
+@Composable
+private fun CodeCard(lang: String, code: String) {
+    // Mermaid：文本 DSL → WebView 渲染流程图/时序图
+    if (lang.equals("mermaid", ignoreCase = true)) {
+        MermaidView(code)
+        return
+    }
+    val isDiff = lang.equals("diff", ignoreCase = true) ||
+        code.lineSequence().take(8).any { it.startsWith("@@") || it.startsWith("+++") || it.startsWith("---") }
+    val scheme = MaterialTheme.colorScheme
+    // diff 行文字色也按底色亮度分流（浅底用深绿/深红，深底用原来的亮绿/亮红）
+    val lightBg = isLightBackground(scheme.onSurface)
+    Column(
+        Modifier.fillMaxWidth().padding(vertical = 6.dp)
+            .clip(RoundedCornerShape(10.dp))
+            .background(scheme.surface)
+    ) {
+        // 顶部语言标签 + 行号统计
+        Row(
+            Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 7.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                lang.ifBlank { if (isDiff) "diff" else "text" },
+                fontSize = 11.5.sp,
+                fontFamily = FontFamily.Monospace,
+                color = scheme.primary,
+            )
+            Spacer(Modifier.weight(1f))
+            Text(
+                "${code.lines().size} 行",
+                fontSize = 11.sp,
+                color = scheme.onSurfaceVariant,
+            )
+        }
+        HorizontalDivider(color = scheme.outlineVariant.copy(alpha = 0.4f))
+        Column(
+            Modifier.fillMaxWidth()
+                .horizontalScroll(rememberScrollState())
+                .padding(vertical = 6.dp)
+        ) {
+            code.lines().forEachIndexed { idx, line ->
+                val diffColor = when {
+                    line.startsWith("+") && !line.startsWith("+++") -> Color(0xFF2E7D32).copy(alpha = 0.22f)
+                    line.startsWith("-") && !line.startsWith("---") -> Color(0xFFC62828).copy(alpha = 0.22f)
+                    line.startsWith("@@") -> Color(0xFF1565C0).copy(alpha = 0.20f)
+                    else -> Color.Transparent
+                }
+                Row(
+                    Modifier.fillMaxWidth().background(diffColor)
+                        .padding(horizontal = 10.dp, vertical = 1.dp),
+                ) {
+                    // 行号
+                    Text(
+                        "%3d".format(idx + 1),
+                        fontSize = 11.sp,
+                        fontFamily = FontFamily.Monospace,
+                        color = scheme.onSurfaceVariant.copy(alpha = 0.45f),
+                        modifier = Modifier.padding(end = 10.dp),
+                    )
+                    if (isDiff) {
+                        Text(
+                            line,
+                            fontSize = 12.sp,
+                            lineHeight = 18.sp,
+                            fontFamily = FontFamily.Monospace,
+                            color = when {
+                                line.startsWith("+") && !line.startsWith("+++") -> if (lightBg) Color(0xFF2E7D32) else Color(0xFF81C784)
+                                line.startsWith("-") && !line.startsWith("---") -> if (lightBg) Color(0xFFC62828) else Color(0xFFE57373)
+                                else -> scheme.onSurface
+                            },
+                        )
+                    } else {
+                        Text(
+                            text = highlightCode(line, lang, scheme.onSurface),
+                            fontSize = 12.sp,
+                            lineHeight = 18.sp,
+                            fontFamily = FontFamily.Monospace,
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+/** 判断默认文字色是不是深色（即当前是不是浅色页）：深色文字 → 浅底，代码高亮用深色。
+ * 不用 Color.luminance()（本工程 Compose 版本没有它），用红绿蓝加权和近似；
+ * onSurface 在深色主题约 0.88、浅色主题约 0.11，0.5 分界足够稳。 */
+private fun isLightBackground(textColor: Color): Boolean {
+    val lum = 0.2126f * textColor.red + 0.7152f * textColor.green + 0.0722f * textColor.blue
+    return lum < 0.5f
+}
+
+/** 轻量语法高亮：字符串/注释/关键字/数字（覆盖常见语言，零依赖）。 */
+// base 是默认文字色（scheme.onSurface）：浅色页上 base 是深色 → 浅底，用深色高亮；
+// 深色页上 base 是浅色 → 深底，用原来的亮色高亮。comment 灰蓝两边都可读，不分流。
+private fun highlightCode(line: String, lang: String, base: Color): AnnotatedString = buildAnnotatedString {
+    val lightBg = isLightBackground(base)
+    val keyword = if (lightBg) Color(0xFF7C4DFF) else Color(0xFFC792EA)     // 紫
+    val stringC = if (lightBg) Color(0xFF2E7D32) else Color(0xFFC3E88D)     // 绿
+    val comment = Color(0xFF676E95)     // 灰蓝
+    val number = if (lightBg) Color(0xFFD84315) else Color(0xFFF78C6C)      // 橙
+    val kws = Regex("\\b(fun|val|var|class|object|if|else|when|for|while|return|import|package|" +
+        "def|async|await|function|const|let|var|public|private|static|void|new|try|catch|" +
+        "throw|interface|enum|struct|impl|match|use|pub|fn|select|from|where|TRUE|FALSE)\\b")
+    val strRe = Regex("\"[^\"]*\"|'[^']*'|`[^`]*`")
+    val numRe = Regex("\\b\\d+(\\.\\d+)?\\b")
+    // 整行注释优先
+    val t = line.trimStart()
+    if (t.startsWith("//") || t.startsWith("#") || t.startsWith("/*") || t.startsWith("*")) {
+        pushStyle(SpanStyle(color = comment)); append(line); pop(); return@buildAnnotatedString
+    }
+    val matches = mutableListOf<Triple<Int, Int, Color>>()
+    strRe.findAll(line).forEach { matches += Triple(it.range.first, it.range.last + 1, stringC) }
+    kws.findAll(line).forEach { matches += Triple(it.range.first, it.range.last + 1, keyword) }
+    numRe.findAll(line).forEach { matches += Triple(it.range.first, it.range.last + 1, number) }
+    // 去掉被字符串覆盖的 keyword/number
+    val covered = matches.filter { m -> m.third == stringC }
+    val final = matches.filterNot { m -> m.third != stringC && covered.any { c -> m.first >= c.first && m.second <= c.second } }
+        .sortedBy { it.first }
+    var pos = 0
+    for ((a, b, c) in final) {
+        if (a < pos) continue
+        append(line.substring(pos, a))
+        pushStyle(SpanStyle(color = c)); append(line.substring(a, b)); pop()
+        pos = b
+    }
+    if (pos < line.length) append(line.substring(pos))
+    // 保证默认色
+    addStyle(SpanStyle(color = base), 0, length)
+}
+
+/**
+ * Mermaid 图表：WebView + mermaid.js 把文本 DSL 渲染成 SVG 流程图/时序图。
+ * 离线或加载失败时降级为等宽文本块。
+ */
+@Composable
+private fun MermaidView(code: String) {
+    val scheme = MaterialTheme.colorScheme
+    var webOk by remember(code) { mutableStateOf(true) }
+    var heightPx by remember(code) { mutableStateOf(360) }
+    if (!webOk) {
+        CodeCardFallback(code, scheme)
+        return
+    }
+    androidx.compose.ui.viewinterop.AndroidView(
+        factory = { ctx ->
+            android.webkit.WebView(ctx).apply {
+                setBackgroundColor(android.graphics.Color.TRANSPARENT)
+                settings.javaScriptEnabled = true
+                settings.loadsImagesAutomatically = true
+                settings.domStorageEnabled = true
+                settings.useWideViewPort = true
+                settings.loadWithOverviewMode = true
+                webViewClient = object : android.webkit.WebViewClient() {
+                    override fun onPageFinished(view: android.webkit.WebView, url: String?) {
+                        view.evaluateJavascript("document.body.scrollHeight") { v ->
+                            v?.toIntOrNull()?.let { heightPx = it.coerceIn(120, 1600) }
+                        }
+                    }
+                    override fun onReceivedError(
+                        view: android.webkit.WebView, request: android.webkit.WebResourceRequest,
+                        error: android.webkit.WebResourceError,
+                    ) { webOk = false }
+                }
+                addJavascriptInterface(object {
+                    @android.webkit.JavascriptInterface
+                    fun Height(h: Int) { heightPx = h.coerceIn(120, 1600) }
+                }, "MermaidBridge")
+                val escaped = code.replace("\\", "\\\\").replace("`", "\\`")
+                    .replace("$", "\\$")
+                val html = """
+                    <!doctype html><html><head><meta charset="utf-8">
+                    <meta name="viewport" content="width=device-width, initial-scale=1">
+                    <style>html,body{margin:0;padding:8px;background:transparent;overflow-x:auto}
+                    .mermaid{background:transparent}</style>
+                    <script type="module">
+                      import mermaid from 'https://cdn.jsdelivr.net/npm/mermaid@10/dist/mermaid.esm.min.mjs';
+                      mermaid.initialize({startOnLoad:true, theme:'dark', securityLevel:'loose'});
+                      window.MermaidReady = true;
+                    </script></head><body>
+                    <div class="mermaid">`$escaped`</div>
+                    <script>
+                      setTimeout(function(){
+                        if(window.MermaidBridge) MermaidBridge.Height(document.body.scrollHeight);
+                      }, 1200);
+                    </script></body></html>
+                """.trimIndent()
+                loadDataWithBaseURL("https://cdn.jsdelivr.net", html, "text/html", "utf-8", null)
+            }
+        },
+        modifier = Modifier.fillMaxWidth().padding(vertical = 6.dp).height((heightPx / 2.4f).dp),
+    )
+}
+
+@Composable
+private fun CodeCardFallback(code: String, scheme: androidx.compose.material3.ColorScheme) {
+    Column(
+        Modifier.fillMaxWidth().padding(vertical = 6.dp)
+            .clip(RoundedCornerShape(8.dp)).background(scheme.surface).padding(12.dp)
+    ) {
+        Text(code, fontSize = 12.sp, fontFamily = FontFamily.Monospace,
+            color = scheme.onSurfaceVariant)
+    }
+}
+
+/**
+ * GFM 表格 → 原生网格布局（参考 dsh-Go/主流客户端的表格渲染）。
+ *
+ * - 表头：深色底 + 加粗
+ * - 网格：单元格绘制右/下 1px 细线，外框圆角
+ * - 列宽：按内容长度加权（0.28~0.72 之间），窄屏自动折行
+ * - 对齐：遵循 `:---` / `:---:` / `---:`
+ */
+@Composable
+private fun TableView(
+    header: List<String>,
+    body: List<List<String>>,
+    aligns: List<MdBlocks.Align>,
+    codeBg: Color,
+    linkColor: Color,
+) {
+    if (header.isEmpty()) return
+    val cols = maxOf(header.size, body.maxOfOrNull { it.size } ?: 0).coerceAtLeast(1)
+    val allRows = listOf(header) + body
+
+    val measurer = androidx.compose.ui.text.rememberTextMeasurer()
+    val density = androidx.compose.ui.platform.LocalDensity.current
+    val cellStyle = androidx.compose.ui.text.TextStyle(fontSize = 13.sp)
+    val hPadDp = 10.dp
+    val hPad = with(density) { (hPadDp * 2).toPx() }
+    val minW = with(density) { 76.dp.toPx() }
+    val maxW = with(density) { 340.dp.toPx() }
+
+    val colWidths = androidx.compose.runtime.remember(header, body) {
+        IntArray(cols) { c ->
+            val widest = allRows.maxOfOrNull { row ->
+                val txt = (row.getOrNull(c) ?: "").ifBlank { " " }
+                runCatching { measurer.measure(txt, cellStyle).size.width }.getOrDefault(txt.length * 13)
+            } ?: 0
+            (widest + hPad).toInt().coerceIn(minW.toInt(), maxW.toInt())
+        }
+    }
+    val totalPx = colWidths.sum()
+    val xOffsets = IntArray(cols + 1).also { arr ->
+        var acc = 0
+        for (c in 0 until cols) { acc += colWidths[c]; arr[c + 1] = acc }
+    }
+
+    val gridColor = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.55f)
+    val headerBg = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f)
+    val bodyBg = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.22f)
+
+    Box(
+        Modifier
+            .fillMaxWidth()
+            .padding(vertical = 8.dp)
+            .clip(RoundedCornerShape(10.dp))
+            .border(1.dp, gridColor, RoundedCornerShape(10.dp))
+            .horizontalScroll(androidx.compose.foundation.rememberScrollState())
+    ) {
+        Column(Modifier.width(with(density) { totalPx.toDp() })) {
+            allRows.forEachIndexed { ri, row ->
+                val isHeader = ri == 0
+                Row(
+                    Modifier
+                        .width(with(density) { totalPx.toDp() })
+                        .background(if (isHeader) headerBg else bodyBg)
+                        .drawBehind {
+                            // 列分隔线（按累计宽度精确落位）
+                            for (c in 1 until cols) {
+                                val x = xOffsets[c].toFloat() - 0.5.dp.toPx()
+                                drawLine(gridColor,
+                                    androidx.compose.ui.geometry.Offset(x, 0f),
+                                    androidx.compose.ui.geometry.Offset(x, size.height),
+                                    1.dp.toPx())
+                            }
+                            // 行分隔线
+                            if (ri < allRows.size - 1) {
+                                val y = size.height - 0.5.dp.toPx()
+                                drawLine(gridColor,
+                                    androidx.compose.ui.geometry.Offset(0f, y),
+                                    androidx.compose.ui.geometry.Offset(size.width, y),
+                                    1.dp.toPx())
+                            }
+                        },
+                ) {
+                    for (c in 0 until cols) {
+                        val cell = row.getOrNull(c) ?: ""
+                        val align = aligns.getOrNull(c) ?: MdBlocks.Align.Start
+                        Text(
+                            text = inlineMarkdown(cell, MaterialTheme.colorScheme.surface, linkColor),
+                            fontSize = 13.sp,
+                            lineHeight = 19.sp,
+                            fontWeight = if (isHeader) FontWeight.SemiBold else FontWeight.Normal,
+                            color = if (isHeader) MaterialTheme.colorScheme.onSurface
+                            else MaterialTheme.colorScheme.onSurfaceVariant,
+                            textAlign = when (align) {
+                                MdBlocks.Align.Center -> androidx.compose.ui.text.style.TextAlign.Center
+                                MdBlocks.Align.End -> androidx.compose.ui.text.style.TextAlign.End
+                                else -> androidx.compose.ui.text.style.TextAlign.Start
+                            },
+                            modifier = Modifier
+                                .width(with(density) { colWidths[c].toDp() })
+                                .padding(horizontal = hPadDp, vertical = 8.dp),
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun TableBlock(rows: List<String>, codeBg: Color, linkColor: Color) {
+    if (rows.isEmpty()) return
+    val measured = androidx.compose.runtime.remember(rows) {
+        val cells = rows.map { r -> r.trim().removePrefix("|").removeSuffix("|").split("|").map { it.trim() } }
+        val cols = cells.maxOf { it.size }
+        val widths = IntArray(cols) { c -> cells.maxOf { row -> (row.getOrNull(c) ?: "").length } }
+        Triple(cells, cols, widths)
+    }
+    val cells = measured.first
+    val cols = measured.second
+    val widths = measured.third
+    Column(
+        Modifier.fillMaxWidth().padding(vertical = 6.dp)
+            .background(codeBg, RoundedCornerShape(8.dp))
+            .horizontalScroll(rememberScrollState())
+            .padding(horizontal = 10.dp, vertical = 8.dp)
+    ) {
+        cells.forEachIndexed { ri, row ->
+            Row {
+                for (c in 0 until cols) {
+                    val cell = row.getOrNull(c) ?: ""
+                    val pad = widths[c] - cell.length
+                    Text(
+                        text = inlineMarkdown(cell, codeBg, linkColor) +
+                            AnnotatedString(" ".repeat(maxOf(2, pad + 2))),
+                        fontSize = 12.5.sp,
+                        lineHeight = 20.sp,
+                        fontFamily = FontFamily.Monospace,
+                        fontWeight = if (ri == 0) FontWeight.Bold else FontWeight.Normal,
+                    )
+                }
+            }
+            if (ri == 0) {
+                Box(Modifier.fillMaxWidth().height(1.dp)
+                    .background(MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f)))
+            }
+        }
+    }
+}
+
+
+// ---------------------------------------------------------------- 告警框（Callouts）
+
+private data class CalloutStyle(val label: String, val icon: String, val color: Color)
+
+@Composable
+private fun CalloutView(kind: MdBlocks.CalloutKind, body: String, codeBg: Color, linkColor: Color) {
+    val scheme = MaterialTheme.colorScheme
+    val style = when (kind) {
+        MdBlocks.CalloutKind.NOTE -> CalloutStyle("注意", "ℹ️", scheme.primary)
+        MdBlocks.CalloutKind.TIP -> CalloutStyle("提示", "💡", Color(0xFF4CAF50))
+        MdBlocks.CalloutKind.IMPORTANT -> CalloutStyle("重要", "❗", Color(0xFF7C4DFF))
+        MdBlocks.CalloutKind.WARNING -> CalloutStyle("警告", "⚠️", Color(0xFFFF9800))
+        MdBlocks.CalloutKind.CAUTION -> CalloutStyle("危险", "🛑", scheme.error)
+    }
+    Row(
+        Modifier.fillMaxWidth().padding(vertical = 6.dp)
+            .clip(RoundedCornerShape(8.dp))
+            .background(style.color.copy(alpha = 0.10f))
+    ) {
+        // 左侧色条
+        Box(Modifier.width(3.dp).fillMaxHeight().background(style.color))
+        Column(Modifier.padding(start = 10.dp, end = 10.dp, top = 8.dp, bottom = 8.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(style.icon, fontSize = 13.sp)
+                Spacer(Modifier.width(5.dp))
+                Text(
+                    style.label,
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = style.color,
+                )
+            }
+            if (body.isNotBlank()) {
+                Spacer(Modifier.height(4.dp))
+                // 嵌套渲染（支持列表/代码/行内格式）
+                val inner = androidx.compose.runtime.remember(body) { MdBlocks.parse(body) }
+                Column {
+                    inner.forEach { b ->
+                        when (b.kind) {
+                            MdBlocks.Kind.BulletList -> Column {
+                                b.items.forEach { item ->
+                                    Row(Modifier.padding(bottom = 2.dp)) {
+                                        Text("•", fontSize = 13.5.sp, lineHeight = 21.sp,
+                                            color = scheme.onSurfaceVariant,
+                                            modifier = Modifier.padding(end = 8.dp))
+                                        Text(inlineMarkdown(item.trim(), codeBg, linkColor),
+                                            fontSize = 13.5.sp, lineHeight = 21.sp)
+                                    }
+                                }
+                            }
+                            MdBlocks.Kind.Code -> CodeCard(b.lang, b.text)
+                            MdBlocks.Kind.Blank -> {}
+                            else -> Text(
+                                inlineMarkdown(b.text, codeBg, linkColor),
+                                fontSize = 13.5.sp, lineHeight = 21.sp,
+                                modifier = Modifier.padding(vertical = 1.dp),
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------- 可折叠面板（Accordion）
+
+@Composable
+private fun AccordionView(summary: String, body: String, defaultOpen: Boolean) {
+    var open by remember(body.hashCode()) { mutableStateOf(defaultOpen) }
+    val scheme = MaterialTheme.colorScheme
+    Column(
+        Modifier.fillMaxWidth().padding(vertical = 4.dp)
+            .clip(RoundedCornerShape(8.dp))
+            .background(scheme.surfaceVariant.copy(alpha = 0.35f))
+    ) {
+        Row(
+            Modifier.fillMaxWidth().clickable { open = !open }.padding(horizontal = 10.dp, vertical = 9.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                if (open) "▾" else "▸",
+                fontSize = 12.sp,
+                color = scheme.onSurfaceVariant,
+                modifier = Modifier.padding(end = 6.dp),
+            )
+            Text(
+                summary,
+                fontSize = 13.5.sp,
+                fontWeight = FontWeight.Medium,
+                color = scheme.onSurface,
+                modifier = Modifier.weight(1f),
+            )
+            Text(
+                if (open) "收起" else "展开",
+                fontSize = 11.sp,
+                color = scheme.primary,
+            )
+        }
+        if (open) {
+            HorizontalDivider(color = scheme.outlineVariant.copy(alpha = 0.4f))
+            Box(Modifier.padding(horizontal = 8.dp, vertical = 6.dp)) {
+                // 内容递归渲染
+                val inner = androidx.compose.runtime.remember(body) { MdBlocks.parse(body) }
+                Column {
+                    inner.forEach { b ->
+                        when (b.kind) {
+                            MdBlocks.Kind.Blank -> Spacer(Modifier.height(4.dp))
+                            MdBlocks.Kind.Code -> CodeCard(b.lang, b.text)
+                            else -> Text(
+                                inlineMarkdown(b.text, scheme.surface, scheme.primary),
+                                fontSize = 13.sp, lineHeight = 20.sp,
+                                modifier = Modifier.padding(vertical = 2.dp),
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------- 数学公式
+
+/**
+ * 数学公式：优先用 WebView + KaTeX 渲染；
+ * WebView 不可用或离线时降级为等宽文本块。
+ */
+@Composable
+private fun MathView(formula: String) {
+    val scheme = MaterialTheme.colorScheme
+    var webOk by remember(formula) { mutableStateOf(true) }
+    if (webOk) {
+        var heightPx by remember(formula) { mutableStateOf(120) }
+        androidx.compose.ui.viewinterop.AndroidView(
+            factory = { ctx ->
+                android.webkit.WebView(ctx).apply {
+                    setBackgroundColor(android.graphics.Color.TRANSPARENT)
+                    settings.javaScriptEnabled = true
+                    settings.loadsImagesAutomatically = true
+                    settings.blockNetworkLoads = false
+                    webViewClient = object : android.webkit.WebViewClient() {
+                        override fun onPageFinished(view: android.webkit.WebView, url: String?) {
+                            view.evaluateJavascript(
+                                "(function(){var h=document.body.scrollHeight;" +
+                                    "window.MathHeight&&window.MathHeight(h);return h;})()"
+                            ) { v -> v?.toIntOrNull()?.let { heightPx = it } }
+                        }
+                        override fun onReceivedError(
+                            view: android.webkit.WebView, request: android.webkit.WebResourceRequest, error: android.webkit.WebResourceError
+                        ) {
+                            webOk = false
+                        }
+                    }
+                    addJavascriptInterface(object {
+                        @android.webkit.JavascriptInterface
+                        fun MathHeight(h: Int) { heightPx = h.coerceIn(60, 1200) }
+                    }, "MathBridge")
+                    val escaped = formula
+                        .replace("\\", "\\\\").replace("`", "\\`").replace("$", "\\$")
+                    val html = """
+                        <!doctype html><html><head><meta charset="utf-8">
+                        <meta name="viewport" content="width=device-width, initial-scale=1">
+                        <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.9/dist/katex.min.css">
+                        <script src="https://cdn.jsdelivr.net/npm/katex@0.16.9/dist/katex.min.js"></script>
+                        <style>body{margin:0;padding:6px 2px;background:transparent;color:#ddd;
+                          font-size:15px;overflow-x:auto}
+                          .katex{color:#e6e6e6}</style></head><body>
+                        <div id="m"></div>
+                        <script>
+                          try {
+                            katex.render(`$escaped`, document.getElementById('m'),
+                              {displayMode:true, throwOnError:false});
+                          } catch(e) { document.getElementById('m').textContent = `$escaped`; }
+                          window.MathHeight = function(h){ if(window.MathBridge) MathBridge.MathHeight(h); };
+                          setTimeout(function(){ window.MathHeight(document.body.scrollHeight); }, 300);
+                        </script></body></html>
+                    """.trimIndent()
+                    loadDataWithBaseURL("https://cdn.jsdelivr.net", html, "text/html", "utf-8", null)
+                }
+            },
+            modifier = Modifier.fillMaxWidth().padding(vertical = 6.dp).height((heightPx / 2.4f).dp),
+        )
+    } else {
+        // 降级：等宽文本块
+        Column(
+            Modifier.fillMaxWidth().padding(vertical = 6.dp)
+                .clip(RoundedCornerShape(8.dp))
+                .background(scheme.surface)
+                .padding(12.dp)
+        ) {
+            Text(formula, fontSize = 13.sp, fontFamily = FontFamily.Monospace,
+                color = scheme.onSurfaceVariant)
+        }
+    }
+}

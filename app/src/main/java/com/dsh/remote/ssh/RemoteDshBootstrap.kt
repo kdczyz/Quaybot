@@ -1,0 +1,301 @@
+package com.dsh.remote.ssh
+
+import android.util.Log
+import java.util.concurrent.atomic.AtomicBoolean
+
+/**
+ * 远端 DSH 引导（对齐 dsh-Go `remote_bootstrap.dart`）。
+ *
+ * 状态目录 `~/.dsh-app-remote/`（mode 700）：
+ * - `web.pid`  dsh web 的 pid
+ * - `web.st`   pid 的 start-time（防 pid 复用）
+ * - `web.log`  stdout/stderr，每次启动清空 → 最后一行 token 必属当前进程
+ * - `web.cmd`  启动命令；同一 pid 但命令变了要求显式重启
+ *
+ * 启动形态固定为 `<command> --host 127.0.0.1 --port 0 --no-open`：
+ * 端口 0 让 OS 挑，真实端口从启动行读；进程用 nohup 脱离 SSH 会话。
+ */
+class RemoteDshBootstrap(
+    private val shell: SshSession,
+    private val launchCommand: String = DEFAULT_LAUNCH_COMMAND,
+    private val workingDirectory: String? = null,
+    private val environment: Map<String, String> = emptyMap(),
+    private val startTimeoutSec: Int = 60,
+) {
+    companion object {
+        const val DEFAULT_LAUNCH_COMMAND = "dsh web"
+        /** 远端状态目录 */
+        const val STATE_DIR = "\$HOME/.dsh-app-remote"
+        /** 结构化输出前缀，登录 banner 不会被误认 */
+        private const val TAG = "DSHAPP"
+    }
+
+    data class Endpoint(
+        /** 远端 loopback 端口 */
+        val port: Int,
+        /** 启动行里的 token，只在该进程生命周期内有效 */
+        val token: String,
+        val pid: Int? = null,
+        val reused: Boolean = false,
+        val home: String? = null,
+        val dshPath: String? = null,
+    ) {
+        /** DSH fence 认可的 Host 头 */
+        val authority: String get() = "127.0.0.1:$port"
+    }
+
+    data class Probe(
+        val home: String? = null,
+        val pid: Int? = null,
+        val sameCommand: Boolean = false,
+        val launchLine: String? = null,
+    ) {
+        val reusable: Boolean
+            get() = pid != null && sameCommand && RemoteShell.tokenOf(launchLine ?: "") != null
+    }
+
+    class BootstrapException(message: String, val detail: String? = null) : Exception(message)
+
+    private fun prelude(): String = buildString {
+        appendLine("umask 077")
+        for ((k, v) in environment) {
+            if (!Regex("^[A-Za-z_][A-Za-z0-9_]*$").matches(k)) continue
+            appendLine("$k=${RemoteShell.shQuote(v)}; export $k")
+        }
+        appendLine("D=\"$STATE_DIR\"")
+        // pid 重启后可能被复用：用进程 start-time 绑定归属
+        appendLine(
+            """
+            _st() {
+              if [ -r "/proc/${'$'}1/stat" ]; then
+                S=${'$'}(cat "/proc/${'$'}1/stat" 2>/dev/null) || return 1
+                S=${'$'}{S##*) }
+                set -- ${'$'}S
+                [ "${'$'}#" -ge 20 ] || return 1
+                shift 19
+                printf '%s\n' "${'$'}1"
+              else
+                ps -p "${'$'}1" -o lstart= 2>/dev/null
+              fi
+            }
+            ours() {
+              kill -0 "${'$'}1" 2>/dev/null || return 1
+              if [ -f "${'$'}D/web.st" ]; then
+                A=${'$'}(_st "${'$'}1") || return 1
+                B=${'$'}(cat "${'$'}D/web.st" 2>/dev/null) || return 1
+                [ -n "${'$'}A" ] && [ -n "${'$'}B" ] && [ "${'$'}A" = "${'$'}B" ]
+                return ${'$'}?
+              fi
+              A=${'$'}(ps -p "${'$'}1" -o args= 2>/dev/null) || return 1
+              case "${'$'}A" in
+                *'--host 127.0.0.1 --port 0 --no-open'*) return 0;;
+                *) return 1;;
+              esac
+            }
+            """.trimIndent()
+        )
+    }
+
+    private fun probeScript(): String = buildString {
+        append(prelude())
+        appendLine("printf '$TAG home %s\\n' \"\$HOME\"")
+        appendLine("if [ -f \"\$D/web.pid\" ]; then")
+        appendLine("  P=\$(cat \"\$D/web.pid\" 2>/dev/null)")
+        appendLine("  if [ -n \"\$P\" ] && ours \"\$P\"; then")
+        appendLine("    printf '$TAG alive %s\\n' \"\$P\"")
+        appendLine("    if [ \"\$(cat \"\$D/web.cmd\" 2>/dev/null)\" = ${RemoteShell.shQuote(launchCommand)} ]; then printf '$TAG samecmd\\n'; fi")
+        appendLine("    L=\$(grep -E 'https?://[^ ]*[?&]token=' \"\$D/web.log\" 2>/dev/null | tail -n 1)")
+        appendLine("    printf '$TAG url %s\\n' \"\$L\"")
+        appendLine("  else")
+        appendLine("    rm -f \"\$D/web.pid\"")
+        appendLine("  fi")
+        appendLine("fi")
+        appendLine("true")
+    }
+
+    private fun stopOldScript(): String = buildString {
+        appendLine("if [ -f \"\$D/web.pid\" ]; then")
+        appendLine("  P=\$(cat \"\$D/web.pid\" 2>/dev/null)")
+        appendLine("  if [ -n \"\$P\" ] && ours \"\$P\"; then")
+        appendLine("    if command -v pkill >/dev/null 2>&1; then pkill -TERM -P \"\$P\" 2>/dev/null; fi")
+        appendLine("    kill \"\$P\" 2>/dev/null")
+        appendLine("    i=0; while kill -0 \"\$P\" 2>/dev/null && [ \$i -lt 10 ]; do sleep 1; i=\$((i+1)); done")
+        appendLine("    ours \"\$P\" && kill -9 \"\$P\" 2>/dev/null")
+        appendLine("  fi")
+        appendLine("  rm -f \"\$D/web.pid\"")
+        appendLine("fi")
+    }
+
+    /** 与 dsh-Go 的 `_dshSearch` 等价：默认命令才自动找 dsh。 */
+    private val dshSearchScript: String = buildString {
+        appendLine("if ! command -v dsh >/dev/null 2>&1; then")
+        appendLine("  F=\"\"")
+        appendLine("  for c in ${SshSession.DSH_SEARCH_DIRS.joinToString(" ")}; do")
+        appendLine("    if [ -x \"\$c/dsh\" ]; then F=\"\$c\"; fi")
+        appendLine("  done")
+        appendLine("  if [ -n \"\$F\" ]; then PATH=\"\$F:\$PATH\"; export PATH; fi")
+        appendLine("fi")
+        appendLine("if ! command -v dsh >/dev/null 2>&1; then printf '$TAG nodsh\\n'; exit 127; fi")
+        appendLine("printf '$TAG dsh %s\\n' \"\$(command -v dsh)\"")
+    }
+
+    private fun startScript(forceRestart: Boolean): String = buildString {
+        val seconds = startTimeoutSec.coerceIn(5, 600)
+        append(prelude())
+        appendLine("printf '$TAG home %s\\n' \"\$HOME\"")
+        appendLine("mkdir -p \"\$D\" || { printf '$TAG nodir\\n'; exit 70; }")
+        appendLine("chmod 700 \"\$D\" 2>/dev/null")
+        if (forceRestart) {
+            append(stopOldScript())
+        } else {
+            appendLine("if [ -f \"\$D/web.pid\" ]; then")
+            appendLine("  P=\$(cat \"\$D/web.pid\" 2>/dev/null)")
+            appendLine("  if [ -n \"\$P\" ] && ours \"\$P\"; then printf '$TAG shared\\n'; exit 73; fi")
+            appendLine("fi")
+        }
+        if (launchCommand.trim() == DEFAULT_LAUNCH_COMMAND) append(dshSearchScript)
+        val cwd = workingDirectory?.trim().orEmpty()
+        if (cwd.isNotEmpty()) {
+            appendLine("cd ${RemoteShell.pathExpr(cwd)} 2>/dev/null || printf '$TAG nocwd\\n'")
+        }
+        appendLine("printf '%s' ${RemoteShell.shQuote(launchCommand)} > \"\$D/web.cmd\"")
+        appendLine(": > \"\$D/web.log\"")
+        appendLine("NO_COLOR=1; export NO_COLOR")
+        appendLine("N=\"\"; if command -v nohup >/dev/null 2>&1; then N=nohup; fi")
+        appendLine("\$N $launchCommand --host 127.0.0.1 --port 0 --no-open </dev/null >>\"\$D/web.log\" 2>&1 &")
+        appendLine("P=\$!")
+        appendLine("_st \"\$P\" > \"\$D/web.st\"")
+        appendLine("printf '%s\\n' \"\$P\" > \"\$D/web.pid\"")
+        appendLine("printf '$TAG started %s\\n' \"\$P\"")
+        appendLine("i=0")
+        appendLine("while [ \$i -lt $seconds ]; do")
+        appendLine("  L=\$(grep -E 'https?://[^ ]*[?&]token=' \"\$D/web.log\" 2>/dev/null | tail -n 1)")
+        appendLine("  if [ -n \"\$L\" ]; then printf '$TAG url %s\\n' \"\$L\"; exit 0; fi")
+        appendLine("  if ! kill -0 \"\$P\" 2>/dev/null; then")
+        appendLine("    printf '$TAG exited\\n'; tail -n 20 \"\$D/web.log\" 2>/dev/null | sed 's/^/$TAG log /'; exit 1")
+        appendLine("  fi")
+        appendLine("  sleep 1; i=\$((i+1))")
+        appendLine("done")
+        appendLine("printf '$TAG timeout\\n'; tail -n 20 \"\$D/web.log\" 2>/dev/null | sed 's/^/$TAG log /'; exit 1")
+    }
+
+    // ---------------------------------------------------------------- 解析
+
+    private fun tagged(stdout: String): List<Pair<String, String>> {
+        val out = mutableListOf<Pair<String, String>>()
+        for (raw in stdout.split('\n')) {
+            val line = raw.trimEnd()
+            if (!line.startsWith("$TAG ")) continue
+            val rest = line.substring(TAG.length + 1)
+            val sp = rest.indexOf(' ')
+            out += if (sp < 0) rest to "" else rest.substring(0, sp) to rest.substring(sp + 1)
+        }
+        return out
+    }
+
+    private fun parseProbe(stdout: String): Probe {
+        var home: String? = null
+        var pid: Int? = null
+        var same = false
+        var url: String? = null
+        for ((k, v) in tagged(stdout)) {
+            when (k) {
+                "home" -> home = v.takeIf { it.isNotEmpty() }
+                "alive" -> pid = v.trim().toIntOrNull()
+                "samecmd" -> same = true
+                // 日志行形如 "dsh web: http://127.0.0.1:3080/?token=…"——先抽出纯 URL 再存
+                "url" -> url = RemoteShell.findLaunchUrl(v)
+            }
+        }
+        return Probe(home, pid, same, url)
+    }
+
+    private fun parseStart(result: SshSession.ExecResult): Endpoint {
+        var home: String? = null
+        var dsh: String? = null
+        var pid: Int? = null
+        var url: String? = null
+        var noDsh = false
+        var exited = false
+        var timedOut = false
+        var shared = false
+        val log = mutableListOf<String>()
+
+        for ((k, v) in tagged(result.stdout)) {
+            when (k) {
+                "home" -> home = v.takeIf { it.isNotEmpty() }
+                "dsh" -> dsh = v.trim()
+                "started" -> pid = v.trim().toIntOrNull()
+                "url" -> url = RemoteShell.findLaunchUrl(v)   // 同 parseProbe：抽纯 URL
+                "shared" -> shared = true
+                "nodsh" -> noDsh = true
+                "exited" -> exited = true
+                "timeout" -> timedOut = true
+                "log" -> log += v
+            }
+        }
+        if (shared) throw BootstrapException(
+            "远端已有本次启动的 DSH 实例（状态目录被占用）；可先复用或显式重启。"
+        )
+        val parsedToken = url?.let { RemoteShell.tokenOf(it) }
+        val parsedPort = url?.let { RemoteShell.portOf(it) }
+        if (parsedToken != null && parsedPort != null) {
+            return Endpoint(parsedPort, parsedToken, pid, false, home, dsh)
+        }
+        val tail = RemoteShell.redactTokens(log.joinToString("\n")).trim()
+        if (noDsh || (exited && Regex("command not found|not found|No such file|ENOENT", RegexOption.IGNORE_CASE).containsMatchIn(tail))) {
+            throw BootstrapException(
+                "远端没有 dsh 可执行文件。",
+                listOf(
+                    "npm install -g @deepseek-ai/dsh",
+                    "也可以启动命令改成绝对路径，如 /usr/local/bin/dsh web",
+                    tail,
+                ).filter { it.isNotBlank() }.joinToString("\n")
+            )
+        }
+        if (timedOut) throw BootstrapException("dsh web 启动超时。", tail.ifEmpty { null })
+        if (exited) throw BootstrapException("dsh web 启动后退出。", tail.ifEmpty { null })
+        val stderr = result.stderr.trim()
+        throw BootstrapException(
+            "dsh web 启动失败。",
+            listOfNotNull(result.exitCode?.let { "exit=$it" }, stderr.takeIf { it.isNotEmpty() }?.lines()?.take(6)?.joinToString("\n"), tail.ifEmpty { null })
+                .joinToString("\n")
+        )
+    }
+
+    // ---------------------------------------------------------------- 对外
+
+    /** 复用健康实例，否则启动一个。 */
+    suspend fun ensureRunning(forceRestart: Boolean = false, onDetail: (String) -> Unit = {}): Endpoint {
+        if (!forceRestart) {
+            val p = probe()
+            if (p.reusable) {
+                val url = p.launchLine!!
+                val port = RemoteShell.portOf(url)!!
+                val token = RemoteShell.tokenOf(url)!!
+                onDetail("复用远端实例 127.0.0.1:$port")
+                return Endpoint(port, token, p.pid, reused = true, home = p.home)
+            }
+            if (p.pid != null) {
+                throw BootstrapException("远端存在一个用其他命令启动的实例；如需接管请显式重启。")
+            }
+        }
+        onDetail("正在远端启动 dsh web …")
+        return start(forceRestart)
+    }
+
+    suspend fun probe(): Probe {
+        val r = shell.run(probeScript(), 25_000)
+        return parseProbe(r.stdout)
+    }
+
+    suspend fun start(forceRestart: Boolean = false): Endpoint {
+        val r = shell.runBootstrap(startScript(forceRestart), (startTimeoutSec + 20) * 1000L)
+        return parseStart(r)
+    }
+
+    /** 停掉本 App 托管的实例（断连时不调用：服务要活得比手机连接久）。 */
+    suspend fun stop() {
+        shell.run(prelude() + stopOldScript() + "true\n", 15_000)
+    }
+}

@@ -1,0 +1,36 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- macOS launchd 常驻单元。安装：
+     cp com.dsh.remote-gateway.plist ~/Library/LaunchAgents/
+     launchctl load ~/Library/LaunchAgents/com.dsh.remote-gateway.plist
+     日志：/tmp/dsh-remote.out /tmp/dsh-remote.err
+-->
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.dsh.remote-gateway</string>
+
+    <key>ProgramArguments</key>
+    <array>
+        <string>/bin/bash</string>
+        <string>-lc</string>
+        <string>$HOME/dsh-remote-home/start.sh</string>
+    </array>
+
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <true/>
+
+    <key>StandardOutPath</key>
+    <string>/tmp/dsh-remote.out</string>
+    <key>StandardErrorPath</key>
+    <string>/tmp/dsh-remote.err</string>
+
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>DSH_HOME</key>
+        <string>$HOME/dsh-remote-home</string>
+    </dict>
+</dict>
+</plist>

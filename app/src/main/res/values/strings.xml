@@ -1,0 +1,8 @@
+<resources>
+    <string name="app_name">DSH Remote</string>
+    <string name="gateway_list_title">网关</string>
+    <string name="add_ssh_connection">添加 SSH 连接</string>
+    <string name="add_gateway_connection">添加 Remote Gateway</string>
+    <string name="test_connection">测试连接</string>
+    <string name="no_gateways">还没有网关连接\n点击 + 添加 SSH 或 Remote Gateway 连接</string>
+</resources>

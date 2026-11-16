@@ -1,0 +1,623 @@
+package com.dsh.remote.ui.screens
+
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.Orientation
+import androidx.compose.foundation.gestures.draggable
+import androidx.compose.foundation.gestures.rememberDraggableState
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.ime
+import androidx.compose.foundation.layout.navigationBars
+import androidx.compose.foundation.layout.offset
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.lazy.LazyListState
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.derivedStateOf
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateListOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.graphics.RectangleShape
+import androidx.compose.ui.graphics.Shape
+import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.launch
+import kotlin.math.absoluteValue
+import kotlin.math.roundToInt
+import com.dsh.remote.ui.screens.chat.BgBlack
+import com.dsh.remote.ui.screens.chat.BorderLight
+import com.dsh.remote.ui.screens.chat.ChatMode
+import com.dsh.remote.ui.screens.chat.ChatReplicaActions
+import com.dsh.remote.ui.screens.chat.ChatReplicaDataSource
+import com.dsh.remote.ui.screens.chat.ChatReplicaUiState
+import com.dsh.remote.ui.screens.chat.ReplicaFolder
+import com.dsh.remote.ui.screens.chat.ReplicaInputBar
+import com.dsh.remote.ui.screens.chat.ReplicaLeftSidebar
+import com.dsh.remote.ui.screens.chat.ReplicaMessage
+import com.dsh.remote.ui.screens.chat.ReplicaMessageList
+import com.dsh.remote.ui.screens.chat.ReplicaRightSidebar
+import com.dsh.remote.ui.screens.chat.ReplicaSession
+import com.dsh.remote.ui.screens.chat.ReplicaTopBar
+import com.dsh.remote.ui.screens.chat.TextWhite
+import com.dsh.remote.ui.screens.chat.initialMessages
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
+
+/**
+ * 复刻截图的聊天界面 — 按 dsh-remote-app 现有栈写的 Compose 版。
+ *
+ * 位置：dsh-remote-app/app/src/main/java/com/dsh/remote/ui/screens/ChatReplicaScreen.kt
+ * 依赖：只有 Jetpack Compose + Material3 Icons，项目已有，无需加依赖。
+ * 导航：composable("chat_replica") { ChatReplicaScreen() }
+ * 头像：把头像图放进 res/drawable/avatar_doubao.png 后，
+ *   把 Avatar 里的 Box 换成 Image(painterResource(R.drawable.avatar_doubao))。
+ * 注意：不要底部 5 个按钮导航栏，本文件不含 BottomNavigation。
+ * 顶栏/底栏：头像 + “豆包”胶囊 + “邀请”胶囊 + 汉堡按钮、输入胶囊都是悬浮的，
+ *   直接叠在消息列表上面，本身没有任何黑色背板遮挡。
+ * 键盘：点输入框弹键盘时页面内容跟随键盘上移（微信式丝滑跟随），
+ *   主页面加 imePadding()（Compose 1.7 无 navigationBarsWithImePadding/union，用 imePadding+导航栏内边距组合），
+ *   键盘高度逐帧同步，输入胶囊始终贴在键盘上方。
+ * 侧边栏：点左上角两条杠，侧边栏占屏幕 82%（参考 DSH 项目实测），
+ *   主页面被整体向右推开，右侧露出约 18%，主页面左上/左下角是
+ *   28dp 圆角 + 阴影，像一张卡片被推开一样，点右侧主页面可收起。
+ *   左右滑动跟手 + 惯性：手指拖动主页面实时跟随，松手按速度
+ *   （>400px/s）和拖过一半的距离惯性打开/收起，否则弹回。
+ *
+ * 文件结构（对标 remote 的 ui/ 分层，ui/md/ 子包的写法，2026-11-16 09:15 已修）：
+ * 本文件只留入口编排：状态 + 手势 + 偏移/圆角计算 + 四块拼装。
+ * 叶子 UI 全在 ui/screens/chat/ 子包：
+ * - ChatReplicaContracts.kt：接口声明（目标契约，本地已接线，见 INTERFACE.md 第 4 节）
+ * - ChatReplicaTheme.kt：颜色（浅色模式 #F5F6F7，名字沿用旧的 BgBlack/TextWhite）+
+ *   ReplicaMessage(text, isUser, card) + ReplicaCard + initialMessages
+ * - TopBar.kt：悬浮顶栏（头像 / 豆包胶囊 / 更多）
+ * - MessageList.kt：消息列表（浅色气泡 + 富媒体卡片，含 IP 蓝色下划线）
+ * - InputBar.kt：悬浮底部输入胶囊
+ * - LeftSidebar.kt：左侧边栏（模式切换 / 文件夹 / 账号胶囊 / 设置，背板已移除）
+ * - RightSidebar.kt：右侧边栏（轨迹时间线面板，无背板浮空）
+ * 接口说明见根目录 INTERFACE.md（v3，含各模块实际签名与支持状态）。
+ * 数据层不动：gateway/、net/、ssh/、store/ 一行没动；
+ * 独立运行用本文件底部的 LocalChatReplicaDataSource（内存假实现）；
+ * 接真实数据时把 dataSource 换成 GatewayChatReplicaDataSource，
+ * 消息走 LiveSession 的 StateFlow，发送接到 DshRpc 即可。
+ */
+
+// ---- 完整入口：数据走 state，回调走 actions，消息走 dataSource ----
+// 侧边栏显隐、跟手拖动、头像/名字展开是瞬态 UI 状态，由本函数内部持有；
+// state 只带数据（消息初始值 / 输入 / 模式 / 账号 / 文件夹 / 轨迹）。
+// onCloseSidebar 在这里同时收起左右栏并转发给 actions。
+// messageContent：消息区插槽。默认渲染 dataSource 的 ReplicaMessageList（浅色假数据气泡，
+// 独立运行用）；接 remote 时传 RemoteMessageList（ChatScreen 的行渲染，气泡/Markdown/工具卡
+// 沿用 remote 的）。插槽自己管滚动跟随，入口只提供 listState。
+// 拖动性能：偏移走 Animatable（静止位）+ dragOffsetPx（手指位），经 Modifier.offset { }
+// lambda 以 IntOffset 应用——拖动中只走 layout，不重组消息列表和侧边栏；
+// 侧边栏显隐用 derivedStateOf 只在开/合边界变化时重组。
+// 圆角/上下留白/描边按拖动进度（|总偏移|/侧边栏宽）插值，主页面随手指从屏幕边缘
+// 缓慢收缩，不跳变；两次滑动规则：从左栏/右栏出发的一程只能回中间页，不能直达另一侧，
+// 想去另一侧必须回到中间页后再滑一次（见 onDragStarted/onDragStopped 的 dragStartOffsetPx）。
+// 落位动画统一走 animateOffsetTo（协程）：它先把静止位 snap 到松手时的总偏移，
+// 再清手指位、动画到目标 —— v6 之前 onDragStopped 里先清手指位再改布尔，
+// 松手瞬间页面先跳回静止位（回弹：关一下再展开），落位动画再把它推开。
+// v6 试过把插值改到绘制阶段（graphicsLayer/drawWithContent），
+// 但在 App 里没生效（主页不缩小、圆角不出），已撤回，改回 mode 仓库的组合阶段插值，1:1。
+// v8：侧边栏显隐看总偏移（收起动画里主页面完全盖住前不卸载，侧边栏不再先消失）；
+// draggable 从主页面盒子移到根容器，全屏任意位置都能左右滑开/收起侧边栏
+// （顶栏、输入框、侧边栏区域都行；竖向滑动、点按不受影响）。
+@Composable
+fun ChatReplicaScreen(
+    state: ChatReplicaUiState,
+    actions: ChatReplicaActions,
+    dataSource: ChatReplicaDataSource,
+    onMenuClick: () -> Unit = {},
+    onInviteClick: () -> Unit = {},
+    messageContent: @Composable (LazyListState, Dp) -> Unit = { listState, _ ->
+        val messages by dataSource.messages.collectAsState()
+        // 键盘展开/收起时不要用 animateScrollToItem 做动画滚动，
+        // 动画滚动在窗口 resize 期间会掉帧，改成瞬间滚动
+        LaunchedEffect(messages.size) {
+            if (messages.isNotEmpty()) listState.scrollToItem(messages.size - 1)
+        }
+        ReplicaMessageList(
+            messages = messages,
+            listState = listState,
+            modifier = Modifier.fillMaxSize()
+        )
+    }
+) {
+    // 瞬态 UI 状态：初始值取 state，之后由本函数内部改
+    var showSidebar by remember { mutableStateOf(state.showLeftSidebar) }
+    var showRightSidebar by remember { mutableStateOf(state.showRightSidebar) }
+    // 中间两个气泡各自独立：圆头像和“豆包”胶囊分别点击向下/向左右延伸变大，再点收回
+    var avatarExpanded by remember { mutableStateOf(state.avatarExpanded) }
+    var nameExpanded by remember { mutableStateOf(state.nameExpanded) }
+    val avatarSize by animateDpAsState(if (avatarExpanded) 96.dp else 44.dp, label = "avatarSize")
+    // “豆包”胶囊在原来基础上增大 30%：收起 8/2dp→10/3dp，展开 20/8dp→26/10dp
+    val nameHPadding by animateDpAsState(if (nameExpanded) 26.dp else 10.dp, label = "nameHPadding")
+    val nameVPadding by animateDpAsState(if (nameExpanded) 10.dp else 3.dp, label = "nameVPadding")
+    // 跟手滑动：静止位 offsetAnim（px，松手动画落位）+ 手指位 dragOffsetPx（px，拖动中同步改），
+    // 两者之和经 offset{} lambda 以 IntOffset 应用，只走 layout 不重组内容
+    var isDragging by remember { mutableStateOf(false) }
+    var dragOffsetPx by remember { mutableFloatStateOf(0f) }
+    // 本次手势出发时的静止位：决定这一下能去哪 —— 从左栏/右栏出发只能回中间页，
+    // 不能一次滑到另一侧；想去另一侧必须再滑一次（中间页 → 另一侧）
+    var dragStartOffsetPx by remember { mutableFloatStateOf(0f) }
+    val offsetAnim = remember { Animatable(0f) }
+    val listState = rememberLazyListState()
+    // 键盘跟随（微信式，按用户方案重做）：主页面不再用 imePadding 缩整体——Box 收缩会让
+    // 列表底部内容被截，且 imeNestedScroll 在 1.7.2 上推不动。改为：列表底部 padding =
+    // 键盘/导航栏实时高度 + 输入框高度 + 16dp，键盘每帧高度增量用 dispatchRawDelta 同步
+    // 推列表上移；停在历史消息中间也不会跳回底部（只推增量，不 scrollToItem）。
+    // 注意：1.7.2 没有 navigationBarsWithImePadding()，底部内边距用 maxOf(ime, navigationBars)。
+    val density = LocalDensity.current
+    var inputBarHeightPx by remember { mutableIntStateOf(0) }
+    val inputBarHeightDp = with(density) { inputBarHeightPx.toDp() }
+    val imeBottomPx = WindowInsets.ime.getBottom(density)
+    val navBottomPx = WindowInsets.navigationBars.getBottom(density)
+    val currentBottomInsetPx = maxOf(imeBottomPx, navBottomPx)
+    val currentBottomInsetDp = with(density) { currentBottomInsetPx.toDp() }
+    val bottomContentPaddingDp = currentBottomInsetDp + inputBarHeightDp + 16.dp
+    var previousBottomInsetPx by remember { mutableIntStateOf(currentBottomInsetPx) }
+    LaunchedEffect(currentBottomInsetPx) {
+        val delta = currentBottomInsetPx - previousBottomInsetPx
+        if (delta > 0) {
+            listState.dispatchRawDelta(delta.toFloat())
+        }
+        previousBottomInsetPx = currentBottomInsetPx
+    }
+    // 落位动画的唯一入口：先取消上一次，再把静止位 snap 到当前总偏移（手指位置），
+    // 然后清手指位、动画到目标。snap 这一步是关键 —— 不先对齐就清手指位，
+    // 松手瞬间页面会跳回旧静止位（回弹），动画再把它推开。
+    // onDragStarted 里取消它（落位动画中途再上手抓，直接跟手，不跟动画较劲）。
+    val scope = rememberCoroutineScope()
+    var snapJob by remember { mutableStateOf<Job?>(null) }
+    fun animateOffsetTo(targetPx: Float) {
+        snapJob?.cancel()
+        snapJob = scope.launch {
+            offsetAnim.snapTo(offsetAnim.value + dragOffsetPx)
+            dragOffsetPx = 0f
+            offsetAnim.animateTo(targetPx, tween(durationMillis = 260, easing = FastOutSlowInEasing))
+        }
+    }
+
+    // 收起左右栏：先改本地显隐，再转发给 actions
+    val closeSidebars: () -> Unit = {
+        showSidebar = false
+        showRightSidebar = false
+        animateOffsetTo(0f)
+        actions.onCloseSidebar()
+    }
+
+    // 侧边栏宽按屏幕宽算（根容器是 fillMaxSize，maxWidth 就是屏幕宽）：
+    // draggable 要挂在根容器上（全屏任意位置都能左右滑），
+    // 根容器的 modifier 在 BoxWithConstraints 内容跑起来之前就定下来了，
+    // 等不到里面的 maxWidth，所以宽在这里先算好。
+    // 右侧侧边栏和左侧一样宽：82%（90% 时主页面窄条比 48px 圆角还窄，圆角描边显不出来）
+    val sidebarWidthPx = with(LocalDensity.current) {
+        LocalConfiguration.current.screenWidthDp.dp.toPx() * 0.82f
+    }
+    val rightSidebarWidthPx = sidebarWidthPx
+
+    BoxWithConstraints(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(BgBlack)
+            // 左右滑动跟手 + 惯性：挂在根容器上，全屏任意位置都能左右滑开/收起侧边栏
+            // （顶栏、输入框、侧边栏区域都行；竖向滑动、点按不受影响）。
+            // 之前挂在主页面盒子上，只有主页面区域能滑，顶栏和侧边栏区域滑不动。
+            .draggable(
+                state = rememberDraggableState { deltaPx ->
+                    // 两次滑动规则：从中间页出发可去任意一侧；从左栏/右栏出发，
+                    // 这一程只能回中间页（总偏移钳在 [0, +82%] 或 [-82%, 0]），
+                    // 想去另一侧必须松手回到中间页后再滑一次
+                    val (minTotal, maxTotal) = when {
+                        dragStartOffsetPx > 0f -> 0f to sidebarWidthPx
+                        dragStartOffsetPx < 0f -> -rightSidebarWidthPx to 0f
+                        else -> -rightSidebarWidthPx to sidebarWidthPx
+                    }
+                    dragOffsetPx = (dragOffsetPx + deltaPx).coerceIn(
+                        minTotal - offsetAnim.value,
+                        maxTotal - offsetAnim.value
+                    )
+                },
+                orientation = Orientation.Horizontal,
+                onDragStarted = {
+                    dragStartOffsetPx = offsetAnim.value
+                    // 落位动画中途再上手抓：取消它，直接跟手，不跟动画较劲
+                    snapJob?.cancel()
+                    isDragging = true
+                },
+                onDragStopped = { velocityPx ->
+                    isDragging = false
+                    val startPx = dragStartOffsetPx
+                    val currentPx = offsetAnim.value + dragOffsetPx
+                    // 注意：这里不把 dragOffsetPx 清零，留给 animateOffsetTo：
+                    // 它先把静止位 snap 到 currentPx，再清手指位，松手不跳变。
+                    // 之前是先清零再改布尔，松手瞬间页面先跳回静止位（回弹：关一下再展开），
+                    // 落位动画再把它推开 —— 这就是手动拉开完全展开后松手的回弹。
+                    // 惯性：速度快按方向开/合，速度慢按拖过一半判断，否则弹回；
+                    // 从左栏/右栏出发的这一下只能回左栏/右栏或中间页，绝不到另一侧
+                    val targetPx = when {
+                        startPx > 0f -> {
+                            if (velocityPx < -400f || currentPx < sidebarWidthPx * 0.5f) {
+                                showSidebar = false; showRightSidebar = false; 0f
+                            } else {
+                                showSidebar = true; showRightSidebar = false; sidebarWidthPx
+                            }
+                        }
+                        startPx < 0f -> {
+                            if (velocityPx > 400f || currentPx > -rightSidebarWidthPx * 0.5f) {
+                                showSidebar = false; showRightSidebar = false; 0f
+                            } else {
+                                showSidebar = false; showRightSidebar = true; -rightSidebarWidthPx
+                            }
+                        }
+                        velocityPx > 400f -> { showSidebar = true; showRightSidebar = false; sidebarWidthPx }
+                        velocityPx < -400f -> { showSidebar = false; showRightSidebar = true; -rightSidebarWidthPx }
+                        currentPx > sidebarWidthPx * 0.5f -> { showSidebar = true; showRightSidebar = false; sidebarWidthPx }
+                        currentPx < -rightSidebarWidthPx * 0.5f -> { showSidebar = false; showRightSidebar = true; -rightSidebarWidthPx }
+                        else -> { showSidebar = false; showRightSidebar = false; 0f }
+                    }
+                    animateOffsetTo(targetPx)
+                }
+            )
+    ) {
+        val density = LocalDensity.current
+        // 顶栏纵向位移用的像素常量（组合阶段算一次，不随拖动变）：上下留白 12dp
+        val gapPx = with(density) { 12.dp.toPx() }
+        // 首次进入：按 state 的初始显隐把静止位放到位（一般是关闭 0，不动画）
+        LaunchedEffect(Unit) {
+            animateOffsetTo(
+                when {
+                    showSidebar -> sidebarWidthPx
+                    showRightSidebar -> -rightSidebarWidthPx
+                    else -> 0f
+                }
+            )
+        }
+        // 侧边栏只渲染当前要显示的那一个：两边都是 82% 宽、背景透明，
+        // 同时渲染会在中间 18%~82% 区域互相透出，顶部图例/底部状态行叠成乱码。
+        // 显隐看总偏移，不只看显隐布尔：收起时布尔一翻、静止位才刚开始从 ±82% 滑回 0，
+        // 如果这时就卸载侧边栏，主页面还没滑回来盖住它，侧边栏先没了、底下露黑底；
+        // 所以只要页面还偏着（总偏移 > 0.5px），对应侧的侧边栏就一直留着，
+        // 偏移回到 0（主页面完全盖住）那一刻才卸载。
+        // derivedStateOf 只在 0.5px 边界变化时重组，拖动/动画中每帧不重组。
+        val showLeft by remember {
+            derivedStateOf { showSidebar || (offsetAnim.value + dragOffsetPx) > 0.5f }
+        }
+        val showRight by remember {
+            derivedStateOf { showRightSidebar || (offsetAnim.value + dragOffsetPx) < -0.5f }
+        }
+        // 点主页面收起的遮罩：展开中或拖动中才有，只在偏移过 0 的边界变化时重组
+        val overlayVisible by remember {
+            derivedStateOf { (offsetAnim.value + dragOffsetPx).absoluteValue > 0.5f }
+        }
+        val isRightSide by remember {
+            derivedStateOf {
+                if (isDragging) offsetAnim.value + dragOffsetPx < 0f else showRightSidebar
+            }
+        }
+        // 拖动进度 0~1：|总偏移| / 侧边栏宽。圆角、上下留白、描边都按它插值，
+        // 主页面随手指从屏幕边缘缓慢收缩，而不是拖动一开始就“啪”地跳成卡片（那是顿挫感的来源）；
+        // 松手落位动画时进度也跟着动，收起同样是渐变的。
+        val dragFraction = ((offsetAnim.value + dragOffsetPx).absoluteValue / sidebarWidthPx).coerceIn(0f, 1f)
+        val edgeGap = 12.dp * dragFraction
+        val cornerRadius = 28.dp * dragFraction
+        // 主页面要圆角要描边：左开是左上/左下圆角，右开是右上/右下圆角；
+        // 右侧侧边栏背板统一删掉（背景透明）就行，不改主页面的圆角描边
+        val mainShape: Shape = if (dragFraction > 0f) {
+            if (isRightSide) RoundedCornerShape(topEnd = cornerRadius, bottomEnd = cornerRadius)
+            else RoundedCornerShape(topStart = cornerRadius, bottomStart = cornerRadius)
+        } else {
+            RectangleShape
+        }
+
+        // ---- 左侧边栏（在主页面下层），只在左开或向右拖时渲染 ----
+        if (showLeft) {
+            ReplicaLeftSidebar(
+                modifier = Modifier.statusBarsPadding(),
+                selectedMode = state.selectedMode,
+                onModeToggle = { actions.onModeToggle() },
+                onNewSession = {
+                    actions.onNewSession()
+                    showSidebar = false
+                    animateOffsetTo(0f)
+                },
+                onCloseSidebar = closeSidebars,
+                folders = state.folders,
+                currentSessionId = state.currentSessionId,
+                switchingSessionId = state.switchingSessionId,
+                onFolderToggle = { actions.onFolderToggle(it) },
+                accountPanelExpanded = state.accountPanelExpanded,
+                onAccountToggle = { actions.onAccountToggle() },
+                accounts = state.accounts,
+                selectedAccount = state.selectedAccount,
+                onAccountSelect = { actions.onAccountSelect(it) },
+                onAddConnection = { actions.onAddConnection() },
+                onSettingsClick = { actions.onSettingsClick() },
+                onSessionClick = {
+                    actions.onSessionClick(it)
+                    showSidebar = false
+                    animateOffsetTo(0f)
+                },
+                onSessionPinToggle = { actions.onSessionPinToggle(it) },
+                onSessionRename = { id, title -> actions.onSessionRename(id, title) },
+                onSessionFork = { actions.onSessionFork(it) },
+                onSessionArchive = { actions.onSessionArchive(it) }
+            )
+        }
+
+        // ---- 右侧边栏（在主页面下层）：轨迹时间线面板，只在右开或向左拖时渲染 ----
+        if (showRight) {
+            ReplicaRightSidebar(
+                modifier = Modifier.align(Alignment.CenterEnd).statusBarsPadding(),
+                traceItems = state.traceItems,
+                turns = state.traceTurns,
+                steps = state.traceSteps,
+                speedText = state.statSpeed,
+                cacheHitText = state.statCacheHit,
+                totalText = state.statTotal
+            )
+        }
+
+        // ---- 主页面：展开时推开 + 圆角 + 描边 ----
+        // 侧边栏和主页面都是纯黑，只靠阴影看不出圆角，所以展开时
+        // 主页面上下各留 12dp 间隙，并加 2dp 描边勾出卡片轮廓。
+        // 横向拖动手势挂在根容器上（见上面 BoxWithConstraints 的 draggable），
+        // 这里只留视觉位移，不再自己接手势。
+        Box(
+            modifier = Modifier
+                // offset{} lambda 读 Animatable + 手指位：拖动中只走 layout，不重组内容
+                .offset { IntOffset((offsetAnim.value + dragOffsetPx).roundToInt(), 0) }
+                .fillMaxSize()
+                // 上下留白按拖动进度插值：从屏幕边缘缓慢收缩，不跳变
+                .padding(top = edgeGap, bottom = edgeGap)
+                // 键盘跟随见上面 listState 后的 bottomContentPaddingDp + dispatchRawDelta：
+                // 主页面保持全屏高度，不靠 imePadding 收缩，列表底部 padding 与滚动逐帧跟键盘走
+                // 主页面要圆角要描边，和左侧展开效果一样：圆角 28dp + 2dp 亮描边，
+                // 不要阴影晕染；右侧侧边栏背板已统一删掉（背景透明），不用改主页面
+                .shadow(0.dp, mainShape)
+                .clip(mainShape)
+                .then(if (dragFraction > 0f) Modifier.border(2.dp, BorderLight.copy(alpha = dragFraction), mainShape) else Modifier)
+                .background(BgBlack)
+        ) {
+            // 消息区：默认是 dataSource 的复刻气泡列表；接 remote 时由调用方传 RemoteMessageList
+            messageContent(listState, bottomContentPaddingDp)
+
+            // 切会话加载中：只在中间会话页内居中显示，跟着主页面一起位移，不盖侧边栏
+            if (state.sessionLoadingText != null) {
+                Box(
+                    modifier = Modifier.fillMaxSize(),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(state.sessionLoadingText!!, color = TextWhite, fontSize = 15.sp)
+                }
+            }
+
+            // 悬浮底部输入栏
+            ReplicaInputBar(
+                input = state.input,
+                onInputChange = { actions.onInputChange(it) },
+                onSend = { actions.onSend(it) },
+                modelName = state.currentModelName,
+                permissionLabel = state.permissionLabel,
+                onModelClick = { actions.onModelClick() },
+                onPermissionClick = { actions.onPermissionClick() },
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .align(Alignment.BottomCenter)
+                    // 量输入框自身高度（onSizeChanged 在底部内边距之前，只量胶囊本身），
+                    // 同步给列表的底部 contentPadding；底部内边距 = 键盘/导航栏实时高度，
+                    // 输入胶囊贴在键盘上方（1.7.2 没有 navigationBarsWithImePadding）
+                    .onSizeChanged { inputBarHeightPx = it.height }
+                    .padding(bottom = currentBottomInsetDp)
+                    .padding(start = 16.dp, end = 16.dp, bottom = 16.dp)
+            )
+
+            // 展开时点主页面任意处收起侧边栏（左或右）
+            if (overlayVisible) {
+                Box(modifier = Modifier.fillMaxSize().clickable { closeSidebars() })
+            }
+        }
+
+        // 悬浮顶栏：独立覆盖层，头像/胶囊的点击是 tap，不会被根容器的横向拖动手势吞掉；
+        // statusBarsPadding 给系统状态栏留出空间（MainActivity 是 edge-to-edge）
+        ReplicaTopBar(
+            modifier = Modifier
+                // 横向跟主页面走；纵向跟着卡片下移 12dp*进度（卡片上下收缩时顶栏不悬空），
+                // offset{} lambda 在布局阶段算，不重组
+                .offset {
+                    val total = offsetAnim.value + dragOffsetPx
+                    val fraction = (total.absoluteValue / sidebarWidthPx).coerceIn(0f, 1f)
+                    IntOffset(total.roundToInt(), (gapPx * fraction).roundToInt())
+                }
+                .fillMaxWidth()
+                .align(Alignment.TopCenter)
+                .statusBarsPadding()
+                .padding(top = 8.dp, start = 16.dp, end = 16.dp),
+            avatarExpanded = avatarExpanded,
+            onAvatarClick = {
+                avatarExpanded = !avatarExpanded
+                actions.onAvatarClick()
+            },
+            avatarSize = avatarSize,
+            nameExpanded = nameExpanded,
+            onNameClick = {
+                nameExpanded = !nameExpanded
+                actions.onNameClick()
+            },
+            nameHPadding = nameHPadding,
+            nameVPadding = nameVPadding,
+            onMenuClick = {
+                showSidebar = true
+                showRightSidebar = false
+                animateOffsetTo(sidebarWidthPx)
+                actions.onMenuClick()
+                onMenuClick()
+            },
+            onInviteClick = {
+                actions.onInviteClick()
+                onInviteClick()
+            }
+        )
+    }
+}
+
+// ---- 简版入口：独立运行，数据状态归这里管，数据源是内存假实现 ----
+// folders / 模式 / 账号 / 输入这些数据状态由这里持有，
+// 每帧拼成 ChatReplicaUiState 快照传给完整入口；
+// 瞬态 UI 状态（侧边栏显隐、拖动、头像/名字展开）归完整入口内部管。
+@Composable
+fun ChatReplicaScreen(
+    onMenuClick: () -> Unit = {},
+    onInviteClick: () -> Unit = {}
+) {
+    val dataSource = remember { LocalChatReplicaDataSource() }
+    val scope = rememberCoroutineScope()
+    var input by remember { mutableStateOf("") }
+    var selectedMode by remember { mutableStateOf(ChatMode.BOT) }
+    var selectedAccount by remember { mutableStateOf(0) }
+    var accountPanelExpanded by remember { mutableStateOf(false) }
+    val folders = remember {
+        mutableStateListOf<ReplicaFolder>().apply { addAll(ChatReplicaUiState().folders) }
+    }
+    var newSessionCounter by remember { mutableStateOf(0) }
+    var forkCounter by remember { mutableStateOf(0) }
+
+    fun updateSession(sessionId: String, transform: (ReplicaSession) -> ReplicaSession) {
+        val folderIndex = folders.indexOfFirst { folder -> folder.sessions.any { it.id == sessionId } }
+        if (folderIndex < 0) return
+        val folder = folders[folderIndex]
+        folders[folderIndex] = folder.copy(
+            sessions = folder.sessions.map { if (it.id == sessionId) transform(it) else it }
+        )
+    }
+
+    fun findSession(sessionId: String): ReplicaSession? =
+        folders.firstNotNullOfOrNull { folder -> folder.sessions.firstOrNull { it.id == sessionId } }
+
+    val actions = object : ChatReplicaActions {
+        override fun onMenuClick() {}
+        override fun onInviteClick() {}
+        override fun onAvatarClick() {}
+        override fun onNameClick() {}
+        override fun onInputChange(text: String) { input = text }
+        override fun onSend(text: String) {
+            scope.launch { dataSource.send(text) }
+            input = ""
+        }
+        override fun onModeToggle() { selectedMode = selectedMode.toggle() }
+        override fun onNewSession() {
+            if (folders.isEmpty()) return
+            newSessionCounter += 1
+            val first = folders[0]
+            folders[0] = first.copy(
+                sessions = first.sessions + ReplicaSession(
+                    id = "sess-new-$newSessionCounter",
+                    title = "新会话",
+                    folder = first.id
+                )
+            )
+        }
+        override fun onCloseSidebar() {
+            // 显隐归完整入口内部管，这里不用再做
+        }
+        override fun onFolderToggle(folderId: String) {
+            val index = folders.indexOfFirst { it.id == folderId }
+            if (index >= 0) folders[index] = folders[index].copy(expanded = !folders[index].expanded)
+        }
+        override fun onSessionClick(sessionId: String) {
+            // 独立运行没有后端可打开，收起侧边栏由完整入口处理
+        }
+        override fun onSessionPinToggle(sessionId: String) {
+            updateSession(sessionId) { it.copy(pinned = !it.pinned) }
+        }
+        override fun onSessionRename(sessionId: String, title: String) {
+            updateSession(sessionId) { it.copy(title = title) }
+        }
+        override fun onSessionFork(sessionId: String) {
+            val source = findSession(sessionId) ?: return
+            forkCounter += 1
+            val copy = source.copy(
+                id = "${source.id}-fork-$forkCounter",
+                title = "${source.title} 副本",
+                pinned = false
+            )
+            val folderIndex = folders.indexOfFirst { folder -> folder.sessions.any { it.id == sessionId } }
+            if (folderIndex < 0) return
+            val folder = folders[folderIndex]
+            val at = folder.sessions.indexOfFirst { it.id == sessionId }
+            val next = folder.sessions.toMutableList().apply { add(at + 1, copy) }
+            folders[folderIndex] = folder.copy(sessions = next)
+        }
+        override fun onSessionArchive(sessionId: String) {
+            updateSession(sessionId) { it.copy(archived = true) }
+        }
+        override fun onAccountToggle() { accountPanelExpanded = !accountPanelExpanded }
+        override fun onAccountSelect(index: Int) {
+            selectedAccount = index
+            accountPanelExpanded = false
+        }
+        override fun onAddConnection() {
+            // 独立运行默认空实现：等 remote 的添加连接对话框
+        }
+        override fun onSettingsClick() {
+            // 独立运行默认空实现：等 remote 的设置页
+        }
+    }
+
+    val state = ChatReplicaUiState(
+        input = input,
+        selectedMode = selectedMode,
+        selectedAccount = selectedAccount,
+        accountPanelExpanded = accountPanelExpanded,
+        folders = folders,
+        traceItems = emptyList()
+    )
+    ChatReplicaScreen(state, actions, dataSource, onMenuClick, onInviteClick)
+}
+
+// 独立运行的内存数据源：send 只追加用户消息，没有后端，不编造 AI 回复。
+// 接 remote 时换成 GatewayChatReplicaDataSource（见 INTERFACE.md 第 5 节）。
+internal class LocalChatReplicaDataSource(
+    initial: List<ReplicaMessage> = initialMessages()
+) : ChatReplicaDataSource {
+    private val _messages = MutableStateFlow(initial)
+    override val messages: StateFlow<List<ReplicaMessage>> = _messages.asStateFlow()
+    override val streaming: StateFlow<Boolean> = MutableStateFlow(false)
+
+    override suspend fun send(text: String) {
+        _messages.value = _messages.value + ReplicaMessage(text, isUser = true)
+    }
+
+    override fun cancel() {}
+}

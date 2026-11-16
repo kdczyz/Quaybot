@@ -1,0 +1,185 @@
+package com.dsh.remote.ui.screens.chat
+
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.StateFlow
+
+// 复刻屏的接口声明：UI 与 remote 数据层之间的契约。
+// 只声明，不实现、不改行为。2026-11-16 09:03 重新核对：本文件是目标契约，
+// 叶子组件目前仍接散落的 lambda（见下面“接线状态”），不是直接接本接口；
+// 接 remote 时先写适配器把 lambda 收到 ChatReplicaActions，再换数据源，
+// 不用改叶子 UI。
+//
+// 入口：
+// - ChatReplicaScreen(onMenuClick, onInviteClick) 是当前已实现的简版入口，
+//   完整入口 ChatReplicaScreen(state, actions, dataSource) 尚未实现。
+// - ReplicaMessage 在 ChatReplicaTheme.kt：(text, isUser, card: ReplicaCard? = null)；
+//   ReplicaCard(title, subtitle) 也在 Theme.kt，本文件不再重复声明，避免重定义。
+//
+// 接线状态（2026-11-16 09:15 已修，详见 INTERFACE.md 第 4 节）：
+// - 本地已接线：全部 15 个原有动作 + 新增的 4 个会话菜单动作
+//   （onSessionPinToggle / onSessionRename / onSessionFork / onSessionArchive）。
+//   新建会话、会话行、添加连接、设置按钮不再只调 onCloseSidebar，
+//   各自调自己的动作；入口 selectedMode 已改用 ChatMode；
+//   文件夹已改用 List<ReplicaFolder>，会话用 ReplicaSession（含 folder / archived）。
+// - 本地已接线：ChatReplicaDataSource 由入口的 LocalChatReplicaDataSource 实现
+//   （内存 StateFlow，send 只追加用户消息，无后端）；
+//   TraceDataSource 由 RightSidebar 的 traceItems 参数接（默认 18 条假数据）。
+// - 仍未接 remote：LocalChatReplicaDataSource 只是独立运行的假实现，
+//   真实数据要换成 GatewayChatReplicaDataSource（见 INTERFACE.md 第 5 节）；
+//   onAddConnection / onSettingsClick 独立运行默认空实现，等 remote 的对话框。
+
+// ---- 模式：左侧边栏顶部单按钮，bot / harness 来回切，默认 bot ----
+enum class ChatMode(val label: String) {
+    BOT("bot"),
+    HARNESS("harness");
+
+    fun toggle(): ChatMode = if (this == BOT) HARNESS else BOT
+
+    companion object {
+        fun fromLabel(label: String): ChatMode =
+            if (label == HARNESS.label) HARNESS else BOT
+    }
+}
+
+// ---- 账号：左侧边栏底部胶囊里最多 3 个，index 即 selectedAccount ----
+data class ReplicaAccount(
+    val name: String,
+    val subtitle: String,
+    val status: String = "已连接"
+)
+
+// ---- 旁聊文件夹二级存储：点文件夹头折叠/展开，会话缩进显示 ----
+// folder 是所属文件夹 id（"project" / "work"）；archived 归档后从列表隐藏；
+// id 是唯一 Session ID，长按菜单“复制 Session ID”复制的就是它。
+data class ReplicaSession(
+    val id: String,
+    val title: String,
+    val pinned: Boolean = false,
+    val folder: String = "",
+    val archived: Boolean = false,
+    // 沿用 remote 选择页的格式：turns 是会话轮数（行尾显示 “N轮”），cwd 是工作目录
+    // （左侧边栏按 cwd 分组，置顶组在前、已归档组在后）
+    val turns: Int = 0,
+    val cwd: String = ""
+)
+
+data class ReplicaFolder(
+    val id: String,
+    val name: String,
+    val sessions: List<ReplicaSession>,
+    val expanded: Boolean = true
+) {
+    val count: Int get() = sessions.size
+}
+
+// ---- 右侧轨迹：工具橙色、模型紫色、时间绿色 ----
+enum class TraceType { TOOL, MODEL, TIME }
+
+data class TraceItem(
+    val type: TraceType,
+    val text: String
+)
+
+// ---- UI 状态：入口 ChatReplicaScreen 里所有 remember 的状态收拢到这里 ----
+// messages / input 由 dataSource 驱动时，仍以这里为准做本地回显；
+// showLeftSidebar / showRightSidebar 互斥；avatar / name 各自独立展开。
+data class ChatReplicaUiState(
+    val messages: List<ReplicaMessage> = emptyList(),
+    val input: String = "",
+    val showLeftSidebar: Boolean = false,
+    val showRightSidebar: Boolean = false,
+    val selectedMode: ChatMode = ChatMode.BOT,
+    val accounts: List<ReplicaAccount> = listOf(
+        ReplicaAccount("203.0.113.10", "ARM 服务器"),
+        ReplicaAccount("user@example.com", "Google 账号"),
+        ReplicaAccount("0cadhjae-vm35px", "100.64.0.2")
+    ),
+    val selectedAccount: Int = 0,
+    val accountPanelExpanded: Boolean = false,
+    val currentSessionId: String = "",
+    val switchingSessionId: String? = null,
+    val folders: List<ReplicaFolder> = listOf(
+        ReplicaFolder(
+            id = "project",
+            name = "复刻项目",
+            sessions = listOf(
+                ReplicaSession("sess-replica", "复刻界面去掉底部导航", pinned = true, folder = "project")
+            )
+        ),
+        ReplicaFolder(
+            id = "work",
+            name = "工作",
+            sessions = listOf(
+                ReplicaSession("sess-career", "生成职业规划大赛文件", folder = "work"),
+                ReplicaSession("sess-arm", "控制 arm 服务器 xdg 桌面", folder = "work")
+            )
+        )
+    ),
+    val avatarExpanded: Boolean = false,
+    val nameExpanded: Boolean = false,
+    val traceItems: List<TraceItem> = emptyList(),
+    val traceTurns: Int = 0,
+    val traceSteps: Int = 0,
+    val sessionLoadingText: String? = null,
+    val statSpeed: String? = null,
+    val statCacheHit: String? = null,
+    val statTotal: String? = null,
+    val currentModelName: String = "选择模型",
+    // 当前会话权限的中文标签（只读 / 工作区写入 / 完全访问 / 自动 / 权限）
+    val permissionLabel: String = "权限"
+)
+
+// ---- UI 动作：各叶子组件的回调收拢到这里 ----
+// onCloseSidebar 只用于：点主页面收起侧边栏；新建会话、点会话、点设置
+// 各自有自己的动作，不再共用 onCloseSidebar。
+// onAccountSelect 只选账号并收起胶囊；onAddConnection 是胶囊内顶部“添加连接”。
+// onSessionPinToggle / onSessionRename / onSessionFork / onSessionArchive
+// 是长按会话菜单的 4 个动作，对应 remote 的 setPinned / renameSession /
+// forkSession / archiveSession（见 INTERFACE.md 第 4 节）。
+// 状态：全部 19 个动作本地已接线（见文件头接线状态）。
+interface ChatReplicaActions {
+    fun onMenuClick()
+    fun onInviteClick()
+    fun onAvatarClick()
+    fun onNameClick()
+    fun onInputChange(text: String)
+    fun onSend(text: String)
+    fun onModelClick() {}
+    fun onPermissionClick() {}
+    fun onModeToggle()
+    fun onNewSession()
+    fun onCloseSidebar()
+    fun onFolderToggle(folderId: String)
+    fun onSessionClick(sessionId: String)
+    fun onSessionPinToggle(sessionId: String)
+    fun onSessionRename(sessionId: String, title: String)
+    fun onSessionFork(sessionId: String)
+    fun onSessionArchive(sessionId: String)
+    fun onAccountToggle()
+    fun onAccountSelect(index: Int)
+    fun onAddConnection()
+    fun onSettingsClick()
+}
+
+// ---- 接 remote 的数据源：UI 只依赖这个接口，不直接依赖 GatewayViewModel ----
+// remote 侧由 GatewayViewModel / LiveSession 实现：
+// messages 接 LiveSession 的 StateFlow，send 接 DshRpc，流式仍走项目现有的 50ms 渲染泵，
+// 不要每 token 重组；Markdown / 工具调用卡片复用 remote 现成的 ui/md/ 渲染。
+// 纯 UI 预览时用 initialMessages() 造一个内存实现即可，不用改叶子 UI。
+// 状态：本地已接线。入口的 LocalChatReplicaDataSource 就是这个内存实现
+// （send 只追加用户消息）；接 remote 时换成 GatewayChatReplicaDataSource。
+interface ChatReplicaDataSource {
+    val messages: StateFlow<List<ReplicaMessage>>
+    val streaming: StateFlow<Boolean>
+    suspend fun send(text: String)
+    fun cancel()
+}
+
+// 只读轨迹流：右侧边栏的数据源，当前是写死的 18 条，
+// 接真实数据时把它换成 LiveSession 的轨迹 Flow 即可，UI 不用改。
+// 状态：本地已接线。ReplicaRightSidebar 已改接 traceItems 参数
+// （默认 defaultTraceItems() 的 18 条）；接 remote 时把 state.traceItems
+// 换成 LiveSession 的轨迹 Flow 映射结果。
+interface TraceDataSource {
+    val traces: Flow<List<TraceItem>>
+}
