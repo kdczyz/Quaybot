@@ -94,6 +94,31 @@ class RemoteDshBootstrap(
                 *) return 1;;
               esac
             }
+            _desktop_host() {
+              DPID=${'$'}(ps -eo pid=,args= 2>/dev/null | grep 'dsh-desktop-host/lib/index.js' | grep -v grep | awk '{print ${'$'}1}' | head -n 1)
+              [ -n "${'$'}DPID" ] || return 1
+              DPORT=""
+              LSOF_BIN=""
+              if command -v lsof >/dev/null 2>&1; then LSOF_BIN="lsof"; elif [ -x /usr/sbin/lsof ]; then LSOF_BIN="/usr/sbin/lsof"; fi
+              if [ -n "${'$'}LSOF_BIN" ]; then
+                DPORT=${'$'}("${'$'}LSOF_BIN" -Pan -p "${'$'}DPID" -iTCP -sTCP:LISTEN 2>/dev/null | sed -n 's/.*127\.0\.0\.1:\([0-9][0-9]*\).*/\1/p' | head -n 1)
+              fi
+              if [ -z "${'$'}DPORT" ] && command -v ss >/dev/null 2>&1; then
+                DPORT=${'$'}(ss -lntp 2>/dev/null | grep "pid=${'$'}DPID," | sed -n 's/.*127\.0\.0\.1:\([0-9][0-9]*\).*/\1/p' | head -n 1)
+              fi
+              [ -n "${'$'}DPORT" ] || return 1
+              DSEC=""
+              for cf in "${'$'}HOME/.dsh/.credentials.yaml" "${'$'}HOME/.dsh/credentials.yaml"; do
+                if [ -f "${'$'}cf" ]; then
+                  DSEC=${'$'}(awk '/client-connection\/browser-session/{f=1} f && /secret:/{print ${'$'}2; exit}' "${'$'}cf" 2>/dev/null | tr -d '\r"'\''')
+                  [ -n "${'$'}DSEC" ] && break
+                fi
+              done
+              [ -n "${'$'}DSEC" ] || return 1
+              DNOW=${'$'}(date +%s 2>/dev/null || printf '0')
+              printf '%s %s %s %s\n' "${'$'}DPID" "${'$'}DPORT" "${'$'}DSEC" "${'$'}DNOW"
+              return 0
+            }
             """.trimIndent()
         )
     }
@@ -101,6 +126,17 @@ class RemoteDshBootstrap(
     private fun probeScript(): String = buildString {
         append(prelude())
         appendLine("printf '$TAG home %s\\n' \"\$HOME\"")
+        // 若远端正在运行 DeepSeek Harness 桌面客户端（dsh-desktop-host），直接接入该进程端口与内存态，
+        // 并关掉可能残留的独立 dsh web 副本，保证手机端与桌面客户端会话列表、工作区和消息 100% 实时同步。
+        appendLine("DH=\$(_desktop_host)")
+        appendLine("if [ -n \"\$DH\" ]; then")
+        append(stopOldScript())
+        appendLine("  set -- \$DH")
+        appendLine("  printf '$TAG alive %s\\n' \"\$1\"")
+        appendLine("  printf '$TAG samecmd\\n'")
+        appendLine("  printf '$TAG url http://127.0.0.1:%s/?token=secret_%s_%s\\n' \"\$2\" \"\$4\" \"\$3\"")
+        appendLine("  exit 0")
+        appendLine("fi")
         appendLine("if grep -qE '^[[:space:]]*-[[:space:]]+id:' \"\$HOME/.dsh/profiles/desktop/cordis.patch.yml\" 2>/dev/null; then")
         appendLine("  if ! grep -qE '^[[:space:]]*-[[:space:]]+id:' \"\$HOME/.dsh/profiles/web/cordis.patch.yml\" 2>/dev/null; then")
         appendLine("    printf '$TAG needsync\\n'")

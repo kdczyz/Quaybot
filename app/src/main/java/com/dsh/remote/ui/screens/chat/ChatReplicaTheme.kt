@@ -1,20 +1,103 @@
 package com.dsh.remote.ui.screens.chat
 
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.font.FontFamily
+import com.dsh.remote.gateway.DshSettingsSnapshot.UiPreferences
 
-// 复刻屏共用的颜色与假数据，原先都在 ChatReplicaScreen.kt 顶部。
-// 对标 remote 的 ui/md/：共用 UI 基础放子包，入口与各组件都从这里取，不再各写一份。
-// 浅色模式（豆包 App 浅色风格）：整体背景极浅暖灰白，气泡浅蓝/浅冷灰，文字深灰黑。
-internal val BgBlack = Color(0xFFF5F6F7)
-internal val BubbleGray = Color(0xFFE9EBEE)
-internal val SessionActiveGray = Color(0xFFC9CFD8)
-internal val BubbleBlue = Color(0xFFDCEBFE)
-internal val TextWhite = Color(0xFF1F2329)
-internal val TextGray = Color(0xFF8A8F98)
-internal val LinkBlue = Color(0xFF0A7CFF)
-internal val SurfaceWhite = Color(0xFFFFFFFF)
-internal val BorderLight = Color(0xFFE0E0E0)
-internal val PreviewGray = Color(0xFFDDE1E6)
+/**
+ * 全局动态主题与展示偏好状态（支持浅色 / 深色 / 跟随系统实时切换，以及字号/字体/工作步骤详略定制）。
+ * 各界面组件直接读取 `BgBlack` / `SurfaceWhite` / `TextWhite` 等属性即可自动随设置页实时重组切换。
+ */
+internal object DshTheme {
+    data class Palette(
+        val isLight: Boolean,
+        val bgBlack: Color,
+        val bubbleGray: Color,
+        val sessionActiveGray: Color,
+        val bubbleBlue: Color,
+        val textWhite: Color,
+        val textGray: Color,
+        val linkBlue: Color,
+        val surfaceWhite: Color,
+        val borderLight: Color,
+        val previewGray: Color,
+        val chipBg: Color,
+        val codeBg: Color,
+    )
+
+    val LightPalette = Palette(
+        isLight = true,
+        bgBlack = Color(0xFFF5F6F7),
+        bubbleGray = Color(0xFFE9EBEE),
+        sessionActiveGray = Color(0xFFC9CFD8),
+        bubbleBlue = Color(0xFFDCEBFE),
+        textWhite = Color(0xFF1F2329),
+        textGray = Color(0xFF6B7280),
+        linkBlue = Color(0xFF0A7CFF),
+        surfaceWhite = Color(0xFFFFFFFF),
+        borderLight = Color(0xFFE0E3EA),
+        previewGray = Color(0xFFDDE1E6),
+        chipBg = Color(0xFFF3F5F8),
+        codeBg = Color(0xFFF6F7FA),
+    )
+
+    val DarkPalette = Palette(
+        isLight = false,
+        bgBlack = Color(0xFF141519),
+        bubbleGray = Color(0xFF23262E),
+        sessionActiveGray = Color(0xFF343844),
+        bubbleBlue = Color(0xFF1E3252),
+        textWhite = Color(0xFFECEEF4),
+        textGray = Color(0xFF9AA0AE),
+        linkBlue = Color(0xFF4C9AFF),
+        surfaceWhite = Color(0xFF1E2026),
+        borderLight = Color(0xFF2F333E),
+        previewGray = Color(0xFF282B34),
+        chipBg = Color(0xFF272A33),
+        codeBg = Color(0xFF181A20),
+    )
+
+    var palette by mutableStateOf(LightPalette)
+    var prefs by mutableStateOf(UiPreferences())
+
+    val isLight: Boolean get() = palette.isLight
+    val textFontSizeSp: Float get() = prefs.fontSize.toFloat().coerceIn(10f, 22f)
+    val codeFontSizeSp: Float get() = prefs.codeFontSize.toFloat().coerceIn(10f, 16f)
+    val terminalFontSizeSp: Float get() = prefs.terminalFontSize.toFloat().coerceIn(10f, 20f)
+    val fontFamily: FontFamily
+        get() = when {
+            prefs.textFontFamily.contains("serif", ignoreCase = true) &&
+                !prefs.textFontFamily.contains("sans", ignoreCase = true) -> FontFamily.Serif
+            prefs.textFontFamily.contains("mono", ignoreCase = true) -> FontFamily.Monospace
+            else -> FontFamily.Default
+        }
+
+    fun apply(uiPrefs: UiPreferences, systemDark: Boolean) {
+        prefs = uiPrefs
+        val useDark = when (uiPrefs.appearance) {
+            "dark" -> true
+            "light" -> false
+            else -> systemDark
+        }
+        palette = if (useDark) DarkPalette else LightPalette
+    }
+}
+
+internal val BgBlack: Color get() = DshTheme.palette.bgBlack
+internal val BubbleGray: Color get() = DshTheme.palette.bubbleGray
+internal val SessionActiveGray: Color get() = DshTheme.palette.sessionActiveGray
+internal val BubbleBlue: Color get() = DshTheme.palette.bubbleBlue
+internal val TextWhite: Color get() = DshTheme.palette.textWhite
+internal val TextGray: Color get() = DshTheme.palette.textGray
+internal val LinkBlue: Color get() = DshTheme.palette.linkBlue
+internal val SurfaceWhite: Color get() = DshTheme.palette.surfaceWhite
+internal val BorderLight: Color get() = DshTheme.palette.borderLight
+internal val PreviewGray: Color get() = DshTheme.palette.previewGray
+internal val ChipBg: Color get() = DshTheme.palette.chipBg
+internal val CodeBg: Color get() = DshTheme.palette.codeBg
 
 data class ReplicaCard(val title: String, val subtitle: String)
 
@@ -22,19 +105,7 @@ data class ReplicaMessage(val text: String, val isUser: Boolean, val card: Repli
 
 internal fun initialMessages() = listOf(
     ReplicaMessage(
-        text = "2 台在线，2 台离线。\n\n在线：\n• arm（100.64.0.1）\n• 0cadhjae-vm35px（100.64.0.2）\n\n离线：\n• ace-3-pro（手机，1 小时前离线）\n• win-9fs0t4230l0（55 分钟前离线，重启后还没回来）",
+        text = "2 台在线，2 台离线。",
         isUser = false
     ),
-    ReplicaMessage(text = "检查住宅 ip 项目现在有美国 ip 了没", isUser = true),
-    ReplicaMessage(
-        text = "没有，还是日本。\n\n当前出口是 203.0.113.20，东京，KDDI 家宽（DION），11 月 12 日切换后一直没变过。\n\n这个住宅项目只接 VPN Gate 日本节点，池子里全是日本 IP，没有美国的。要美国住宅 IP 得另接美国的源，现有项目本身不带。",
-        isUser = false
-    ),
-    // 富媒体/任务卡片示例：AI 回复里带文档时用浅灰圆角卡片，上为图片预览区，
-    // 下为左图标 + 标题 + 副标题 + 右侧三点
-    ReplicaMessage(
-        text = "",
-        isUser = false,
-        card = ReplicaCard(title = "职业规划大赛文件.pdf", subtitle = "PDF · 刚刚生成")
-    )
 )

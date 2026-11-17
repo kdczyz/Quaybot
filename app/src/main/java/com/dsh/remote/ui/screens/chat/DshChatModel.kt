@@ -161,26 +161,42 @@ object DshChatModel {
 
     // ---- 分组构建（对齐 process-groups.ts） ----
 
-    fun buildFlowEntries(items: List<ChatItem>, sessionRunning: Boolean): List<FlowEntry> {
+    fun buildFlowEntries(
+        items: List<ChatItem>,
+        sessionRunning: Boolean,
+        transcriptView: String = "detailed",
+        foldedReplies: String = "all",
+    ): List<FlowEntry> {
         val out = mutableListOf<FlowEntry>()
         val pending = mutableListOf<GroupMember>()
         var pendingTurn = 0
 
         fun flush(closed: Boolean) {
             if (pending.isEmpty()) return
-            val members = pending.toList()
-            val first = members.first().item
-            val key = "grp:${first.key.ifBlank { "${first.seq}" }}"
-            val (title, detail, lead) = summarizeGroup(members, closed)
-            out += FlowEntry.ProcessGroup(
-                key = key,
-                turn = pendingTurn,
-                members = members,
-                closed = closed,
-                title = title,
-                detail = detail,
-                leadActivity = lead,
-            )
+            val members = if (transcriptView == "compact") {
+                pending.filter { it !is GroupMember.Context }
+            } else {
+                pending.toList()
+            }
+            if (members.isNotEmpty()) {
+                val first = members.first().item
+                val key = "grp:${first.key.ifBlank { "${first.seq}" }}"
+                val (title, rawDetail, lead) = summarizeGroup(members, closed)
+                val detail = when (transcriptView) {
+                    "compact" -> ""
+                    "standard" -> if (lead == ActivityKind.THINKING) "" else rawDetail
+                    else -> rawDetail
+                }
+                out += FlowEntry.ProcessGroup(
+                    key = key,
+                    turn = pendingTurn,
+                    members = members,
+                    closed = closed,
+                    title = title,
+                    detail = detail,
+                    leadActivity = lead,
+                )
+            }
             pending.clear()
         }
 
@@ -233,6 +249,25 @@ object DshChatModel {
             }
         }
         flush(closed = !sessionRunning)
+
+        // 若设为「仅最终回答」（且非完全展开）：已结束轮次只保留最后一个 AssistantRow
+        if (foldedReplies == "final" && transcriptView != "verbose") {
+            val lastTurnIdx = out.indexOfLast { it is FlowEntry.UserRow }.coerceAtLeast(0)
+            val lastAssistantIdxByTurn = HashMap<Int, Int>()
+            out.forEachIndexed { idx, entry ->
+                if (entry is FlowEntry.AssistantRow && entry.item.turn > 0) {
+                    lastAssistantIdxByTurn[entry.item.turn] = idx
+                }
+            }
+            return out.filterIndexed { idx, entry ->
+                if (entry !is FlowEntry.AssistantRow) true
+                else if (sessionRunning && idx >= lastTurnIdx) true
+                else {
+                    val t = entry.item.turn
+                    t <= 0 || lastAssistantIdxByTurn[t] == idx
+                }
+            }
+        }
         return out
     }
 

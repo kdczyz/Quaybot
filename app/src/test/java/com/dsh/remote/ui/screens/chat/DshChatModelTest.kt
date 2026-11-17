@@ -130,4 +130,24 @@ class DshChatModelTest {
         assertTrue(toolRec.matchesFilter(TrajectoryModel.RecordFilter.TOOL))
         assertFalse(toolRec.matchesFilter(TrajectoryModel.RecordFilter.MODEL))
     }
+
+    @Test
+    fun `final folded replies hides intermediate assistant bubbles in completed turn`() {
+        val items = listOf(
+            ChatTranscript.ChatItem(ChatTranscript.Kind.User, seq = 1, key = "u1", text = "hi", turn = 1),
+            ChatTranscript.ChatItem(ChatTranscript.Kind.Assistant, seq = 2, key = "a1", text = "先检查一下", turn = 1),
+            ChatTranscript.ChatItem(
+                ChatTranscript.Kind.Tool, seq = 3, key = "t1", turn = 1,
+                tool = ChatTranscript.ToolInfo("c1", "read", "{}"),
+                toolStatus = ChatTranscript.ToolStatus.SUCCEEDED,
+            ),
+            ChatTranscript.ChatItem(ChatTranscript.Kind.Assistant, seq = 4, key = "a2", text = "检查完毕，这是最终结论", turn = 1),
+        )
+        val allEntries = DshChatModel.buildFlowEntries(items, sessionRunning = false, transcriptView = "detailed", foldedReplies = "all")
+        val finalOnlyEntries = DshChatModel.buildFlowEntries(items, sessionRunning = false, transcriptView = "detailed", foldedReplies = "final")
+        assertEquals(2, allEntries.count { it is DshChatModel.FlowEntry.AssistantRow })
+        val kept = finalOnlyEntries.filterIsInstance<DshChatModel.FlowEntry.AssistantRow>()
+        assertEquals(1, kept.size)
+        assertEquals("a2", kept.single().item.key)
+    }
 }

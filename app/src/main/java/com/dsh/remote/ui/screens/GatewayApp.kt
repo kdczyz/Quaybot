@@ -35,11 +35,11 @@ import com.dsh.remote.ui.screens.chat.DshSettingsUiState
 import com.dsh.remote.ui.screens.chat.RemoteMessageList
 import com.dsh.remote.ui.screens.chat.LinkBlue
 import com.dsh.remote.ui.screens.chat.ModelSelectorSheet
+import com.dsh.remote.ui.screens.chat.ReplicaRightSidebar
 import com.dsh.remote.ui.screens.chat.SettingsScreen
 import com.dsh.remote.ui.screens.chat.SurfaceWhite
 import com.dsh.remote.ui.screens.chat.TextGray
 import com.dsh.remote.ui.screens.chat.TextWhite
-import com.dsh.remote.ui.screens.chat.toTraceItem
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import java.text.SimpleDateFormat
@@ -78,29 +78,29 @@ fun GatewayApp(vm: GatewayViewModel = viewModel()) {
     // 这样复刻界面的“添加连接”在聊天页也能弹出来；旧 ChatScreen 留着当 fallback
     if (showAddSsh) AddSshDialog(vm) { showAddSsh = false }
     if (showAddGateway) AddGatewayDialog(vm) { showAddGateway = false }
-    if (showAddAuto) AddAutoDialog(vm) { showAddAuto = false }
+    if (showAddAuto) AddAutoDialog(
+        vm = vm,
+        onSwitchSsh = { showAddAuto = false; showAddSsh = true },
+        onSwitchGateway = { showAddAuto = false; showAddGateway = true },
+        onDismiss = { showAddAuto = false },
+    )
     if (showKeyManager) KeyManagerDialog(vm) { showKeyManager = false }
 
-    // 聊天页接管整个界面（复刻界面 ChatReplicaScreen + remote 适配器）。
-    // 选择会话页已移除（2026-11-16）：会话改在左侧边栏展示，不再经过选择页。
+    val toastContext = androidx.compose.ui.platform.LocalContext.current
+    LaunchedEffect(vm.actionMessage) {
+        vm.actionMessage?.let { msg ->
+            android.widget.Toast.makeText(toastContext, msg, android.widget.Toast.LENGTH_SHORT).show()
+            vm.clearActionMessage()
+        }
+    }
+
     val currentLive = vm.activeLive
-    if (vm.inChat && currentLive != null) {
-        BackHandler {
-            // 设置页开着时返回先关设置页，否则断开并回网关列表
-            if (showSettings) showSettings = false
-            else vm.disconnectAndReturn()
+    if (currentLive != null) {
+        BackHandler(enabled = showSettings) {
+            showSettings = false
         }
         val live = currentLive
         val scope = rememberCoroutineScope()
-        // 会话切换失败等一次性反馈（打开历史会话失败不再踢回选择页，改为在这里 toast）
-        val toastContext = androidx.compose.ui.platform.LocalContext.current
-        LaunchedEffect(vm.actionMessage) {
-            vm.actionMessage?.let { msg ->
-                android.widget.Toast.makeText(toastContext, msg, android.widget.Toast.LENGTH_SHORT).show()
-                vm.clearActionMessage()
-            }
-        }
-        val items by live.itemsFlow.collectAsState()
         val usage by live.usageFlow.collectAsState()
         // 官方交互卡片（提问 / 计划审查 / 审批 / 行动卡）：比一对接 DSH 的 session/projections
         val cards by live.cardsFlow.collectAsState()
@@ -120,6 +120,7 @@ fun GatewayApp(vm: GatewayViewModel = viewModel()) {
         val defaultModel = liveDefaultModel ?: vmDefaultModel
         val workspaceState by live.workspaceState.collectAsState()
         val liveStatus by live.status.collectAsState()
+        val sessionId by live.sessionIdFlow.collectAsState()
         var input by remember(live) { mutableStateOf("") }
         var selectedMode by remember(live) { mutableStateOf(ChatMode.BOT) }
         var selectedAccount by remember(live) {
@@ -128,11 +129,18 @@ fun GatewayApp(vm: GatewayViewModel = viewModel()) {
             )
         }
         var accountPanelExpanded by remember(live) { mutableStateOf(false) }
-        var summaries by remember(live) { mutableStateOf<List<LiveSession.SessionSummary>>(emptyList()) }
+        val liveSessions by live.sessionsFlow.collectAsState()
+        var summaries by remember(live) { mutableStateOf(live.sessionsFlow.value) }
         var sessionsVersion by remember(live) { mutableStateOf(0) }
         var collapsedFolders by remember(live) { mutableStateOf(setOf<String>()) }
+        LaunchedEffect(liveSessions) {
+            if (liveSessions.isNotEmpty()) summaries = liveSessions
+        }
         LaunchedEffect(live, sessionsVersion) {
-            summaries = runCatching { live.listSessions() }.getOrDefault(emptyList())
+            if (sessionsVersion > 0 || live.sessionsFlow.value.isEmpty()) {
+                val fetched = runCatching { live.listSessions() }.getOrNull()
+                if (fetched != null) summaries = fetched
+            }
         }
         // 选择页的加载时机：刚连上时目录还没同步完，第一次 listSessions 经常是空；
         // 跟选择页一样，订阅 catalogDirty，目录一变 400ms 后静默重拉
@@ -142,11 +150,13 @@ fun GatewayApp(vm: GatewayViewModel = viewModel()) {
                 summaries = runCatching { live.listSessions() }.getOrDefault(emptyList())
             }
         }
-        // 文件夹：沿用选择页的分组格式 —— 📌 置顶 / 各工作目录 / 📦 已归档；
-        // 行尾带轮数（SessionSummary.turns），置顶组按 pinnedIds 顺序
-        val folders = remember(summaries, workspaceState, collapsedFolders) {
+        // 文件夹：优先与 DSH 桌面客户端（workspace/follow + tree.ts）一比一对齐 ——
+        // 📌 置顶 / 各工作区（public-bot、DS Bot、bot、dsh-bot、默认工作区） / 未分组 / 📦 已归档；
+        // 未选中的空白占位会话（blank=true）自动隐藏，杜绝 (空会话) 污染列表。
+        val folders = remember(summaries, workspaceState, collapsedFolders, sessionId) {
             val pinnedIds = workspaceState.pinnedIds
             val archivedIds = workspaceState.archivedIds
+            val workspaces = workspaceState.workspaces
             fun toSession(s: LiveSession.SessionSummary, folderId: String) = ReplicaSession(
                 id = s.sessionId,
                 title = s.title,
@@ -157,7 +167,8 @@ fun GatewayApp(vm: GatewayViewModel = viewModel()) {
                 cwd = s.cwd,
             )
             val out = mutableListOf<ReplicaFolder>()
-            val active = summaries.filter { it.sessionId !in archivedIds }
+            val visibleSummaries = summaries.filter { !it.blank || it.sessionId == sessionId }
+            val active = visibleSummaries.filter { it.sessionId !in archivedIds }
             val pinned = active.filter { it.sessionId in pinnedIds }
                 .sortedBy { pinnedIds.indexOf(it.sessionId) }
             if (pinned.isNotEmpty()) out += ReplicaFolder(
@@ -165,29 +176,59 @@ fun GatewayApp(vm: GatewayViewModel = viewModel()) {
                 sessions = pinned.map { toSession(it, "pinned") },
                 expanded = "pinned" !in collapsedFolders,
             )
-            val byCwd = active.filter { it.sessionId !in pinnedIds }
-                .groupBy { it.cwd.ifBlank { "(未知目录)" } }
-                .toSortedMap(compareByDescending { it == summaries.firstOrNull()?.cwd })
-            byCwd.forEach { (k, v) ->
-                out += ReplicaFolder(
-                    id = k, name = k,
-                    sessions = v.map { toSession(it, k) },
-                    expanded = k !in collapsedFolders,
-                )
+            val unpinned = active.filter { it.sessionId !in pinnedIds }
+            if (workspaces.isNotEmpty()) {
+                val allExplicitWsSessionIds = workspaces.flatMapTo(HashSet()) { it.sessionIds }
+                val accounted = HashSet<String>()
+                for (ws in workspaces) {
+                    val wsIdSet = ws.sessionIds.toHashSet()
+                    val normWsPath = ws.path.trimEnd('/')
+                    val members = unpinned.filter { s ->
+                        s.sessionId !in accounted && (
+                            s.sessionId in wsIdSet ||
+                                (s.sessionId !in allExplicitWsSessionIds && normWsPath.isNotEmpty() && s.cwd.trimEnd('/') == normWsPath)
+                            )
+                    }.sortedByDescending { it.createdAt }
+                    members.forEach { accounted.add(it.sessionId) }
+                    val displayName = when {
+                        ws.title == "default-workspace" -> "默认工作区"
+                        ws.title.isNotBlank() -> ws.title
+                        else -> ws.path.substringAfterLast('/').ifBlank { ws.path }
+                    }
+                    out += ReplicaFolder(
+                        id = ws.workspaceId,
+                        name = displayName,
+                        sessions = members.map { toSession(it, ws.workspaceId) },
+                        expanded = ws.workspaceId !in collapsedFolders,
+                    )
+                }
+                val stray = unpinned.filter { it.sessionId !in accounted }
+                if (stray.isNotEmpty()) {
+                    out += ReplicaFolder(
+                        id = "ungrouped",
+                        name = "未分组",
+                        sessions = stray.map { toSession(it, "ungrouped") },
+                        expanded = "ungrouped" !in collapsedFolders,
+                    )
+                }
+            } else {
+                // workspace/follow 尚未返回或远端无工作区表：按 cwd 分组（禁止用布尔 Comparator 的 toSortedMap 吞键）
+                val byCwd = unpinned.groupBy { it.cwd.ifBlank { "(未知目录)" } }
+                byCwd.forEach { (k, v) ->
+                    out += ReplicaFolder(
+                        id = k, name = k,
+                        sessions = v.map { toSession(it, k) },
+                        expanded = k !in collapsedFolders,
+                    )
+                }
             }
-            val archived = summaries.filter { it.sessionId in archivedIds }
+            val archived = visibleSummaries.filter { it.sessionId in archivedIds }
             if (archived.isNotEmpty()) out += ReplicaFolder(
                 id = "archived", name = "已归档",
                 sessions = archived.map { toSession(it, "archived") },
                 expanded = "archived" !in collapsedFolders,
             )
             out
-        }
-        val traceItems = remember(items) {
-            items.mapNotNull { it.toTraceItem() }.takeLast(18)
-        }
-        val traceEvents = remember(items, live.sessionId) {
-            live.rawEventsSnapshot()
         }
         // 账号状态用 LiveSession 的真实状态（“ready: …”→已连接、“重连中…”→重新连接中），
         // 不再写死“已连接”/“重新连接中”
@@ -210,71 +251,100 @@ fun GatewayApp(vm: GatewayViewModel = viewModel()) {
             }
         }
         val dataSource = remember(live) { GatewayChatReplicaDataSource(live, scope) }
-        // 新建/重命名/分叉是异步的，服务端落盘后要重新拉一次会话列表
-        val reloadSessions: () -> Unit = { scope.launch { delay(1200); sessionsVersion++ } }
-        val actions = object : ChatReplicaActions {
-            override fun onMenuClick() {}
-            override fun onInviteClick() {}
-            override fun onAvatarClick() {}
-            override fun onNameClick() {}
-            override fun onInputChange(text: String) { input = text }
-            override fun onSend(text: String) {
-                vm.sendPrompt(text)
-                input = ""
-            }
-            override fun onCancel() { vm.cancelRun() }
-            override fun onModelClick() {
-                vm.loadModelCatalog()
-                showModelPicker = true
-            }
-            override fun onPermissionClick() {
-                vm.loadModelCatalog()
-                showPermissionPicker = true
-            }
-            override fun onLoadOlderHistory() {
-                scope.launch { runCatching { live.loadMoreHistory() } }
-            }
-            override fun onModeToggle() { selectedMode = selectedMode.toggle() }
-            override fun onNewSession() {
-                vm.startNewSession()
-                reloadSessions()
-            }
-            override fun onCloseSidebar() {}
-            override fun onFolderToggle(folderId: String) {
-                collapsedFolders = if (folderId in collapsedFolders) collapsedFolders - folderId
-                else collapsedFolders + folderId
-            }
-            override fun onSessionClick(sessionId: String) { vm.openHistorical(sessionId) }
-            override fun onSessionPinToggle(sessionId: String) {
-                vm.setPinned(sessionId, sessionId !in workspaceState.pinnedIds)
-            }
-            override fun onSessionRename(sessionId: String, title: String) {
-                vm.renameSession(sessionId, title)
-                reloadSessions()
-            }
-            override fun onSessionFork(sessionId: String) {
-                vm.forkSession(sessionId)
-                reloadSessions()
-            }
-            override fun onSessionArchive(sessionId: String) {
-                if (sessionId in workspaceState.archivedIds) {
-                    vm.undoArchive(sessionId)
-                } else {
-                    val title = summaries.firstOrNull { it.sessionId == sessionId }?.title ?: ""
-                    vm.archiveSession(sessionId, title)
+        val latestSummaries by rememberUpdatedState(summaries)
+        val latestWorkspaceState by rememberUpdatedState(workspaceState)
+        // 稳定 actions 实例，避免流式输出或重绘导致 ChatReplicaScreen 无谓整屏重组
+        val actions = remember(live, vm) {
+            val reloadSessions: () -> Unit = { scope.launch { delay(1200); sessionsVersion++ } }
+            object : ChatReplicaActions {
+                override fun onMenuClick() {}
+                override fun onInviteClick() {}
+                override fun onAvatarClick() {}
+                override fun onNameClick() {}
+                override fun onInputChange(text: String) { input = text }
+                override fun onSend(text: String) {
+                    vm.sendPrompt(text)
+                    input = ""
                 }
+                override fun onCancel() { vm.cancelRun() }
+                override fun onModelClick() {
+                    vm.loadModelCatalog()
+                    showModelPicker = true
+                }
+                override fun onPermissionClick() {
+                    vm.loadModelCatalog()
+                    showPermissionPicker = true
+                }
+                override fun onLoadOlderHistory() {
+                    scope.launch { runCatching { live.loadMoreHistory() } }
+                }
+                override fun onModeToggle() { selectedMode = selectedMode.toggle() }
+                override fun onNewSession() {
+                    accountPanelExpanded = false
+                    vm.startNewSession()
+                    reloadSessions()
+                }
+                override fun onCloseSidebar() { accountPanelExpanded = false }
+                override fun onFolderToggle(folderId: String) {
+                    collapsedFolders = if (folderId in collapsedFolders) collapsedFolders - folderId
+                    else collapsedFolders + folderId
+                }
+                override fun onSessionClick(sessionId: String) {
+                    accountPanelExpanded = false
+                    vm.openHistorical(sessionId)
+                }
+                override fun onSessionPinToggle(sessionId: String) {
+                    vm.setPinned(sessionId, sessionId !in latestWorkspaceState.pinnedIds)
+                }
+                override fun onSessionRename(sessionId: String, title: String) {
+                    vm.renameSession(sessionId, title)
+                    reloadSessions()
+                }
+                override fun onSessionFork(sessionId: String) {
+                    vm.forkSession(sessionId)
+                    reloadSessions()
+                }
+                override fun onSessionArchive(sessionId: String) {
+                    if (sessionId in latestWorkspaceState.archivedIds) {
+                        vm.undoArchive(sessionId)
+                    } else {
+                        val title = latestSummaries.firstOrNull { it.sessionId == sessionId }?.title ?: ""
+                        vm.archiveSession(sessionId, title)
+                    }
+                }
+                override fun onAccountToggle() { accountPanelExpanded = !accountPanelExpanded }
+                override fun onAccountCollapse() { accountPanelExpanded = false }
+                override fun onAccountSelect(index: Int) {
+                    selectedAccount = index
+                    accountPanelExpanded = false
+                    val entry = vm.registry.entries.getOrNull(index) ?: return
+                    if (entry.name == vm.activeEntryName && vm.activeLive != null) return
+                    vm.switchHost(entry)
+                }
+                override fun onAccountEdit(index: Int) {
+                    accountPanelExpanded = false
+                    editingEntry = vm.registry.entries.getOrNull(index)
+                }
+                override fun onAddConnection() {
+                    accountPanelExpanded = false
+                    showAddAuto = true
+                }
+                override fun onSettingsClick() {
+                    accountPanelExpanded = false
+                    showSettings = true
+                }
+                override fun onBannerClick() {
+                    if (vm.connectionBannerError) vm.retryConnection()
+                    else if (vm.registry.entries.isEmpty()) showAddAuto = true
+                }
+                override fun onRightSidebarTabSelect(tab: String) { vm.updateRightSidebarTab(tab) }
             }
-            override fun onAccountToggle() { accountPanelExpanded = !accountPanelExpanded }
-            override fun onAccountSelect(index: Int) {
-                selectedAccount = index
-                accountPanelExpanded = false
-                val entry = vm.registry.entries.getOrNull(index) ?: return
-                if (entry.name == vm.activeEntryName) return
-                vm.disconnectAndReturn()
-                vm.connectAndChat(entry)
+        }
+        var chatScrollAnchor by remember(live, sessionId) { mutableStateOf<Pair<Int, Int>?>(null) }
+        val activeContextWindow = remember(currentModel, modelCatalog) {
+            currentModel?.let { cm ->
+                modelCatalog?.firstOrNull { it.provider == cm.provider && it.modelId == cm.model }?.contextWindow
             }
-            override fun onAddConnection() { showAddSsh = true }
-            override fun onSettingsClick() { showSettings = true }
         }
         val state = ChatReplicaUiState(
             input = input,
@@ -283,36 +353,65 @@ fun GatewayApp(vm: GatewayViewModel = viewModel()) {
             selectedAccount = selectedAccount,
             accountPanelExpanded = accountPanelExpanded,
             folders = folders,
-            traceItems = traceItems,
-            traceEvents = traceEvents,
-            traceChatItems = items,
-            traceHasMoreHistory = live.transcript.hasMoreHistory,
-            traceTurns = usage?.turns ?: (summaries.firstOrNull { it.sessionId == live.sessionId }?.turns ?: 0),
-            traceSteps = usage?.steps ?: items.size,
+            traceTurns = usage?.turns ?: (summaries.firstOrNull { it.sessionId == sessionId }?.turns ?: 0),
+            traceSteps = usage?.steps ?: 0,
             sessionLoadingText = null,
             statSpeed = usage?.speedText,
             statCacheHit = usage?.cacheHitText,
             statTotal = usage?.totalText,
+            usageStats = usage,
+            activeContextWindow = activeContextWindow,
+            rightSidebarTab = vm.rightSidebarTab,
             currentModelName = currentModel?.modelName ?: "选择模型",
             permissionLabel = permissionLabelFor(permission),
-            currentSessionId = live.sessionId,
+            currentSessionId = sessionId,
             switchingSessionId = vm.switchingSessionId,
             isRunning = running,
+            connectionBannerText = vm.connectionBannerText,
+            connectionBannerBusy = vm.connectionBannerBusy,
+            connectionBannerSuccess = vm.connectionBannerSuccess,
+            connectionBannerError = vm.connectionBannerError,
         )
-        // 消息区采用官方 DSH 对话流渲染（无气泡 Markdown / 过程分组 / 搜索 / 工具卡 / 实时状态 / 交互卡片）
-        ChatReplicaScreen(state, actions, dataSource) { listState, bottomPadding ->
+        // 消息区与轨迹侧栏分别按需订阅 live.itemsFlow：流式吐字期间不再牵动顶栏/输入栏/轨迹全量拷贝与重组
+        ChatReplicaScreen(
+            state = state,
+            actions = actions,
+            dataSource = dataSource,
+            rightSidebarContent = {
+                val traceItemsList by live.itemsFlow.collectAsState()
+                val traceEvents = remember(traceItemsList, sessionId) { live.rawEventsSnapshot() }
+                ReplicaRightSidebar(
+                    events = traceEvents,
+                    items = traceItemsList,
+                    hasMoreHistory = live.transcript.hasMoreHistory,
+                    onLoadOlderHistory = { actions.onLoadOlderHistory() },
+                    turns = usage?.turns ?: (summaries.firstOrNull { it.sessionId == sessionId }?.turns ?: 0),
+                    steps = usage?.steps ?: traceItemsList.size,
+                    speedText = usage?.speedText,
+                    cacheHitText = usage?.cacheHitText,
+                    totalText = usage?.totalText,
+                    usageStats = usage,
+                    activeContextWindow = activeContextWindow,
+                    selectedTab = vm.rightSidebarTab,
+                    onSelectTab = { vm.updateRightSidebarTab(it) },
+                    anchorTurn = chatScrollAnchor?.first,
+                    anchorSeq = chatScrollAnchor?.second,
+                )
+            },
+        ) { listState, bottomPadding ->
             RemoteMessageList(
                 live = live,
                 listState = listState,
                 modifier = Modifier.fillMaxSize(),
                 contentPadding = PaddingValues(top = 88.dp, bottom = bottomPadding),
-                light = true,
+                light = com.dsh.remote.ui.screens.chat.DshTheme.isLight,
                 cards = cards,
                 todos = todos,
                 approvals = approvals,
                 onCardAnswer = { callId, answers -> vm.answerCard(callId, answers) },
                 onCardAct = { callId, verb -> vm.actOnCard(callId, verb) },
                 onApprovalRespond = { eventId, allow -> vm.respondApproval(eventId, allow) },
+                onVisibleAnchorChanged = { turn, seq -> chatScrollAnchor = turn to seq },
             )
         }
         // 权限选择器：优先使用服务端 permissionPresets/catalog
@@ -403,17 +502,25 @@ fun GatewayApp(vm: GatewayViewModel = viewModel()) {
                 onAcknowledgeChange = { vm.clearSettingsChangeNotice() },
                 onOpenDocument = { vm.openDshSettingsDocument() },
                 onMutateSetting = { ns, path, v, unset -> vm.mutateDshSetting(ns, path, v, unset) },
+                onMutateSettingBatch = { ns, ops -> vm.mutateDshSettingsBatch(ns, ops) },
                 onSetPromptMode = { mode -> vm.setPromptMode(mode) },
                 onSelectModel = { p, m, effort -> vm.selectModel(p, m, effort) },
                 onSetPermission = { vm.setPermission(it) },
                 onSaveCredential = { ref, secret -> vm.saveCredential(ref, secret) },
                 onClearCredential = { ref -> vm.clearCredential(ref) },
+                onToggleCache = { vm.updateCacheEnabled(it) },
+                onClearCache = { vm.clearCache() },
+                onUpdateStartupSessionMode = { vm.updateStartupSessionMode(it) },
+                onOpenKeyManager = { showKeyManager = true },
+                onDiscoverModels = { ns, prov, url, api, key ->
+                    vm.discoverProviderModels(ns, prov, url, api, key)
+                },
             )
         }
         return
     }
 
-    // 网关列表也能进设置：展示离线快照与官方结构，连接后自动同步全部 DSH 服务端配置
+    // 尚未完成建连（冷启动自动重连中 / 重试 / 无设备）：同样直接停留在主聊天界面，不再显示旧网关首页
     if (showListSettings) {
         BackHandler { showListSettings = false }
         val liveRef = vm.activeLive
@@ -428,7 +535,7 @@ fun GatewayApp(vm: GatewayViewModel = viewModel()) {
                 defaultModel = null,
                 permission = permission,
                 permissionCatalog = emptyList(),
-                liveStatus = "未连接",
+                liveStatus = if (vm.connectionBannerBusy) "连接中" else "未连接",
                 sessionId = "",
                 sessionCwd = "",
             ),
@@ -438,141 +545,168 @@ fun GatewayApp(vm: GatewayViewModel = viewModel()) {
             onAcknowledgeChange = { vm.clearSettingsChangeNotice() },
             onOpenDocument = { vm.openDshSettingsDocument() },
             onMutateSetting = { ns, path, v, unset -> vm.mutateDshSetting(ns, path, v, unset) },
+            onMutateSettingBatch = { ns, ops -> vm.mutateDshSettingsBatch(ns, ops) },
             onSetPromptMode = { mode -> vm.setPromptMode(mode) },
             onSelectModel = { p, m, effort -> vm.selectModel(p, m, effort) },
             onSetPermission = { vm.setPermission(it) },
             onSaveCredential = { ref, secret -> vm.saveCredential(ref, secret) },
             onClearCredential = { ref -> vm.clearCredential(ref) },
+            onToggleCache = { vm.updateCacheEnabled(it) },
+            onClearCache = { vm.clearCache() },
+            onUpdateStartupSessionMode = { vm.updateStartupSessionMode(it) },
+            onOpenKeyManager = { showKeyManager = true },
         )
         return
     }
 
-    Scaffold(
-        topBar = {
-            TopAppBar(title = { Text("网关") }, actions = {
-                TextButton(onClick = { showKeyManager = true }) { Text("密钥") }
-                TextButton(onClick = { showListSettings = true }) { Text("设置") }
-            })
-        },
-        floatingActionButton = {
-            var menu by remember { mutableStateOf(false) }
-            Box {
-                FloatingActionButton(onClick = { menu = true }) { Icon(Icons.Default.Add, "添加连接") }
-                DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
-                    DropdownMenuItem(text = { Text("智能连接（自动识别）") }, onClick = { menu = false; showAddAuto = true })
-                    DropdownMenuItem(text = { Text("添加 SSH 连接") }, onClick = { menu = false; showAddSsh = true })
-                    DropdownMenuItem(text = { Text("添加 Remote Gateway") }, onClick = { menu = false; showAddGateway = true })
-                }
-            }
+    var offlineInput by remember { mutableStateOf("") }
+    var offlineMode by remember { mutableStateOf(ChatMode.BOT) }
+    var offlineAccountExpanded by remember { mutableStateOf(false) }
+    val selectedIdx = vm.registry.entries.indexOfFirst { it.name == vm.activeEntryName }.coerceAtLeast(0)
+    val offlineAccounts = remember(vm.registry, vm.activeEntryName, vm.connectionBannerBusy, vm.connectionBannerError) {
+        vm.registry.entries.map { e ->
+            ReplicaAccount(
+                name = e.name,
+                subtitle = if (e.kind == ConnectionKind.SSH) e.sshHost else e.url,
+                status = if (e.name == vm.activeEntryName) {
+                    when {
+                        vm.connectionBannerBusy -> "正在连接中"
+                        vm.connectionBannerError -> "连接失败"
+                        else -> "未连接"
+                    }
+                } else "未连接",
+            )
         }
-    ) { padding ->
-        if (vm.registry.entries.isEmpty()) {
-            Box(Modifier.padding(padding).fillMaxSize(), contentAlignment = Alignment.Center) {
-                Text("还没有网关连接\n点击 + 添加 SSH 或 Remote Gateway 连接", textAlign = androidx.compose.ui.text.style.TextAlign.Center)
+    }
+    val offlineDataSource = remember(vm) {
+        object : com.dsh.remote.ui.screens.chat.ChatReplicaDataSource {
+            private val emptyMsgs = kotlinx.coroutines.flow.MutableStateFlow<List<com.dsh.remote.ui.screens.chat.ReplicaMessage>>(emptyList())
+            private val notStreaming = kotlinx.coroutines.flow.MutableStateFlow(false)
+            override val messages = emptyMsgs
+            override val streaming = notStreaming
+            override suspend fun send(text: String) {}
+            override fun cancel() {}
+        }
+    }
+    val offlineActions = remember(vm) {
+        object : ChatReplicaActions {
+            override fun onMenuClick() {}
+            override fun onInviteClick() {}
+            override fun onAvatarClick() {}
+            override fun onNameClick() {}
+            override fun onInputChange(text: String) { offlineInput = text }
+            override fun onSend(text: String) {
+                vm.retryConnection()
+                offlineInput = ""
             }
-        } else {
-            LazyColumn(Modifier.padding(padding).fillMaxSize().padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                item {
-                    vm.connectingStatus?.let { statusText ->
-                        Text(statusText, color = MaterialTheme.colorScheme.primary)
+            override fun onModeToggle() { offlineMode = offlineMode.toggle() }
+            override fun onNewSession() { offlineAccountExpanded = false }
+            override fun onCloseSidebar() { offlineAccountExpanded = false }
+            override fun onFolderToggle(folderId: String) {}
+            override fun onSessionClick(sessionId: String) { offlineAccountExpanded = false }
+            override fun onSessionPinToggle(sessionId: String) {}
+            override fun onSessionRename(sessionId: String, title: String) {}
+            override fun onSessionFork(sessionId: String) {}
+            override fun onSessionArchive(sessionId: String) {}
+            override fun onAccountToggle() { offlineAccountExpanded = !offlineAccountExpanded }
+            override fun onAccountCollapse() { offlineAccountExpanded = false }
+            override fun onAccountSelect(index: Int) {
+                offlineAccountExpanded = false
+                vm.registry.entries.getOrNull(index)?.let { vm.switchHost(it) }
+            }
+            override fun onAccountEdit(index: Int) {
+                offlineAccountExpanded = false
+                editingEntry = vm.registry.entries.getOrNull(index)
+            }
+            override fun onAddConnection() {
+                offlineAccountExpanded = false
+                showAddAuto = true
+            }
+            override fun onSettingsClick() {
+                offlineAccountExpanded = false
+                showListSettings = true
+            }
+            override fun onBannerClick() {
+                if (vm.connectionBannerError) vm.retryConnection()
+                else if (vm.registry.entries.isEmpty()) showAddAuto = true
+            }
+            override fun onRightSidebarTabSelect(tab: String) { vm.updateRightSidebarTab(tab) }
+        }
+    }
+    val offlineState = ChatReplicaUiState(
+        input = offlineInput,
+        selectedMode = offlineMode,
+        accounts = offlineAccounts,
+        selectedAccount = selectedIdx,
+        accountPanelExpanded = offlineAccountExpanded,
+        folders = emptyList(),
+        rightSidebarTab = vm.rightSidebarTab,
+        currentModelName = "选择模型",
+        permissionLabel = "权限",
+        connectionBannerText = vm.connectionBannerText ?: if (vm.registry.entries.isEmpty()) "请先添加主机" else null,
+        connectionBannerBusy = vm.connectionBannerBusy,
+        connectionBannerSuccess = vm.connectionBannerSuccess,
+        connectionBannerError = vm.connectionBannerError,
+    )
+    com.dsh.remote.ui.screens.ChatReplicaScreen(
+        state = offlineState,
+        actions = offlineActions,
+        dataSource = offlineDataSource,
+    ) { _, bottomPadding ->
+        Box(
+            contentAlignment = Alignment.Center,
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(top = 88.dp, bottom = bottomPadding, start = 24.dp, end = 24.dp),
+        ) {
+            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                Text(
+                    text = "探索未至之境",
+                    fontSize = 20.sp,
+                    fontWeight = androidx.compose.ui.text.font.FontWeight.SemiBold,
+                    color = TextWhite,
+                )
+                Spacer(Modifier.height(8.dp))
+                Text(
+                    text = when {
+                        vm.connectionBannerBusy -> "正在连接 ${vm.activeEntryName}…"
+                        vm.registry.entries.isEmpty() -> "请点击左上角菜单添加你的主机设备"
+                        vm.connectionBannerError -> "连接失败，点击重试或切换主机"
+                        else -> "正在准备会话…"
+                    },
+                    fontSize = 13.5.sp,
+                    color = TextGray,
+                )
+                if (vm.connectionBannerError) {
+                    Spacer(Modifier.height(14.dp))
+                    Button(
+                        onClick = { vm.retryConnection() },
+                        colors = ButtonDefaults.buttonColors(containerColor = LinkBlue),
+                    ) {
+                        Text("重新连接", color = androidx.compose.ui.graphics.Color.White)
+                    }
+                } else if (vm.registry.entries.isEmpty()) {
+                    Spacer(Modifier.height(14.dp))
+                    Button(
+                        onClick = { showAddAuto = true },
+                        colors = ButtonDefaults.buttonColors(containerColor = LinkBlue),
+                    ) {
+                        Text("添加主机连接", color = androidx.compose.ui.graphics.Color.White)
                     }
                 }
-                items(vm.registry.entries, key = { it.id }) { entry ->
-                    GatewayCard(
-                        entry = entry,
-                        testing = vm.testing == entry.id,
-                        onTest = { vm.runTest(entry) },
-                        onConnect = { vm.connectAndChat(entry) },
-                        onDelete = { vm.delete(entry.id) },
-                        onEdit = { editingEntry = entry },
-                        report = vm.testReport[entry.id],
-                    )
-                }
             }
         }
     }
 }
 
-@Composable
-private fun GatewayCard(
-    entry: GatewayEntry,
-    testing: Boolean,
-    onTest: () -> Unit,
-    onConnect: () -> Unit,
-    onDelete: () -> Unit,
-    onEdit: () -> Unit,
-    report: ConnectionTester.TestReport?,
-) {
-    var expanded by remember(entry.id) { mutableStateOf(false) }
-    Card(Modifier.fillMaxWidth()) {
-        Column(Modifier.padding(14.dp)) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                AssistChip(onClick = {}, label = { Text(if (entry.kind == ConnectionKind.SSH) "SSH" else "GATEWAY") })
-                Spacer(Modifier.width(8.dp))
-                Text(entry.name, style = MaterialTheme.typography.titleMedium)
-                Spacer(Modifier.weight(1f))
-                IconButton(onClick = onEdit) { Icon(Icons.Default.Edit, "编辑") }
-                IconButton(onClick = onDelete) { Icon(Icons.Default.Delete, "删除") }
-            }
-            Text(
-                if (entry.kind == ConnectionKind.SSH) entry.sshHost else entry.url,
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-            if (entry.kind == ConnectionKind.SSH && (entry.keyName.isNotBlank() || entry.password.isNotBlank())) {
-                Text(
-                    "认证: " + if (entry.keyName.isNotBlank()) "密钥 ${entry.keyName}" else "密码",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-            }
-            if (entry.kind == ConnectionKind.SSH && entry.adopt) {
-                Text(
-                    "接管模式: 复用远端已有网关，不主动重启",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.primary,
-                )
-            }
-            if (entry.lastTestedAt > 0) {
-                val fmt = remember { SimpleDateFormat("MM-dd HH:mm", Locale.getDefault()) }
-                Text(
-                    "上次测试 ${fmt.format(Date(entry.lastTestedAt))} · ${entry.lastTestSummary}",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-            }
-            Spacer(Modifier.height(8.dp))
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                OutlinedButton(onClick = onTest, enabled = !testing) {
-                    Text(if (testing) "测试中…" else "测试连接")
-                }
-                Button(onClick = onConnect) {
-                    Icon(Icons.Default.PlayArrow, null); Spacer(Modifier.width(4.dp)); Text("连接")
-                }
-                if (report != null) TextButton(onClick = { expanded = !expanded }) { Text(if (expanded) "收起" else "详情") }
-            }
-            if (expanded && report != null) {
-                Spacer(Modifier.height(8.dp))
-                report.legs.forEach { leg ->
-                    Text(
-                        (if (leg.ok) "✓ " else "✗ ") + leg.name + " — " + leg.detail,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = if (leg.ok) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.error,
-                    )
-                }
-            }
-        }
-    }
-}
-
-/**
- * 智能连接对话框：只填一个地址，自动识别 SSH / GATEWAY 两种连接方式。
- * - http(s)://… 或 host:port/path → 本地部署版（GATEWAY 直连）
- * - user@host[:port] / ssh://… / host[:port] → 客户端托管隧道（SSH）
- */
 @OptIn(androidx.compose.material3.ExperimentalMaterial3Api::class)
 @Composable
-private fun AddAutoDialog(vm: GatewayViewModel, onDismiss: () -> Unit) {
+private fun AddAutoDialog(
+    vm: GatewayViewModel,
+    onSwitchSsh: () -> Unit = {},
+    onSwitchGateway: () -> Unit = {},
+    onDismiss: () -> Unit,
+) {
     var name by remember { mutableStateOf("") }
     var input by remember { mutableStateOf("") }
     var token by remember { mutableStateOf("") }
@@ -628,17 +762,28 @@ private fun AddAutoDialog(vm: GatewayViewModel, onDismiss: () -> Unit) {
                         }
                     }
                 }
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    TextButton(onClick = onSwitchSsh, contentPadding = PaddingValues(horizontal = 4.dp)) {
+                        Text("高级 SSH 配置", fontSize = 12.sp)
+                    }
+                    TextButton(onClick = onSwitchGateway, contentPadding = PaddingValues(horizontal = 4.dp)) {
+                        Text("直连 Gateway", fontSize = 12.sp)
+                    }
+                }
             }
         },
         confirmButton = {
             TextButton(
                 enabled = input.isNotBlank(),
                 onClick = {
+                    val alreadyConnecting = vm.activeLive == null && vm.connectionBannerBusy
                     val entry = vm.addAuto(name, input, token, adopt)
                     onDismiss()
-                    vm.runTest(entry)   // 建好后立即测试，结果在卡片上展示
+                    if (!alreadyConnecting && vm.activeLive != null && vm.activeLive?.entryId != entry.id) {
+                        vm.switchHost(entry)
+                    }
                 },
-            ) { Text("添加并测试") }
+            ) { Text("添加并连接") }
         },
         dismissButton = { TextButton(onClick = onDismiss) { Text("取消") } },
     )
@@ -838,7 +983,14 @@ private fun EditSshDialog(vm: GatewayViewModel, entry: GatewayEntry, onDismiss: 
                 }
             ) { Text("保存") }
         },
-        dismissButton = { TextButton(onClick = onDismiss) { Text("取消") } },
+        dismissButton = {
+            Row {
+                TextButton(onClick = { vm.delete(entry.id); onDismiss() }) {
+                    Text("删除", color = androidx.compose.ui.graphics.Color(0xFFDC2626))
+                }
+                TextButton(onClick = onDismiss) { Text("取消") }
+            }
+        },
     )
 }
 
@@ -868,7 +1020,14 @@ private fun EditGatewayDialog(vm: GatewayViewModel, entry: GatewayEntry, onDismi
                 }
             ) { Text("保存") }
         },
-        dismissButton = { TextButton(onClick = onDismiss) { Text("取消") } },
+        dismissButton = {
+            Row {
+                TextButton(onClick = { vm.delete(entry.id); onDismiss() }) {
+                    Text("删除", color = androidx.compose.ui.graphics.Color(0xFFDC2626))
+                }
+                TextButton(onClick = onDismiss) { Text("取消") }
+            }
+        },
     )
 }
 
@@ -940,8 +1099,12 @@ private fun dshUi(
     sessionCwd: String,
 ): DshSettingsUiState = DshSettingsUiState(
     settings = vm.dshSettings,
+    uiPrefs = vm.uiPrefs,
     account = vm.dshAccount,
     credentials = vm.dshCredentials,
+    providerDirectory = vm.providerDirectory,
+    pluginInventory = vm.pluginInventory,
+    agentPresets = vm.agentPresets,
     syncStatus = vm.settingsSyncStatus,
     connected = vm.activeLive != null,
     saving = vm.settingsSaving,
@@ -956,4 +1119,8 @@ private fun dshUi(
     liveStatus = liveStatus,
     sessionId = sessionId,
     sessionCwd = sessionCwd,
+    cacheEnabled = vm.cacheEnabled,
+    cacheUsageText = vm.cacheUsageText,
+    startupSessionMode = vm.startupSessionMode,
+    appVersion = "0.2.2-rc.1",
 )

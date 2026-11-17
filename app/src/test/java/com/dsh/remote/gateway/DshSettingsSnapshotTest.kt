@@ -163,4 +163,70 @@ class DshSettingsSnapshotTest {
         assertEquals(listOf("queue", "steer"), busyField.enumOptions)
         assertEquals("运行中 Enter 投递方式", busyField.description)
     }
+
+    @Test
+    fun extractsUiPreferencesAndWaterfallCardPersistenceRoundTrip() {
+        val raw = obj(
+            """
+            {
+              "writable": true,
+              "hasDocument": true,
+              "namespaces": [
+                { "ns": "ui-theme", "revision": 1, "value": { "preference": "dark", "fontSize": 16, "codeFontSize": 13, "terminalFontSize": 15, "textFontFamily": "serif" } },
+                { "ns": "ui-chat", "revision": 2, "value": { "transcriptView": "compact", "collapseTiming": "next-input", "foldedReplies": "final", "performanceUsage": "compact" } },
+                { "ns": "ui-settings", "revision": 1, "value": { "enabled": false } },
+                { "ns": "ui-conversation", "revision": 1, "value": { "busyEnter": "steer" } },
+                { "ns": "permission-presets", "revision": 1, "value": { "defaultPreset": "auto" } },
+                { "ns": "locale", "revision": 1, "value": { "preference": "zh" } },
+                { "ns": "session-log-deepseek", "revision": 1, "value": { "enabled": true } },
+                { "ns": "agent-preset-registry", "revision": 1, "value": { "selectedDefault": "ptc" } }
+              ]
+            }
+            """.trimIndent()
+        )
+        val ui = DshSettingsSnapshot.extractUiPreferences(DshSettingsSnapshot.parse(raw))
+        assertEquals("dark", ui.appearance)
+        assertEquals(16, ui.fontSize)
+        assertEquals(13, ui.codeFontSize)
+        assertEquals(15, ui.terminalFontSize)
+        assertEquals("serif", ui.textFontFamily)
+        assertEquals("compact", ui.transcriptView)
+        assertEquals("next-input", ui.collapseTiming)
+        assertEquals("final", ui.foldedReplies)
+        assertEquals("compact", ui.performanceUsage)
+        assertFalse(ui.showCodeView)
+        assertEquals("steer", ui.busyEnter)
+        assertEquals("auto", ui.defaultPermission)
+        assertTrue(ui.uploadSessionLog)
+        assertEquals("ptc", ui.defaultPreset)
+
+        val wfReq = obj(
+            """{"callId":"q1","questions":[{"id":"step1","header":"部署确认","question":"选择目标环境？","options":[{"label":"预发布","description":"先灰度验证"},{"label":"生产环境","description":"直接全量"}]}]}"""
+        )
+        val card = DshCards.parseWaterfallQuestion("ev-99", wfReq)!!
+        val decoded = DshCards.decodeCard(DshCards.encodeCard(card))!!
+        assertEquals("q1", decoded.callId)
+        assertEquals(1, decoded.questions.size)
+        assertEquals(listOf("预发布", "生产环境"), decoded.questions.first().options.map { it.label })
+    }
+
+    @Test
+    fun prefersOfficialPermissionNamespaceOverLegacyPermissionPresets() {
+        val officialRaw = obj(
+            """
+            {
+              "writable": true,
+              "hasDocument": true,
+              "namespaces": [
+                { "ns": "permission", "revision": 3, "value": { "defaultPreset": "read-only" } },
+                { "ns": "permission-presets", "revision": 1, "value": { "defaultPreset": "auto" } }
+              ]
+            }
+            """.trimIndent()
+        )
+        val officialSnap = DshSettingsSnapshot.parse(officialRaw)
+        assertEquals("read-only", officialSnap.defaultPermissionPreset())
+        assertEquals("read-only", DshSettingsSnapshot.extractUiPreferences(officialSnap).defaultPermission)
+        assertEquals(DshSettingsSnapshot.TabSection.GENERAL, officialSnap.find("permission")?.section)
+    }
 }

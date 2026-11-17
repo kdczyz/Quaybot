@@ -37,7 +37,7 @@ class SessionCache(context: Context) {
     /** 内存级热缓存：同一应用周期内切换会话 0 磁盘 IO、0 反序列化延迟 */
     private val memoryCache = ConcurrentHashMap<String, Entry>()
 
-    /** 一份缓存：渲染行 + 它覆盖到的远端 seq。 */
+    /** 一份缓存：渲染行 + 它覆盖到的远端 seq + 未结算交互卡片与任务清单。 */
     data class Entry(
         val items: List<ChatItem>,
         /** 覆盖到的最新 seq；-1 = 旧格式/未知。 */
@@ -45,6 +45,8 @@ class SessionCache(context: Context) {
         val savedAt: Long = 0L,
         val cwd: String = "",
         val hasMore: Boolean = false,
+        val cards: List<DshCards.Card> = emptyList(),
+        val todos: List<DshCards.Todo> = emptyList(),
     ) {
         /** 缓存里最旧的 seq（用于判断哪些行还能跟远端窗口拼接）。 */
         val minSeq: Int get() = items.minOfOrNull { it.seq } ?: Int.MAX_VALUE
@@ -131,8 +133,10 @@ class SessionCache(context: Context) {
         cursor: Int,
         cwd: String = "",
         hasMore: Boolean = false,
+        cards: List<DshCards.Card> = emptyList(),
+        todos: List<DshCards.Todo> = emptyList(),
     ) {
-        if (!isEnabled || sessionId.isBlank() || items.isEmpty()) return
+        if (!isEnabled || sessionId.isBlank() || (items.isEmpty() && cards.isEmpty())) return
         val now = System.currentTimeMillis()
         val sorted = items.sortedBy { it.seq }
         memoryCache[sessionId] = Entry(
@@ -141,18 +145,26 @@ class SessionCache(context: Context) {
             savedAt = now,
             cwd = cwd,
             hasMore = hasMore,
+            cards = cards,
+            todos = todos,
         )
         runCatching {
             val arr = buildJsonArray {
                 sorted.forEach { add(encodeItem(it)) }
             }
             val root = buildJsonObject {
-                put("version", JsonPrimitive(2))
+                put("version", JsonPrimitive(3))
                 put("cursor", JsonPrimitive(cursor))
                 put("savedAt", JsonPrimitive(now))
                 if (cwd.isNotEmpty()) put("cwd", JsonPrimitive(cwd))
                 if (hasMore) put("hasMore", JsonPrimitive(true))
                 put("items", arr)
+                if (cards.isNotEmpty()) {
+                    put("cards", buildJsonArray { cards.forEach { add(DshCards.encodeCard(it)) } })
+                }
+                if (todos.isNotEmpty()) {
+                    put("todos", buildJsonArray { todos.forEach { add(DshCards.encodeTodo(it)) } })
+                }
             }
             fileFor(sessionId).writeText(root.toString())
             enforceLimit()
@@ -196,28 +208,40 @@ class SessionCache(context: Context) {
             val savedAt: Long
             val cwd: String
             val hasMore: Boolean
+            val cards: List<DshCards.Card>
+            val todos: List<DshCards.Todo>
             if (root is JsonObject) {
                 itemsEl = root["items"]?.jsonArray
                 cursor = (root["cursor"] as? JsonPrimitive)?.intOrNull ?: -1
                 savedAt = (root["savedAt"] as? JsonPrimitive)?.jsonPrimitive?.content?.toLongOrNull() ?: 0L
                 cwd = (root["cwd"] as? JsonPrimitive)?.content ?: ""
                 hasMore = (root["hasMore"] as? JsonPrimitive)?.content == "true"
+                cards = (root["cards"] as? kotlinx.serialization.json.JsonArray)
+                    ?.mapNotNull { (it as? JsonObject)?.let(DshCards::decodeCard) }
+                    ?: emptyList()
+                todos = (root["todos"] as? kotlinx.serialization.json.JsonArray)
+                    ?.mapNotNull { (it as? JsonObject)?.let(DshCards::decodeTodo) }
+                    ?: emptyList()
             } else {
                 itemsEl = root.jsonArray
                 cursor = -1
                 savedAt = f.lastModified()
                 cwd = ""
                 hasMore = false
+                cards = emptyList()
+                todos = emptyList()
             }
             if (itemsEl == null) return null
             val items = itemsEl.mapNotNull { el -> decodeItem(el.jsonObject) }
-            if (items.isEmpty()) return null
+            if (items.isEmpty() && cards.isEmpty()) return null
             Entry(
                 items = items.sortedBy { it.seq },
                 cursor = cursor,
                 savedAt = savedAt,
                 cwd = cwd,
                 hasMore = hasMore,
+                cards = cards,
+                todos = todos,
             ).also { memoryCache[sessionId] = it }
         }.getOrNull()
     }

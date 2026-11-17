@@ -55,6 +55,7 @@ class LocalForwarder private constructor(
 
     private suspend fun pump(local: Socket) {
         if (closed.get()) { runCatching { local.close() }; live.remove(local); return }
+        runCatching { local.tcpNoDelay = true }
         val target = try {
             opener()
         } catch (e: Exception) {
@@ -71,7 +72,7 @@ class LocalForwarder private constructor(
                 // 否则 connect() 瞬间到达的首包会因 io.out 为 null 被丢弃。
                 remoteIn = inputStream
                 remoteOut = outputStream
-                connect(10_000)
+                connect(15_000)
             }
         } catch (e: Exception) {
             onChannelError?.invoke(e)

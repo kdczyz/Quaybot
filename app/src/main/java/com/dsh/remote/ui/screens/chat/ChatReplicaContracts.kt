@@ -127,10 +127,17 @@ data class ChatReplicaUiState(
     val statSpeed: String? = null,
     val statCacheHit: String? = null,
     val statTotal: String? = null,
+    val usageStats: com.dsh.remote.gateway.LiveSession.SessionUsageStats? = null,
+    val activeContextWindow: Long? = null,
+    val rightSidebarTab: String = "trajectory",
     val currentModelName: String = "选择模型",
     // 当前会话权限的中文标签（只读 / 工作区写入 / 完全访问 / 自动 / 权限）
     val permissionLabel: String = "权限",
-    val isRunning: Boolean = false
+    val isRunning: Boolean = false,
+    val connectionBannerText: String? = null,
+    val connectionBannerBusy: Boolean = false,
+    val connectionBannerSuccess: Boolean = false,
+    val connectionBannerError: Boolean = false,
 )
 
 // ---- UI 动作：各叶子组件的回调收拢到这里 ----
@@ -162,9 +169,13 @@ interface ChatReplicaActions {
     fun onSessionFork(sessionId: String)
     fun onSessionArchive(sessionId: String)
     fun onAccountToggle()
+    fun onAccountCollapse() {}
     fun onAccountSelect(index: Int)
+    fun onAccountEdit(index: Int) {}
     fun onAddConnection()
     fun onSettingsClick()
+    fun onBannerClick() {}
+    fun onRightSidebarTabSelect(tab: String) {}
 }
 
 // ---- 接 remote 的数据源：UI 只依赖这个接口，不直接依赖 GatewayViewModel ----

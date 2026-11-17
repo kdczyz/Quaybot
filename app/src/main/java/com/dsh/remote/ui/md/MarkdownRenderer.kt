@@ -17,6 +17,7 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -46,6 +47,9 @@ object MdBlocks {
     private val RE_BULLET_STRIP = Regex("^[-*+]\\s+")
     private val RE_ORDERED = Regex("^\\d+[.)]\\s+.*")
     private val RE_ORDERED_STRIP = Regex("^\\d+[.)]\\s+")
+    private val RE_ACCORDION_HEAD = Regex("^:::\\s*(details|accordion)\\s*.*", RegexOption.IGNORE_CASE)
+    private val RE_ACCORDION_STRIP = Regex("^:::\\s*(details|accordion)\\s*", RegexOption.IGNORE_CASE)
+    private val RE_TABLE_STREAM_SEP = Regex("\\|[\\s:|-]+\\|")
 
     data class Block(
         val kind: Kind,
@@ -175,8 +179,8 @@ object MdBlocks {
                 continue
             }
             // 可折叠面板：:::details 标题 ... :::
-            if (trimmed.matches(Regex("^:::\\s*(details|accordion)\\s*.*", RegexOption.IGNORE_CASE))) {
-                val summary = trimmed.replaceFirst(Regex("^:::\\s*(details|accordion)\\s*", RegexOption.IGNORE_CASE), "").trim()
+            if (trimmed.matches(RE_ACCORDION_HEAD)) {
+                val summary = trimmed.replaceFirst(RE_ACCORDION_STRIP, "").trim()
                 i++
                 val body = StringBuilder()
                 while (i < lines.size && !lines[i].trimStart().startsWith(":::")) {
@@ -237,7 +241,7 @@ object MdBlocks {
                     val rows = mutableListOf<List<String>>()
                     while (i < lines.size && lines[i].trimStart().startsWith("|")) {
                         val r = lines[i].trim()
-                        if (!r.matches(Regex("\\|[\\s:|-]+\\|"))) rows += splitTableRow(r)
+                        if (!r.matches(RE_TABLE_STREAM_SEP)) rows += splitTableRow(r)
                         i++
                     }
                     if (rows.isNotEmpty()) {
@@ -329,12 +333,18 @@ object MdBlocks {
     }
 }
 
+/** 会话内容正文字号与代码字号（由通用设置实时驱动，默认值兼容独立预览与测试）。 */
+val LocalDshTextFontSizeSp = compositionLocalOf { 14f }
+val LocalDshCodeFontSizeSp = compositionLocalOf { 12f }
+val LocalDshFontFamily = compositionLocalOf<FontFamily> { FontFamily.Default }
+
 /** 行内 Markdown → AnnotatedString。 */
 fun inlineMarkdown(
     src: String,
     codeBg: Color,
     linkColor: Color,
     codeTextColor: Color = Color.Unspecified,
+    inlineCodeSizeSp: Float = 13f,
 ): AnnotatedString = buildAnnotatedString {
     val text = src
     var i = 0
@@ -353,7 +363,7 @@ fun inlineMarkdown(
                     SpanStyle(
                         fontFamily = FontFamily.Monospace,
                         background = codeBg,
-                        fontSize = 13.sp,
+                        fontSize = inlineCodeSizeSp.sp,
                         color = codeTextColor,
                     )
                 )
@@ -446,49 +456,74 @@ fun MarkdownBody(
     val codeTextColor = MaterialTheme.colorScheme.onSurface
     val linkColor = if (lightBg) Color(0xFF0A7CFF) else MaterialTheme.colorScheme.primary
     val muted = MaterialTheme.colorScheme.onSurfaceVariant
+    val bodySp = LocalDshTextFontSizeSp.current
+    val inlineCodeSp = (LocalDshCodeFontSizeSp.current + 1f).coerceIn(10f, 18f)
+    val bodyLineSp = (bodySp * 1.62f).coerceAtLeast(bodySp + 6f)
+    val fontFam = LocalDshFontFamily.current
 
     Column(modifier.fillMaxWidth()) {
         blocks.forEachIndexed { idx, b ->
             when (b.kind) {
                 MdBlocks.Kind.Heading -> {
                     if (idx > 0) Spacer(Modifier.height(10.dp))
+                    val hSp = when (b.level) {
+                        1 -> bodySp + 6f
+                        2 -> bodySp + 3.5f
+                        3 -> bodySp + 1.5f
+                        else -> bodySp + 0.5f
+                    }
+                    val rendered = remember(b.text, codeBg, linkColor, codeTextColor, inlineCodeSp) {
+                        inlineMarkdown(b.text, codeBg, linkColor, codeTextColor, inlineCodeSp)
+                    }
                     Text(
-                        text = inlineMarkdown(b.text, codeBg, linkColor, codeTextColor),
+                        text = rendered,
                         fontWeight = FontWeight.Bold,
-                        fontSize = when (b.level) { 1 -> 21.sp; 2 -> 18.sp; 3 -> 16.sp; else -> 15.sp },
-                        lineHeight = when (b.level) { 1 -> 28.sp; 2 -> 25.sp; else -> 22.sp },
+                        fontFamily = fontFam,
+                        fontSize = hSp.sp,
+                        lineHeight = (hSp * 1.38f).sp,
                         modifier = Modifier.padding(bottom = 4.dp),
                     )
                 }
                 MdBlocks.Kind.Paragraph -> {
+                    val rendered = remember(b.text, codeBg, linkColor, codeTextColor, inlineCodeSp) {
+                        inlineMarkdown(b.text, codeBg, linkColor, codeTextColor, inlineCodeSp)
+                    }
                     Text(
-                        text = inlineMarkdown(b.text, codeBg, linkColor, codeTextColor),
-                        fontSize = 15.5.sp,
-                        lineHeight = 26.sp,
+                        text = rendered,
+                        fontFamily = fontFam,
+                        fontSize = bodySp.sp,
+                        lineHeight = bodyLineSp.sp,
                         modifier = Modifier.padding(vertical = 4.dp),
                     )
                 }
                 MdBlocks.Kind.Code -> CodeCard(b.lang, b.text)
                 MdBlocks.Kind.BulletList -> Column(Modifier.padding(vertical = 2.dp)) {
-                    b.items.forEach { item ->
+                    val renderedItems = remember(b.items, codeBg, linkColor, codeTextColor, inlineCodeSp) {
+                        b.items.map { inlineMarkdown(it.trim(), codeBg, linkColor, codeTextColor, inlineCodeSp) }
+                    }
+                    renderedItems.forEach { rendered ->
                         Row(Modifier.padding(bottom = 3.dp)) {
-                            Text("•", fontSize = 15.5.sp, lineHeight = 26.sp,
+                            Text("•", fontFamily = fontFam, fontSize = bodySp.sp, lineHeight = bodyLineSp.sp,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 modifier = Modifier.padding(end = 10.dp))
                             Text(
-                                inlineMarkdown(item.trim(), codeBg, linkColor, codeTextColor),
-                                fontSize = 15.5.sp,
-                                lineHeight = 26.sp,
+                                rendered,
+                                fontFamily = fontFam,
+                                fontSize = bodySp.sp,
+                                lineHeight = bodyLineSp.sp,
                             )
                         }
                     }
                 }
                 MdBlocks.Kind.OrderedList -> Column(Modifier.padding(vertical = 2.dp)) {
-                    b.items.forEachIndexed { n, item ->
+                    val renderedItems = remember(b.items, codeBg, linkColor, codeTextColor, inlineCodeSp) {
+                        b.items.map { inlineMarkdown(it, codeBg, linkColor, codeTextColor, inlineCodeSp) }
+                    }
+                    renderedItems.forEachIndexed { n, rendered ->
                         Row(Modifier.padding(bottom = 3.dp)) {
-                            Text("${n + 1}.", fontSize = 15.5.sp, lineHeight = 26.sp,
+                            Text("${n + 1}.", fontFamily = fontFam, fontSize = bodySp.sp, lineHeight = bodyLineSp.sp,
                                 color = muted, modifier = Modifier.padding(end = 8.dp))
-                            Text(inlineMarkdown(item, codeBg, linkColor, codeTextColor), fontSize = 15.5.sp, lineHeight = 26.sp)
+                            Text(rendered, fontFamily = fontFam, fontSize = bodySp.sp, lineHeight = bodyLineSp.sp)
                         }
                     }
                 }
@@ -497,14 +532,20 @@ fun MarkdownBody(
                 MdBlocks.Kind.Accordion -> AccordionView(b.summary, b.text, b.defaultOpen)
                 MdBlocks.Kind.MathBlock -> MathView(b.text)
                 MdBlocks.Kind.Quote -> Row(Modifier.height(IntrinsicSize.Min).padding(vertical = 4.dp)) {
+                    val rendered = remember(b.text, codeBg, linkColor, codeTextColor, inlineCodeSp) {
+                        inlineMarkdown(b.text, codeBg, linkColor, codeTextColor, inlineCodeSp)
+                    }
                     Box(
                         Modifier.width(3.dp).fillMaxHeight()
                             .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.5f), RoundedCornerShape(2.dp))
                     )
                     Spacer(Modifier.width(10.dp))
                     Text(
-                        inlineMarkdown(b.text, codeBg, linkColor, codeTextColor),
-                        fontSize = 14.sp, lineHeight = 21.sp, color = muted,
+                        rendered,
+                        fontFamily = fontFam,
+                        fontSize = (bodySp - 1f).coerceAtLeast(10f).sp,
+                        lineHeight = ((bodySp - 1f).coerceAtLeast(10f) * 1.5f).sp,
+                        color = muted,
                     )
                 }
                 MdBlocks.Kind.Divider -> {
@@ -546,12 +587,15 @@ private fun CodeCard(lang: String, code: String) {
     }
     val isDiff = lang.equals("diff", ignoreCase = true) ||
         code.lineSequence().take(8).any { it.startsWith("@@") || it.startsWith("+++") || it.startsWith("---") }
+    val lines = remember(code) { code.lines() }
     val scheme = MaterialTheme.colorScheme
     // diff 行文字色也按底色亮度分流（浅底用深绿/深红，深底用原来的亮绿/亮红）
     val lightBg = isLightBackground(scheme.onSurface)
     val cardBg = if (lightBg) Color.White else scheme.surface
     val clipboard = androidx.compose.ui.platform.LocalClipboardManager.current
     var copied by remember(code) { mutableStateOf(false) }
+    val codeSp = LocalDshCodeFontSizeSp.current
+    val codeLineSp = (codeSp * 1.5f).coerceAtLeast(codeSp + 4f)
     Column(
         Modifier.fillMaxWidth().padding(vertical = 6.dp)
             .clip(RoundedCornerShape(10.dp))
@@ -571,7 +615,7 @@ private fun CodeCard(lang: String, code: String) {
             )
             Spacer(Modifier.weight(1f))
             Text(
-                "${code.lines().size} 行",
+                "${lines.size} 行",
                 fontSize = 11.sp,
                 color = scheme.onSurfaceVariant,
             )
@@ -592,30 +636,29 @@ private fun CodeCard(lang: String, code: String) {
                 .horizontalScroll(rememberScrollState())
                 .padding(vertical = 6.dp)
         ) {
-            code.lines().forEachIndexed { idx, line ->
-                val diffColor = when {
-                    line.startsWith("+") && !line.startsWith("+++") -> Color(0xFF2E7D32).copy(alpha = 0.22f)
-                    line.startsWith("-") && !line.startsWith("---") -> Color(0xFFC62828).copy(alpha = 0.22f)
-                    line.startsWith("@@") -> Color(0xFF1565C0).copy(alpha = 0.20f)
-                    else -> Color.Transparent
-                }
-                Row(
-                    Modifier.fillMaxWidth().background(diffColor)
-                        .padding(horizontal = 10.dp, vertical = 1.dp),
-                ) {
-                    // 行号
-                    Text(
-                        "%3d".format(idx + 1),
-                        fontSize = 11.sp,
-                        fontFamily = FontFamily.Monospace,
-                        color = scheme.onSurfaceVariant.copy(alpha = 0.45f),
-                        modifier = Modifier.padding(end = 10.dp),
-                    )
-                    if (isDiff) {
+            if (isDiff) {
+                lines.forEachIndexed { idx, line ->
+                    val diffColor = when {
+                        line.startsWith("+") && !line.startsWith("+++") -> Color(0xFF2E7D32).copy(alpha = 0.22f)
+                        line.startsWith("-") && !line.startsWith("---") -> Color(0xFFC62828).copy(alpha = 0.22f)
+                        line.startsWith("@@") -> Color(0xFF1565C0).copy(alpha = 0.20f)
+                        else -> Color.Transparent
+                    }
+                    Row(
+                        Modifier.fillMaxWidth().background(diffColor)
+                            .padding(horizontal = 10.dp, vertical = 1.dp),
+                    ) {
+                        Text(
+                            "%3d".format(idx + 1),
+                            fontSize = 11.sp,
+                            fontFamily = FontFamily.Monospace,
+                            color = scheme.onSurfaceVariant.copy(alpha = 0.45f),
+                            modifier = Modifier.padding(end = 10.dp),
+                        )
                         Text(
                             line,
-                            fontSize = 12.sp,
-                            lineHeight = 18.sp,
+                            fontSize = codeSp.sp,
+                            lineHeight = codeLineSp.sp,
                             fontFamily = FontFamily.Monospace,
                             color = when {
                                 line.startsWith("+") && !line.startsWith("+++") -> if (lightBg) Color(0xFF2E7D32) else Color(0xFF81C784)
@@ -623,11 +666,42 @@ private fun CodeCard(lang: String, code: String) {
                                 else -> scheme.onSurface
                             },
                         )
-                    } else {
+                    }
+                }
+            } else {
+                // 分块合并渲染行号与语法高亮：避免长代码生成数百个 Row/Text 造成滚动/首帧掉帧
+                val chunks = remember(lines, lang, scheme.onSurface) {
+                    val baseIdx = lines.indices.chunked(24)
+                    baseIdx.map { idxGroup ->
+                        val nums = buildString {
+                            idxGroup.forEachIndexed { k, lineIdx ->
+                                if (k > 0) append('\n')
+                                append("%3d".format(lineIdx + 1))
+                            }
+                        }
+                        val blockAnnotated = buildAnnotatedString {
+                            idxGroup.forEachIndexed { k, lineIdx ->
+                                if (k > 0) append('\n')
+                                append(highlightCode(lines[lineIdx], lang, scheme.onSurface))
+                            }
+                        }
+                        nums to blockAnnotated
+                    }
+                }
+                chunks.forEach { (nums, blockText) ->
+                    Row(Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 1.dp)) {
                         Text(
-                            text = highlightCode(line, lang, scheme.onSurface),
-                            fontSize = 12.sp,
-                            lineHeight = 18.sp,
+                            nums,
+                            fontSize = codeSp.sp,
+                            lineHeight = codeLineSp.sp,
+                            fontFamily = FontFamily.Monospace,
+                            color = scheme.onSurfaceVariant.copy(alpha = 0.45f),
+                            modifier = Modifier.padding(end = 10.dp),
+                        )
+                        Text(
+                            text = blockText,
+                            fontSize = codeSp.sp,
+                            lineHeight = codeLineSp.sp,
                             fontFamily = FontFamily.Monospace,
                         )
                     }
@@ -637,6 +711,14 @@ private fun CodeCard(lang: String, code: String) {
     }
 }
 
+private val CODE_KWS = Regex(
+    "\\b(fun|val|var|class|object|if|else|when|for|while|return|import|package|" +
+        "def|async|await|function|const|let|public|private|static|void|new|try|catch|" +
+        "throw|interface|enum|struct|impl|match|use|pub|fn|select|from|where|TRUE|FALSE)\\b"
+)
+private val CODE_STR = Regex("\"[^\"]*\"|'[^']*'|`[^`]*`")
+private val CODE_NUM = Regex("\\b\\d+(\\.\\d+)?\\b")
+
 /** 判断默认文字色是不是深色（即当前是不是浅色页）：深色文字 → 浅底，代码高亮用深色。
  * 不用 Color.luminance()（本工程 Compose 版本没有它），用红绿蓝加权和近似；
  * onSurface 在深色主题约 0.88、浅色主题约 0.11，0.5 分界足够稳。 */
@@ -645,29 +727,22 @@ private fun isLightBackground(textColor: Color): Boolean {
     return lum < 0.5f
 }
 
-/** 轻量语法高亮：字符串/注释/关键字/数字（覆盖常见语言，零依赖）。 */
-// base 是默认文字色（scheme.onSurface）：浅色页上 base 是深色 → 浅底，用深色高亮；
-// 深色页上 base 是浅色 → 深底，用原来的亮色高亮。comment 灰蓝两边都可读，不分流。
+/** 轻量语法高亮：字符串/注释/关键字/数字（预编译静态正则，覆盖常见语言，零额外对象分配）。 */
 private fun highlightCode(line: String, lang: String, base: Color): AnnotatedString = buildAnnotatedString {
     val lightBg = isLightBackground(base)
     val keyword = if (lightBg) Color(0xFF7C4DFF) else Color(0xFFC792EA)     // 紫
     val stringC = if (lightBg) Color(0xFF2E7D32) else Color(0xFFC3E88D)     // 绿
     val comment = Color(0xFF676E95)     // 灰蓝
     val number = if (lightBg) Color(0xFFD84315) else Color(0xFFF78C6C)      // 橙
-    val kws = Regex("\\b(fun|val|var|class|object|if|else|when|for|while|return|import|package|" +
-        "def|async|await|function|const|let|var|public|private|static|void|new|try|catch|" +
-        "throw|interface|enum|struct|impl|match|use|pub|fn|select|from|where|TRUE|FALSE)\\b")
-    val strRe = Regex("\"[^\"]*\"|'[^']*'|`[^`]*`")
-    val numRe = Regex("\\b\\d+(\\.\\d+)?\\b")
     // 整行注释优先
     val t = line.trimStart()
     if (t.startsWith("//") || t.startsWith("#") || t.startsWith("/*") || t.startsWith("*")) {
         pushStyle(SpanStyle(color = comment)); append(line); pop(); return@buildAnnotatedString
     }
     val matches = mutableListOf<Triple<Int, Int, Color>>()
-    strRe.findAll(line).forEach { matches += Triple(it.range.first, it.range.last + 1, stringC) }
-    kws.findAll(line).forEach { matches += Triple(it.range.first, it.range.last + 1, keyword) }
-    numRe.findAll(line).forEach { matches += Triple(it.range.first, it.range.last + 1, number) }
+    CODE_STR.findAll(line).forEach { matches += Triple(it.range.first, it.range.last + 1, stringC) }
+    CODE_KWS.findAll(line).forEach { matches += Triple(it.range.first, it.range.last + 1, keyword) }
+    CODE_NUM.findAll(line).forEach { matches += Triple(it.range.first, it.range.last + 1, number) }
     // 去掉被字符串覆盖的 keyword/number
     val covered = matches.filter { m -> m.third == stringC }
     val final = matches.filterNot { m -> m.third != stringC && covered.any { c -> m.first >= c.first && m.second <= c.second } }

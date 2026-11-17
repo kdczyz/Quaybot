@@ -1,5 +1,6 @@
 package com.dsh.remote.ui.screens.chat
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -24,18 +25,36 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
-import androidx.compose.material.icons.automirrored.filled.OpenInNew
+import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
+import androidx.compose.material.icons.automirrored.filled.ViewQuilt
+import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Computer
+import androidx.compose.material.icons.filled.DarkMode
+import androidx.compose.material.icons.filled.Description
 import androidx.compose.material.icons.filled.Edit
-import androidx.compose.material.icons.filled.Key
+import androidx.compose.material.icons.filled.Extension
+import androidx.compose.material.icons.filled.Hub
 import androidx.compose.material.icons.filled.KeyboardArrowDown
-import androidx.compose.material.icons.filled.KeyboardArrowRight
+import androidx.compose.material.icons.filled.KeyboardArrowUp
+import androidx.compose.material.icons.filled.Language
+import androidx.compose.material.icons.filled.LightMode
+import androidx.compose.material.icons.filled.Palette
+import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.PowerSettingsNew
 import androidx.compose.material.icons.filled.Refresh
-import androidx.compose.material.icons.filled.RestartAlt
+import androidx.compose.material.icons.filled.Remove
 import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.Shield
+import androidx.compose.material.icons.filled.Speed
+import androidx.compose.material.icons.filled.Storage
+import androidx.compose.material.icons.filled.SwapHoriz
+import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -60,8 +79,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.TextStyle
-import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
@@ -71,14 +90,14 @@ import com.dsh.remote.gateway.DshAccountSnapshot
 import com.dsh.remote.gateway.DshSettingsSnapshot
 import com.dsh.remote.gateway.DshSettingsSnapshot.SchemaField
 import com.dsh.remote.gateway.DshSettingsSnapshot.TabSection
+import com.dsh.remote.gateway.DshSettingsSnapshot.UiPreferences
 import com.dsh.remote.gateway.LiveSession
-import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
-import kotlinx.serialization.json.doubleOrNull
-import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
 
 data class SettingsModelChoice(
     val provider: String,
@@ -87,11 +106,15 @@ data class SettingsModelChoice(
     val providerName: String,
 )
 
-/** 官方 DSH 设置中心聚合状态。 */
+/** DSH 设置中心聚合 UI 状态（100% 服务端配置与状态投影）。 */
 data class DshSettingsUiState(
     val settings: DshSettingsSnapshot.Value? = null,
+    val uiPrefs: UiPreferences = UiPreferences(),
     val account: DshAccountSnapshot.Value? = null,
     val credentials: Map<String, LiveSession.CredentialStatus> = emptyMap(),
+    val providerDirectory: List<LiveSession.ProviderDirectoryItem> = emptyList(),
+    val pluginInventory: LiveSession.PluginInventoryData? = null,
+    val agentPresets: List<LiveSession.AgentPresetItem> = emptyList(),
     val syncStatus: String = "未连接网关",
     val connected: Boolean = false,
     val saving: Boolean = false,
@@ -106,13 +129,52 @@ data class DshSettingsUiState(
     val liveStatus: String = "",
     val sessionId: String = "",
     val sessionCwd: String = "",
+    val cacheEnabled: Boolean = true,
+    val cacheUsageText: String = "",
+    val startupSessionMode: String = "new",
+    val appVersion: String = "0.2.2-rc.1",
+)
+
+private enum class SettingsPage(val title: String) {
+    HOME("设置"),
+    ACCOUNT("账号信息"),
+    ENGINE("引擎与连接"),
+    MODELS("模型"),
+    PERMISSIONS("权限"),
+    PERSONALIZATION("个性化"),
+    CHAT_DISPLAY("工作步骤与展示"),
+    CONVERSATION("发送行为"),
+    PLUGINS("内置插件"),
+    PRESETS("Agent 预设"),
+    SYSTEM("系统与存储"),
+}
+
+internal data class AddedProviderCardModel(
+    val provider: String,
+    val displayName: String,
+    val settingsNs: String,
+    val settingsPath: List<String>,
+    val keyConfigured: Boolean,
+    val credRef: String,
+    val baseUrl: String,
+    val defaultBaseUrl: String,
+    val removable: Boolean,
+)
+
+private data class SearchSettingEntry(
+    val title: String,
+    val subtitle: String,
+    val icon: ImageVector,
+    val iconBg: Color,
+    val iconTint: Color,
+    val keywords: String,
+    val onClick: () -> Unit,
 )
 
 /**
- * 官方 DeepSeek Harness 设置中心（移动端重设计，100% 由 DSH 服务端状态与 Schemastery Schema 驱动）：
- * - 分区对应 DSH 桌面端设置结构：通用 / 账号 / 模型 / Agent 与工具 / 插件与 MCP / 全部配置
- * - 所有配置开关、下拉选项、数字与文本字段均直接经 `settings/mutate` 写入服务端配置文档
- * - 凭据槽位经 `credentials/describe` / `credentials/set` / `credentials/unset` 安全管理
+ * 移动端原生分级设置中心（排版对齐参考图二，纯简体中文无代码，全量对接 DSH 服务端配置）：
+ * - 首页：圆形返回键 + 大号「设置」标题 + 「搜索设置」胶囊框 + 账号与引擎卡片 + AI / 能力 / 对话与展示 / 系统 分组卡片
+ * - 二级子页：模型（简约：已添加提供商 + 添加模型提供商）、权限、个性化、工作步骤与展示、发送行为、内置插件、Agent 预设、账号、引擎与存储
  */
 @Composable
 internal fun SettingsScreen(
@@ -123,21 +185,57 @@ internal fun SettingsScreen(
     onAcknowledgeChange: () -> Unit,
     onOpenDocument: () -> Unit,
     onMutateSetting: (ns: String, path: List<String>, value: JsonElement?, unset: Boolean) -> Unit,
+    onMutateSettingBatch: (ns: String, ops: List<Triple<String, List<String>, JsonElement?>>) -> Unit = { _, _ -> },
     onSetPromptMode: (String) -> Unit,
     onSelectModel: (provider: String, model: String, effort: String?) -> Unit,
     onSetPermission: (String) -> Unit,
     onSaveCredential: (ref: String, secret: String) -> Unit,
     onClearCredential: (ref: String) -> Unit,
+    onToggleCache: (Boolean) -> Unit = {},
+    onClearCache: () -> Unit = {},
+    onUpdateStartupSessionMode: (String) -> Unit = {},
+    onOpenKeyManager: (() -> Unit)? = null,
+    onDiscoverModels: suspend (
+        settingsNs: String,
+        provider: String?,
+        baseUrl: String?,
+        api: String?,
+        apiKey: String?,
+    ) -> Result<List<LiveSession.DiscoveredModel>> = { _, _, _, _, _ ->
+        Result.failure(IllegalStateException("网关未连接"))
+    },
 ) {
-    var activeTab by remember { mutableStateOf(TabSection.GENERAL) }
+    var currentPage by remember { mutableStateOf(SettingsPage.HOME) }
     var searchQuery by remember { mutableStateOf("") }
+    var pluginSearch by remember { mutableStateOf("") }
+    var selectedPresetFilter by remember { mutableStateOf("default") }
+    var showMoreFonts by remember { mutableStateOf(false) }
     var confirmDisconnect by remember { mutableStateOf(false) }
+
     var editingTextField by remember { mutableStateOf<Triple<DshSettingsSnapshot.Namespace, SchemaField, String>?>(null) }
-    var editingCredRef by remember { mutableStateOf<String?>(null) }
+    var editingProvider by remember { mutableStateOf<AddedProviderCardModel?>(null) }
+    var showAddProviderDialog by remember { mutableStateOf(false) }
+    var viewingPresetGuide by remember { mutableStateOf<LiveSession.AgentPresetItem?>(null) }
+    val expandedPlugins = remember { mutableStateMapOf<String, Boolean>() }
+
+    BackHandler(enabled = currentPage != SettingsPage.HOME) {
+        currentPage = SettingsPage.HOME
+    }
 
     val settings = dsh.settings
     val writable = settings?.writable == true
+    val uiPrefs = dsh.uiPrefs
+    val isLight = DshTheme.isLight
+    val iconBlueBg = if (isLight) Color(0xFFE7F0FE) else Color(0xFF21344F)
+    val iconBlueTint = if (isLight) Color(0xFF0A7CFF) else Color(0xFF7CB7FF)
+    val iconAmberBg = if (isLight) Color(0xFFFEF3C7) else Color(0xFF3E3018)
+    val iconAmberTint = if (isLight) Color(0xFFD97706) else Color(0xFFFBBF24)
+    val iconPurpleBg = if (isLight) Color(0xFFEDE9FE) else Color(0xFF2F2849)
+    val iconPurpleTint = if (isLight) Color(0xFF6D28D9) else Color(0xFFB79CFF)
+    val iconSlateBg = if (isLight) Color(0xFFE9EBEE) else Color(0xFF2A2E39)
+    val iconSlateTint = if (isLight) Color(0xFF4B5563) else Color(0xFFB0B7C6)
 
+    // ---- 公共弹窗 ----
     if (confirmDisconnect) {
         AlertDialog(
             onDismissRequest = { confirmDisconnect = false },
@@ -148,7 +246,7 @@ internal fun SettingsScreen(
             text = { Text("确定要断开当前网关连接并返回列表吗？", color = TextGray, fontSize = 14.sp) },
             confirmButton = {
                 TextButton(onClick = { confirmDisconnect = false; onDisconnect() }) {
-                    Text("断开", color = Color(0xFFDC2626))
+                    Text("断开连接", color = Color(0xFFDC2626))
                 }
             },
             dismissButton = {
@@ -159,35 +257,159 @@ internal fun SettingsScreen(
 
     editingTextField?.let { (ns, field, initialVal) ->
         FieldEditDialog(
-            title = field.key,
-            description = field.description,
+            title = DshSettingsSnapshot.localizedFieldLabel(field.key),
+            description = sanitizeChineseHint(field.description),
             initialValue = initialVal,
             numeric = field.type == "number" || field.type == "integer",
             isSecret = field.isSecret,
-            onSave = { raw ->
-                val el: JsonElement = if (field.type == "number" || field.type == "integer") {
-                    val num = raw.toDoubleOrNull()
-                    if (num != null) JsonPrimitive(if (field.type == "integer" || raw.toLongOrNull() != null) num.toLong() else num)
-                    else JsonPrimitive(raw)
-                } else {
-                    JsonPrimitive(raw)
+            onDismiss = { editingTextField = null },
+            onSave = { rawInput ->
+                val el: JsonElement = when (field.type) {
+                    "integer" -> JsonPrimitive(rawInput.toLongOrNull() ?: 0L)
+                    "number" -> JsonPrimitive(rawInput.toDoubleOrNull() ?: 0.0)
+                    else -> JsonPrimitive(rawInput)
                 }
                 onMutateSetting(ns.ns, field.path, el, false)
                 editingTextField = null
             },
-            onDismiss = { editingTextField = null },
         )
     }
 
-    editingCredRef?.let { ref ->
-        CredentialEditDialog(
-            ref = ref,
-            status = dsh.credentials[ref],
-            onSave = { secret -> onSaveCredential(ref, secret); editingCredRef = null },
-            onClear = { onClearCredential(ref); editingCredRef = null },
-            onDismiss = { editingCredRef = null },
+    editingProvider?.let { prov ->
+        BackHandler { editingProvider = null }
+        ProviderEditorPage(
+            provider = prov,
+            dsh = dsh,
+            onDiscoverModels = onDiscoverModels,
+            onSave = { newKey, clearKey, newBaseUrl, customDisplayName, customProto, modelsArray, resetModels, dsThinking, dsEffort ->
+                if (clearKey && prov.credRef.isNotBlank()) {
+                    onClearCredential(prov.credRef)
+                } else if (newKey.isNotBlank()) {
+                    onSaveCredential(prov.credRef, newKey.trim())
+                }
+                if (prov.settingsNs.isNotBlank()) {
+                    val ops = mutableListOf<Triple<String, List<String>, JsonElement?>>()
+                    val basePath = prov.settingsPath + "baseURL"
+                    if (newBaseUrl.isNotBlank()) {
+                        ops += Triple("set", basePath, JsonPrimitive(newBaseUrl.trim()))
+                    } else if (prov.baseUrl.isNotBlank()) {
+                        ops += Triple("unset", basePath, null)
+                    }
+                    if (prov.credRef.isNotBlank() && newKey.isNotBlank()) {
+                        ops += Triple("set", prov.settingsPath + "apiKeyEnv", JsonPrimitive(prov.credRef))
+                    }
+                    if (!customDisplayName.isNullOrBlank()) {
+                        ops += Triple("set", prov.settingsPath + "displayName", JsonPrimitive(customDisplayName.trim()))
+                    }
+                    if (!customProto.isNullOrBlank()) {
+                        ops += Triple("set", prov.settingsPath + "api", JsonPrimitive(customProto))
+                    }
+                    if (resetModels) {
+                        ops += Triple("unset", prov.settingsPath + "models", null)
+                    } else if (modelsArray != null) {
+                        ops += Triple("set", prov.settingsPath + "models", modelsArray)
+                    }
+                    if (dsThinking != null) {
+                        ops += Triple("set", prov.settingsPath + "thinking", JsonPrimitive(if (dsThinking) "enabled" else "disabled"))
+                    }
+                    if (!dsEffort.isNullOrBlank()) {
+                        ops += Triple("set", prov.settingsPath + "reasoningEffort", JsonPrimitive(dsEffort))
+                    }
+                    if (ops.isNotEmpty()) onMutateSettingBatch(prov.settingsNs, ops)
+                }
+                editingProvider = null
+            },
+            onRemove = {
+                if (prov.settingsNs.isNotBlank() && prov.settingsPath.isNotEmpty()) {
+                    onMutateSettingBatch(prov.settingsNs, listOf(Triple("unset", prov.settingsPath, null)))
+                }
+                if (prov.credRef.isNotBlank()) onClearCredential(prov.credRef)
+                editingProvider = null
+            },
+            onBack = { editingProvider = null },
+        )
+        return
+    }
+
+    if (showAddProviderDialog) {
+        BackHandler { showAddProviderDialog = false }
+        val addedKeys = remember(dsh.providerDirectory, settings, dsh.credentials) {
+            buildAddedProviders(dsh).mapTo(HashSet()) { it.provider }
+        }
+        val availableCatalog = dsh.providerDirectory.filter {
+            it.provider !in addedKeys && it.settingsNs.isNotBlank()
+        }
+        AddProviderPage(
+            catalogOptions = availableCatalog,
+            connected = dsh.connected,
+            onDiscoverModels = onDiscoverModels,
+            onAddCatalog = { item, apiKey, baseUrl, modelsArray ->
+                val credRef = derivedCredRef(item.provider)
+                if (apiKey.isNotBlank()) onSaveCredential(credRef, apiKey.trim())
+                if (item.settingsNs.isNotBlank()) {
+                    val ops = mutableListOf<Triple<String, List<String>, JsonElement?>>()
+                    ops += Triple("set", item.settingsPath + "apiKeyEnv", JsonPrimitive(credRef))
+                    if (baseUrl.isNotBlank()) {
+                        ops += Triple("set", item.settingsPath + "baseURL", JsonPrimitive(baseUrl.trim()))
+                    }
+                    if (modelsArray != null) {
+                        ops += Triple("set", item.settingsPath + "models", modelsArray)
+                    }
+                    onMutateSettingBatch(item.settingsNs, ops)
+                }
+                showAddProviderDialog = false
+            },
+            onAddCustom = { displayName, protocol, baseUrl, apiKey, modelsArray ->
+                val routeId = "custom_${System.currentTimeMillis() % 100000}"
+                val credRef = "CUSTOM_${routeId.uppercase()}_API_KEY"
+                if (apiKey.isNotBlank()) onSaveCredential(credRef, apiKey.trim())
+                val profileObj = buildJsonObject {
+                    put("displayName", displayName.trim())
+                    put("api", protocol)
+                    put("baseURL", baseUrl.trim())
+                    if (apiKey.isNotBlank()) put("apiKeyEnv", credRef)
+                    put("models", modelsArray)
+                }
+                onMutateSettingBatch("llm-pi-ai", listOf(Triple("set", listOf("providers", routeId), profileObj)))
+                showAddProviderDialog = false
+            },
+            onBack = { showAddProviderDialog = false },
+        )
+        return
+    }
+
+    viewingPresetGuide?.let { preset ->
+        AlertDialog(
+            onDismissRequest = { viewingPresetGuide = null },
+            containerColor = SurfaceWhite,
+            titleContentColor = TextWhite,
+            textContentColor = TextWhite,
+            title = {
+                Text(localizedPresetTitle(preset.id, preset.name), fontSize = 17.sp, fontWeight = FontWeight.SemiBold, color = TextWhite)
+            },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(localizedPresetDescription(preset.id, preset.description), fontSize = 13.5.sp, lineHeight = 20.sp, color = TextWhite)
+                    Text(localizedPresetUsageHint(preset.id), fontSize = 12.5.sp, lineHeight = 19.sp, color = TextGray)
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { viewingPresetGuide = null }) { Text("知道了", color = LinkBlue) }
+            },
         )
     }
+
+    // ---- 主视图框架 ----
+    val addedProviders = remember(dsh.providerDirectory, settings, dsh.credentials, dsh.modelCatalog) {
+        buildAddedProviders(dsh)
+    }
+    val permDisplay = DshSettingsSnapshot.localizedOptionLabel(uiPrefs.defaultPermission)
+    val appearanceDisplay = DshSettingsSnapshot.localizedOptionLabel(uiPrefs.appearance)
+    val transcriptDisplay = DshSettingsSnapshot.localizedOptionLabel(uiPrefs.transcriptView)
+    val busyDisplay = DshSettingsSnapshot.localizedOptionLabel(dsh.promptMode.ifBlank { uiPrefs.busyEnter })
+    val perfDisplay = DshSettingsSnapshot.localizedOptionLabel(uiPrefs.performanceUsage)
+    val presetDisplay = localizedPresetTitle(uiPrefs.defaultPreset, "")
+    val langDisplay = if (uiPrefs.language.startsWith("en", true)) "英文" else "简体中文"
 
     Column(
         modifier = Modifier
@@ -195,163 +417,553 @@ internal fun SettingsScreen(
             .background(BgBlack)
             .statusBarsPadding(),
     ) {
-        // 1. 顶部标题与操作栏
-        Surface(color = SurfaceWhite, shadowElevation = 0.dp) {
-            Column {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    modifier = Modifier.fillMaxWidth().padding(horizontal = 6.dp, vertical = 6.dp),
-                ) {
-                    IconButton(onClick = onClose) {
-                        Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "返回", tint = TextWhite)
-                    }
-                    Column(Modifier.weight(1f)) {
-                        Text("设置", color = TextWhite, fontSize = 18.sp, fontWeight = FontWeight.Bold)
-                        Text(
-                            text = buildString {
-                                append(dsh.syncStatus)
-                                if (settings != null && !writable) append(" · 只读")
-                            },
-                            color = TextGray,
-                            fontSize = 11.5.sp,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
-                    IconButton(onClick = onRefresh, enabled = dsh.connected) {
-                        Icon(Icons.Filled.Refresh, contentDescription = "刷新设置", tint = if (dsh.connected) LinkBlue else TextGray)
-                    }
-                    if (settings?.hasDocument == true) {
-                        IconButton(onClick = onOpenDocument) {
-                            Icon(Icons.AutoMirrored.Filled.OpenInNew, contentDescription = "在宿主机打开配置文件", tint = TextWhite)
+        // 顶部返回圈按钮 + 右侧状态/快捷操作
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp, vertical = 10.dp),
+        ) {
+            Surface(
+                shape = CircleShape,
+                color = SurfaceWhite,
+                border = BorderStroke(1.dp, BorderLight.copy(alpha = 0.7f)),
+                modifier = Modifier
+                    .size(40.dp)
+                    .clip(CircleShape)
+                    .clickable {
+                        if (currentPage != SettingsPage.HOME) {
+                            currentPage = SettingsPage.HOME
+                        } else {
+                            onClose()
                         }
-                    }
-                    if (dsh.connected) {
-                        IconButton(onClick = { confirmDisconnect = true }) {
-                            Icon(Icons.Filled.PowerSettingsNew, contentDescription = "断开网关", tint = Color(0xFFDC2626))
-                        }
-                    }
-                }
-                if (dsh.saving) {
-                    LinearProgressIndicator(
-                        color = LinkBlue,
-                        trackColor = LinkBlue.copy(alpha = 0.15f),
-                        modifier = Modifier.fillMaxWidth().height(2.dp),
+                    },
+            ) {
+                Box(contentAlignment = Alignment.Center) {
+                    Icon(
+                        Icons.AutoMirrored.Filled.ArrowBack,
+                        contentDescription = "返回",
+                        tint = TextWhite,
+                        modifier = Modifier.size(20.dp),
                     )
                 }
-
-                // 2. 官方 6 大设置分区页签
-                Row(
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+            }
+            if (currentPage != SettingsPage.HOME) {
+                Spacer(Modifier.width(12.dp))
+                Text(
+                    text = currentPage.title,
+                    fontSize = 20.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = TextWhite,
+                    modifier = Modifier.weight(1f),
+                )
+            } else {
+                Spacer(Modifier.weight(1f))
+            }
+            if (dsh.connected) {
+                Surface(
+                    shape = RoundedCornerShape(16.dp),
+                    color = SurfaceWhite,
+                    border = BorderStroke(1.dp, BorderLight.copy(alpha = 0.7f)),
                     modifier = Modifier
-                        .fillMaxWidth()
-                        .horizontalScroll(rememberScrollState())
-                        .padding(horizontal = 14.dp, vertical = 8.dp),
+                        .clip(RoundedCornerShape(16.dp))
+                        .clickable { onRefresh(); onAcknowledgeChange() },
                 ) {
-                    TabSection.entries.forEach { tab ->
-                        val selected = activeTab == tab
-                        Surface(
-                            shape = RoundedCornerShape(18.dp),
-                            color = if (selected) LinkBlue else Color(0xFFF0F2F5),
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(18.dp))
-                                .clickable { activeTab = tab },
-                        ) {
-                            Text(
-                                text = tab.label,
-                                fontSize = 13.sp,
-                                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
-                                color = if (selected) Color.White else TextWhite,
-                                modifier = Modifier.padding(horizontal = 14.dp, vertical = 7.dp),
-                            )
-                        }
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                    ) {
+                        val dotColor = if (dsh.syncStatus.startsWith("同步中")) Color(0xFFF59E0B) else Color(0xFF22C55E)
+                        Box(Modifier.size(7.dp).clip(CircleShape).background(dotColor))
+                        Spacer(Modifier.width(5.dp))
+                        Text(
+                            text = if (dsh.syncStatus.startsWith("已同步")) "已同步" else dsh.syncStatus.take(12),
+                            fontSize = 11.5.sp,
+                            color = TextGray,
+                        )
                     }
                 }
-                HorizontalDivider(color = BorderLight.copy(alpha = 0.7f))
             }
+        }
+
+        if (dsh.saving) {
+            LinearProgressIndicator(
+                color = LinkBlue,
+                trackColor = BorderLight,
+                modifier = Modifier.fillMaxWidth().height(2.dp),
+            )
         }
 
         if (dsh.changedElsewhere) {
             Surface(
-                color = Color(0xFFEAF2FF),
+                color = LinkBlue.copy(alpha = 0.1f),
                 border = BorderStroke(1.dp, LinkBlue.copy(alpha = 0.35f)),
                 shape = RoundedCornerShape(12.dp),
-                modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 8.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 4.dp),
             ) {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
                     modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
                 ) {
-                    Text("宿主机配置已在别处更新", fontSize = 13.sp, color = TextWhite, modifier = Modifier.weight(1f))
-                    TextButton(onClick = { onRefresh(); onAcknowledgeChange() }) {
-                        Text("重新加载", color = LinkBlue, fontWeight = FontWeight.SemiBold)
+                    Text("配置已在其他终端更新", fontSize = 12.5.sp, color = TextWhite, modifier = Modifier.weight(1f))
+                    TextButton(
+                        onClick = { onRefresh(); onAcknowledgeChange() },
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                    ) {
+                        Text("重新加载", color = LinkBlue, fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold)
                     }
                 }
             }
         }
 
-        // 3. 主体滚动内容区
         LazyColumn(
             modifier = Modifier.fillMaxSize(),
-            contentPadding = PaddingValues(14.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp),
+            contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 28.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp),
         ) {
-            if (!dsh.connected) {
-                item(key = "offline-notice") {
-                    SettingsCard(title = "连接提示") {
-                        Text(
-                            "当前未连接到 DeepSeek Harness 宿主机。连接网关后将自动拉取并实时同步官方设置面板、模型目录、账号余额与插件配置。",
-                            color = TextGray,
-                            fontSize = 13.sp,
-                            lineHeight = 19.sp,
-                        )
+            when (currentPage) {
+                // ==================== 设置主页（图二原版排版风格） ====================
+                SettingsPage.HOME -> {
+                    item(key = "home-title-search") {
+                        Column {
+                            Text(
+                                text = "设置",
+                                fontSize = 30.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = TextWhite,
+                            )
+                            Spacer(Modifier.height(14.dp))
+                            Surface(
+                                shape = RoundedCornerShape(22.dp),
+                                color = SurfaceWhite,
+                                border = BorderStroke(1.dp, BorderLight.copy(alpha = 0.8f)),
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 11.dp),
+                                ) {
+                                    Icon(Icons.Filled.Search, contentDescription = null, tint = TextGray, modifier = Modifier.size(18.dp))
+                                    Spacer(Modifier.width(9.dp))
+                                    BasicTextField(
+                                        value = searchQuery,
+                                        onValueChange = { searchQuery = it },
+                                        singleLine = true,
+                                        cursorBrush = SolidColor(LinkBlue),
+                                        textStyle = TextStyle(color = TextWhite, fontSize = 15.sp),
+                                        modifier = Modifier.weight(1f),
+                                        decorationBox = { inner ->
+                                            if (searchQuery.isEmpty()) Text("搜索设置", color = TextGray, fontSize = 15.sp)
+                                            inner()
+                                        },
+                                    )
+                                    if (searchQuery.isNotEmpty()) {
+                                        Icon(
+                                            Icons.Filled.Close,
+                                            contentDescription = "清除",
+                                            tint = TextGray,
+                                            modifier = Modifier.size(17.dp).clickable { searchQuery = "" },
+                                        )
+                                    }
+                                }
+                            }
+                        }
                     }
-                }
-            }
 
-            when (activeTab) {
-                TabSection.GENERAL -> {
-                    item(key = "gen-controls") {
-                        SettingsCard(title = "交互与默认行为") {
-                            val uiConvNs = settings?.find("ui-conversation")
-                            val busyEnter = dsh.promptMode
-                            SettingSegmentRow(
-                                title = "运行中发送方式 (ui-conversation.busyEnter)",
-                                subtitle = "当 Agent 正在执行当前回合时，发送新消息的默认行为",
-                                options = listOf("queue" to "排队发送", "steer" to "插话发送"),
-                                selectedId = busyEnter,
-                                enabled = dsh.connected && (uiConvNs == null || writable),
-                                onSelect = onSetPromptMode,
-                            )
+                    // 搜索命中过滤结果
+                    if (searchQuery.isNotBlank()) {
+                        val allItems = listOf(
+                            SearchSettingEntry("模型", "已添加的模型提供商与 API 密钥管理", Icons.Filled.AutoAwesome, iconBlueBg, iconBlueTint, "模型 提供商 api key 密钥 添加 编辑") {
+                                currentPage = SettingsPage.MODELS
+                            },
+                            SearchSettingEntry("权限", "默认权限模式与当前会话授权", Icons.Filled.Shield, iconBlueBg, iconBlueTint, "权限 只读 工作区 完全 访问 自动 审批") {
+                                currentPage = SettingsPage.PERMISSIONS
+                            },
+                            SearchSettingEntry("个性化", "浅色、深色、跟随系统与字号字体", Icons.Filled.Palette, iconBlueBg, iconBlueTint, "个性化 外观 主题 深色 浅色 系统 字号 字体") {
+                                currentPage = SettingsPage.PERSONALIZATION
+                            },
+                            SearchSettingEntry("工作步骤展示与回复", "过程细节、自动收起时机、性能与用量", Icons.Filled.Tune, iconAmberBg, iconAmberTint, "工作步骤 展开 收起 简洁 标准 详细 回复 性能 用量") {
+                                currentPage = SettingsPage.CHAT_DISPLAY
+                            },
+                            SearchSettingEntry("繁忙时发送行为", "排队发送或立即插话", Icons.Filled.SwapHoriz, iconBlueBg, iconBlueTint, "发送 排队 插话 繁忙 投递") {
+                                currentPage = SettingsPage.CONVERSATION
+                            },
+                            SearchSettingEntry("内置插件", "查看内置部署插件列表与参数", Icons.Filled.Extension, iconAmberBg, iconAmberTint, "内置插件 扩展 工具 mcp 角色") {
+                                currentPage = SettingsPage.PLUGINS
+                            },
+                            SearchSettingEntry("Agent 预设", "标准模式、PTC 模式、极简模式、创造模式", Icons.Filled.Hub, iconAmberBg, iconAmberTint, "agent 预设 模式 标准 ptc 极简 创造") {
+                                currentPage = SettingsPage.PRESETS
+                            },
+                            SearchSettingEntry("账号信息", "登录状态、用户名与余额", Icons.Filled.Person, iconBlueBg, iconBlueTint, "账号 余额 登录 钱包") {
+                                currentPage = SettingsPage.ACCOUNT
+                            },
+                            SearchSettingEntry("引擎与连接", "网关状态、打开配置文件、断开连接", Icons.Filled.Storage, iconSlateBg, iconSlateTint, "引擎 网关 配置文件 同步 断开") {
+                                currentPage = SettingsPage.ENGINE
+                            },
+                            SearchSettingEntry("系统与存储", "启动页面、语言、对话日志与本地缓存", Icons.Filled.Language, iconSlateBg, iconSlateTint, "系统 启动 新建 上次退出 页面 语言 中文 英文 日志 缓存 密钥 ssh") {
+                                currentPage = SettingsPage.SYSTEM
+                            },
+                        ).filter {
+                            it.title.contains(searchQuery, true) ||
+                                it.subtitle.contains(searchQuery, true) ||
+                                it.keywords.contains(searchQuery, true)
+                        }
+                        if (allItems.isEmpty()) {
+                            item(key = "search-empty") {
+                                EmptySectionHint("没有找到匹配的设置项")
+                            }
+                        } else {
+                            item(key = "search-results") {
+                                SettingsGroupCard {
+                                    allItems.forEachIndexed { idx, entry ->
+                                        if (idx > 0) SettingsRowDivider()
+                                        SettingsNavRow(
+                                            icon = entry.icon,
+                                            iconBg = entry.iconBg,
+                                            iconTint = entry.iconTint,
+                                            title = entry.title,
+                                            trailingText = entry.subtitle,
+                                            onClick = entry.onClick,
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        // 1. 账号与网关引擎卡片（对齐图二顶部大卡片）
+                        item(key = "home-account-engine") {
+                            SettingsGroupCard {
+                                val acc = dsh.account
+                                val accTitle = when {
+                                    acc == null -> if (dsh.connected) "DSH 账号" else "未连接账号"
+                                    acc.displayContact.isNotBlank() && acc.displayContact != "—" -> acc.displayContact
+                                    else -> acc.displayName
+                                }
+                                val accBalanceText = when {
+                                    acc == null -> if (dsh.connected) "点击查看账号与余额" else "连接网关后同步"
+                                    !acc.signedIn -> "未登录"
+                                    else -> {
+                                        val firstWallet = (acc.recharge + acc.bonus).firstOrNull()
+                                        if (firstWallet != null) {
+                                            val sym = if (firstWallet.currency.equals("USD", true)) "$" else "¥"
+                                            "余额 $sym${firstWallet.balance}"
+                                        } else "已登录"
+                                    }
+                                }
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clickable { currentPage = SettingsPage.ACCOUNT }
+                                        .padding(horizontal = 16.dp, vertical = 14.dp),
+                                ) {
+                                    Box(
+                                        contentAlignment = Alignment.Center,
+                                        modifier = Modifier
+                                            .size(44.dp)
+                                            .clip(CircleShape)
+                                            .background(iconBlueBg),
+                                    ) {
+                                        Icon(Icons.Filled.Person, contentDescription = null, tint = iconBlueTint, modifier = Modifier.size(24.dp))
+                                    }
+                                    Spacer(Modifier.width(14.dp))
+                                    Column(Modifier.weight(1f)) {
+                                        Text(accTitle, fontSize = 16.5.sp, fontWeight = FontWeight.SemiBold, color = TextWhite)
+                                        Spacer(Modifier.height(2.dp))
+                                        Text(accBalanceText, fontSize = 13.sp, color = TextGray)
+                                    }
+                                    Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, contentDescription = null, tint = TextGray, modifier = Modifier.size(20.dp))
+                                }
 
-                            val presets = if (dsh.permissionCatalog.isNotEmpty()) dsh.permissionCatalog else listOf(
-                                LiveSession.PermissionOption("read-only", "只读", "只能读取文件"),
-                                LiveSession.PermissionOption("workspace-write", "工作区写入", "工作区内可读写及运行命令"),
-                                LiveSession.PermissionOption("danger-full-access", "完全访问", "高风险：完全访问"),
-                                LiveSession.PermissionOption("auto", "自动", "按需自动审核"),
-                            )
-                            val defaultPermNs = settings?.find("permission-presets")
-                            val currentDefaultPerm = settings?.defaultPermissionPreset() ?: dsh.permission
-                            if (defaultPermNs != null || presets.isNotEmpty()) {
-                                HorizontalDivider(Modifier.padding(vertical = 10.dp), color = BorderLight.copy(alpha = 0.6f))
-                                SettingChipPickerRow(
-                                    title = "新会话默认权限 (permission-presets.defaultPreset)",
-                                    subtitle = "新建会话时自动应用的沙箱与审批预设",
-                                    options = presets.map { it.value to it.name.ifBlank { it.value } },
-                                    selectedId = currentDefaultPerm,
-                                    enabled = dsh.connected && writable && defaultPermNs != null,
-                                    onSelect = { preset ->
-                                        onMutateSetting("permission-presets", listOf("defaultPreset"), JsonPrimitive(preset), false)
-                                    },
+                                SettingsRowDivider()
+
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clickable { currentPage = SettingsPage.ENGINE }
+                                        .padding(horizontal = 16.dp, vertical = 13.dp),
+                                ) {
+                                    Box(
+                                        contentAlignment = Alignment.Center,
+                                        modifier = Modifier.size(24.dp),
+                                    ) {
+                                        Box(
+                                            Modifier
+                                                .size(8.dp)
+                                                .clip(CircleShape)
+                                                .background(if (dsh.connected) Color(0xFF4ADE80) else TextGray),
+                                        )
+                                    }
+                                    Spacer(Modifier.width(12.dp))
+                                    val hostName = dsh.hostTitle.ifBlank { "远程网关" }
+                                    val runState = if (dsh.connected) "运行中" else "未连接"
+                                    Text(
+                                        text = "$hostName · $runState · ${dsh.appVersion}",
+                                        fontSize = 13.sp,
+                                        color = TextGray,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f),
+                                    )
+                                    Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, contentDescription = null, tint = TextGray, modifier = Modifier.size(20.dp))
+                                }
+                            }
+                        }
+
+                        // 2. 「AI」分组（模型 / 权限 / 个性化）
+                        item(key = "home-group-ai") {
+                            SettingsGroupHeader("AI")
+                            Spacer(Modifier.height(6.dp))
+                            SettingsGroupCard {
+                                val modelTrail = if (addedProviders.isNotEmpty()) "${addedProviders.size} 个提供商" else ""
+                                SettingsNavRow(
+                                    icon = Icons.Filled.AutoAwesome,
+                                    iconBg = iconBlueBg,
+                                    iconTint = iconBlueTint,
+                                    title = "模型",
+                                    trailingText = modelTrail,
+                                    onClick = { currentPage = SettingsPage.MODELS },
+                                )
+                                SettingsRowDivider()
+                                SettingsNavRow(
+                                    icon = Icons.Filled.Shield,
+                                    iconBg = iconBlueBg,
+                                    iconTint = iconBlueTint,
+                                    title = "权限",
+                                    trailingText = permDisplay,
+                                    onClick = { currentPage = SettingsPage.PERMISSIONS },
+                                )
+                                SettingsRowDivider()
+                                SettingsNavRow(
+                                    icon = Icons.Filled.Palette,
+                                    iconBg = iconBlueBg,
+                                    iconTint = iconBlueTint,
+                                    title = "个性化",
+                                    trailingText = "$appearanceDisplay · ${uiPrefs.fontSize}像素",
+                                    onClick = { currentPage = SettingsPage.PERSONALIZATION },
                                 )
                             }
+                        }
 
-                            if (dsh.sessionId.isNotBlank()) {
-                                HorizontalDivider(Modifier.padding(vertical = 10.dp), color = BorderLight.copy(alpha = 0.6f))
+                        // 3. 「能力」分组（内置插件 / Agent 预设 / 工作步骤展示 / 发送行为）
+                        item(key = "home-group-cap") {
+                            SettingsGroupHeader("能力")
+                            Spacer(Modifier.height(6.dp))
+                            SettingsGroupCard {
+                                val pluginCount = dsh.pluginInventory?.let { inv ->
+                                    if (inv.agentPresets.isNotEmpty()) inv.agentPresets.firstOrNull { it.isDefault }?.rows?.size ?: inv.entries.size
+                                    else inv.entries.size
+                                } ?: 0
+                                SettingsNavRow(
+                                    icon = Icons.Filled.Extension,
+                                    iconBg = iconAmberBg,
+                                    iconTint = iconAmberTint,
+                                    title = "内置插件",
+                                    trailingText = if (pluginCount > 0) "$pluginCount 个" else "",
+                                    onClick = { currentPage = SettingsPage.PLUGINS },
+                                )
+                                if (uiPrefs.showCodeView) {
+                                    SettingsRowDivider()
+                                    SettingsNavRow(
+                                        icon = Icons.Filled.Hub,
+                                        iconBg = iconAmberBg,
+                                        iconTint = iconAmberTint,
+                                        title = "Agent 预设",
+                                        trailingText = presetDisplay,
+                                        onClick = { currentPage = SettingsPage.PRESETS },
+                                    )
+                                }
+                                SettingsRowDivider()
+                                SettingsNavRow(
+                                    icon = Icons.Filled.Tune,
+                                    iconBg = iconAmberBg,
+                                    iconTint = iconAmberTint,
+                                    title = "工作步骤展示",
+                                    trailingText = "$transcriptDisplay · $perfDisplay",
+                                    onClick = { currentPage = SettingsPage.CHAT_DISPLAY },
+                                )
+                                SettingsRowDivider()
+                                SettingsNavRow(
+                                    icon = Icons.Filled.SwapHoriz,
+                                    iconBg = iconAmberBg,
+                                    iconTint = iconAmberTint,
+                                    title = "繁忙时发送行为",
+                                    trailingText = busyDisplay,
+                                    onClick = { currentPage = SettingsPage.CONVERSATION },
+                                )
+                            }
+                        }
+
+                        // 4. 「通用与系统」分组（代码工作视图 / 语言 / 性能与用量 / 日志与缓存）
+                        item(key = "home-group-system") {
+                            SettingsGroupHeader("系统")
+                            Spacer(Modifier.height(6.dp))
+                            SettingsGroupCard {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 16.dp, vertical = 10.dp),
+                                ) {
+                                    IconBadge(Icons.AutoMirrored.Filled.ViewQuilt, iconPurpleBg, iconPurpleTint)
+                                    Spacer(Modifier.width(12.dp))
+                                    Column(Modifier.weight(1f)) {
+                                        Text("显示代码工作视图", fontSize = 15.5.sp, color = TextWhite)
+                                        Text("显示轨迹面板与完整模式切换", fontSize = 12.sp, color = TextGray)
+                                    }
+                                    Switch(
+                                        checked = uiPrefs.showCodeView,
+                                        onCheckedChange = { checked ->
+                                            val targetNs = if (settings?.find("ui-settings") != null) "ui-settings" else "developer-tools"
+                                            onMutateSetting(targetNs, listOf("enabled"), JsonPrimitive(checked), false)
+                                        },
+                                        colors = SwitchDefaults.colors(
+                                            checkedThumbColor = Color.White,
+                                            checkedTrackColor = LinkBlue,
+                                            uncheckedThumbColor = Color.White,
+                                            uncheckedTrackColor = BorderLight,
+                                        ),
+                                    )
+                                }
+                                SettingsRowDivider()
+                                SettingsNavRow(
+                                    icon = Icons.Filled.Speed,
+                                    iconBg = iconPurpleBg,
+                                    iconTint = iconPurpleTint,
+                                    title = "性能与用量",
+                                    trailingText = perfDisplay,
+                                    onClick = { currentPage = SettingsPage.CHAT_DISPLAY },
+                                )
+                                SettingsRowDivider()
+                                SettingsNavRow(
+                                    icon = Icons.Filled.Language,
+                                    iconBg = iconSlateBg,
+                                    iconTint = iconSlateTint,
+                                    title = "语言与存储",
+                                    trailingText = langDisplay,
+                                    onClick = { currentPage = SettingsPage.SYSTEM },
+                                )
+                            }
+                        }
+                    }
+                }
+
+                // ==================== 二级页：模型（简约：已添加 + 添加模型提供商） ====================
+                SettingsPage.MODELS -> {
+                    item(key = "sub-mod-header") {
+                        Text(
+                            "填入各提供商的 API 密钥即可使用其模型。",
+                            fontSize = 13.5.sp,
+                            color = TextGray,
+                            modifier = Modifier.padding(horizontal = 2.dp),
+                        )
+                    }
+                    if (addedProviders.isEmpty()) {
+                        item(key = "sub-mod-empty") {
+                            EmptySectionHint(
+                                if (dsh.connected) "暂未添加模型提供商，请点击下方按钮添加。" else "连接网关后可查看并管理已添加的模型提供商。"
+                            )
+                        }
+                    } else {
+                        items(addedProviders, key = { "prov#${it.provider}#${it.settingsNs}" }) { prov ->
+                            Surface(
+                                shape = RoundedCornerShape(16.dp),
+                                color = SurfaceWhite,
+                                border = BorderStroke(1.dp, BorderLight.copy(alpha = 0.85f)),
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 14.dp),
+                                ) {
+                                    Text(prov.displayName, fontSize = 16.sp, fontWeight = FontWeight.Medium, color = TextWhite)
+                                    Spacer(Modifier.width(8.dp))
+                                    Box(
+                                        modifier = Modifier
+                                            .size(8.dp)
+                                            .clip(CircleShape)
+                                            .background(if (prov.keyConfigured) Color(0xFF22C55E) else Color(0xFFF59E0B)),
+                                    )
+                                    Spacer(Modifier.weight(1f))
+                                    Surface(
+                                        shape = RoundedCornerShape(8.dp),
+                                        color = ChipBg,
+                                        border = BorderStroke(1.dp, BorderLight),
+                                        modifier = Modifier.clip(RoundedCornerShape(8.dp)).clickable { editingProvider = prov },
+                                    ) {
+                                        Text("编辑", fontSize = 13.sp, color = TextWhite, modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp))
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    item(key = "sub-mod-add") {
+                        Surface(
+                            shape = RoundedCornerShape(16.dp),
+                            color = SurfaceWhite,
+                            border = BorderStroke(1.dp, BorderLight.copy(alpha = 0.85f)),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(16.dp))
+                                .clickable(enabled = dsh.connected) { showAddProviderDialog = true },
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.Center,
+                                modifier = Modifier.padding(vertical = 14.dp),
+                            ) {
+                                Icon(Icons.Filled.Add, contentDescription = null, tint = if (dsh.connected) TextWhite else TextGray, modifier = Modifier.size(18.dp))
+                                Spacer(Modifier.width(6.dp))
+                                Text("添加模型提供商", fontSize = 15.sp, fontWeight = FontWeight.Medium, color = if (dsh.connected) TextWhite else TextGray)
+                            }
+                        }
+                    }
+                }
+
+                // ==================== 二级页：权限 ====================
+                SettingsPage.PERMISSIONS -> {
+                    item(key = "sub-perm") {
+                        val presets = if (dsh.permissionCatalog.isNotEmpty()) dsh.permissionCatalog else listOf(
+                            LiveSession.PermissionOption("read-only", "只读访问", "只能读取文件，不能修改或运行命令"),
+                            LiveSession.PermissionOption("workspace-write", "工作区内修改", "可在工作区内读写文件并运行命令"),
+                            LiveSession.PermissionOption("danger-full-access", "完全权限", "允许完全读写文件与运行命令"),
+                            LiveSession.PermissionOption("auto", "自动审批", "按操作风险自动判断授权"),
+                        )
+                        SettingsCard {
+                            SettingOptionList(
+                                title = "新会话默认权限",
+                                subtitle = "新建对话时默认采用的权限级别",
+                                options = presets.map {
+                                    Triple(
+                                        it.value,
+                                        DshSettingsSnapshot.localizedOptionLabel(it.value).ifBlank { it.name },
+                                        it.description,
+                                    )
+                                },
+                                selectedId = uiPrefs.defaultPermission,
+                                onSelect = { preset ->
+                                    onMutateSetting("permission", listOf("defaultPreset"), JsonPrimitive(preset), false)
+                                    if (dsh.sessionId.isNotBlank()) onSetPermission(preset)
+                                },
+                            )
+                        }
+                    }
+                    if (dsh.sessionId.isNotBlank()) {
+                        item(key = "sub-perm-cur") {
+                            val presets = if (dsh.permissionCatalog.isNotEmpty()) dsh.permissionCatalog else listOf(
+                                LiveSession.PermissionOption("read-only", "只读访问", ""),
+                                LiveSession.PermissionOption("workspace-write", "工作区内修改", ""),
+                                LiveSession.PermissionOption("danger-full-access", "完全权限", ""),
+                                LiveSession.PermissionOption("auto", "自动审批", ""),
+                            )
+                            SettingsCard {
                                 SettingChipPickerRow(
-                                    title = "当前会话即时权限 (/permission)",
-                                    subtitle = "立即生效于当前打开的会话 ${dsh.sessionId.take(12)}",
-                                    options = presets.map { it.value to it.name.ifBlank { it.value } },
+                                    title = "当前会话权限",
+                                    subtitle = "仅对当前正在进行的会话立即生效",
+                                    options = presets.map { it.value to DshSettingsSnapshot.localizedOptionLabel(it.value).ifBlank { it.name } },
                                     selectedId = dsh.permission,
                                     enabled = dsh.connected,
                                     onSelect = onSetPermission,
@@ -359,40 +971,363 @@ internal fun SettingsScreen(
                             }
                         }
                     }
+                }
 
-                    val generalNs = settings?.namespaces.orEmpty().filter {
-                        it.section == TabSection.GENERAL && it.ns != "ui-conversation" && it.ns != "permission-presets"
-                    }
-                    items(generalNs, key = { "ns-gen#${it.ns}" }) { ns ->
-                        SchemaNamespaceCard(
-                            ns = ns,
-                            writable = writable,
-                            credentials = dsh.credentials,
-                            onMutate = onMutateSetting,
-                            onEditText = { f, cur -> editingTextField = Triple(ns, f, cur) },
-                            onEditCredential = { editingCredRef = it },
-                        )
+                // ==================== 二级页：个性化（外观 / 字号 / 更多字体） ====================
+                SettingsPage.PERSONALIZATION -> {
+                    item(key = "sub-pers-appearance") {
+                        SettingsCard {
+                            Text("外观", fontSize = 15.sp, fontWeight = FontWeight.SemiBold, color = TextWhite)
+                            Spacer(Modifier.height(10.dp))
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                                AppearanceTile(Icons.Filled.LightMode, "浅色", uiPrefs.appearance == "light", Modifier.weight(1f)) {
+                                    onMutateSetting("ui-theme", listOf("preference"), JsonPrimitive("light"), false)
+                                }
+                                AppearanceTile(Icons.Filled.DarkMode, "深色", uiPrefs.appearance == "dark", Modifier.weight(1f)) {
+                                    onMutateSetting("ui-theme", listOf("preference"), JsonPrimitive("dark"), false)
+                                }
+                                AppearanceTile(Icons.Filled.Computer, "跟随系统", uiPrefs.appearance == "system", Modifier.weight(1f)) {
+                                    onMutateSetting("ui-theme", listOf("preference"), JsonPrimitive("system"), false)
+                                }
+                            }
+                        }
                     }
 
-                    item(key = "gen-host-info") {
-                        SettingsCard(title = "宿主机连接信息") {
-                            InfoKVRow("网关名称", dsh.hostTitle.ifBlank { "—" })
-                            InfoKVRow("连接状态", dsh.liveStatus.ifBlank { dsh.syncStatus })
-                            if (dsh.sessionCwd.isNotBlank()) InfoKVRow("工作区", dsh.sessionCwd)
-                            if (dsh.sessionId.isNotBlank()) InfoKVRow("会话 ID", dsh.sessionId)
+                    item(key = "sub-pers-fonts") {
+                        SettingsCard {
+                            FontStepperRow(
+                                title = "字号大小",
+                                subtitle = "仅影响会话内容的字号",
+                                value = uiPrefs.fontSize,
+                                min = 10,
+                                max = 22,
+                                unit = "像素",
+                                onChange = { onMutateSetting("ui-theme", listOf("fontSize"), JsonPrimitive(it), false) },
+                            )
+                            Spacer(Modifier.height(10.dp))
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .clickable { showMoreFonts = !showMoreFonts }
+                                    .padding(vertical = 6.dp),
+                            ) {
+                                Text("更多字体设置", fontSize = 13.5.sp, color = LinkBlue, fontWeight = FontWeight.Medium, modifier = Modifier.weight(1f))
+                                Icon(
+                                    if (showMoreFonts) Icons.Filled.KeyboardArrowUp else Icons.Filled.KeyboardArrowDown,
+                                    contentDescription = null,
+                                    tint = LinkBlue,
+                                    modifier = Modifier.size(18.dp),
+                                )
+                            }
+                            if (showMoreFonts) {
+                                Spacer(Modifier.height(8.dp))
+                                FontStepperRow(
+                                    title = "代码字号",
+                                    subtitle = "用于代码块、行内代码与工具输出",
+                                    value = uiPrefs.codeFontSize,
+                                    min = 10,
+                                    max = 16,
+                                    unit = "像素",
+                                    onChange = { onMutateSetting("ui-theme", listOf("codeFontSize"), JsonPrimitive(it), false) },
+                                )
+                                Spacer(Modifier.height(10.dp))
+                                FontStepperRow(
+                                    title = "终端与轨迹字号",
+                                    subtitle = "用于侧边栏详情与日志输出",
+                                    value = uiPrefs.terminalFontSize,
+                                    min = 10,
+                                    max = 20,
+                                    unit = "像素",
+                                    onChange = { onMutateSetting("ui-theme", listOf("terminalFontSize"), JsonPrimitive(it), false) },
+                                )
+                                Spacer(Modifier.height(10.dp))
+                                val curStyle = when {
+                                    uiPrefs.textFontFamily.contains("serif", true) &&
+                                        !uiPrefs.textFontFamily.contains("sans", true) -> "serif"
+                                    uiPrefs.textFontFamily.contains("mono", true) -> "mono"
+                                    else -> "default"
+                                }
+                                SettingSegmentRow(
+                                    title = "正文排版风格",
+                                    subtitle = "应用于聊天界面与长文阅读正文",
+                                    options = listOf("default" to "默认无衬线", "serif" to "衬线阅读", "mono" to "等宽字体"),
+                                    selectedId = curStyle,
+                                    enabled = true,
+                                    onSelect = { style ->
+                                        val fam = when (style) {
+                                            "serif" -> "serif"
+                                            "mono" -> "monospace"
+                                            else -> ""
+                                        }
+                                        onMutateSetting("ui-theme", listOf("textFontFamily"), JsonPrimitive(fam), false)
+                                    },
+                                )
+                            }
                         }
                     }
                 }
 
-                TabSection.ACCOUNT -> {
-                    item(key = "acc-overview") {
+                // ==================== 二级页：工作步骤与展示 ====================
+                SettingsPage.CHAT_DISPLAY -> {
+                    item(key = "sub-chat-steps") {
+                        SettingsCard {
+                            SettingChipPickerRow(
+                                title = "工作步骤展示",
+                                subtitle = "选择希望看到多少工具调用细节",
+                                options = listOf("compact" to "简洁", "standard" to "标准", "detailed" to "详细", "verbose" to "完全展开"),
+                                selectedId = uiPrefs.transcriptView,
+                                enabled = true,
+                                onSelect = { onMutateSetting("ui-chat", listOf("transcriptView"), JsonPrimitive(it), false) },
+                            )
+                            if (uiPrefs.transcriptView != "verbose") {
+                                HorizontalDivider(Modifier.padding(vertical = 12.dp), color = BorderLight.copy(alpha = 0.6f))
+                                SettingSegmentRow(
+                                    title = "工作步骤收起时机",
+                                    subtitle = "选择何时自动收起工作步骤",
+                                    options = listOf("completion" to "回答结束后", "next-input" to "下次有新消息时"),
+                                    selectedId = uiPrefs.collapseTiming,
+                                    enabled = true,
+                                    onSelect = { onMutateSetting("ui-chat", listOf("collapseTiming"), JsonPrimitive(it), false) },
+                                )
+                                HorizontalDivider(Modifier.padding(vertical = 12.dp), color = BorderLight.copy(alpha = 0.6f))
+                                SettingSegmentRow(
+                                    title = "收起后显示的回复",
+                                    subtitle = "工作步骤收起后，保留哪些助手回复",
+                                    options = listOf("all" to "全部回复", "final" to "仅最终回答"),
+                                    selectedId = uiPrefs.foldedReplies,
+                                    enabled = true,
+                                    onSelect = { onMutateSetting("ui-chat", listOf("foldedReplies"), JsonPrimitive(it), false) },
+                                )
+                            }
+                            HorizontalDivider(Modifier.padding(vertical = 12.dp), color = BorderLight.copy(alpha = 0.6f))
+                            SettingSegmentRow(
+                                title = "性能与用量",
+                                subtitle = "选择性能与用量信息展示的详细程度",
+                                options = listOf("compact" to "简洁", "detailed" to "详细"),
+                                selectedId = uiPrefs.performanceUsage,
+                                enabled = true,
+                                onSelect = { onMutateSetting("ui-chat", listOf("performanceUsage"), JsonPrimitive(it), false) },
+                            )
+                        }
+                    }
+                }
+
+                // ==================== 二级页：繁忙时发送行为 ====================
+                SettingsPage.CONVERSATION -> {
+                    item(key = "sub-conv") {
+                        SettingsCard {
+                            SettingSegmentRow(
+                                title = "繁忙时的发送行为",
+                                subtitle = "智能体运行中点击发送时的处理策略",
+                                options = listOf("queue" to "排队发送", "steer" to "立即插话"),
+                                selectedId = dsh.promptMode.ifBlank { uiPrefs.busyEnter },
+                                enabled = true,
+                                onSelect = onSetPromptMode,
+                            )
+                        }
+                    }
+                }
+
+                // ==================== 二级页：内置插件 ====================
+                SettingsPage.PLUGINS -> {
+                    item(key = "sub-plg-search") {
+                        Surface(
+                            shape = RoundedCornerShape(22.dp),
+                            color = SurfaceWhite,
+                            border = BorderStroke(1.dp, BorderLight),
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                            ) {
+                                Icon(Icons.Filled.Search, contentDescription = null, tint = TextGray, modifier = Modifier.size(17.dp))
+                                Spacer(Modifier.width(8.dp))
+                                BasicTextField(
+                                    value = pluginSearch,
+                                    onValueChange = { pluginSearch = it },
+                                    singleLine = true,
+                                    cursorBrush = SolidColor(LinkBlue),
+                                    textStyle = TextStyle(color = TextWhite, fontSize = 14.sp),
+                                    modifier = Modifier.weight(1f),
+                                    decorationBox = { inner ->
+                                        if (pluginSearch.isEmpty()) Text("搜索插件", color = TextGray, fontSize = 14.sp)
+                                        inner()
+                                    },
+                                )
+                                if (pluginSearch.isNotEmpty()) {
+                                    Icon(Icons.Filled.Close, contentDescription = "清除", tint = TextGray, modifier = Modifier.size(16.dp).clickable { pluginSearch = "" })
+                                }
+                            }
+                        }
+                    }
+
+                    val inv = dsh.pluginInventory
+                    val presetGroups = inv?.agentPresets.orEmpty()
+                    if (presetGroups.isNotEmpty()) {
+                        item(key = "sub-plg-preset-filter") {
+                            val activeGroup = when (selectedPresetFilter) {
+                                "default" -> presetGroups.firstOrNull { it.isDefault } ?: presetGroups.first()
+                                "global" -> null
+                                else -> presetGroups.firstOrNull { it.id == selectedPresetFilter } ?: presetGroups.firstOrNull()
+                            }
+                            Row(
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                            ) {
+                                presetGroups.forEach { pg ->
+                                    val isSel = activeGroup?.id == pg.id && selectedPresetFilter != "global"
+                                    val pName = localizedPresetTitle(pg.id, pg.name.orEmpty()) + if (pg.isDefault) "（默认）" else ""
+                                    Surface(
+                                        shape = RoundedCornerShape(10.dp),
+                                        color = if (isSel) LinkBlue.copy(alpha = 0.14f) else SurfaceWhite,
+                                        border = BorderStroke(1.dp, if (isSel) LinkBlue else BorderLight),
+                                        modifier = Modifier.clip(RoundedCornerShape(10.dp)).clickable { selectedPresetFilter = pg.id },
+                                    ) {
+                                        Text(pName, fontSize = 12.5.sp, color = if (isSel) LinkBlue else TextWhite, modifier = Modifier.padding(horizontal = 11.dp, vertical = 6.dp))
+                                    }
+                                }
+                                val isGlobalSel = selectedPresetFilter == "global"
+                                Surface(
+                                    shape = RoundedCornerShape(10.dp),
+                                    color = if (isGlobalSel) LinkBlue.copy(alpha = 0.14f) else SurfaceWhite,
+                                    border = BorderStroke(1.dp, if (isGlobalSel) LinkBlue else BorderLight),
+                                    modifier = Modifier.clip(RoundedCornerShape(10.dp)).clickable { selectedPresetFilter = "global" },
+                                ) {
+                                    Text("全局内置组件", fontSize = 12.5.sp, color = if (isGlobalSel) LinkBlue else TextWhite, modifier = Modifier.padding(horizontal = 11.dp, vertical = 6.dp))
+                                }
+                            }
+                        }
+                    }
+
+                    val rawRows: List<LiveSession.PluginInventoryItem> = when {
+                        inv == null -> emptyList()
+                        selectedPresetFilter == "global" || presetGroups.isEmpty() -> inv.entries
+                        else -> {
+                            val g = when (selectedPresetFilter) {
+                                "default" -> presetGroups.firstOrNull { it.isDefault } ?: presetGroups.first()
+                                else -> presetGroups.firstOrNull { it.id == selectedPresetFilter } ?: presetGroups.first()
+                            }
+                            g.rows
+                        }
+                    }
+                    val pluginNamespaces = settings?.namespaces.orEmpty().filter { it.section == TabSection.PLUGINS }
+                    val filteredPlugins = rawRows.filter { item ->
+                        val title = DshSettingsSnapshot.localizedPluginTitle(item.moduleName, item.title)
+                        val desc = sanitizeChineseHint(item.description)
+                        pluginSearch.isBlank() || title.contains(pluginSearch, true) || desc.contains(pluginSearch, true)
+                    }
+
+                    if (filteredPlugins.isEmpty() && pluginNamespaces.isEmpty()) {
+                        item(key = "sub-plg-empty") {
+                            EmptySectionHint(if (dsh.connected) "未找到匹配的内置插件" else "连接网关后可查看已加载的内置插件")
+                        }
+                    } else {
+                        items(filteredPlugins, key = { "inv#${it.entryId}#${it.moduleName}" }) { item ->
+                            val zhTitle = DshSettingsSnapshot.localizedPluginTitle(item.moduleName, item.title)
+                            val zhDesc = localizedPluginDescription(item.moduleName, item.description)
+                            val matchingNs = findMatchingNamespaceForPlugin(item.moduleName, pluginNamespaces)
+                            val expanded = expandedPlugins[item.moduleName] ?: false
+
+                            Surface(
+                                shape = RoundedCornerShape(16.dp),
+                                color = SurfaceWhite,
+                                border = BorderStroke(1.dp, BorderLight.copy(alpha = 0.85f)),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(16.dp))
+                                    .clickable(enabled = matchingNs != null) { expandedPlugins[item.moduleName] = !expanded },
+                            ) {
+                                Column(Modifier.padding(14.dp)) {
+                                    Row(verticalAlignment = Alignment.CenterVertically) {
+                                        Text(zhTitle, fontSize = 15.sp, fontWeight = FontWeight.SemiBold, color = TextWhite, modifier = Modifier.weight(1f))
+                                        val statusLabel = when {
+                                            item.fiberPhase == "failed" -> "异常"
+                                            !item.enabled -> "已停用"
+                                            item.conditional -> "按需启用"
+                                            else -> "已启用"
+                                        }
+                                        val statusColor = when {
+                                            item.fiberPhase == "failed" -> Color(0xFFDC2626)
+                                            !item.enabled -> TextGray
+                                            else -> Color(0xFF10B981)
+                                        }
+                                        Text(statusLabel, fontSize = 11.5.sp, color = statusColor, fontWeight = FontWeight.Medium)
+                                        if (matchingNs != null) {
+                                            Spacer(Modifier.width(4.dp))
+                                            Icon(
+                                                if (expanded) Icons.Filled.KeyboardArrowUp else Icons.Filled.KeyboardArrowDown,
+                                                contentDescription = null,
+                                                tint = TextGray,
+                                                modifier = Modifier.size(18.dp),
+                                            )
+                                        }
+                                    }
+                                    if (zhDesc.isNotBlank()) {
+                                        Spacer(Modifier.height(4.dp))
+                                        Text(zhDesc, fontSize = 12.5.sp, lineHeight = 18.sp, color = TextGray)
+                                    }
+                                    if (expanded && matchingNs != null) {
+                                        HorizontalDivider(Modifier.padding(vertical = 10.dp), color = BorderLight.copy(alpha = 0.6f))
+                                        SchemaNamespaceFields(
+                                            ns = matchingNs,
+                                            writable = writable,
+                                            onMutate = onMutateSetting,
+                                            onEditText = { f, cur -> editingTextField = Triple(matchingNs, f, cur) },
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // ==================== 二级页：Agent 预设 ====================
+                SettingsPage.PRESETS -> {
+                    item(key = "sub-preset-intro") {
+                        Text(
+                            "选择 Agent 的工具和工作方式。日常任务用「标准模式」，扩展能力用「创造模式」。",
+                            fontSize = 13.5.sp,
+                            lineHeight = 19.sp,
+                            color = TextGray,
+                        )
+                    }
+                    val presetsList = if (dsh.agentPresets.isNotEmpty()) {
+                        dsh.agentPresets
+                    } else {
+                        listOf(
+                            LiveSession.AgentPresetItem("standard", "标准模式", "", uiPrefs.defaultPreset == "standard", true),
+                            LiveSession.AgentPresetItem("ptc", "PTC 模式", "", uiPrefs.defaultPreset == "ptc", true),
+                            LiveSession.AgentPresetItem("minimal", "极简模式", "", uiPrefs.defaultPreset == "minimal", true),
+                            LiveSession.AgentPresetItem("cordis", "创造模式", "", uiPrefs.defaultPreset == "cordis", true),
+                        )
+                    }
+                    items(presetsList, key = { "preset#${it.id}" }) { preset ->
+                        val isDefault = preset.isDefault || uiPrefs.defaultPreset == preset.id
+                        AgentPresetCard(
+                            preset = preset,
+                            isDefault = isDefault,
+                            canSwitch = writable && preset.broken.isBlank(),
+                            onSetDefault = {
+                                onMutateSetting("agent-preset-registry", listOf("selectedDefault"), JsonPrimitive(preset.id), false)
+                            },
+                            onViewGuide = { viewingPresetGuide = preset },
+                        )
+                    }
+                }
+
+                // ==================== 二级页：账号信息 ====================
+                SettingsPage.ACCOUNT -> {
+                    item(key = "sub-acc") {
                         val acc = dsh.account
                         SettingsCard(title = "DeepSeek 账号与额度") {
                             if (acc == null) {
                                 Text(
-                                    text = if (dsh.connected) "尚未获取到账号信息，可点击右上角刷新" else "连接网关后可查看账号登录态与余额",
+                                    if (dsh.connected) "尚未获取到账号信息，可点击右上角同步刷新" else "连接网关后可查看账号登录态与余额",
                                     color = TextGray,
-                                    fontSize = 13.sp,
+                                    fontSize = 13.5.sp,
                                 )
                             } else {
                                 InfoKVRow("登录状态", if (acc.signedIn) "已登录" else "未登录")
@@ -403,154 +1338,121 @@ internal fun SettingsScreen(
                                 } else {
                                     acc.recharge.forEach { w ->
                                         val sym = if (w.currency.equals("USD", true)) "$" else "¥"
-                                        InfoKVRow("充值钱包 (${w.currency})", "$sym${w.balance}")
+                                        InfoKVRow("充值钱包", "$sym${w.balance}")
                                     }
                                     acc.bonus.forEach { w ->
                                         val sym = if (w.currency.equals("USD", true)) "$" else "¥"
-                                        InfoKVRow("赠送余额 (${w.currency})", "$sym${w.balance}")
+                                        InfoKVRow("赠送额度", "$sym${w.balance}")
                                     }
                                 }
                             }
                         }
                     }
-                    val accNs = settings?.namespaces.orEmpty().filter { it.section == TabSection.ACCOUNT }
-                    items(accNs, key = { "ns-acc#${it.ns}" }) { ns ->
-                        SchemaNamespaceCard(
-                            ns = ns,
-                            writable = writable,
-                            credentials = dsh.credentials,
-                            onMutate = onMutateSetting,
-                            onEditText = { f, cur -> editingTextField = Triple(ns, f, cur) },
-                            onEditCredential = { editingCredRef = it },
-                        )
-                    }
                 }
 
-                TabSection.MODELS -> {
-                    item(key = "mod-current") {
-                        SettingsCard(title = "当前会话模型与默认策略") {
-                            InfoKVRow("当前模型", dsh.currentModel?.let { "${it.modelName} (${it.provider}/${it.model})" } ?: "未选择")
-                            dsh.currentModel?.reasoningEffort?.let { InfoKVRow("思考程度", it) }
-                            InfoKVRow("服务端默认", dsh.defaultModel?.let { "${it.modelName} (${it.provider}/${it.model})" } ?: "—")
-                            if (dsh.modelCatalog.isNotEmpty()) {
-                                HorizontalDivider(Modifier.padding(vertical = 8.dp), color = BorderLight.copy(alpha = 0.6f))
-                                Text("快速切换会话模型 (${dsh.modelCatalog.size} 个可用)", fontSize = 12.5.sp, color = TextGray)
-                                Spacer(Modifier.height(6.dp))
-                                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                                    dsh.modelCatalog.take(12).forEach { opt ->
-                                        val sel = dsh.currentModel?.provider == opt.provider && dsh.currentModel.model == opt.modelId
-                                        Row(
-                                            verticalAlignment = Alignment.CenterVertically,
-                                            modifier = Modifier
-                                                .fillMaxWidth()
-                                                .clip(RoundedCornerShape(10.dp))
-                                                .background(if (sel) LinkBlue.copy(alpha = 0.1f) else Color(0xFFF6F7FA))
-                                                .clickable { onSelectModel(opt.provider, opt.modelId, opt.defaultEffort) }
-                                                .padding(horizontal = 10.dp, vertical = 8.dp),
-                                        ) {
-                                            Column(Modifier.weight(1f)) {
-                                                Text(opt.modelName, fontSize = 13.5.sp, fontWeight = FontWeight.Medium, color = TextWhite)
-                                                Text("${opt.providerName} · ${opt.modelId}", fontSize = 11.5.sp, color = TextGray)
-                                            }
-                                            if (sel) Icon(Icons.Filled.Check, contentDescription = null, tint = LinkBlue, modifier = Modifier.size(18.dp))
+                // ==================== 二级页：引擎与连接 ====================
+                SettingsPage.ENGINE -> {
+                    item(key = "sub-eng") {
+                        SettingsCard(title = "宿主机与网关引擎") {
+                            InfoKVRow("当前网关", dsh.hostTitle.ifBlank { "未选择" })
+                            InfoKVRow("连接状态", dsh.liveStatus.ifBlank { dsh.syncStatus })
+                            InfoKVRow("同步状态", dsh.syncStatus)
+                            InfoKVRow("引擎版本", dsh.appVersion)
+                            if (dsh.sessionCwd.isNotBlank()) InfoKVRow("工作目录", dsh.sessionCwd)
+                            Spacer(Modifier.height(12.dp))
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                if (dsh.connected) {
+                                    Surface(
+                                        shape = RoundedCornerShape(10.dp),
+                                        color = ChipBg,
+                                        border = BorderStroke(1.dp, BorderLight),
+                                        modifier = Modifier.clip(RoundedCornerShape(10.dp)).clickable(onClick = onOpenDocument),
+                                    ) {
+                                        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)) {
+                                            Icon(Icons.Filled.Description, contentDescription = null, tint = TextWhite, modifier = Modifier.size(15.dp))
+                                            Spacer(Modifier.width(5.dp))
+                                            Text("打开配置文件", fontSize = 13.sp, color = TextWhite)
+                                        }
+                                    }
+                                    Surface(
+                                        shape = RoundedCornerShape(10.dp),
+                                        color = Color(0xFFDC2626).copy(alpha = 0.1f),
+                                        border = BorderStroke(1.dp, Color(0xFFDC2626).copy(alpha = 0.3f)),
+                                        modifier = Modifier.clip(RoundedCornerShape(10.dp)).clickable { confirmDisconnect = true },
+                                    ) {
+                                        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)) {
+                                            Icon(Icons.Filled.PowerSettingsNew, contentDescription = null, tint = Color(0xFFDC2626), modifier = Modifier.size(15.dp))
+                                            Spacer(Modifier.width(5.dp))
+                                            Text("断开连接", fontSize = 13.sp, color = Color(0xFFDC2626))
                                         }
                                     }
                                 }
                             }
                         }
                     }
-                    val modelNs = settings?.namespaces.orEmpty().filter { it.section == TabSection.MODELS }
-                    items(modelNs, key = { "ns-mod#${it.ns}" }) { ns ->
-                        SchemaNamespaceCard(
-                            ns = ns,
-                            writable = writable,
-                            credentials = dsh.credentials,
-                            onMutate = onMutateSetting,
-                            onEditText = { f, cur -> editingTextField = Triple(ns, f, cur) },
-                            onEditCredential = { editingCredRef = it },
-                        )
-                    }
                 }
 
-                TabSection.AGENT -> {
-                    val agentNs = settings?.namespaces.orEmpty().filter { it.section == TabSection.AGENT }
-                    if (agentNs.isEmpty()) {
-                        item { EmptySectionHint("当前宿主机未公开 Agent / 工具运行配置命名空间") }
-                    }
-                    items(agentNs, key = { "ns-agent#${it.ns}" }) { ns ->
-                        SchemaNamespaceCard(
-                            ns = ns,
-                            writable = writable,
-                            credentials = dsh.credentials,
-                            onMutate = onMutateSetting,
-                            onEditText = { f, cur -> editingTextField = Triple(ns, f, cur) },
-                            onEditCredential = { editingCredRef = it },
-                        )
-                    }
-                }
-
-                TabSection.PLUGINS -> {
-                    val pluginNs = settings?.namespaces.orEmpty().filter { it.section == TabSection.PLUGINS }
-                    if (pluginNs.isEmpty()) {
-                        item { EmptySectionHint("当前宿主机未公开插件 / MCP 配置命名空间") }
-                    }
-                    items(pluginNs, key = { "ns-plug#${it.ns}" }) { ns ->
-                        SchemaNamespaceCard(
-                            ns = ns,
-                            writable = writable,
-                            credentials = dsh.credentials,
-                            onMutate = onMutateSetting,
-                            onEditText = { f, cur -> editingTextField = Triple(ns, f, cur) },
-                            onEditCredential = { editingCredRef = it },
-                        )
-                    }
-                }
-
-                TabSection.ALL -> {
-                    item(key = "all-search") {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clip(RoundedCornerShape(12.dp))
-                                .background(SurfaceWhite)
-                                .border(1.dp, BorderLight, RoundedCornerShape(12.dp))
-                                .padding(horizontal = 12.dp, vertical = 9.dp),
-                        ) {
-                            Icon(Icons.Filled.Search, contentDescription = null, tint = TextGray, modifier = Modifier.size(18.dp))
-                            Spacer(Modifier.width(8.dp))
-                            BasicTextField(
-                                value = searchQuery,
-                                onValueChange = { searchQuery = it },
-                                singleLine = true,
-                                cursorBrush = SolidColor(LinkBlue),
-                                textStyle = TextStyle(color = TextWhite, fontSize = 14.sp),
-                                modifier = Modifier.weight(1f),
-                                decorationBox = { inner ->
-                                    if (searchQuery.isEmpty()) Text("筛选命名空间或配置键…", color = TextGray, fontSize = 14.sp)
-                                    inner()
-                                },
+                // ==================== 二级页：系统与存储 ====================
+                SettingsPage.SYSTEM -> {
+                    item(key = "sub-sys") {
+                        SettingsCard {
+                            SettingSegmentRow(
+                                title = "启动时进入页面",
+                                subtitle = "每次打开软件自动连接主机后默认显示的对话页",
+                                options = listOf("new" to "新建会话页", "resume" to "上次退出页"),
+                                selectedId = if (dsh.startupSessionMode == "resume") "resume" else "new",
+                                enabled = true,
+                                onSelect = onUpdateStartupSessionMode,
                             )
+                            HorizontalDivider(Modifier.padding(vertical = 12.dp), color = BorderLight.copy(alpha = 0.6f))
+                            SettingSegmentRow(
+                                title = "语言",
+                                subtitle = "界面与服务端文案显示语言",
+                                options = listOf("zh" to "简体中文", "en" to "英文"),
+                                selectedId = if (uiPrefs.language.startsWith("en", true)) "en" else "zh",
+                                enabled = true,
+                                onSelect = { onMutateSetting("locale", listOf("preference"), JsonPrimitive(it), false) },
+                            )
+                            HorizontalDivider(Modifier.padding(vertical = 12.dp), color = BorderLight.copy(alpha = 0.6f))
+                            SettingSwitchRow(
+                                title = "在使用官方模型 API 时上传对话日志",
+                                subtitle = "帮助改进 DeepSeek 模型与产品",
+                                checked = uiPrefs.uploadSessionLog,
+                                onCheckedChange = { onMutateSetting("session-log-deepseek", listOf("enabled"), JsonPrimitive(it), false) },
+                            )
+                            HorizontalDivider(Modifier.padding(vertical = 12.dp), color = BorderLight.copy(alpha = 0.6f))
+                            SettingSwitchRow(
+                                title = "本地对话缓存",
+                                subtitle = if (dsh.cacheUsageText.isNotBlank()) "已占用 ${dsh.cacheUsageText}，断网或重启后快速恢复卡片与历史" else "快速恢复会话历史与未处理卡片",
+                                checked = dsh.cacheEnabled,
+                                onCheckedChange = onToggleCache,
+                            )
+                            Row(
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                modifier = Modifier.padding(top = 10.dp),
+                            ) {
+                                if (dsh.cacheUsageText.isNotBlank()) {
+                                    Surface(
+                                        shape = RoundedCornerShape(10.dp),
+                                        color = ChipBg,
+                                        border = BorderStroke(1.dp, BorderLight),
+                                        modifier = Modifier.clip(RoundedCornerShape(10.dp)).clickable(onClick = onClearCache),
+                                    ) {
+                                        Text("清空本地缓存", fontSize = 13.sp, color = TextWhite, modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp))
+                                    }
+                                }
+                                if (onOpenKeyManager != null) {
+                                    Surface(
+                                        shape = RoundedCornerShape(10.dp),
+                                        color = ChipBg,
+                                        border = BorderStroke(1.dp, BorderLight),
+                                        modifier = Modifier.clip(RoundedCornerShape(10.dp)).clickable(onClick = onOpenKeyManager),
+                                    ) {
+                                        Text("SSH 密钥管理", fontSize = 13.sp, color = TextWhite, modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp))
+                                    }
+                                }
+                            }
                         }
-                    }
-                    val q = searchQuery.trim()
-                    val allNs = settings?.namespaces.orEmpty().filter { ns ->
-                        q.isEmpty() || ns.ns.contains(q, true) || ns.displayName.contains(q, true) ||
-                            ns.value.keys.any { it.contains(q, true) }
-                    }
-                    if (allNs.isEmpty()) {
-                        item { EmptySectionHint(if (settings == null) "尚未加载服务端配置描述" else "无匹配的配置命名空间") }
-                    }
-                    items(allNs, key = { "ns-all#${it.ns}" }) { ns ->
-                        SchemaNamespaceCard(
-                            ns = ns,
-                            writable = writable,
-                            credentials = dsh.credentials,
-                            defaultExpanded = allNs.size <= 3,
-                            onMutate = onMutateSetting,
-                            onEditText = { f, cur -> editingTextField = Triple(ns, f, cur) },
-                            onEditCredential = { editingCredRef = it },
-                        )
                     }
                 }
             }
@@ -558,291 +1460,380 @@ internal fun SettingsScreen(
     }
 }
 
-@Composable
-private fun SchemaNamespaceCard(
-    ns: DshSettingsSnapshot.Namespace,
-    writable: Boolean,
-    credentials: Map<String, LiveSession.CredentialStatus>,
-    defaultExpanded: Boolean = true,
-    onMutate: (ns: String, path: List<String>, value: JsonElement?, unset: Boolean) -> Unit,
-    onEditText: (SchemaField, String) -> Unit,
-    onEditCredential: (String) -> Unit,
-) {
-    var expanded by remember(ns.ns) { mutableStateOf(defaultExpanded) }
-    val nestedExpanded = remember(ns.ns) { mutableStateMapOf<String, Boolean>() }
+// ==================== 分组卡片与列表行组件 ====================
 
+@Composable
+private fun SettingsGroupHeader(title: String) {
+    Text(
+        text = title,
+        fontSize = 13.5.sp,
+        fontWeight = FontWeight.Medium,
+        color = TextGray,
+        modifier = Modifier.padding(start = 6.dp, top = 2.dp),
+    )
+}
+
+@Composable
+private fun SettingsGroupCard(
+    content: @Composable androidx.compose.foundation.layout.ColumnScope.() -> Unit,
+) {
+    Surface(
+        shape = RoundedCornerShape(18.dp),
+        color = SurfaceWhite,
+        border = BorderStroke(1.dp, BorderLight.copy(alpha = 0.75f)),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Column(Modifier.fillMaxWidth(), content = content)
+    }
+}
+
+@Composable
+private fun SettingsRowDivider() {
+    HorizontalDivider(
+        modifier = Modifier.padding(start = 60.dp, end = 16.dp),
+        color = BorderLight.copy(alpha = 0.55f),
+    )
+}
+
+@Composable
+private fun IconBadge(icon: ImageVector, bg: Color, tint: Color) {
+    Box(
+        contentAlignment = Alignment.Center,
+        modifier = Modifier.size(34.dp).clip(CircleShape).background(bg),
+    ) {
+        Icon(icon, contentDescription = null, tint = tint, modifier = Modifier.size(18.dp))
+    }
+}
+
+@Composable
+private fun SettingsNavRow(
+    icon: ImageVector,
+    iconBg: Color,
+    iconTint: Color,
+    title: String,
+    trailingText: String = "",
+    onClick: () -> Unit,
+) {
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(onClick = onClick)
+            .padding(horizontal = 16.dp, vertical = 13.dp),
+    ) {
+        IconBadge(icon, iconBg, iconTint)
+        Spacer(Modifier.width(12.dp))
+        Text(title, fontSize = 15.5.sp, color = TextWhite, modifier = Modifier.weight(1f))
+        if (trailingText.isNotBlank()) {
+            Text(
+                text = trailingText,
+                fontSize = 13.5.sp,
+                color = TextGray,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Spacer(Modifier.width(4.dp))
+        }
+        Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, contentDescription = null, tint = TextGray, modifier = Modifier.size(19.dp))
+    }
+}
+
+@Composable
+private fun SettingOptionList(
+    title: String,
+    subtitle: String,
+    options: List<Triple<String, String, String>>,
+    selectedId: String,
+    onSelect: (String) -> Unit,
+) {
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Text(title, fontSize = 15.sp, fontWeight = FontWeight.SemiBold, color = TextWhite)
+        if (subtitle.isNotBlank()) Text(subtitle, fontSize = 12.5.sp, color = TextGray)
+        options.forEach { (id, label, desc) ->
+            val sel = id == selectedId
+            Surface(
+                shape = RoundedCornerShape(12.dp),
+                color = if (sel) LinkBlue.copy(alpha = 0.12f) else ChipBg,
+                border = BorderStroke(1.dp, if (sel) LinkBlue else BorderLight),
+                modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).clickable { onSelect(id) },
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)) {
+                    Column(Modifier.weight(1f)) {
+                        Text(label, fontSize = 14.5.sp, fontWeight = if (sel) FontWeight.SemiBold else FontWeight.Medium, color = if (sel) LinkBlue else TextWhite)
+                        if (desc.isNotBlank()) Text(desc, fontSize = 12.sp, color = TextGray, lineHeight = 17.sp)
+                    }
+                    if (sel) Icon(Icons.Filled.Check, contentDescription = null, tint = LinkBlue, modifier = Modifier.size(18.dp))
+                }
+            }
+        }
+    }
+}
+
+private fun derivedCredRef(provider: String): String =
+    provider.uppercase().replace(Regex("[^A-Z0-9]+"), "_") + "_API_KEY"
+
+private fun buildAddedProviders(dsh: DshSettingsUiState): List<AddedProviderCardModel> {
+    val settings = dsh.settings
+    val dir = dsh.providerDirectory
+    val out = mutableListOf<AddedProviderCardModel>()
+    val seenProviders = HashSet<String>()
+
+    for (entry in dir) {
+        if (entry.provider == "deepseek-account") continue
+        val nsObj = settings?.find(entry.settingsNs)
+        val userProfile = resolveJsonObject(nsObj?.user, entry.settingsPath)
+        val valProfile = resolveJsonObject(nsObj?.value, entry.settingsPath)
+        val isOfficialDeepSeek = entry.provider == "deepseek-official"
+        if (!entry.active && userProfile == null && valProfile == null && !isOfficialDeepSeek) continue
+
+        seenProviders += entry.provider
+        val apiKeyEnv = (valProfile?.get("apiKeyEnv") as? JsonPrimitive)?.content
+            ?: derivedCredRef(entry.provider)
+        val credConfigured = dsh.credentials[apiKeyEnv]?.configured == true ||
+            (entry.provider == "deepseek-official" && dsh.credentials["DEEPSEEK_API_KEY"]?.configured == true) ||
+            entry.active
+        val baseUrl = (valProfile?.get("baseURL") as? JsonPrimitive)?.content.orEmpty()
+        val display = when (entry.provider) {
+            "deepseek-official" -> "DeepSeek"
+            else -> ((valProfile?.get("displayName") as? JsonPrimitive)?.content ?: entry.displayName)
+                .ifBlank { entry.provider }
+        }
+        out += AddedProviderCardModel(
+            provider = entry.provider,
+            displayName = display,
+            settingsNs = entry.settingsNs,
+            settingsPath = entry.settingsPath,
+            keyConfigured = credConfigured,
+            credRef = if (entry.provider == "deepseek-official" && apiKeyEnv.isBlank()) "DEEPSEEK_API_KEY" else apiKeyEnv,
+            baseUrl = baseUrl,
+            defaultBaseUrl = entry.defaultBaseUrl,
+            removable = userProfile != null,
+        )
+    }
+
+    // 补充 settings 中已存在但 providerDirectory 尚未刷新到的 pi-ai 自定义路由
+    val piAiNs = settings?.find("llm-pi-ai")
+    val piAiProviders = piAiNs?.value?.get("providers") as? JsonObject
+    val piAiUserProviders = piAiNs?.user?.get("providers") as? JsonObject
+    piAiProviders?.entries?.forEach { (pid, el) ->
+        if (pid in seenProviders) return@forEach
+        val obj = el as? JsonObject ?: return@forEach
+        seenProviders += pid
+        val apiKeyEnv = (obj["apiKeyEnv"] as? JsonPrimitive)?.content ?: derivedCredRef(pid)
+        val baseUrl = (obj["baseURL"] as? JsonPrimitive)?.content.orEmpty()
+        val display = (obj["displayName"] as? JsonPrimitive)?.content?.ifBlank { null }
+            ?: (obj["name"] as? JsonPrimitive)?.content?.ifBlank { null }
+            ?: pid
+        out += AddedProviderCardModel(
+            provider = pid,
+            displayName = display,
+            settingsNs = "llm-pi-ai",
+            settingsPath = listOf("providers", pid),
+            keyConfigured = dsh.credentials[apiKeyEnv]?.configured == true,
+            credRef = apiKeyEnv,
+            baseUrl = baseUrl,
+            defaultBaseUrl = "",
+            removable = piAiUserProviders?.containsKey(pid) == true,
+        )
+    }
+
+    if (out.isEmpty() && (dsh.connected || dsh.modelCatalog.isNotEmpty() || dsh.credentials["DEEPSEEK_API_KEY"] != null)) {
+        val dsCred = dsh.credentials["DEEPSEEK_API_KEY"]
+        out += AddedProviderCardModel(
+            provider = "deepseek-official",
+            displayName = "DeepSeek",
+            settingsNs = "llm-deepseek",
+            settingsPath = emptyList(),
+            keyConfigured = dsCred?.configured == true || dsh.modelCatalog.isNotEmpty(),
+            credRef = "DEEPSEEK_API_KEY",
+            baseUrl = (settings?.find("llm-deepseek")?.value?.get("baseURL") as? JsonPrimitive)?.content.orEmpty(),
+            defaultBaseUrl = "https://api.deepseek.com/anthropic",
+            removable = false,
+        )
+    }
+    return out
+}
+
+@Composable
+private fun AgentPresetCard(
+    preset: LiveSession.AgentPresetItem,
+    isDefault: Boolean,
+    canSwitch: Boolean,
+    onSetDefault: () -> Unit,
+    onViewGuide: () -> Unit,
+) {
     Surface(
         shape = RoundedCornerShape(16.dp),
         color = SurfaceWhite,
-        border = BorderStroke(1.dp, BorderLight.copy(alpha = 0.7f)),
+        border = BorderStroke(1.dp, if (isDefault) LinkBlue.copy(alpha = 0.55f) else BorderLight),
         modifier = Modifier.fillMaxWidth(),
     ) {
         Column(Modifier.padding(14.dp)) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                modifier = Modifier.fillMaxWidth().clickable { expanded = !expanded },
-            ) {
-                Column(Modifier.weight(1f)) {
-                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        Text(ns.displayName, fontSize = 15.5.sp, fontWeight = FontWeight.SemiBold, color = TextWhite)
-                        if (ns.user != null && ns.user.isNotEmpty()) {
-                            Text(
-                                "已自定义",
-                                fontSize = 10.5.sp,
-                                color = LinkBlue,
-                                modifier = Modifier
-                                    .clip(RoundedCornerShape(4.dp))
-                                    .background(LinkBlue.copy(alpha = 0.1f))
-                                    .padding(horizontal = 5.dp, vertical = 1.dp),
-                            )
-                        }
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(localizedPresetTitle(preset.id, preset.name), fontSize = 16.sp, fontWeight = FontWeight.SemiBold, color = TextWhite)
+                if (isDefault) {
+                    Spacer(Modifier.width(8.dp))
+                    Surface(shape = RoundedCornerShape(6.dp), color = ChipBg, border = BorderStroke(1.dp, BorderLight)) {
+                        Text("新任务默认", fontSize = 11.sp, color = TextGray, modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp))
                     }
-                    Text("${ns.ns} · r${ns.revision}", fontSize = 11.5.sp, color = TextGray, fontFamily = FontFamily.Monospace)
+                } else if (preset.builtIn) {
+                    Spacer(Modifier.width(8.dp))
+                    Surface(shape = RoundedCornerShape(6.dp), color = ChipBg) {
+                        Text("内置", fontSize = 11.sp, color = TextGray, modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp))
+                    }
                 }
-                Icon(
-                    imageVector = if (expanded) Icons.Filled.KeyboardArrowDown else Icons.Filled.KeyboardArrowRight,
-                    contentDescription = null,
-                    tint = TextGray,
-                )
+                Spacer(Modifier.weight(1f))
+                if (!isDefault && canSwitch) {
+                    TextButton(onClick = onSetDefault, contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)) {
+                        Text("设为默认", fontSize = 12.5.sp, color = LinkBlue, fontWeight = FontWeight.Medium)
+                    }
+                }
             }
-
-            if (expanded) {
-                Spacer(Modifier.height(10.dp))
-                val fields = ns.rootSchema?.children.orEmpty()
-                if (fields.isEmpty() && ns.value.isEmpty() && ns.secrets.isEmpty()) {
-                    Text("无已配置字段", fontSize = 12.5.sp, color = TextGray)
-                } else if (fields.isNotEmpty()) {
-                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        fields.values.forEach { field ->
-                            RenderSchemaField(
-                                ns = ns,
-                                field = field,
-                                valueEl = ns.value[field.key],
-                                userEl = ns.user?.get(field.key),
-                                writable = writable,
-                                credentials = credentials,
-                                nestedExpanded = nestedExpanded,
-                                onMutate = onMutate,
-                                onEditText = onEditText,
-                                onEditCredential = onEditCredential,
-                            )
-                        }
-                    }
-                } else {
-                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                        ns.value.entries.forEach { (k, v) ->
-                            val isOverridden = ns.user?.containsKey(k) == true
-                            InfoKVRow(if (isOverridden) "$k *" else k, DshSettingsSnapshot.scalar(v) ?: "—")
-                        }
-                    }
-                }
-
-                // 密钥槽位单独摘要（从不传输明文）
-                if (ns.secrets.isNotEmpty()) {
-                    Spacer(Modifier.height(8.dp))
-                    HorizontalDivider(color = BorderLight.copy(alpha = 0.5f))
-                    Spacer(Modifier.height(6.dp))
-                    ns.secrets.forEach { slot ->
-                        val p = slot.path.joinToString(".")
-                        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
-                            Icon(Icons.Filled.Key, contentDescription = null, tint = if (slot.set) Color(0xFF10B981) else TextGray, modifier = Modifier.size(15.dp))
-                            Spacer(Modifier.width(6.dp))
-                            Text(p, fontSize = 12.5.sp, color = TextWhite, fontFamily = FontFamily.Monospace, modifier = Modifier.weight(1f))
-                            Text(
-                                text = if (slot.set) "已配置" else "未配置",
-                                fontSize = 12.sp,
-                                color = if (slot.set) Color(0xFF10B981) else TextGray,
-                            )
-                        }
-                    }
-                }
+            Spacer(Modifier.height(6.dp))
+            Text(localizedPresetDescription(preset.id, preset.description), fontSize = 13.sp, lineHeight = 19.sp, color = TextGray)
+            Spacer(Modifier.height(10.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(14.dp)) {
+                Text("模式说明", fontSize = 12.5.sp, color = LinkBlue, modifier = Modifier.clickable(onClick = onViewGuide))
+                Text("如何使用", fontSize = 12.5.sp, color = TextGray, modifier = Modifier.clickable(onClick = onViewGuide))
             }
         }
     }
 }
 
+private fun localizedPresetTitle(id: String, rawName: String): String = when (id) {
+    "standard" -> "标准模式"
+    "ptc" -> "PTC 模式"
+    "minimal" -> "极简模式"
+    "cordis" -> "创造模式"
+    else -> rawName.ifBlank { id }
+}
+
+private fun localizedPresetDescription(id: String, rawDesc: String): String = when (id) {
+    "standard" -> "处理代码、文件和资料，适合大多数任务。智能体会按需使用检索、编辑和终端等工具。"
+    "ptc" -> "包含标准模式的所有能力，更适合批量调用工具，并对结果进行筛选、整理、去重、统计或汇总的任务。"
+    "minimal" -> "智能体使用终端和图片读取工具，并支持上下文压缩，适合测试和对比其基础表现。"
+    "cordis" -> "用对话定制功能：让智能体编写插件，添加新功能或界面；也能组合工具和提示词，创建自己的模式。"
+    else -> sanitizeChineseHint(rawDesc).ifBlank { "自定义工作模式预设" }
+}
+
+private fun localizedPresetUsageHint(id: String): String = when (id) {
+    "standard" -> "适用场景：日常代码开发、文档整理、问题排查与网页检索。设为默认后，新创建的会话将以标准模式启动。"
+    "ptc" -> "适用场景：需要连续执行多步代码分析、批量处理多个文件或聚合多条查询结果时选择 PTC 模式效率更高。"
+    "minimal" -> "适用场景：测试基础对话与命令执行能力，不加载额外扩展工具以减少上下文占用。"
+    "cordis" -> "适用场景：需要让智能体为你长期扩展新能力、创建自动化流程或编写个性化插件时切换到创造模式。"
+    else -> "设为默认后，新创建的会话将自动使用此模式配置的工具集与系统规则。"
+}
+
+private fun localizedPluginDescription(moduleName: String, serverDesc: String): String {
+    val clean = sanitizeChineseHint(serverDesc)
+    if (clean.isNotBlank()) return clean
+    val bare = moduleName.substringAfterLast('/').removePrefix("dsh-")
+    return when (bare) {
+        "persona" -> "为当前智能体提供组合中定义的角色与行为说明。"
+        "agent-instructions" -> "自动读取工作区指令说明文件，为助手提供项目规范。"
+        "time-context" -> "在每步推理时同步当前时间、时区与距离上一条消息的间隔。"
+        "tool-bash", "bash-local", "bash-sandbox" -> "让智能体执行终端命令，并按配置管理后台任务与权限申请。"
+        "tool-fs", "tool-fs-search" -> "支持读取、搜索工作区文件目录与匹配内容。"
+        "tool-str-replace-editor" -> "精准修改与写入文件内容，并返回清晰的改动对比。"
+        "tool-ask-user" -> "在需要用户决定或补充信息时弹出交互问答卡片。"
+        else -> ""
+    }
+}
+
+private fun findMatchingNamespaceForPlugin(
+    moduleName: String,
+    candidates: List<DshSettingsSnapshot.Namespace>,
+): DshSettingsSnapshot.Namespace? {
+    val bare = moduleName.substringAfterLast('/').removePrefix("dsh-")
+    return candidates.firstOrNull { it.ns == bare || it.ns == moduleName }
+}
+
+private fun sanitizeChineseHint(raw: String): String {
+    if (raw.isBlank()) return ""
+    val hasChinese = raw.any { Character.UnicodeScript.of(it.code) == Character.UnicodeScript.HAN }
+    if (!hasChinese) return ""
+    return raw.replace("`", "").trim()
+}
+
 @Composable
-private fun RenderSchemaField(
+private fun SchemaNamespaceFields(
     ns: DshSettingsSnapshot.Namespace,
-    field: SchemaField,
-    valueEl: JsonElement?,
-    userEl: JsonElement?,
     writable: Boolean,
-    credentials: Map<String, LiveSession.CredentialStatus>,
-    nestedExpanded: MutableMap<String, Boolean>,
     onMutate: (ns: String, path: List<String>, value: JsonElement?, unset: Boolean) -> Unit,
     onEditText: (SchemaField, String) -> Unit,
-    onEditCredential: (String) -> Unit,
 ) {
-    val overridden = userEl != null
-    val rawValStr = (valueEl as? JsonPrimitive)?.content ?: ""
-
-    // 若字段为 Env 引用名且凭据库里有记录，展示凭据管理入口
-    val credStatus = if (rawValStr.isNotBlank()) credentials[rawValStr] else null
-
-    if (field.type == "object" && field.children.isNotEmpty()) {
-        val objVal = valueEl as? JsonObject
-        val objUser = userEl as? JsonObject
-        val pathKey = field.path.joinToString(".")
-        val isOpen = nestedExpanded[pathKey] ?: true
-        Column(
-            Modifier
-                .fillMaxWidth()
-                .clip(RoundedCornerShape(10.dp))
-                .background(Color(0xFFF7F8FA))
-                .padding(10.dp),
-        ) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                modifier = Modifier.fillMaxWidth().clickable { nestedExpanded[pathKey] = !isOpen },
-            ) {
-                Text(field.key, fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold, color = TextWhite, modifier = Modifier.weight(1f))
-                if (field.description.isNotBlank()) {
-                    Text(field.description, fontSize = 11.sp, color = TextGray, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                }
-                Icon(
-                    if (isOpen) Icons.Filled.KeyboardArrowDown else Icons.Filled.KeyboardArrowRight,
-                    contentDescription = null,
-                    tint = TextGray,
-                    modifier = Modifier.size(16.dp),
-                )
-            }
-            if (isOpen) {
-                Spacer(Modifier.height(6.dp))
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    field.children.values.forEach { child ->
-                        RenderSchemaField(
-                            ns = ns,
-                            field = child,
-                            valueEl = objVal?.get(child.key),
-                            userEl = objUser?.get(child.key),
-                            writable = writable,
-                            credentials = credentials,
-                            nestedExpanded = nestedExpanded,
-                            onMutate = onMutate,
-                            onEditText = onEditText,
-                            onEditCredential = onEditCredential,
-                        )
-                    }
+    val root = ns.rootSchema
+    val fields = root?.children?.values?.filter { !it.isSecret }?.toList().orEmpty()
+    if (fields.isEmpty()) {
+        val visibleKeys = ns.value.entries.filter { (_, v) -> v is JsonPrimitive }.take(6)
+        if (visibleKeys.isEmpty()) {
+            Text("当前组件无需手动调整参数", fontSize = 12.5.sp, color = TextGray)
+            return
+        }
+        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            visibleKeys.forEach { (k, v) ->
+                val p = v as? JsonPrimitive
+                val boolVal = p?.booleanOrNull
+                val label = DshSettingsSnapshot.localizedFieldLabel(k)
+                if (boolVal != null) {
+                    SettingSwitchRow(
+                        title = label,
+                        subtitle = "",
+                        checked = boolVal,
+                        enabled = writable,
+                        onCheckedChange = { checked -> onMutate(ns.ns, listOf(k), JsonPrimitive(checked), false) },
+                    )
+                } else {
+                    InfoKVRow(label, DshSettingsSnapshot.localizedOptionLabel(p?.content.orEmpty()))
                 }
             }
         }
         return
     }
 
-    Column(Modifier.fillMaxWidth()) {
-        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
-            Column(Modifier.weight(1f)) {
-                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
-                    Text(field.key, fontSize = 13.5.sp, fontWeight = FontWeight.Medium, color = TextWhite)
-                    if (overridden) {
-                        Box(Modifier.size(6.dp).clip(CircleShape).background(LinkBlue))
-                    }
-                    if (field.experimental) {
-                        Text("实验性", fontSize = 10.sp, color = Color(0xFFD97706))
-                    }
-                }
-                if (field.description.isNotBlank()) {
-                    Text(field.description, fontSize = 11.5.sp, color = TextGray, lineHeight = 16.sp)
-                }
-            }
-            if (overridden && writable) {
-                IconButton(
-                    onClick = { onMutate(ns.ns, field.path, null, true) },
-                    modifier = Modifier.size(30.dp),
-                ) {
-                    Icon(Icons.Filled.RestartAlt, contentDescription = "恢复默认", tint = LinkBlue, modifier = Modifier.size(17.dp))
-                }
-            }
-
-            when (field.type) {
-                "boolean" -> {
-                    val checked = (valueEl as? JsonPrimitive)?.booleanOrNull ?: false
-                    Switch(
+    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        fields.forEach { field ->
+            val valEl = ns.value[field.key]
+            val curStr = (valEl as? JsonPrimitive)?.content.orEmpty()
+            val label = DshSettingsSnapshot.localizedFieldLabel(field.key)
+            val desc = sanitizeChineseHint(field.description)
+            when {
+                field.type == "boolean" -> {
+                    val checked = (valEl as? JsonPrimitive)?.booleanOrNull
+                        ?: (field.defaultValue as? JsonPrimitive)?.booleanOrNull
+                        ?: false
+                    SettingSwitchRow(
+                        title = label,
+                        subtitle = desc,
                         checked = checked,
                         enabled = writable,
                         onCheckedChange = { v -> onMutate(ns.ns, field.path, JsonPrimitive(v), false) },
-                        colors = SwitchDefaults.colors(
-                            checkedThumbColor = Color.White,
-                            checkedTrackColor = LinkBlue,
-                            uncheckedThumbColor = Color.White,
-                            uncheckedTrackColor = Color(0xFFD1D5DB),
-                        ),
                     )
                 }
-                else -> Unit
-            }
-        }
-
-        if (field.type == "union" && field.enumOptions.isNotEmpty()) {
-            Spacer(Modifier.height(6.dp))
-            Row(
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
-            ) {
-                field.enumOptions.forEach { opt ->
-                    val selected = rawValStr == opt
-                    Surface(
-                        shape = RoundedCornerShape(8.dp),
-                        color = if (selected) LinkBlue.copy(alpha = 0.14f) else Color(0xFFF3F5F8),
-                        border = BorderStroke(1.dp, if (selected) LinkBlue else BorderLight),
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(8.dp))
-                            .clickable(enabled = writable) {
-                                onMutate(ns.ns, field.path, JsonPrimitive(opt), false)
-                            },
-                    ) {
-                        Text(
-                            text = opt,
-                            fontSize = 12.sp,
-                            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
-                            color = if (selected) LinkBlue else TextWhite,
-                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
-                        )
-                    }
+                field.enumOptions.isNotEmpty() -> {
+                    SettingChipPickerRow(
+                        title = label,
+                        subtitle = desc,
+                        options = field.enumOptions.map { it to DshSettingsSnapshot.localizedOptionLabel(it) },
+                        selectedId = curStr,
+                        enabled = writable,
+                        onSelect = { opt -> onMutate(ns.ns, field.path, JsonPrimitive(opt), false) },
+                    )
                 }
-            }
-        } else if (field.type != "boolean") {
-            val preview = when {
-                field.isSecret -> if (ns.secrets.any { it.path == field.path && it.set }) "••••••（已保存）" else "未配置"
-                valueEl != null -> DshSettingsSnapshot.scalar(valueEl) ?: "—"
-                field.defaultValue != null -> "默认：${DshSettingsSnapshot.scalar(field.defaultValue) ?: "—"}"
-                else -> "—"
-            }
-            Spacer(Modifier.height(4.dp))
-            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
-                Text(
-                    text = preview,
-                    fontSize = 12.5.sp,
-                    color = if (field.isSecret) TextGray else TextWhite,
-                    fontFamily = if (field.type == "number" || field.type == "integer") FontFamily.Monospace else FontFamily.Default,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f),
-                )
-                if (writable && field.type in setOf("string", "number", "integer") && !field.isSecret) {
-                    IconButton(
-                        onClick = { onEditText(field, rawValStr) },
-                        modifier = Modifier.size(30.dp),
-                    ) {
-                        Icon(Icons.Filled.Edit, contentDescription = "修改", tint = LinkBlue, modifier = Modifier.size(16.dp))
-                    }
-                }
-                if (credStatus != null || field.key.equals("apiKeyEnv", ignoreCase = true) && rawValStr.isNotBlank()) {
-                    Surface(
-                        shape = RoundedCornerShape(8.dp),
-                        color = if (credStatus?.configured == true) Color(0xFF10B981).copy(alpha = 0.12f) else LinkBlue.copy(alpha = 0.1f),
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(8.dp))
-                            .clickable { onEditCredential(rawValStr) },
-                    ) {
-                        Text(
-                            text = if (credStatus?.configured == true) "凭据已存 · 管理" else "设置凭据",
-                            fontSize = 11.sp,
-                            color = if (credStatus?.configured == true) Color(0xFF047857) else LinkBlue,
-                            fontWeight = FontWeight.Medium,
-                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
-                        )
+                else -> {
+                    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+                        Column(Modifier.weight(1f)) {
+                            Text(label, fontSize = 13.5.sp, fontWeight = FontWeight.Medium, color = TextWhite)
+                            val shown = DshSettingsSnapshot.localizedOptionLabel(
+                                curStr.ifBlank { DshSettingsSnapshot.scalar(field.defaultValue).orEmpty() },
+                            ).ifBlank { "未配置" }
+                            Text(shown, fontSize = 12.5.sp, color = TextGray, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        }
+                        if (writable && field.type in setOf("string", "number", "integer")) {
+                            IconButton(onClick = { onEditText(field, curStr) }, modifier = Modifier.size(30.dp)) {
+                                Icon(Icons.Filled.Edit, contentDescription = "修改", tint = LinkBlue, modifier = Modifier.size(16.dp))
+                            }
+                        }
                     }
                 }
             }
@@ -851,19 +1842,101 @@ private fun RenderSchemaField(
 }
 
 @Composable
-private fun SettingsCard(
+private fun AppearanceTile(
+    icon: ImageVector,
+    label: String,
+    selected: Boolean,
+    modifier: Modifier = Modifier,
+    onClick: () -> Unit,
+) {
+    Surface(
+        shape = RoundedCornerShape(12.dp),
+        color = if (selected) LinkBlue.copy(alpha = 0.14f) else ChipBg,
+        border = BorderStroke(1.dp, if (selected) LinkBlue else BorderLight),
+        modifier = modifier.clip(RoundedCornerShape(12.dp)).clickable(onClick = onClick),
+    ) {
+        Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.padding(vertical = 12.dp, horizontal = 6.dp)) {
+            Icon(icon, contentDescription = label, tint = if (selected) LinkBlue else TextWhite, modifier = Modifier.size(18.dp))
+            Spacer(Modifier.height(5.dp))
+            Text(label, fontSize = 12.5.sp, fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal, color = if (selected) LinkBlue else TextWhite)
+        }
+    }
+}
+
+@Composable
+private fun FontStepperRow(
     title: String,
+    subtitle: String,
+    value: Int,
+    min: Int,
+    max: Int,
+    unit: String,
+    onChange: (Int) -> Unit,
+) {
+    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+        Column(Modifier.weight(1f)) {
+            Text(title, fontSize = 14.5.sp, fontWeight = FontWeight.Medium, color = TextWhite)
+            if (subtitle.isNotBlank()) Text(subtitle, fontSize = 12.sp, color = TextGray, lineHeight = 17.sp)
+        }
+        Spacer(Modifier.width(8.dp))
+        Surface(shape = RoundedCornerShape(10.dp), color = ChipBg, border = BorderStroke(1.dp, BorderLight)) {
+            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(horizontal = 4.dp, vertical = 2.dp)) {
+                IconButton(onClick = { if (value > min) onChange(value - 1) }, enabled = value > min, modifier = Modifier.size(30.dp)) {
+                    Icon(Icons.Filled.Remove, contentDescription = "减小", tint = if (value > min) TextWhite else TextGray, modifier = Modifier.size(15.dp))
+                }
+                Text("$value $unit", fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold, color = TextWhite, modifier = Modifier.padding(horizontal = 6.dp))
+                IconButton(onClick = { if (value < max) onChange(value + 1) }, enabled = value < max, modifier = Modifier.size(30.dp)) {
+                    Icon(Icons.Filled.Add, contentDescription = "增大", tint = if (value < max) TextWhite else TextGray, modifier = Modifier.size(15.dp))
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun SettingSwitchRow(
+    title: String,
+    subtitle: String,
+    checked: Boolean,
+    enabled: Boolean = true,
+    onCheckedChange: (Boolean) -> Unit,
+) {
+    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+        Column(Modifier.weight(1f)) {
+            Text(title, fontSize = 14.5.sp, fontWeight = FontWeight.Medium, color = TextWhite)
+            if (subtitle.isNotBlank()) Text(subtitle, fontSize = 12.sp, color = TextGray, lineHeight = 17.sp)
+        }
+        Spacer(Modifier.width(10.dp))
+        Switch(
+            checked = checked,
+            enabled = enabled,
+            onCheckedChange = onCheckedChange,
+            colors = SwitchDefaults.colors(
+                checkedThumbColor = Color.White,
+                checkedTrackColor = LinkBlue,
+                uncheckedThumbColor = Color.White,
+                uncheckedTrackColor = BorderLight,
+            ),
+        )
+    }
+}
+
+@Composable
+internal fun SettingsCard(
+    title: String? = null,
     content: @Composable androidx.compose.foundation.layout.ColumnScope.() -> Unit,
 ) {
     Surface(
-        shape = RoundedCornerShape(16.dp),
+        shape = RoundedCornerShape(18.dp),
         color = SurfaceWhite,
-        border = BorderStroke(1.dp, BorderLight.copy(alpha = 0.7f)),
+        border = BorderStroke(1.dp, BorderLight.copy(alpha = 0.75f)),
         modifier = Modifier.fillMaxWidth(),
     ) {
-        Column(Modifier.padding(14.dp)) {
-            Text(title, fontSize = 15.5.sp, fontWeight = FontWeight.SemiBold, color = TextWhite)
-            Spacer(Modifier.height(10.dp))
+        Column(Modifier.padding(16.dp)) {
+            if (!title.isNullOrBlank()) {
+                Text(title, fontSize = 15.5.sp, fontWeight = FontWeight.SemiBold, color = TextWhite)
+                Spacer(Modifier.height(10.dp))
+            }
             content()
         }
     }
@@ -879,31 +1952,20 @@ private fun SettingSegmentRow(
     onSelect: (String) -> Unit,
 ) {
     Column(Modifier.fillMaxWidth()) {
-        Text(title, fontSize = 14.sp, fontWeight = FontWeight.Medium, color = TextWhite)
-        Text(subtitle, fontSize = 12.sp, color = TextGray, lineHeight = 17.sp)
+        Text(title, fontSize = 14.5.sp, fontWeight = FontWeight.Medium, color = TextWhite)
+        if (subtitle.isNotBlank()) Text(subtitle, fontSize = 12.sp, color = TextGray, lineHeight = 17.sp)
         Spacer(Modifier.height(8.dp))
-        Row(
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-            modifier = Modifier.fillMaxWidth(),
-        ) {
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
             options.forEach { (id, label) ->
                 val selected = selectedId == id
                 Surface(
                     shape = RoundedCornerShape(10.dp),
-                    color = if (selected) LinkBlue.copy(alpha = 0.14f) else Color(0xFFF3F5F8),
+                    color = if (selected) LinkBlue.copy(alpha = 0.14f) else ChipBg,
                     border = BorderStroke(1.dp, if (selected) LinkBlue else BorderLight),
-                    modifier = Modifier
-                        .weight(1f)
-                        .clip(RoundedCornerShape(10.dp))
-                        .clickable(enabled = enabled) { onSelect(id) },
+                    modifier = Modifier.weight(1f).clip(RoundedCornerShape(10.dp)).clickable(enabled = enabled) { onSelect(id) },
                 ) {
-                    Box(contentAlignment = Alignment.Center, modifier = Modifier.padding(vertical = 9.dp)) {
-                        Text(
-                            text = label,
-                            fontSize = 13.sp,
-                            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
-                            color = if (selected) LinkBlue else TextWhite,
-                        )
+                    Box(contentAlignment = Alignment.Center, modifier = Modifier.padding(vertical = 9.dp, horizontal = 6.dp)) {
+                        Text(label, fontSize = 13.sp, fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal, color = if (selected) LinkBlue else TextWhite, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     }
                 }
             }
@@ -921,30 +1983,19 @@ private fun SettingChipPickerRow(
     onSelect: (String) -> Unit,
 ) {
     Column(Modifier.fillMaxWidth()) {
-        Text(title, fontSize = 14.sp, fontWeight = FontWeight.Medium, color = TextWhite)
-        Text(subtitle, fontSize = 12.sp, color = TextGray, lineHeight = 17.sp)
+        Text(title, fontSize = 14.5.sp, fontWeight = FontWeight.Medium, color = TextWhite)
+        if (subtitle.isNotBlank()) Text(subtitle, fontSize = 12.sp, color = TextGray, lineHeight = 17.sp)
         Spacer(Modifier.height(8.dp))
-        Row(
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
-            modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
-        ) {
+        Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState())) {
             options.forEach { (id, label) ->
                 val selected = selectedId == id
                 Surface(
                     shape = RoundedCornerShape(10.dp),
-                    color = if (selected) LinkBlue.copy(alpha = 0.14f) else Color(0xFFF3F5F8),
+                    color = if (selected) LinkBlue.copy(alpha = 0.14f) else ChipBg,
                     border = BorderStroke(1.dp, if (selected) LinkBlue else BorderLight),
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(10.dp))
-                        .clickable(enabled = enabled) { onSelect(id) },
+                    modifier = Modifier.clip(RoundedCornerShape(10.dp)).clickable(enabled = enabled) { onSelect(id) },
                 ) {
-                    Text(
-                        text = label,
-                        fontSize = 12.5.sp,
-                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
-                        color = if (selected) LinkBlue else TextWhite,
-                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
-                    )
+                    Text(label, fontSize = 12.5.sp, fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal, color = if (selected) LinkBlue else TextWhite, modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp))
                 }
             }
         }
@@ -953,11 +2004,8 @@ private fun SettingChipPickerRow(
 
 @Composable
 private fun InfoKVRow(label: String, value: String) {
-    Row(
-        verticalAlignment = Alignment.CenterVertically,
-        modifier = Modifier.fillMaxWidth().padding(vertical = 3.dp),
-    ) {
-        Text(label, fontSize = 13.sp, color = TextGray, modifier = Modifier.width(120.dp))
+    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth().padding(vertical = 3.dp)) {
+        Text(label, fontSize = 13.sp, color = TextGray, modifier = Modifier.width(96.dp))
         Text(value, fontSize = 13.sp, color = TextWhite, modifier = Modifier.weight(1f))
     }
 }
@@ -965,12 +2013,12 @@ private fun InfoKVRow(label: String, value: String) {
 @Composable
 private fun EmptySectionHint(text: String) {
     Surface(
-        shape = RoundedCornerShape(14.dp),
+        shape = RoundedCornerShape(16.dp),
         color = SurfaceWhite,
-        border = BorderStroke(1.dp, BorderLight.copy(alpha = 0.7f)),
+        border = BorderStroke(1.dp, BorderLight.copy(alpha = 0.75f)),
         modifier = Modifier.fillMaxWidth(),
     ) {
-        Text(text, fontSize = 13.sp, color = TextGray, modifier = Modifier.padding(16.dp))
+        Text(text, fontSize = 13.5.sp, color = TextGray, modifier = Modifier.padding(16.dp))
     }
 }
 
@@ -1007,10 +2055,7 @@ private fun FieldEditDialog(
             }
         },
         confirmButton = {
-            Button(
-                onClick = { onSave(text) },
-                colors = ButtonDefaults.buttonColors(containerColor = LinkBlue),
-            ) { Text("保存") }
+            Button(onClick = { onSave(text) }, colors = ButtonDefaults.buttonColors(containerColor = LinkBlue)) { Text("保存") }
         },
         dismissButton = {
             TextButton(onClick = onDismiss) { Text("取消", color = TextGray) }
@@ -1018,54 +2063,3 @@ private fun FieldEditDialog(
     )
 }
 
-@Composable
-private fun CredentialEditDialog(
-    ref: String,
-    status: LiveSession.CredentialStatus?,
-    onSave: (String) -> Unit,
-    onClear: () -> Unit,
-    onDismiss: () -> Unit,
-) {
-    var secret by remember(ref) { mutableStateOf("") }
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        containerColor = SurfaceWhite,
-        titleContentColor = TextWhite,
-        textContentColor = TextWhite,
-        title = { Text("凭据管理 · $ref", color = TextWhite, fontSize = 16.sp, fontWeight = FontWeight.SemiBold) },
-        text = {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text(
-                    text = if (status?.configured == true) {
-                        "当前已配置（${status.source.ifBlank { "local" }}）${if (status.masked.isNotBlank()) "：${status.masked}" else ""}"
-                    } else "当前未保存服务端凭据值",
-                    fontSize = 12.5.sp,
-                    color = TextGray,
-                )
-                OutlinedTextField(
-                    value = secret,
-                    onValueChange = { secret = it },
-                    placeholder = { Text("输入新的 API Key（单向加密发送）") },
-                    singleLine = true,
-                    visualTransformation = PasswordVisualTransformation(),
-                    modifier = Modifier.fillMaxWidth(),
-                )
-            }
-        },
-        confirmButton = {
-            Button(
-                onClick = { if (secret.isNotBlank()) onSave(secret) },
-                enabled = secret.isNotBlank(),
-                colors = ButtonDefaults.buttonColors(containerColor = LinkBlue),
-            ) { Text("保存") }
-        },
-        dismissButton = {
-            Row {
-                if (status?.configured == true && status.writable) {
-                    TextButton(onClick = onClear) { Text("清除", color = Color(0xFFDC2626)) }
-                }
-                TextButton(onClick = onDismiss) { Text("关闭", color = TextGray) }
-            }
-        },
-    )
-}

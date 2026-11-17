@@ -22,6 +22,8 @@ import com.dsh.remote.ssh.SshTunnelConnector
 import com.dsh.remote.store.SecureGatewayStore
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 import java.text.SimpleDateFormat
@@ -57,8 +59,8 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
     var activeEntryName by mutableStateOf("")
         private set
 
-    /** 聊天页是否可见 */
-    var inChat by mutableStateOf(false)
+    /** 聊天页是否可见（移除单独网关首页，始终留在主聊天视图） */
+    var inChat by mutableStateOf(true)
         private set
 
     /** 会话选择页可见 */
@@ -68,6 +70,79 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
     /** 连接中的状态提示 */
     var connectingStatus by mutableStateOf<String?>(null)
         private set
+
+    /** 主页面顶部胶囊状态提示（正在连接中 / 连接成功 / 失败重试） */
+    var connectionBannerText by mutableStateOf<String?>(null)
+        private set
+    var connectionBannerBusy by mutableStateOf(false)
+        private set
+    var connectionBannerSuccess by mutableStateOf(false)
+        private set
+    var connectionBannerError by mutableStateOf(false)
+        private set
+    private var bannerDismissJob: Job? = null
+
+    /** 启动进入模式："resume"（默认，自动同步并恢复主机最近活跃会话） / "new"（每次重进新开一页） */
+    var startupSessionMode by mutableStateOf(
+        prefs.getString("startup_session_mode_v2", "resume")?.takeIf { it == "new" || it == "resume" } ?: "resume",
+    )
+        private set
+
+    fun updateStartupSessionMode(mode: String) {
+        val norm = if (mode == "new") "new" else "resume"
+        startupSessionMode = norm
+        prefs.edit()
+            .putString("startup_session_mode_v2", norm)
+            .putString("startup_session_mode", norm)
+            .apply()
+    }
+
+    /** 右侧边栏当前激活页签："trajectory"（轨迹） / "usage"（性能用量），关闭侧边栏与重启均记住上次页面。 */
+    var rightSidebarTab by mutableStateOf(
+        prefs.getString("right_sidebar_tab", "trajectory")?.takeIf { it == "trajectory" || it == "usage" } ?: "trajectory",
+    )
+        private set
+
+    fun updateRightSidebarTab(tab: String) {
+        val norm = if (tab == "usage") "usage" else "trajectory"
+        if (rightSidebarTab == norm) return
+        rightSidebarTab = norm
+        prefs.edit().putString("right_sidebar_tab", norm).apply()
+    }
+
+    private fun showConnectingBanner(text: String) {
+        bannerDismissJob?.cancel()
+        connectingStatus = text
+        connectionBannerText = text
+        connectionBannerBusy = true
+        connectionBannerSuccess = false
+        connectionBannerError = false
+    }
+
+    private fun showConnectedBanner(name: String) {
+        bannerDismissJob?.cancel()
+        connectingStatus = null
+        connectionBannerText = if (name.isNotBlank()) "连接成功 · $name" else "连接成功"
+        connectionBannerBusy = false
+        connectionBannerSuccess = true
+        connectionBannerError = false
+        bannerDismissJob = viewModelScope.launch {
+            delay(2400)
+            if (connectionBannerSuccess) {
+                connectionBannerText = null
+                connectionBannerSuccess = false
+            }
+        }
+    }
+
+    private fun showErrorBanner(text: String) {
+        bannerDismissJob?.cancel()
+        connectingStatus = text
+        connectionBannerText = text
+        connectionBannerBusy = false
+        connectionBannerSuccess = false
+        connectionBannerError = true
+    }
 
     fun addSsh(
         name: String,
@@ -92,6 +167,7 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
             adopt = adopt,
         )
         upsert(entry)
+        if (activeLive == null) connectAndChat(entry, freshSession = startupSessionMode == "new")
     }
 
     fun addGateway(name: String, url: String, launchToken: String) {
@@ -103,6 +179,7 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
             launchToken = launchToken.trim(),
         )
         upsert(entry)
+        if (activeLive == null) connectAndChat(entry, freshSession = startupSessionMode == "new")
     }
 
     /**
@@ -140,6 +217,7 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
             }
         }
         upsert(entry)
+        if (activeLive == null) connectAndChat(entry, freshSession = startupSessionMode == "new")
         return entry
     }
 
@@ -148,7 +226,22 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
     fun delete(id: String) {
         registry = GatewayRegistry(registry.entries.filterNot { it.id == id })
         persist()
-        if (activeLive?.entryId == id) leaveChat()
+        if (activeLive?.entryId == id || _lastEntry?.id == id) {
+            closeActiveOnly()
+            val next = registry.entries.firstOrNull()
+            if (next != null) {
+                connectAndChat(next, freshSession = startupSessionMode == "new")
+            } else {
+                _lastEntry = null
+                activeEntryName = ""
+                prefs.edit().remove("lastEntryId").apply()
+                bannerDismissJob?.cancel()
+                connectionBannerText = "未配置主机，点左上角添加"
+                connectionBannerBusy = false
+                connectionBannerSuccess = false
+                connectionBannerError = false
+            }
+        }
     }
 
     fun runTest(entry: GatewayEntry) {
@@ -168,13 +261,14 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
      * 连接并进入聊天：SSH → 隧道+token→cookie；Gateway → token→cookie。
      * 全部成功后建 LiveSession（mux ready + follow）。
      */
-    fun connectAndChat(entry: GatewayEntry, freshSession: Boolean = true) {
-        // 已连上就不重复连；但只有「已就绪」才算，正在连/连接卡死时允许重入：
-        // 否则启动时的自动重连一旦挂住（SSH 无响应），点“连接”会永久没反应。
+    fun connectAndChat(entry: GatewayEntry, freshSession: Boolean = startupSessionMode == "new") {
+        // 已连上就不重复连；但只有「已就绪」才算，正在连/连接卡死时允许重入
         if (activeLive != null) return
         connectJob?.cancel()
-        connectingStatus = "连接中…"
+        showConnectingBanner("正在连接中…")
         activeEntryName = entry.name
+        _lastEntry = entry
+        prefs.edit().putString("lastEntryId", entry.id).apply()
         inChat = true
         connectJob = viewModelScope.launch(kotlinx.coroutines.Dispatchers.IO) {
             try {
@@ -195,19 +289,24 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
                             adopt = entry.adopt,
                         )
                         tunnel = connector
-                        connectingStatus = "SSH 隧道建立中…"
+                        showConnectingBanner("正在建立 SSH 隧道…")
                         val (lp, remotePort) = connector.establishTunnel()
                         localPort = lp
                         hostHeader = "127.0.0.1:$remotePort"
-                        connectingStatus = "token 兑换中…"
-                        val token = connector.fetchLaunchToken(remotePort)
+                        showConnectingBanner("正在连接中…")
+                        var token = connector.fetchLaunchToken(remotePort)
                         val http = GatewayHttpClient(cookieJar, hostHeader = hostHeader)
-                        if (token == null || !http.exchangeTokenForCookie("http://127.0.0.1:$lp", token, hostHeader)) {
-                            connectingStatus = "token 兑换失败：${connector.lastFetchDebug}"
+                        var exchanged = token != null && http.exchangeTokenForCookie("http://127.0.0.1:$lp", token, hostHeader)
+                        if (!exchanged) {
+                            // 局域网首次连入时若对端桌面端刚唤醒或旧进程刚清理，静默重试一次，避免首包报错中断
+                            kotlinx.coroutines.delay(500)
+                            token = connector.fetchLaunchToken(remotePort)
+                            exchanged = token != null && http.exchangeTokenForCookie("http://127.0.0.1:$lp", token, hostHeader)
+                        }
+                        if (!exchanged) {
                             connector.close()
-                            kotlinx.coroutines.delay(2500)
-                            inChat = false
-                            connectingStatus = null
+                            showErrorBanner("连接失败，点击重试")
+                            actionMessage = "凭证兑换失败：${connector.lastFetchDebug}"
                             return@launch
                         }
                     }
@@ -216,20 +315,18 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
                         hostHeader = host
                         baseUrl = entry.url.trim().trimEnd('/')
                         val http = GatewayHttpClient(cookieJar)
-                        connectingStatus = "token 兑换中…"
+                        showConnectingBanner("正在连接中…")
                         if (entry.launchToken.isBlank() ||
                             !http.exchangeTokenForCookie(entry.url, entry.launchToken, host)) {
-                            connectingStatus = "token 兑换失败（过期则重新获取启动 URL）"
-                            kotlinx.coroutines.delay(2500)
-                            inChat = false
-                            connectingStatus = null
+                            showErrorBanner("连接失败，点击重试")
+                            actionMessage = "凭证兑换失败（过期请更新启动 token）"
                             return@launch
                         }
                         update(entry.copy(launchToken = ""))   // 落盘 token 即刻清空
                         runtimeLaunchToken = entry.launchToken  // 仅内存保留，供本次会话内自动重连重兑；不落盘
                     }
                 }
-                connectingStatus = "建立会话…"
+                showConnectingBanner("正在连接中…")
                 // 先声明再赋值：refreshLink 里需要回头更新 live.hostHeader（端口变化时）
                 lateinit var live: LiveSession
                 live = LiveSession(
@@ -295,51 +392,83 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
                 // startReady 失败自动重试一次（mux 刚起时偶发未就绪），再失败才退出
                 var ok = live.startReady()
                 if (!ok) {
-                    connectingStatus = "连接重试中…"
+                    showConnectingBanner("连接重试中…")
                     kotlinx.coroutines.delay(2000)
                     ok = live.startReady()
                 }
                 if (!ok) {
-                    connectingStatus = live.status.value
                     live.close()
-                    kotlinx.coroutines.delay(2500)
-                    inChat = false
-                    connectingStatus = null
+                    showErrorBanner("连接失败，点击重试")
+                    actionMessage = live.status.value
                     return@launch
                 }
                 activeLive = live
                 prefs.edit().putString("lastEntryId", entry.id).apply()
                 _lastEntry = entry
                 showPicker = false
-                // 若上次打开的会话已有本地缓存，先秒开展示（0 等待消掉 connectingStatus），后台再校验列表与增量
+                showConnectedBanner(entry.name)
+
                 val savedSid = prefs.getString("lastSessionId_${entry.id}", null)
-                if (!savedSid.isNullOrBlank() && live.hasCachedSession(savedSid)) {
-                    connectingStatus = null
-                    val openedCached = withTimeoutOrNull(25_000) {
-                        live.openSession(savedSid, onLocalReady = { connectingStatus = null })
+                if (freshSession) {
+                    // 按启动设置新开一个会话页
+                    val openedNew = withTimeoutOrNull(45_000) {
+                        live.openSession(null, onLocalReady = { connectingStatus = null })
                     } ?: false
-                    if (openedCached && live.sessionId.isNotBlank()) {
-                        refreshPermission()
-                    }
-                } else {
-                    connectingStatus = null
-                    val list = runCatching { live.listSessions() }.getOrDefault(emptyList())
-                    val archivedIds = live.workspaceState.value.archivedIds
-                    val activeList = list.filter { it.sessionId !in archivedIds }
-                    val savedSummary = if (!savedSid.isNullOrBlank()) list.firstOrNull { it.sessionId == savedSid } else null
-                    val targetSid = when {
-                        savedSummary != null && !savedSummary.blank && (savedSummary.turns > 0 || activeList.none { it.turns > 0 }) -> savedSid
-                        else -> activeList.firstOrNull { !it.blank && it.turns > 0 }?.sessionId
-                            ?: activeList.firstOrNull { !it.blank }?.sessionId
-                            ?: activeList.firstOrNull()?.sessionId
-                            ?: list.firstOrNull()?.sessionId
-                    }
-                    val opened = withTimeoutOrNull(25_000) {
-                        live.openSession(targetSid, onLocalReady = { connectingStatus = null })
-                    } ?: false
-                    if (opened && live.sessionId.isNotBlank()) {
+                    if (openedNew && live.sessionId.isNotBlank()) {
                         prefs.edit().putString("lastSessionId_${entry.id}", live.sessionId).apply()
                         refreshPermission()
+                    } else {
+                        android.util.Log.w("DshVM", "connectAndChat: freshSession openSession failed status=${live.status.value}")
+                        showErrorBanner("会话加载超时，点击重试")
+                        actionMessage = "新建会话失败：${live.status.value}"
+                    }
+                } else {
+                    var openedValid = false
+                    if (!savedSid.isNullOrBlank() && live.hasCachedSession(savedSid)) {
+                        // 恢复上次退出页：先秒开本地缓存，后台增量校验
+                        val openedCached = withTimeoutOrNull(45_000) {
+                            live.openSession(savedSid, onLocalReady = { connectingStatus = null })
+                        } ?: false
+                        val hasAssistantReply = live.itemsFlow.value.any {
+                            it.kind == com.dsh.remote.gateway.ChatTranscript.Kind.Assistant
+                        }
+                        if (openedCached && live.sessionId.isNotBlank() && hasAssistantReply) {
+                            openedValid = true
+                            refreshPermission()
+                        }
+                    }
+                    if (!openedValid) {
+                        var list = runCatching { live.listSessions() }
+                            .onFailure { e -> android.util.Log.w("DshVM", "listSessions #1 failed: ${e.message}") }
+                            .getOrDefault(emptyList())
+                        if (list.isEmpty()) {
+                            kotlinx.coroutines.delay(500)
+                            list = runCatching { live.listSessions() }
+                                .onFailure { e -> android.util.Log.w("DshVM", "listSessions #2 failed: ${e.message}") }
+                                .getOrDefault(emptyList())
+                        }
+                        val archivedIds = live.workspaceState.value.archivedIds
+                        val activeList = list.filter { it.sessionId !in archivedIds }
+                        val savedSummary = if (!savedSid.isNullOrBlank()) list.firstOrNull { it.sessionId == savedSid } else null
+                        val targetSid = when {
+                            savedSummary != null && !savedSummary.blank && savedSummary.turns > 0 -> savedSid
+                            else -> activeList.firstOrNull { !it.blank && it.turns > 0 }?.sessionId
+                                ?: activeList.firstOrNull { !it.blank }?.sessionId
+                                ?: activeList.firstOrNull()?.sessionId
+                                ?: list.firstOrNull()?.sessionId
+                        }
+                        android.util.Log.i("DshVM", "connectAndChat: list=${list.size} targetSid=$targetSid")
+                        val opened = withTimeoutOrNull(45_000) {
+                            live.openSession(targetSid, onLocalReady = { connectingStatus = null })
+                        } ?: false
+                        if (opened && live.sessionId.isNotBlank()) {
+                            prefs.edit().putString("lastSessionId_${entry.id}", live.sessionId).apply()
+                            refreshPermission()
+                        } else {
+                            android.util.Log.w("DshVM", "connectAndChat: openSession failed targetSid=$targetSid status=${live.status.value}")
+                            showErrorBanner("会话加载失败，点击重试")
+                            actionMessage = "加载会话失败：${live.status.value}"
+                        }
                     }
                 }
                 connectingStatus = null
@@ -357,11 +486,11 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
                         parsed.busyEnterMode()?.let { promptMode = it }
                     }
                 }
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
             } catch (e: Exception) {
-                connectingStatus = "连接失败：${e.message ?: e.javaClass.simpleName}"
-                kotlinx.coroutines.delay(3000)
-                inChat = false
-                connectingStatus = null
+                showErrorBanner("连接失败，点击重试")
+                actionMessage = "连接失败：${e.message ?: e.javaClass.simpleName}"
             }
         }
     }
@@ -476,33 +605,20 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
     private var _lastEntry: GatewayEntry? = null
 
     init {
-        // 启动即自动重连上次的网关（成功 → 会话选择页；失败留在列表页）。
-        // 仅当上次正常退出（不是被杀）时跳过重连：手动断开已清 lastEntryId。
+        inChat = true
         val lastId = prefs.getString("lastEntryId", null)
-        val entry = registry.entries.firstOrNull { it.id == lastId }
+        val entry = registry.entries.firstOrNull { it.id == lastId } ?: registry.entries.firstOrNull()
         if (entry != null) {
             _lastEntry = entry
-            connectAndChat(entry)
+            activeEntryName = entry.name
+            connectAndChat(entry, freshSession = startupSessionMode == "new")
+        } else {
+            connectionBannerText = "未配置主机，点击左侧添加"
         }
     }
 
-    /** 更新条目并保持连接状态（供编辑对话框调用）。 */
-    fun updateLive(entry: GatewayEntry) {
-        update(entry)
-        // 若正在连接/已连接，关闭旧连接（端口/token 可能变了）由用户手动重连
-        if (activeLive?.entryId == entry.id) {
-            activeLive?.close()
-            activeLive = null
-            inChat = false
-            showPicker = false
-        }
-    }
-
-    /** 会话页返回 = 断开连接并回到网关列表（只有这里会断开）。 */
-    fun disconnectAndReturn() {
-        inChat = false
-        showPicker = false
-        connectingStatus = null
+    private fun closeActiveOnly() {
+        connectJob?.cancel()
         val prev = activeLive
         activeLive = null
         prev?.close()
@@ -511,7 +627,45 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
         defaultModel.value = null
         currentModel.value = null
         permission.value = null
-        prefs.edit().remove("lastEntryId").apply()   // 手动断开后不再自动重连
+    }
+
+    /** 切换主机：不退回网关列表，直接重连目标主机并沿用启动会话策略。 */
+    fun switchHost(entry: GatewayEntry) {
+        if (activeLive?.entryId == entry.id) return
+        closeActiveOnly()
+        connectAndChat(entry, freshSession = startupSessionMode == "new")
+    }
+
+    /** 点击失败状态胶囊时重试上次设备连接。 */
+    fun retryConnection() {
+        val target = _lastEntry
+            ?: registry.entries.firstOrNull { it.id == prefs.getString("lastEntryId", null) }
+            ?: registry.entries.firstOrNull()
+        if (target != null) {
+            closeActiveOnly()
+            connectAndChat(target, freshSession = startupSessionMode == "new")
+        }
+    }
+
+    /** 更新条目并无缝重连（供编辑主机弹窗调用）。 */
+    fun updateLive(entry: GatewayEntry) {
+        update(entry)
+        if (activeLive?.entryId == entry.id || activeLive == null) {
+            closeActiveOnly()
+            connectAndChat(entry, freshSession = false)
+        }
+    }
+
+    /** 手动断开连接（保持在主聊天页并允许从左侧重新选择或添加主机）。 */
+    fun disconnectAndReturn() {
+        showPicker = false
+        connectingStatus = null
+        closeActiveOnly()
+        bannerDismissJob?.cancel()
+        connectionBannerText = "已断开连接 · 左侧可重连"
+        connectionBannerBusy = false
+        connectionBannerSuccess = false
+        connectionBannerError = true
     }
 
     /** 聊天页返回 = 回到会话选择页（保持连接）。 */
@@ -532,6 +686,14 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
         resumeJob?.cancel()
         resumeJob = viewModelScope.launch(kotlinx.coroutines.Dispatchers.IO) {
             runCatching { live.resumeHealthy() }
+        }
+    }
+
+    /** 退后台或系统准备回收前，立刻把当前未结算交互卡片、待办清单与会话消息落盘。 */
+    fun onAppBackgrounded() {
+        val live = activeLive ?: return
+        viewModelScope.launch(kotlinx.coroutines.Dispatchers.IO) {
+            runCatching { live.saveCache() }
         }
     }
 
@@ -582,20 +744,66 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
             live.fetchDshSettings()?.let { raw ->
                 val parsed = DshSettingsSnapshot.parse(raw)
                 dshSettings = parsed
-                parsed.busyEnterMode()?.let { promptMode = it }
+                syncUiPrefsFromSnapshot(parsed)
             }
         }
     }
 
+    private var modelSelectGen = 0
+    private var modelSyncJob: Job? = null
+    private var permSelectGen = 0
+    private var permSyncJob: Job? = null
+
     fun selectModel(provider: String, model: String, reasoningEffort: String? = null) {
         val live = activeLive ?: return
-        viewModelScope.launch(kotlinx.coroutines.Dispatchers.IO) {
-            if (live.selectModel(provider, model, reasoningEffort)) {
+        val gen = ++modelSelectGen
+        val matched = (modelCatalog.value ?: live.modelCatalog.value)
+            ?.firstOrNull { it.provider == provider && it.modelId == model }
+        val resolvedName = matched?.modelName ?: model
+        val resolvedEffort = reasoningEffort ?: matched?.defaultEffort
+
+        // 1) 本地即时生效与落盘持久化：零等待跟手切换，退卡片/关弹窗也保留
+        val liveGen = live.setOptimisticModel(provider, model, resolvedName, resolvedEffort)
+        currentModel.value = live.currentModel.value
+        prefs.edit()
+            .putString("last_model_provider_${live.entryId}", provider)
+            .putString("last_model_id_${live.entryId}", model)
+            .apply {
+                if (!resolvedEffort.isNullOrBlank()) putString("last_model_effort_${live.entryId}", resolvedEffort)
+                else remove("last_model_effort_${live.entryId}")
+            }
+            .apply()
+
+        // 2) 后台无感同步到云端（短暂合并连续拖动，旧返回不覆盖新代际）
+        modelSyncJob?.cancel()
+        modelSyncJob = viewModelScope.launch(kotlinx.coroutines.Dispatchers.IO) {
+            kotlinx.coroutines.delay(50)
+            if (gen != modelSelectGen) return@launch
+            val ok = live.selectModel(provider, model, resolvedEffort, expectedGen = liveGen)
+            if (gen != modelSelectGen) return@launch
+            if (ok) {
                 currentModel.value = live.currentModel.value
             } else {
-                actionMessage = "切换模型失败：${live.lastModelError ?: "请确认网关连接与模型配置"}"
-                actionUndo = null
+                val err = live.lastModelError.orEmpty()
+                if (err.isNotBlank() && !err.contains("未打开会话")) {
+                    actionMessage = "切换模型云端同步失败：$err"
+                    actionUndo = null
+                }
             }
+        }
+    }
+
+    /** 供设置页“获取可用模型”实时探测上游/适配器支持的所有模型。 */
+    suspend fun discoverProviderModels(
+        settingsNs: String,
+        provider: String? = null,
+        baseURL: String? = null,
+        api: String? = null,
+        apiKey: String? = null,
+    ): Result<List<LiveSession.DiscoveredModel>> {
+        val live = activeLive ?: return Result.failure(IllegalStateException("当前未连接网关"))
+        return kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+            live.discoverModels(settingsNs, provider, baseURL, api, apiKey)
         }
     }
 
@@ -636,12 +844,20 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
     /** 当前会话权限（DSH permission preset），GatewayApp 收集 live.permissionFlow 后同步到这里 */
     val permission = kotlinx.coroutines.flow.MutableStateFlow<String?>(null)
 
-    /** 切换当前会话权限（通过 DSH /permission 命令提交服务器端并等待投影确认）。 */
+    /** 切换当前会话权限：本地立即生效与持久化，后台无感提交服务器端并校验投影。 */
     fun setPermission(preset: String) {
         val live = activeLive ?: return
-        viewModelScope.launch(kotlinx.coroutines.Dispatchers.IO) {
-            if (live.setPermission(preset)) {
-                permission.value = live.permissionFlow.value
+        val gen = ++permSelectGen
+        val liveGen = live.setOptimisticPermission(preset)
+        permission.value = preset
+        prefs.edit().putString("last_perm_${live.entryId}", preset).apply()
+        permSyncJob?.cancel()
+        permSyncJob = viewModelScope.launch(kotlinx.coroutines.Dispatchers.IO) {
+            if (gen != permSelectGen) return@launch
+            val ok = live.setPermission(preset, expectedGen = liveGen)
+            if (gen != permSelectGen) return@launch
+            if (ok) {
+                permission.value = live.permissionFlow.value ?: preset
             } else {
                 actionMessage = "切换权限失败，请确认会话已就绪"
                 actionUndo = null
@@ -722,38 +938,196 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
         settingsWatchDispose = null
     }
 
-    /** 用户点横幅“重新加载”或下拉刷新。 */
+    var providerDirectory by mutableStateOf<List<LiveSession.ProviderDirectoryItem>>(emptyList())
+        private set
+    var pluginInventory by mutableStateOf<LiveSession.PluginInventoryData?>(null)
+        private set
+    var agentPresets by mutableStateOf<List<LiveSession.AgentPresetItem>>(emptyList())
+        private set
+
+    var uiPrefs by mutableStateOf(loadSavedUiPrefs())
+        private set
+
+    private fun loadSavedUiPrefs() = DshSettingsSnapshot.UiPreferences(
+        appearance = prefs.getString("ui_appearance", "light") ?: "light",
+        fontSize = prefs.getInt("ui_font_size", 14).coerceIn(10, 22),
+        codeFontSize = prefs.getInt("ui_code_font_size", 12).coerceIn(10, 16),
+        terminalFontSize = prefs.getInt("ui_terminal_font_size", 13).coerceIn(10, 20),
+        textFontFamily = prefs.getString("ui_text_font_family", "").orEmpty(),
+        transcriptView = prefs.getString("ui_transcript_view", "detailed") ?: "detailed",
+        collapseTiming = prefs.getString("ui_collapse_timing", "completion") ?: "completion",
+        foldedReplies = prefs.getString("ui_folded_replies", "all") ?: "all",
+        performanceUsage = prefs.getString("ui_perf_usage", "detailed") ?: "detailed",
+        showCodeView = prefs.getBoolean("ui_show_code_view", true),
+        busyEnter = prefs.getString("ui_busy_enter", "queue") ?: "queue",
+        defaultPermission = prefs.getString("ui_default_perm", "workspace-write") ?: "workspace-write",
+        language = prefs.getString("ui_language", "zh") ?: "zh",
+        uploadSessionLog = prefs.getBoolean("ui_upload_session_log", false),
+        defaultPreset = prefs.getString("ui_default_preset", "standard") ?: "standard",
+    )
+
+    private fun saveUiPrefsLocal(p: DshSettingsSnapshot.UiPreferences) {
+        uiPrefs = p
+        prefs.edit()
+            .putString("ui_appearance", p.appearance)
+            .putInt("ui_font_size", p.fontSize)
+            .putInt("ui_code_font_size", p.codeFontSize)
+            .putInt("ui_terminal_font_size", p.terminalFontSize)
+            .putString("ui_text_font_family", p.textFontFamily)
+            .putString("ui_transcript_view", p.transcriptView)
+            .putString("ui_collapse_timing", p.collapseTiming)
+            .putString("ui_folded_replies", p.foldedReplies)
+            .putString("ui_perf_usage", p.performanceUsage)
+            .putBoolean("ui_show_code_view", p.showCodeView)
+            .putString("ui_busy_enter", p.busyEnter)
+            .putString("ui_default_perm", p.defaultPermission)
+            .putString("ui_language", p.language)
+            .putBoolean("ui_upload_session_log", p.uploadSessionLog)
+            .putString("ui_default_preset", p.defaultPreset)
+            .apply()
+    }
+
+    private fun syncUiPrefsFromSnapshot(parsed: DshSettingsSnapshot.Value) {
+        val server = DshSettingsSnapshot.extractUiPreferences(parsed)
+        val hasThemeNs = parsed.find("ui-theme") != null
+        val merged = server.copy(
+            appearance = if (hasThemeNs && parsed.find("ui-theme")?.value?.containsKey("preference") == true) {
+                server.appearance
+            } else uiPrefs.appearance,
+            fontSize = if (hasThemeNs && parsed.find("ui-theme")?.value?.containsKey("fontSize") == true) {
+                server.fontSize
+            } else uiPrefs.fontSize,
+            codeFontSize = if (hasThemeNs && parsed.find("ui-theme")?.value?.containsKey("codeFontSize") == true) {
+                server.codeFontSize
+            } else uiPrefs.codeFontSize,
+            terminalFontSize = if (hasThemeNs && parsed.find("ui-theme")?.value?.containsKey("terminalFontSize") == true) {
+                server.terminalFontSize
+            } else uiPrefs.terminalFontSize,
+        )
+        saveUiPrefsLocal(merged)
+        parsed.busyEnterMode()?.let {
+            promptMode = it
+            activeLive?.promptMode = it
+        }
+    }
+
+    private fun applyOptimisticUiPrefMutation(ns: String, path: List<String>, value: kotlinx.serialization.json.JsonElement?) {
+        val p = uiPrefs
+        val strVal = (value as? kotlinx.serialization.json.JsonPrimitive)?.takeIf { it.isString }?.content
+        val boolVal = (value as? kotlinx.serialization.json.JsonPrimitive)?.let {
+            runCatching { it.content == "true" }.getOrNull()
+        }
+        val intVal = (value as? kotlinx.serialization.json.JsonPrimitive)?.let {
+            runCatching { it.content.toDouble().toInt() }.getOrNull()
+        }
+        val key = path.singleOrNull() ?: return
+        val next = when (ns) {
+            "ui-theme" -> when (key) {
+                "preference" -> strVal?.let { p.copy(appearance = it) } ?: p
+                "fontSize" -> intVal?.let { p.copy(fontSize = it.coerceIn(10, 22)) } ?: p
+                "codeFontSize" -> intVal?.let { p.copy(codeFontSize = it.coerceIn(10, 16)) } ?: p
+                "terminalFontSize" -> intVal?.let { p.copy(terminalFontSize = it.coerceIn(10, 20)) } ?: p
+                "textFontFamily" -> strVal?.let { p.copy(textFontFamily = it) } ?: p
+                else -> p
+            }
+            "ui-chat" -> when (key) {
+                "transcriptView" -> strVal?.let { p.copy(transcriptView = it) } ?: p
+                "collapseTiming" -> strVal?.let { p.copy(collapseTiming = it) } ?: p
+                "foldedReplies" -> strVal?.let { p.copy(foldedReplies = it) } ?: p
+                "performanceUsage" -> strVal?.let { p.copy(performanceUsage = it) } ?: p
+                else -> p
+            }
+            "ui-settings", "developer-tools" -> if (key == "enabled" && boolVal != null) p.copy(showCodeView = boolVal) else p
+            "ui-conversation" -> if (key == "busyEnter" && strVal != null) {
+                promptMode = strVal
+                p.copy(busyEnter = strVal)
+            } else p
+            "permission", "permission-presets" -> if (key == "defaultPreset" && strVal != null) p.copy(defaultPermission = strVal) else p
+            "locale" -> if (key == "preference" && strVal != null) p.copy(language = strVal) else p
+            "session-log-deepseek" -> if (key == "enabled" && boolVal != null) p.copy(uploadSessionLog = boolVal) else p
+            "agent-preset-registry" -> if ((key == "selectedDefault" || key == "default") && strVal != null) p.copy(defaultPreset = strVal) else p
+            else -> p
+        }
+        saveUiPrefsLocal(next)
+    }
+
+    private fun resolveSettingsNamespace(requestedNs: String, snap: DshSettingsSnapshot.Value?): String = when (requestedNs) {
+        "permission", "permission-presets" ->
+            snap?.find("permission")?.ns ?: snap?.find("permission-presets")?.ns ?: "permission"
+        "ui-settings", "developer-tools" ->
+            snap?.find("ui-settings")?.ns ?: snap?.find("developer-tools")?.ns ?: requestedNs
+        else -> requestedNs
+    }
+
+    private fun resolveSettingsPath(
+        resolvedNs: String,
+        path: List<String>,
+        snap: DshSettingsSnapshot.Value?,
+    ): List<String> {
+        if (resolvedNs == "agent-preset-registry" && path == listOf("selectedDefault")) {
+            val schemaKeys = snap?.find(resolvedNs)?.rootSchema?.children?.keys.orEmpty()
+            val valueKeys = snap?.find(resolvedNs)?.value?.keys.orEmpty()
+            if ("selectedDefault" !in schemaKeys && ("default" in schemaKeys || "default" in valueKeys)) {
+                return listOf("default")
+            }
+        }
+        return path
+    }
+
+    /** 用户点横幅“重新加载”或下拉刷新：先拉主配置并立刻解除“同步中…”，其余目录并行拉取且各自独立超时。 */
     fun refreshDshSettings(announceChange: Boolean = true): Boolean {
         val live = activeLive ?: run {
-            settingsSyncStatus = "离线（显示本地快照，可能过期）"
+            settingsSyncStatus = "离线（显示本地快照）"
             return false
         }
         settingsFetchJob?.cancel()
         val gen = ++settingsFetchGeneration
         settingsFetchJob = viewModelScope.launch(kotlinx.coroutines.Dispatchers.IO) {
             settingsSyncStatus = "同步中…"
-            val raw = live.fetchDshSettings()
+            val raw = withTimeoutOrNull(8_000) { live.fetchDshSettings() }
             if (gen != settingsFetchGeneration) return@launch
-            if (raw == null) {
-                settingsSyncStatus = "当前网关不支持 DSH 设置（无 settings provider）"
+            val parsed = raw?.let { DshSettingsSnapshot.parse(it) }
+            if (parsed == null) {
+                settingsSyncStatus = "已连接（部分配置仅本地生效）"
             } else {
-                val parsed = DshSettingsSnapshot.parse(raw)
                 dshSettings = parsed
-                parsed.busyEnterMode()?.let {
-                    promptMode = it
-                    live.promptMode = it
+                syncUiPrefsFromSnapshot(parsed)
+                settingsSyncStatus = "已同步 · ${java.text.SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date())}"
+                if (announceChange) settingsChangedElsewhere = false
+            }
+
+            // 并行拉取提供商目录、内置插件清单、Agent 预设与凭据状态，互不阻塞主同步状态
+            coroutineScope {
+                val dirDef = async { withTimeoutOrNull(6_000) { live.fetchProviderDirectory() } ?: emptyList() }
+                val invDef = async { withTimeoutOrNull(6_000) { live.fetchPluginInventory() } }
+                val preDef = async { withTimeoutOrNull(6_000) { live.fetchAgentPresets() } ?: emptyList() }
+
+                val dir = dirDef.await()
+                val inv = invDef.await()
+                val presets = preDef.await()
+                if (gen != settingsFetchGeneration) return@coroutineScope
+                if (dir.isNotEmpty()) providerDirectory = dir
+                if (inv != null) pluginInventory = inv
+                if (presets.isNotEmpty()) agentPresets = presets
+
+                val extraRefs = buildList {
+                    dir.forEach { p ->
+                        val derived = p.provider.uppercase().replace(Regex("[^A-Z0-9]+"), "_") + "_API_KEY"
+                        add(derived)
+                    }
+                    addAll(listOf("DEEPSEEK_API_KEY", "OPENAI_API_KEY", "ANTHROPIC_API_KEY", "GEMINI_API_KEY", "MOONSHOT_API_KEY", "OPENROUTER_API_KEY"))
                 }
-                val refs = parsed.namespaces.flatMap { ns ->
+                val refs = (parsed?.namespaces.orEmpty().flatMap { ns ->
                     ns.value.entries.mapNotNull { (_, v) ->
                         (v as? kotlinx.serialization.json.JsonPrimitive)?.takeIf { it.isString }?.content
                     }.filter { it.matches(Regex("^[A-Za-z_][A-Za-z0-9_]{2,}$")) }
-                }.distinct()
+                } + extraRefs).distinct()
                 if (refs.isNotEmpty()) {
-                    val creds = live.describeCredentials(refs)
-                    if (creds.isNotEmpty()) dshCredentials = creds
+                    val creds = withTimeoutOrNull(5_000) { live.describeCredentials(refs) }.orEmpty()
+                    if (gen == settingsFetchGeneration && creds.isNotEmpty()) {
+                        dshCredentials = creds
+                    }
                 }
-                settingsSyncStatus = "已同步 · ${java.text.SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date())}"
-                if (announceChange) settingsChangedElsewhere = false
             }
         }
         return true
@@ -770,20 +1144,94 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
         value: kotlinx.serialization.json.JsonElement? = null,
         unset: Boolean = false,
     ) {
+        if (!unset) applyOptimisticUiPrefMutation(ns, path, value)
         val live = activeLive ?: return
         viewModelScope.launch(kotlinx.coroutines.Dispatchers.IO) {
             settingsSaving = true
             try {
-                val rev = dshSettings?.find(ns)?.revision
-                val r = live.mutateSetting(ns, path, value, unset, rev)
+                var snap = dshSettings ?: withTimeoutOrNull(5_000) { live.fetchDshSettings() }?.let { raw ->
+                    DshSettingsSnapshot.parse(raw).also { dshSettings = it }
+                }
+                val resolvedNs = resolveSettingsNamespace(ns, snap)
+                val nsEntry = snap?.find(resolvedNs)
+                // 若当前连接的 DSH 服务端未挂载该前端偏好命名空间（如无桌面的精简网关），则仅保留本地生效，不报拒绝错误
+                if (snap != null && nsEntry == null) {
+                    settingsSyncStatus = "已应用（服务端未启用该偏好项）"
+                    return@launch
+                }
+                val resolvedPath = resolveSettingsPath(resolvedNs, path, snap)
+                var rev = nsEntry?.revision
+                var r = live.mutateSetting(resolvedNs, resolvedPath, value, unset, rev)
+                // 版本号冲突（settings/conflict）时自动刷新一次最新 revision 后重试
+                val errStr = r.exceptionOrNull()?.message.orEmpty()
+                if (r.isFailure && errStr.contains("conflict", ignoreCase = true)) {
+                    snap = withTimeoutOrNull(5_000) { live.fetchDshSettings() }?.let { raw ->
+                        DshSettingsSnapshot.parse(raw).also { dshSettings = it }
+                    }
+                    rev = snap?.find(resolvedNs)?.revision
+                    r = live.mutateSetting(resolvedNs, resolvedPath, value, unset, rev)
+                }
                 r.onSuccess {
                     refreshDshSettings(announceChange = false)
-                    actionMessage = if (unset) "已恢复默认配置" else "设置已保存"
+                    settingsSyncStatus = "已同步 · ${java.text.SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date())}"
+                    if (unset) {
+                        actionMessage = "已恢复默认配置"
+                        actionUndo = null
+                    }
+                }.onFailure { e ->
+                    refreshDshSettings(announceChange = false)
+                    val msg = e.message.orEmpty()
+                    if (msg.contains("No configurable plugin entry", ignoreCase = true) ||
+                        msg.contains("namespace", ignoreCase = true) ||
+                        msg.contains("unknown", ignoreCase = true)
+                    ) {
+                        // 客户端偏好在精简服务端不存在对应插件条目时静默降级为本地持久化
+                        settingsSyncStatus = "已本地保存"
+                    } else {
+                        actionMessage = "保存失败：${msg.ifBlank { e.javaClass.simpleName }}"
+                        actionUndo = null
+                    }
+                }
+            } finally {
+                settingsSaving = false
+            }
+        }
+    }
+
+    fun mutateDshSettingsBatch(
+        ns: String,
+        ops: List<Triple<String, List<String>, kotlinx.serialization.json.JsonElement?>>,
+        onDone: ((Boolean) -> Unit)? = null,
+    ) {
+        val live = activeLive ?: return
+        viewModelScope.launch(kotlinx.coroutines.Dispatchers.IO) {
+            settingsSaving = true
+            try {
+                var snap = dshSettings ?: withTimeoutOrNull(5_000) { live.fetchDshSettings() }?.let { raw ->
+                    DshSettingsSnapshot.parse(raw).also { dshSettings = it }
+                }
+                val resolvedNs = resolveSettingsNamespace(ns, snap)
+                var rev = snap?.find(resolvedNs)?.revision
+                var r = live.mutateSettings(resolvedNs, ops, rev)
+                val errStr = r.exceptionOrNull()?.message.orEmpty()
+                if (r.isFailure && errStr.contains("conflict", ignoreCase = true)) {
+                    snap = withTimeoutOrNull(5_000) { live.fetchDshSettings() }?.let { raw ->
+                        DshSettingsSnapshot.parse(raw).also { dshSettings = it }
+                    }
+                    rev = snap?.find(resolvedNs)?.revision
+                    r = live.mutateSettings(resolvedNs, ops, rev)
+                }
+                r.onSuccess {
+                    refreshDshSettings(announceChange = false)
+                    loadModelCatalog()
+                    actionMessage = "配置已保存"
                     actionUndo = null
+                    onDone?.invoke(true)
                 }.onFailure { e ->
                     refreshDshSettings(announceChange = false)
                     actionMessage = "保存失败：${e.message ?: e.javaClass.simpleName}"
                     actionUndo = null
+                    onDone?.invoke(false)
                 }
             } finally {
                 settingsSaving = false

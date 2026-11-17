@@ -39,12 +39,75 @@ object DshSettingsSnapshot {
     }
 
     enum class TabSection(val id: String, val label: String) {
-        GENERAL("general", "通用"),
-        ACCOUNT("account", "账号"),
+        GENERAL("general", "通用设置"),
         MODELS("models", "模型"),
-        AGENT("agent", "Agent 与工具"),
-        PLUGINS("plugins", "插件与 MCP"),
-        ALL("all", "全部配置"),
+        PLUGINS("plugins", "内置插件"),
+        PRESETS("presets", "Agent 预设"),
+    }
+
+    /** DSH 官方「通用设置」聚合偏好（来自 `ui-theme`/`ui-chat`/`ui-settings`/`ui-conversation`/`permission-presets`/`locale`/`session-log-deepseek`/`agent-preset-registry`）。 */
+    data class UiPreferences(
+        val appearance: String = "light",           // light / dark / system
+        val fontSize: Int = 14,                     // 10..22
+        val codeFontSize: Int = 12,                 // 10..16
+        val terminalFontSize: Int = 13,             // 10..20
+        val textFontFamily: String = "",
+        val transcriptView: String = "detailed",    // compact / standard / detailed / verbose
+        val collapseTiming: String = "completion",  // completion / next-input
+        val foldedReplies: String = "all",          // all / final
+        val performanceUsage: String = "detailed",  // compact / detailed
+        val showCodeView: Boolean = true,
+        val busyEnter: String = "queue",            // queue / steer
+        val defaultPermission: String = "workspace-write",
+        val language: String = "zh",                // zh / en
+        val uploadSessionLog: Boolean = false,
+        val defaultPreset: String = "standard",
+    )
+
+    fun extractUiPreferences(settings: Value?): UiPreferences {
+        if (settings == null) return UiPreferences()
+        val theme = settings.find("ui-theme")?.value
+        val chat = settings.find("ui-chat")?.value
+        val devTools = (settings.find("ui-settings") ?: settings.find("developer-tools"))?.value
+        val conv = settings.find("ui-conversation")?.value
+        val perm = (settings.find("permission") ?: settings.find("permission-presets"))?.value
+        val loc = settings.find("locale")?.value
+        val logUp = settings.find("session-log-deepseek")?.value
+        val preset = settings.find("agent-preset-registry")?.value
+
+        val rawAppearance = theme.str("preference")
+        val appearance = if (rawAppearance in setOf("light", "dark", "system")) rawAppearance!! else "system"
+        val rawTranscript = chat.str("transcriptView")
+        val transcriptView = when (rawTranscript) {
+            "compact", "standard", "detailed", "verbose" -> rawTranscript
+            "normal", "expanded" -> "detailed"
+            else -> "detailed"
+        }
+        val collapseTiming = chat.str("collapseTiming")?.takeIf { it == "completion" || it == "next-input" } ?: "completion"
+        val foldedReplies = chat.str("foldedReplies")?.takeIf { it == "all" || it == "final" } ?: "all"
+        val perfUsage = chat.str("performanceUsage")?.takeIf { it == "compact" || it == "detailed" } ?: "detailed"
+        val busyEnter = conv.str("busyEnter")?.takeIf { it == "queue" || it == "steer" } ?: "queue"
+        val rawLang = loc.str("preference") ?: "zh"
+
+        return UiPreferences(
+            appearance = appearance,
+            fontSize = (theme.num("fontSize")?.toInt() ?: 14).coerceIn(10, 22),
+            codeFontSize = (theme.num("codeFontSize")?.toInt() ?: 12).coerceIn(10, 16),
+            terminalFontSize = (theme.num("terminalFontSize")?.toInt() ?: 13).coerceIn(10, 20),
+            textFontFamily = theme.str("textFontFamily").orEmpty(),
+            transcriptView = transcriptView,
+            collapseTiming = collapseTiming,
+            foldedReplies = foldedReplies,
+            performanceUsage = perfUsage,
+            showCodeView = devTools.bool("enabled") ?: true,
+            busyEnter = busyEnter,
+            defaultPermission = perm.str("defaultPreset")?.takeIf { it.isNotBlank() } ?: "workspace-write",
+            language = rawLang,
+            uploadSessionLog = logUp.bool("enabled") ?: false,
+            defaultPreset = preset.str("selectedDefault")?.takeIf { it.isNotBlank() }
+                ?: preset.str("default")?.takeIf { it.isNotBlank() }
+                ?: "standard",
+        )
     }
 
     data class Namespace(
@@ -73,9 +136,10 @@ object DshSettingsSnapshot {
         fun busyEnterMode(): String? =
             find("ui-conversation")?.value?.str("busyEnter")?.takeIf { it == "queue" || it == "steer" }
 
-        /** DSH 官方 `permission-presets.defaultPreset`。 */
+        /** DSH 官方 `permission.defaultPreset`（兼容旧 `permission-presets`）。 */
         fun defaultPermissionPreset(): String? =
-            find("permission-presets")?.value?.str("defaultPreset")?.takeIf { it.isNotBlank() }
+            (find("permission") ?: find("permission-presets"))
+                ?.value?.str("defaultPreset")?.takeIf { it.isNotBlank() }
     }
 
     fun parse(value: JsonElement): Value {
@@ -228,45 +292,146 @@ object DshSettingsSnapshot {
     }
 
     fun classifySection(ns: String): TabSection = when {
-        ns == "settings" || ns == "ui-conversation" || ns == "permission-presets" ||
-            ns == "developer-tools" || ns.startsWith("session-log") || ns == "i18n" ||
-            ns == "locale" || ns.startsWith("ui-settings") -> TabSection.GENERAL
-        ns.contains("account") -> TabSection.ACCOUNT
-        ns.startsWith("llm") || ns.contains("default-model") -> TabSection.MODELS
         ns in setOf(
-            "agent-loop", "agent-preset-registry", "agent-instructions",
-            "subagent", "subagent-model-selection", "shell",
-            "web-search", "web-fetch", "compaction", "plan-mode",
-        ) || ns.startsWith("dsh-tool-") || ns.startsWith("tool-") -> TabSection.AGENT
-        ns.contains("plugin") || ns.contains("mcp") || ns.contains("market") -> TabSection.PLUGINS
-        else -> TabSection.ALL
+            "settings", "ui-conversation", "permission", "permission-presets", "developer-tools",
+            "i18n", "locale", "ui-theme", "ui-chat",
+        ) || ns.startsWith("session-log") || ns.startsWith("ui-settings") ||
+            ns.contains("account") -> TabSection.GENERAL
+        ns.startsWith("llm") || ns.contains("default-model") -> TabSection.MODELS
+        ns == "agent-preset-registry" -> TabSection.PRESETS
+        else -> TabSection.PLUGINS
     }
 
     /** 常见 ns → 中文设置分类；未知 ns 原样显示，避免编造名称。 */
     private fun friendlyName(ns: String): String = when {
-        ns.equals("ui-conversation", true) -> "对话与投递"
-        ns.equals("permission-presets", true) -> "默认权限预设"
+        ns.equals("ui-theme", true) -> "外观与字体"
+        ns.equals("ui-chat", true) -> "对话展示方式"
+        ns.equals("ui-conversation", true) -> "发送与队列"
+        ns.equals("ui-settings", true) -> "界面工作视图"
+        ns.equals("permission", true) || ns.equals("permission-presets", true) -> "默认权限模式"
         ns.equals("developer-tools", true) -> "代码工作视图"
-        ns.equals("session-log-deepseek", true) -> "Session Log 上传"
-        ns.equals("llm-deepseek", true) -> "DeepSeek API 提供方"
+        ns.equals("locale", true) -> "语言设置"
+        ns.equals("session-log-deepseek", true) -> "对话日志上传"
+        ns.equals("llm-deepseek", true) -> "DeepSeek 官方接口"
         ns.equals("llm-deepseek-account", true) -> "DeepSeek 账号模型"
-        ns.equals("llm-pi-ai", true) -> "第三方 / 自定义模型"
+        ns.equals("llm-pi-ai", true) -> "第三方与自定义模型"
         ns.equals("agent-default-model", true) -> "默认模型配置"
         ns.equals("deepseek-account", true) -> "DeepSeek 账号"
-        ns.equals("onboarding-settings", true) || ns.equals("account-onboarding", true) -> "账号引导设置"
+        ns.equals("onboarding-settings", true) || ns.equals("account-onboarding", true) -> "账号引导"
         ns.equals("agent-preset-registry", true) -> "Agent 预设"
-        ns.equals("agent-loop", true) -> "Agent 循环"
-        ns.equals("agent-instructions", true) -> "项目指令"
-        ns.equals("subagent", true) -> "子智能体限制"
+        ns.equals("agent-loop", true) -> "智能体执行循环"
+        ns.equals("agent-instructions", true) -> "工作区指令加载"
+        ns.equals("subagent", true) -> "子智能体协作"
         ns.equals("subagent-model-selection", true) -> "子智能体可用模型"
-        ns.equals("shell", true) -> "终端 (Shell)"
+        ns.equals("shell", true) -> "终端环境"
         ns.equals("web-search", true) -> "网页搜索"
-        ns.equals("web-fetch", true) -> "网页获取"
+        ns.equals("web-fetch", true) -> "网页读取"
         ns.equals("plugin-manager", true) -> "插件管理"
-        ns.equals("mcp-manager", true) -> "MCP 服务"
-        ns.equals("api-gateway", true) -> "网关传输"
-        ns.equals("settings", true) -> "通用设置"
+        ns.equals("mcp-manager", true) -> "MCP 扩展服务"
+        ns.equals("api-gateway", true) -> "远程网关服务"
+        ns.equals("settings", true) -> "基础通用设置"
         else -> ns
+    }
+
+    /** 常见插件模块名或字段 key 的全中文友好翻译（确保设置页零代码感）。 */
+    fun localizedPluginTitle(moduleName: String, serverTitle: String): String {
+        if (serverTitle.isNotBlank() && serverTitle != moduleName) return serverTitle
+        val bare = moduleName.substringAfterLast('/').removePrefix("dsh-")
+        return when (bare) {
+            "persona" -> "智能体角色设定"
+            "agent-instructions" -> "工作区指令加载"
+            "time-context" -> "时间感知"
+            "tool-bash", "bash-local", "bash-sandbox" -> "终端命令工具"
+            "tool-fs", "tool-fs-search" -> "文件读写与检索"
+            "tool-str-replace-editor" -> "精准文本编辑"
+            "tool-ask-user" -> "交互提问卡片"
+            "tool-todo" -> "任务清单管理"
+            "tool-goal" -> "长期目标追踪"
+            "tool-jobs" -> "后台任务管理"
+            "tool-schedule" -> "定时自动化任务"
+            "tool-subagent", "tool-subagent-control", "subagent" -> "子智能体调度"
+            "tool-agent-team", "agent-team" -> "多智能体团队"
+            "tool-web", "web-search-deepseek", "web-fetch-http" -> "网页搜索与抓取"
+            "tool-skill" -> "扩展技能加载"
+            "tool-office", "office-kit" -> "办公文档处理"
+            "tool-present" -> "结果可视化呈现"
+            "tool-workflow", "workflow-ptc" -> "编程工作流调度"
+            "system-prompt" -> "系统提示词装配"
+            "memory", "session-memory" -> "上下文与历史检索"
+            "mcp-manager" -> "扩展协议工具管理"
+            "plugin-manager" -> "内置扩展管理"
+            "permission-presets" -> "安全权限控制"
+            "user-approval" -> "工具越权审批"
+            "user-questions" -> "用户确认与提问"
+            "action-cards" -> "交互行动卡片"
+            "deliverables" -> "成果与文件交付"
+            "session-log-deepseek" -> "会话日志记录"
+            "llm-deepseek", "llm-deepseek-account", "llm-pi-ai" -> "模型接口适配"
+            else -> friendlyName(bare)
+        }
+    }
+
+    fun localizedFieldLabel(key: String): String = when (key) {
+        "preference" -> "当前选择"
+        "enabled" -> "启用"
+        "fontSize" -> "字号大小"
+        "codeFontSize" -> "代码字号"
+        "terminalFontSize" -> "终端字号"
+        "textFontFamily" -> "正文字体"
+        "codeFontFamily" -> "代码字体"
+        "terminalFontFamily" -> "终端字体"
+        "transcriptView" -> "工作步骤展示"
+        "collapseTiming" -> "工作步骤收起时机"
+        "foldedReplies" -> "收起后显示的回复"
+        "performanceUsage" -> "性能与用量"
+        "linkOpening" -> "链接打开方式"
+        "busyEnter" -> "繁忙时的发送行为"
+        "defaultPreset" -> "新会话默认权限"
+        "selectedDefault", "default" -> "新任务默认预设"
+        "model" -> "默认模型"
+        "provider" -> "模型提供方"
+        "baseURL", "baseUrl" -> "接口地址"
+        "apiKey", "token", "secret" -> "访问密钥"
+        "apiKeyEnv" -> "密钥凭据"
+        "maxSteps" -> "最大执行步数"
+        "maxDepth" -> "最大嵌套深度"
+        "maxTurns" -> "最大轮次"
+        "timeout", "timeoutMs" -> "超时时间"
+        "policy" -> "执行策略"
+        "mode" -> "运行模式"
+        "searchBilling" -> "搜索计费方式"
+        "fetchBilling" -> "网页获取计费方式"
+        else -> key
+    }
+
+    fun localizedOptionLabel(opt: String): String = when (opt) {
+        "light" -> "浅色"
+        "dark" -> "深色"
+        "system" -> "跟随系统"
+        "zh" -> "简体中文"
+        "en" -> "英文"
+        "compact" -> "简洁"
+        "standard" -> "标准"
+        "detailed" -> "详细"
+        "verbose" -> "完全展开"
+        "completion" -> "回答结束后"
+        "next-input" -> "下次有新消息时"
+        "all" -> "全部回复"
+        "final" -> "仅最终回答"
+        "sidebar" -> "应用内侧栏"
+        "new-tab" -> "默认浏览器"
+        "queue" -> "排队发送"
+        "steer" -> "立即插话"
+        "read-only" -> "只读访问"
+        "workspace-write" -> "工作区内修改"
+        "danger-full-access" -> "完全权限"
+        "auto" -> "自动按风险审批"
+        "ask" -> "每次询问授权"
+        "never" -> "禁止询问（自动拒绝）"
+        "ptc" -> "批量编程模式"
+        "minimal" -> "极简模式"
+        "cordis" -> "创造模式"
+        else -> opt
     }
 
     /** 从 DSH value 中找第一个可读标量，供摘要展示。 */

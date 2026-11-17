@@ -154,8 +154,8 @@ internal fun ReplicaInputBar(
                 Spacer(Modifier.width(8.dp))
                 Surface(
                     shape = RoundedCornerShape(18.dp),
-                    color = Color(0xFFF3F5F8),
-                    border = BorderStroke(1.dp, Color(0xFFE5E8EF)),
+                    color = ChipBg,
+                    border = BorderStroke(1.dp, BorderLight),
                     modifier = Modifier
                         .weight(1f, fill = false)
                         .clip(RoundedCornerShape(18.dp))
@@ -190,18 +190,19 @@ internal fun ReplicaInputBar(
                     StopButton(onCancel = onCancel)
                 } else {
                     val canSend = input.isNotBlank()
+                    val isLight = DshTheme.isLight
                     IconButton(
                         onClick = { if (canSend) onSend(input.trim()) },
                         enabled = canSend,
                         modifier = Modifier
                             .size(36.dp)
                             .clip(CircleShape)
-                            .background(if (canSend) LinkBlue else Color(0xFFD5D9E2)),
+                            .background(if (canSend) LinkBlue else if (isLight) Color(0xFFD5D9E2) else BubbleGray),
                     ) {
                         Icon(
                             Icons.Filled.ArrowUpward,
                             contentDescription = "发送",
-                            tint = Color.White,
+                            tint = if (canSend || isLight) Color.White else TextGray,
                             modifier = Modifier.size(19.dp),
                         )
                     }
@@ -218,9 +219,9 @@ private fun StopButton(onCancel: () -> Unit) {
         modifier = Modifier
             .size(36.dp)
             .clip(CircleShape)
-            .background(Color(0xFF1F2329)),
+            .background(TextWhite),
     ) {
-        Icon(Icons.Filled.Stop, contentDescription = "停止", tint = Color.White, modifier = Modifier.size(18.dp))
+        Icon(Icons.Filled.Stop, contentDescription = "停止", tint = BgBlack, modifier = Modifier.size(18.dp))
     }
 }
 
@@ -236,7 +237,7 @@ private fun MicButton(filled: Boolean) {
         Icon(
             Icons.Filled.Mic,
             contentDescription = "语音",
-            tint = if (filled) Color.White else Color(0xFF4B5563),
+            tint = if (filled) Color.White else TextGray,
             modifier = Modifier.size(20.dp),
         )
     }
@@ -258,15 +259,15 @@ private fun AddButton(
             modifier = Modifier
                 .size(36.dp)
                 .clip(CircleShape)
-                .background(Color(0xFFF2F3F5))
-                .border(1.dp, Color(0xFFE5E7EB), CircleShape),
+                .background(ChipBg)
+                .border(1.dp, BorderLight, CircleShape),
         ) {
-            Icon(Icons.Filled.Add, contentDescription = "添加", tint = Color(0xFF1F2329), modifier = Modifier.size(20.dp))
+            Icon(Icons.Filled.Add, contentDescription = "添加", tint = TextWhite, modifier = Modifier.size(20.dp))
         }
         DropdownMenu(
             expanded = menuExpanded,
             onDismissRequest = { onMenuExpandedChange(false) },
-            modifier = Modifier.background(SurfaceWhite),
+            containerColor = SurfaceWhite,
         ) {
             DropdownMenuItem(
                 text = { Text("选择模型：$modelName", color = TextWhite) },

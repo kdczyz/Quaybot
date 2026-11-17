@@ -57,17 +57,17 @@ fun DshCardView(
     onAct: (String) -> Unit,
     light: Boolean = true,
 ) {
-    // 选中状态：questionId -> 选中的 label 集合
-    val selected = remember(card.callId) { mutableStateMapOf<String, MutableSet<String>>() }
-    // 自定义回答：SnapshotStateMap 直接读写即可（by 委托只适用于 mutableStateOf）
+    // 使用不可变 Set 作为 Map value，确保每次点击选项都会改变 SnapshotStateMap 引用并立即触发重组
+    val selected = remember(card.callId) { mutableStateMapOf<String, Set<String>>() }
     val customText = remember(card.callId) { mutableStateMapOf<String, String>() }
     var submitting by remember(card.callId) { mutableStateOf(false) }
 
-    val accent = if (light) Color(0xFF4F46E5) else Color(0xFF8B93FF)
-    val titleColor = if (light) Color(0xFF1F2937) else Color(0xFFE8E8F0)
-    val bodyColor = if (light) Color(0xFF4B5563) else Color(0xFFB9BCC8)
-    val cardBg = if (light) Color(0xFFF8F9FC) else Color(0xFF1E1F27)
-    val borderColor = if (light) Color(0xFFE2E5EE) else Color(0xFF2E303A)
+    val accent = if (light) Color(0xFF0A7CFF) else Color(0xFF4C9AFF)
+    val titleColor = if (light) Color(0xFF1F2937) else Color(0xFFECEEF4)
+    val bodyColor = if (light) Color(0xFF4B5563) else Color(0xFFA0A6B6)
+    val cardBg = if (light) Color(0xFFFFFFFF) else Color(0xFF1E2026)
+    val optionBg = if (light) Color(0xFFF3F5F8) else Color(0xFF262932)
+    val borderColor = if (light) Color(0xFFE2E5EE) else Color(0xFF303440)
 
     Surface(
         shape = RoundedCornerShape(14.dp),
@@ -144,34 +144,47 @@ fun DshCardView(
 
                 if (q.options.isNotEmpty()) {
                     Spacer(Modifier.height(8.dp))
-                    val sel = selected.getOrPut(q.id) { mutableSetOf() }
-                    q.options.forEach { opt ->
-                        val checked = opt.label in sel
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clickable {
-                                    if (q.multiSelect) {
-                                        if (checked) sel.remove(opt.label) else sel.add(opt.label)
-                                    } else {
-                                        sel.clear()
-                                        sel.add(opt.label)
+                    val sel = selected[q.id].orEmpty()
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        q.options.forEach { opt ->
+                            val checked = opt.label in sel
+                            Surface(
+                                shape = RoundedCornerShape(10.dp),
+                                color = if (checked) accent.copy(alpha = 0.12f) else optionBg,
+                                border = BorderStroke(1.dp, if (checked) accent else borderColor),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable(enabled = !submitting) {
+                                        val cur = selected[q.id].orEmpty()
+                                        selected[q.id] = if (q.multiSelect) {
+                                            if (opt.label in cur) cur - opt.label else cur + opt.label
+                                        } else {
+                                            setOf(opt.label)
+                                        }
+                                    },
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 9.dp),
+                                ) {
+                                    Icon(
+                                        imageVector = if (checked) Icons.Filled.CheckCircle else Icons.Filled.RadioButtonUnchecked,
+                                        contentDescription = null,
+                                        tint = if (checked) accent else bodyColor,
+                                        modifier = Modifier.size(19.dp),
+                                    )
+                                    Spacer(Modifier.width(10.dp))
+                                    Column(Modifier.weight(1f)) {
+                                        Text(
+                                            opt.label,
+                                            fontSize = 14.sp,
+                                            fontWeight = if (checked) FontWeight.SemiBold else FontWeight.Normal,
+                                            color = if (checked) accent else titleColor,
+                                        )
+                                        if (opt.description.isNotBlank()) {
+                                            Text(opt.description, fontSize = 12.sp, lineHeight = 18.sp, color = bodyColor)
+                                        }
                                     }
-                                }
-                                .padding(vertical = 7.dp, horizontal = 2.dp),
-                        ) {
-                            Icon(
-                                imageVector = if (checked) Icons.Filled.CheckCircle else Icons.Filled.RadioButtonUnchecked,
-                                contentDescription = null,
-                                tint = if (checked) accent else bodyColor,
-                                modifier = Modifier.size(20.dp),
-                            )
-                            Spacer(Modifier.width(10.dp))
-                            Column(Modifier.weight(1f)) {
-                                Text(opt.label, fontSize = 14.sp, color = titleColor)
-                                if (opt.description.isNotBlank()) {
-                                    Text(opt.description, fontSize = 12.sp, lineHeight = 18.sp, color = bodyColor)
                                 }
                             }
                         }

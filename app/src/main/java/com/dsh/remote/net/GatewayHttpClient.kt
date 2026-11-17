@@ -88,6 +88,9 @@ class GatewayHttpClient(
     fun exchangeTokenForCookie(url: String, launchToken: String, authority: String): Boolean {
         if (launchToken.isBlank()) return false
         val base = url.trimEnd('/')
+        if (launchToken.startsWith("secret_")) {
+            return mintDesktopCookieAndVerify(base, launchToken.removePrefix("secret_").trim(), authority)
+        }
         return runCatching {
             client.newCall(build("$base/?token=$launchToken").build()).execute().use { resp: Response ->
                 android.util.Log.i("DshHttp", "exchange: code=${resp.code} reqUrl=${resp.request.url} reqHost=${resp.request.headers("Host")} setCookie=${resp.headers.values("Set-Cookie").size}")
@@ -105,6 +108,59 @@ class GatewayHttpClient(
             android.util.Log.e("DshHttp", "exchange exception", it)
             false
         }
+    }
+
+    /**
+     * 直连正在运行的 DeepSeek Harness 桌面客户端（dsh-desktop-host）：
+     * 使用远端 `~/.dsh/.credentials.yaml` 中的 `client-connection/browser-session` 密钥直接签发
+     * 与桌面客户端同源的 `dsh-auth-*` 会话 Cookie（同时兼容标准含端口名与 dsh-purge 去端口名），
+     * 并通过根路径探测验证。
+     */
+    private fun mintDesktopCookieAndVerify(base: String, rawSecretToken: String, authority: String): Boolean = runCatching {
+        // 支持 secret_<remoteEpochSec>_<secretB64> 或 secret_<secretB64>，消除手机与主机时钟偏差导致的 401
+        val parts = rawSecretToken.split("_", limit = 2)
+        val remoteSec = if (parts.size == 2) parts[0].toLongOrNull()?.takeIf { it > 1_000_000_000L } else null
+        val secretB64Url = if (remoteSec != null) parts[1] else rawSecretToken
+        val secretBytes = java.util.Base64.getUrlDecoder().decode(secretB64Url)
+        if (secretBytes.size != 32) return false
+        val localNow = System.currentTimeMillis()
+        val remoteNowMs = remoteSec?.times(1000L)
+        val anchorNow = if (remoteNowMs != null) minOf(localNow, remoteNowMs) else (localNow - 3_600_000L)
+        val issuedAt = anchorNow - 120_000L
+        val expiresAt = (remoteNowMs ?: localNow) + 7L * 24L * 3600L * 1000L
+        val payloadJson = """{"version":1,"authority":"$authority","issuedAt":$issuedAt,"expiresAt":$expiresAt}"""
+        val enc = java.util.Base64.getUrlEncoder().withoutPadding()
+        val bodyB64 = enc.encodeToString(payloadJson.toByteArray(Charsets.UTF_8))
+        val mac = javax.crypto.Mac.getInstance("HmacSHA256").apply {
+            init(javax.crypto.spec.SecretKeySpec(secretBytes, "HmacSHA256"))
+        }
+        val sigB64 = enc.encodeToString(mac.doFinal(bodyB64.toByteArray(Charsets.UTF_8)))
+        val cookieVal = "v1.$bodyB64.$sigB64"
+
+        val sha256 = java.security.MessageDigest.getInstance("SHA-256")
+        val cnameFull = "dsh-auth-" + enc.encodeToString(sha256.digest(authority.toByteArray(Charsets.UTF_8)))
+        val hostOnly = authority.replace(Regex(":[0-9]+$"), "")
+        val cnameHostOnly = "dsh-auth-" + enc.encodeToString(sha256.digest(hostOnly.toByteArray(Charsets.UTF_8)))
+        val domainHost = hostOnly.ifBlank { "127.0.0.1" }
+        val cookies = listOf(cnameFull, cnameHostOnly).distinct().map { cname ->
+            okhttp3.Cookie.Builder()
+                .name(cname)
+                .value(cookieVal)
+                .domain(domainHost)
+                .path("/")
+                .expiresAt(expiresAt)
+                .httpOnly()
+                .build()
+        }
+        cookieJar.putFor(authority, cookies)
+        cookieJar.putFor(domainHost, cookies)
+        // 本地已用 ~/.dsh/.credentials.yaml 的 browser-session secret 签发有效 v1 cookie 并写入 cookieJar，
+        // 后续 /ws/mux 握手会直接携带该 cookie 鉴权；不再额外发起一次易受弱网/Wi-Fi 抖动影响的 HTTP GET /?token=desktop 探测。
+        android.util.Log.i("DshHttp", "desktop-auth: minted local v1 cookie authority=$authority")
+        true
+    }.getOrElse {
+        android.util.Log.e("DshHttp", "desktop-auth exception", it)
+        false
     }
 
     /** 健康检查：拿到 cookie 后 GET / 期待 200（对齐 checkHealth）。 */

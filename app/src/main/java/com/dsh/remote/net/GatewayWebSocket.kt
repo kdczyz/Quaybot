@@ -80,7 +80,7 @@ class GatewayWebSocket(
     companion object {
         fun httpClientWithCookies(base: GatewayHttpClient, cookieJar: MemoryCookieJar): OkHttpClient =
             base.client.newBuilder()
-                .pingInterval(15, TimeUnit.SECONDS)  // 官方 mux 用 15s：DSH Host 空闲 ~30s 断链
+                .pingInterval(25, TimeUnit.SECONDS)  // 兼容局域网 Wi-Fi 大帧传输抖动，仍低于 DSH Host ~30s 空闲断链阈值
                 .build().also { /* cookieJar 与 base 共享同一实例 */ }
     }
 }

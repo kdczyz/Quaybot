@@ -62,13 +62,13 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.dsh.remote.gateway.LiveSession
 
-private val SheetBg = Color(0xFFF3F5F8)
-private val CardBg = Color(0xFFFFFFFF)
-private val CardBorder = Color(0xFFE3E7EE)
-private val InkPrimary = Color(0xFF1F2329)
-private val InkSecondary = Color(0xFF6B7280)
-private val AccentBlue = Color(0xFF0A7CFF)
-private val TrackBg = Color(0xFFEAEEF5)
+private val SheetBg: Color get() = BgBlack
+private val CardBg: Color get() = SurfaceWhite
+private val CardBorder: Color get() = BorderLight
+private val InkPrimary: Color get() = TextWhite
+private val InkSecondary: Color get() = TextGray
+private val AccentBlue: Color get() = LinkBlue
+private val TrackBg: Color get() = ChipBg
 
 private enum class ModelSheetPane { MAIN, ALL_MODELS, PERMISSIONS, DELIVERY }
 
@@ -272,21 +272,22 @@ private fun ModelMainPane(
             }
         }
         Spacer(Modifier.height(8.dp))
-        Surface(
-            shape = RoundedCornerShape(16.dp),
-            color = CardBg,
-            border = BorderStroke(1.dp, CardBorder),
-            modifier = Modifier.fillMaxWidth(),
-        ) {
-            if (efforts.isNotEmpty() && currentModel != null) {
-                EffortDotSelector(
-                    efforts = efforts,
-                    activeEffortId = activeEffortId,
-                    onSelectEffort = { eid ->
-                        onSelectModel(currentModel.provider, currentModel.model, eid)
-                    },
-                )
-            } else {
+        if (efforts.isNotEmpty() && currentModel != null) {
+            ThinkingEffortPixelSlider(
+                efforts = efforts,
+                activeEffortId = activeEffortId,
+                light = DshTheme.isLight,
+                onSelectEffort = { eid ->
+                    onSelectModel(currentModel.provider, currentModel.model, eid)
+                },
+            )
+        } else {
+            Surface(
+                shape = RoundedCornerShape(16.dp),
+                color = CardBg,
+                border = BorderStroke(1.dp, CardBorder),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
                 Text(
                     text = if (loading) "正在读取模型推理档位…" else "当前模型未声明可调思考档位（由服务端默认控制）",
                     fontSize = 12.5.sp,
@@ -556,80 +557,6 @@ private fun ServerPermissionsPane(
 }
 
 @Composable
-private fun EffortDotSelector(
-    efforts: List<LiveSession.ReasoningEffort>,
-    activeEffortId: String?,
-    onSelectEffort: (String) -> Unit,
-) {
-    val activeIdx = efforts.indexOfFirst { it.id == activeEffortId }.let { if (it >= 0) it else 0 }
-    Column(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 12.dp)) {
-        Box(
-            contentAlignment = Alignment.Center,
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(40.dp)
-                .clip(RoundedCornerShape(20.dp))
-                .background(TrackBg)
-                .padding(horizontal = 8.dp),
-        ) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween,
-                modifier = Modifier.fillMaxWidth(),
-            ) {
-                efforts.forEachIndexed { idx, effort ->
-                    val selected = idx == activeIdx
-                    Box(
-                        contentAlignment = Alignment.Center,
-                        modifier = Modifier
-                            .size(34.dp)
-                            .clip(CircleShape)
-                            .background(if (selected) AccentBlue.copy(alpha = 0.16f) else Color.Transparent)
-                            .border(
-                                width = if (selected) 1.5.dp else 0.dp,
-                                color = if (selected) AccentBlue else Color.Transparent,
-                                shape = CircleShape,
-                            )
-                            .clickable { onSelectEffort(effort.id) },
-                    ) {
-                        Box(
-                            Modifier
-                                .size(if (selected) 9.dp else 6.dp)
-                                .clip(CircleShape)
-                                .background(
-                                    when {
-                                        selected -> AccentBlue
-                                        idx < activeIdx -> AccentBlue.copy(alpha = 0.45f)
-                                        else -> Color(0xFFB4BCC9)
-                                    }
-                                ),
-                        )
-                    }
-                }
-            }
-        }
-        Spacer(Modifier.height(8.dp))
-        Row(
-            horizontalArrangement = Arrangement.SpaceBetween,
-            modifier = Modifier.fillMaxWidth().padding(horizontal = 4.dp),
-        ) {
-            efforts.forEachIndexed { idx, effort ->
-                val selected = idx == activeIdx
-                Text(
-                    text = effort.name,
-                    fontSize = 11.5.sp,
-                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
-                    color = if (selected) AccentBlue else InkSecondary,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.clickable { onSelectEffort(effort.id) },
-                )
-            }
-        }
-    }
-}
-
-@Composable
 private fun QuickTile(
     icon: ImageVector,
     title: String,
@@ -639,7 +566,12 @@ private fun QuickTile(
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    val bg = if (active) Color(0xFFEAF2FF) else CardBg
+    val isLight = DshTheme.isLight
+    val bg = when {
+        !active -> CardBg
+        isLight -> Color(0xFFEAF2FF)
+        else -> AccentBlue.copy(alpha = 0.16f)
+    }
     val borderColor = if (active) AccentBlue.copy(alpha = 0.35f) else CardBorder
     Surface(
         shape = RoundedCornerShape(14.dp),
@@ -658,7 +590,7 @@ private fun QuickTile(
                 modifier = Modifier
                     .size(28.dp)
                     .clip(CircleShape)
-                    .background(if (active) AccentBlue else Color(0xFFECEFF4)),
+                    .background(if (active) AccentBlue else ChipBg),
             ) {
                 Icon(
                     imageVector = icon,

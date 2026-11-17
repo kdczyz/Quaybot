@@ -266,4 +266,108 @@ object DshCards {
             })
         }),
     ))
+
+    /**
+     * 解析 `$events` waterfall `user-questions/request` 的请求载荷为交互卡片。
+     * 注意：阻塞模式 ask_user_question 有时只发 `questions[]` 而不带 `callId`，此时用 `waterfall:<eventId>` 作兜底键。
+     */
+    fun parseWaterfallQuestion(eventId: String, req: JsonObject?): Card? {
+        if (req == null) return null
+        val rawQs = req.arr("questions") ?: return null
+        val qs = rawQs.mapNotNull { q -> (q as? JsonObject)?.let { parseQuestion(it) } }
+        if (qs.isEmpty()) return null
+        val callId = req.s("callId") ?: "waterfall:$eventId"
+        val firstRaw = rawQs.firstOrNull() as? JsonObject
+        val intent = firstRaw?.get("intent") as? JsonObject
+        val intentKind = intent.s("kind")
+        val kind = when (intentKind) {
+            "plan-review" -> Kind.PLAN_REVIEW
+            "approval" -> Kind.APPROVAL
+            else -> Kind.QUESTION
+        }
+        val planBody = qs.firstOrNull { it.detail.isNotBlank() }?.detail ?: ""
+        val title = when (kind) {
+            Kind.PLAN_REVIEW -> "计划审查"
+            Kind.APPROVAL -> qs.firstOrNull()?.header ?: "需要确认"
+            else -> qs.firstOrNull()?.header ?: "需要你回答"
+        }
+        return Card(
+            callId = callId,
+            kind = kind,
+            title = title,
+            body = if (kind == Kind.PLAN_REVIEW) planBody else "",
+            questions = if (kind == Kind.PLAN_REVIEW) qs.filter { it.detail == planBody } else qs,
+            settled = false,
+            action = intent.s("approve") ?: "",
+            phase = "open",
+        )
+    }
+
+    fun encodeCard(c: Card): JsonObject = kotlinx.serialization.json.buildJsonObject {
+        put("callId", JsonPrimitive(c.callId))
+        put("kind", JsonPrimitive(c.kind.name))
+        put("title", JsonPrimitive(c.title))
+        if (c.body.isNotEmpty()) put("body", JsonPrimitive(c.body))
+        if (c.action.isNotEmpty()) put("action", JsonPrimitive(c.action))
+        if (c.phase.isNotEmpty()) put("phase", JsonPrimitive(c.phase))
+        put("settled", JsonPrimitive(c.settled))
+        if (c.answers.isNotEmpty()) {
+            put("answers", kotlinx.serialization.json.buildJsonObject {
+                c.answers.forEach { (k, v) -> put(k, JsonPrimitive(v)) }
+            })
+        }
+        if (c.questions.isNotEmpty()) {
+            put("questions", kotlinx.serialization.json.buildJsonArray {
+                c.questions.forEach { q ->
+                    add(kotlinx.serialization.json.buildJsonObject {
+                        put("id", JsonPrimitive(q.id))
+                        put("question", JsonPrimitive(q.question))
+                        if (q.header.isNotEmpty()) put("header", JsonPrimitive(q.header))
+                        if (q.detail.isNotEmpty()) put("detail", JsonPrimitive(q.detail))
+                        put("multiSelect", JsonPrimitive(q.multiSelect))
+                        if (q.options.isNotEmpty()) {
+                            put("options", kotlinx.serialization.json.buildJsonArray {
+                                q.options.forEach { opt ->
+                                    add(kotlinx.serialization.json.buildJsonObject {
+                                        put("label", JsonPrimitive(opt.label))
+                                        if (opt.description.isNotEmpty()) put("description", JsonPrimitive(opt.description))
+                                    })
+                                }
+                            })
+                        }
+                    })
+                }
+            })
+        }
+    }
+
+    fun decodeCard(o: JsonObject): Card? = runCatching {
+        val callId = o.s("callId") ?: return@runCatching null
+        val kind = runCatching { Kind.valueOf(o.s("kind") ?: "QUESTION") }.getOrDefault(Kind.QUESTION)
+        val qs = o.arr("questions").orEmpty().mapNotNull { (it as? JsonObject)?.let(::parseQuestion) }
+        val ans = (o["answers"] as? JsonObject)?.mapNotNull { (k, v) ->
+            runCatching { k to v.jsonPrimitive.content }.getOrNull()
+        }?.toMap().orEmpty()
+        Card(
+            callId = callId,
+            kind = kind,
+            title = o.s("title") ?: "需要你确认",
+            body = o.s("body") ?: "",
+            questions = qs,
+            settled = o.b("settled"),
+            answers = ans,
+            action = o.s("action") ?: "",
+            phase = o.s("phase") ?: "",
+        )
+    }.getOrNull()
+
+    fun encodeTodo(t: Todo): JsonObject = kotlinx.serialization.json.buildJsonObject {
+        put("content", JsonPrimitive(t.content))
+        put("status", JsonPrimitive(t.status))
+    }
+
+    fun decodeTodo(o: JsonObject): Todo? {
+        val content = o.s("content") ?: return null
+        return Todo(content, o.s("status") ?: "pending")
+    }
 }

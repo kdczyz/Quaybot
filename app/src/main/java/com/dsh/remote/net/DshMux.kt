@@ -105,7 +105,7 @@ class DshMux(
         .connectTimeout(10, TimeUnit.SECONDS)
         .readTimeout(20, TimeUnit.SECONDS)
         .followRedirects(false)
-        .pingInterval(15, TimeUnit.SECONDS) // 官方 mux 用 15s：DSH Host 空闲 ~30s 断链
+        .pingInterval(25, TimeUnit.SECONDS) // 兼容局域网 Wi-Fi 大帧传输抖动，仍低于 DSH Host ~30s 空闲断链阈值
         .build()
 
     /** 用于立即打断 reconnectLoop 退避睡眠的唤醒通道 */

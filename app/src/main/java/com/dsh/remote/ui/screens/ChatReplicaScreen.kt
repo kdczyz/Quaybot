@@ -38,10 +38,14 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.graphics.Shape
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
@@ -140,6 +144,7 @@ fun ChatReplicaScreen(
     dataSource: ChatReplicaDataSource,
     onMenuClick: () -> Unit = {},
     onInviteClick: () -> Unit = {},
+    rightSidebarContent: (@Composable () -> Unit)? = null,
     messageContent: @Composable (LazyListState, Dp) -> Unit = { listState, _ ->
         val messages by dataSource.messages.collectAsState()
         // 键盘展开/收起时不要用 animateScrollToItem 做动画滚动，
@@ -175,11 +180,19 @@ fun ChatReplicaScreen(
     val density = LocalDensity.current
     var inputBarHeightPx by remember { mutableIntStateOf(0) }
     val inputBarHeightDp = with(density) { inputBarHeightPx.toDp() }
-    val imeBottomPx = WindowInsets.ime.getBottom(density)
-    val navBottomPx = WindowInsets.navigationBars.getBottom(density)
+    val imeInsets = WindowInsets.ime
+    val navInsets = WindowInsets.navigationBars
+    val imeBottomPx = imeInsets.getBottom(density)
+    val navBottomPx = navInsets.getBottom(density)
     val currentBottomInsetPx = maxOf(imeBottomPx, navBottomPx)
     val currentBottomInsetDp = with(density) { currentBottomInsetPx.toDp() }
-    val bottomContentPaddingDp = currentBottomInsetDp + inputBarHeightDp + 16.dp
+    // 对列表底边距使用去抖稳态，避免键盘弹起每一动画帧全量重建 LazyColumn 测量；输入栏本身走 layout offset 60/120fps 逐帧跟手
+    var settledBottomInsetDp by remember { mutableStateOf(currentBottomInsetDp) }
+    LaunchedEffect(currentBottomInsetDp) {
+        kotlinx.coroutines.delay(90)
+        settledBottomInsetDp = currentBottomInsetDp
+    }
+    val bottomContentPaddingDp = settledBottomInsetDp + inputBarHeightDp + 16.dp
     var previousBottomInsetPx by remember { mutableIntStateOf(currentBottomInsetPx) }
     LaunchedEffect(currentBottomInsetPx) {
         val delta = currentBottomInsetPx - previousBottomInsetPx
@@ -203,11 +216,19 @@ fun ChatReplicaScreen(
         }
     }
 
+    // 任意收起侧边栏操作（滑动关闭、点击右侧主页面、新建/切换会话等）均自动收起主机切换胶囊
+    LaunchedEffect(showSidebar) {
+        if (!showSidebar && state.accountPanelExpanded) {
+            actions.onAccountCollapse()
+        }
+    }
+
     // 收起左右栏：先改本地显隐，再转发给 actions
     val closeSidebars: () -> Unit = {
         showSidebar = false
         showRightSidebar = false
         animateOffsetTo(0f)
+        if (state.accountPanelExpanded) actions.onAccountCollapse()
         actions.onCloseSidebar()
     }
 
@@ -263,7 +284,10 @@ fun ChatReplicaScreen(
                     val targetPx = when {
                         startPx > 0f -> {
                             if (velocityPx < -400f || currentPx < sidebarWidthPx * 0.5f) {
-                                showSidebar = false; showRightSidebar = false; 0f
+                                showSidebar = false; showRightSidebar = false
+                                if (state.accountPanelExpanded) actions.onAccountCollapse()
+                                actions.onCloseSidebar()
+                                0f
                             } else {
                                 showSidebar = true; showRightSidebar = false; sidebarWidthPx
                             }
@@ -320,20 +344,10 @@ fun ChatReplicaScreen(
                 if (isDragging) offsetAnim.value + dragOffsetPx < 0f else showRightSidebar
             }
         }
-        // 拖动进度 0~1：|总偏移| / 侧边栏宽。圆角、上下留白、描边都按它插值，
-        // 主页面随手指从屏幕边缘缓慢收缩，而不是拖动一开始就“啪”地跳成卡片（那是顿挫感的来源）；
-        // 松手落位动画时进度也跟着动，收起同样是渐变的。
-        val dragFraction = ((offsetAnim.value + dragOffsetPx).absoluteValue / sidebarWidthPx).coerceIn(0f, 1f)
-        val edgeGap = 12.dp * dragFraction
-        val cornerRadius = 28.dp * dragFraction
-        // 主页面要圆角要描边：左开是左上/左下圆角，右开是右上/右下圆角；
-        // 右侧侧边栏背板统一删掉（背景透明）就行，不改主页面的圆角描边
-        val mainShape: Shape = if (dragFraction > 0f) {
-            if (isRightSide) RoundedCornerShape(topEnd = cornerRadius, bottomEnd = cornerRadius)
-            else RoundedCornerShape(topStart = cornerRadius, bottomStart = cornerRadius)
-        } else {
-            RectangleShape
-        }
+        val rounded28Px = with(density) { 28.dp.toPx() }
+        val borderStrokePx = with(density) { 2.dp.toPx() }
+        val verticalShrinkPx = with(density) { 24.dp.toPx() }
+        val maxCornerShape = remember { RoundedCornerShape(28.dp) }
 
         // ---- 左侧边栏（在主页面下层），只在左开或向右拖时渲染 ----
         if (showLeft) {
@@ -353,9 +367,11 @@ fun ChatReplicaScreen(
                 onFolderToggle = { actions.onFolderToggle(it) },
                 accountPanelExpanded = state.accountPanelExpanded,
                 onAccountToggle = { actions.onAccountToggle() },
+                onAccountCollapse = { actions.onAccountCollapse() },
                 accounts = state.accounts,
                 selectedAccount = state.selectedAccount,
                 onAccountSelect = { actions.onAccountSelect(it) },
+                onAccountEdit = { actions.onAccountEdit(it) },
                 onAddConnection = { actions.onAddConnection() },
                 onSettingsClick = { actions.onSettingsClick() },
                 onSessionClick = {
@@ -370,47 +386,72 @@ fun ChatReplicaScreen(
             )
         }
 
-        // ---- 右侧边栏（在主页面下层）：DSH 官方原版轨迹时间线与事件账本，只在右开或向左拖时渲染 ----
+        // ---- 右侧边栏（在主页面下层）：只在右开或向左拖时渲染 ----
         if (showRight) {
-            ReplicaRightSidebar(
-                modifier = Modifier.align(Alignment.CenterEnd).statusBarsPadding(),
-                events = state.traceEvents,
-                items = state.traceChatItems,
-                hasMoreHistory = state.traceHasMoreHistory,
-                onLoadOlderHistory = { actions.onLoadOlderHistory() },
-                turns = state.traceTurns,
-                steps = state.traceSteps,
-                speedText = state.statSpeed,
-                cacheHitText = state.statCacheHit,
-                totalText = state.statTotal,
-            )
+            if (rightSidebarContent != null) {
+                Box(modifier = Modifier.align(Alignment.CenterEnd).statusBarsPadding()) {
+                    rightSidebarContent()
+                }
+            } else {
+                ReplicaRightSidebar(
+                    modifier = Modifier.align(Alignment.CenterEnd).statusBarsPadding(),
+                    events = state.traceEvents,
+                    items = state.traceChatItems,
+                    hasMoreHistory = state.traceHasMoreHistory,
+                    onLoadOlderHistory = { actions.onLoadOlderHistory() },
+                    turns = state.traceTurns,
+                    steps = state.traceSteps,
+                    speedText = state.statSpeed,
+                    cacheHitText = state.statCacheHit,
+                    totalText = state.statTotal,
+                    usageStats = state.usageStats,
+                    activeContextWindow = state.activeContextWindow,
+                    selectedTab = state.rightSidebarTab,
+                    onSelectTab = { actions.onRightSidebarTabSelect(it) },
+                )
+            }
         }
 
-        // ---- 主页面：展开时推开 + 圆角 + 描边 ----
-        // 侧边栏和主页面都是纯黑，只靠阴影看不出圆角，所以展开时
-        // 主页面上下各留 12dp 间隙，并加 2dp 描边勾出卡片轮廓。
-        // 横向拖动手势挂在根容器上（见上面 BoxWithConstraints 的 draggable），
-        // 这里只留视觉位移，不再自己接手势。
+        // ---- 主页面：拖动与圆角/缩放在 graphicsLayer + drawWithContent GPU 阶段完成，拖动过程中触发 0 次内容重组 ----
+        val borderColor = BorderLight
         Box(
             modifier = Modifier
-                // offset{} lambda 读 Animatable + 手指位：拖动中只走 layout，不重组内容
-                .offset { IntOffset((offsetAnim.value + dragOffsetPx).roundToInt(), 0) }
+                .graphicsLayer {
+                    val total = offsetAnim.value + dragOffsetPx
+                    val f = (total.absoluteValue / sidebarWidthPx).coerceIn(0f, 1f)
+                    translationX = total
+                    if (f > 0.001f && size.height > 1f) {
+                        val sy = ((size.height - verticalShrinkPx * f) / size.height).coerceIn(0.8f, 1f)
+                        scaleY = sy
+                        shape = RoundedCornerShape(rounded28Px * f)
+                        clip = true
+                    } else {
+                        scaleY = 1f
+                        shape = RectangleShape
+                        clip = false
+                    }
+                }
                 .fillMaxSize()
-                // 上下留白按拖动进度插值：从屏幕边缘缓慢收缩，不跳变
-                .padding(top = edgeGap, bottom = edgeGap)
-                // 键盘跟随见上面 listState 后的 bottomContentPaddingDp + dispatchRawDelta：
-                // 主页面保持全屏高度，不靠 imePadding 收缩，列表底部 padding 与滚动逐帧跟键盘走
-                // 主页面要圆角要描边，和左侧展开效果一样：圆角 28dp + 2dp 亮描边，
-                // 不要阴影晕染；右侧侧边栏背板已统一删掉（背景透明），不用改主页面
-                .shadow(0.dp, mainShape)
-                .clip(mainShape)
-                .then(if (dragFraction > 0f) Modifier.border(2.dp, BorderLight.copy(alpha = dragFraction), mainShape) else Modifier)
                 .background(BgBlack)
+                .drawWithContent {
+                    drawContent()
+                    val total = offsetAnim.value + dragOffsetPx
+                    val f = (total.absoluteValue / sidebarWidthPx).coerceIn(0f, 1f)
+                    if (f > 0.001f) {
+                        drawRect(Color.Black.copy(alpha = 0.14f * f))
+                        val r = rounded28Px * f
+                        drawRoundRect(
+                            color = borderColor.copy(alpha = f),
+                            cornerRadius = CornerRadius(r, r),
+                            style = Stroke(width = borderStrokePx),
+                        )
+                    }
+                }
         ) {
             // 消息区：默认是 dataSource 的复刻气泡列表；接 remote 时由调用方传 RemoteMessageList
             messageContent(listState, bottomContentPaddingDp)
 
-            // 悬浮底部输入栏
+            // 悬浮底部输入栏（在 layout 阶段跟随键盘高度变化，顺滑零重组）
             ReplicaInputBar(
                 input = state.input,
                 onInputChange = { actions.onInputChange(it) },
@@ -424,26 +465,20 @@ fun ChatReplicaScreen(
                 modifier = Modifier
                     .fillMaxWidth()
                     .align(Alignment.BottomCenter)
-                    // 量输入框自身高度（onSizeChanged 在底部内边距之前，只量胶囊本身），
-                    // 同步给列表的底部 contentPadding；底部内边距 = 键盘/导航栏实时高度，
-                    // 输入胶囊贴在键盘上方（1.7.2 没有 navigationBarsWithImePadding）
                     .onSizeChanged { inputBarHeightPx = it.height }
-                    .padding(bottom = currentBottomInsetDp)
+                    .offset {
+                        val bottomPx = maxOf(imeInsets.getBottom(this), navInsets.getBottom(this))
+                        IntOffset(0, -bottomPx)
+                    }
                     .padding(start = 16.dp, end = 16.dp, bottom = 16.dp)
             )
 
-            // 展开时点主页面任意处收起侧边栏（左或右）。
-            // 灰色透明遮罩：盖在中间会话页内容（消息列表 + 输入栏）之上，
-            // 位置在主页面 Box 内部、clip(mainShape) 之后，所以它天然被弧线圆角裁剪，
-            // 只出现在卡片轮廓以内，不会漫到侧边栏或屏幕边缘。
-            // 透明度跟拖动进度 dragFraction 插值（完全展开约 14% 黑，视觉上是灰化），
-            // 跟手拖动与落位动画过程中渐显渐隐，不会「啪」地一下跳出来；
-            // 关到底（总偏移 0）时 overlayVisible 变 false，遮罩直接卸载，不残留点击拦截。
+            // 展开时点主页面任意处收起侧边栏（左或右），透明点击拦截层（视觉变暗已由 drawWithContent GPU 绘制）
             if (overlayVisible) {
                 Box(
                     modifier = Modifier
                         .fillMaxSize()
-                        .background(Color.Black.copy(alpha = 0.14f * dragFraction))
+                        .clip(maxCornerShape)
                         .clickable { closeSidebars() }
                 )
             }
@@ -453,17 +488,21 @@ fun ChatReplicaScreen(
         // statusBarsPadding 给系统状态栏留出空间（MainActivity 是 edge-to-edge）
         ReplicaTopBar(
             modifier = Modifier
-                // 横向跟主页面走；纵向跟着卡片下移 12dp*进度（卡片上下收缩时顶栏不悬空），
-                // offset{} lambda 在布局阶段算，不重组
-                .offset {
+                .graphicsLayer {
                     val total = offsetAnim.value + dragOffsetPx
                     val fraction = (total.absoluteValue / sidebarWidthPx).coerceIn(0f, 1f)
-                    IntOffset(total.roundToInt(), (gapPx * fraction).roundToInt())
+                    translationX = total
+                    translationY = gapPx * fraction
                 }
                 .fillMaxWidth()
                 .align(Alignment.TopCenter)
                 .statusBarsPadding()
                 .padding(top = 8.dp, start = 16.dp, end = 16.dp),
+            connectionBannerText = state.connectionBannerText,
+            connectionBannerBusy = state.connectionBannerBusy,
+            connectionBannerSuccess = state.connectionBannerSuccess,
+            connectionBannerError = state.connectionBannerError,
+            onBannerClick = { actions.onBannerClick() },
             onMenuClick = {
                 showSidebar = true
                 showRightSidebar = false
@@ -497,6 +536,7 @@ fun ChatReplicaScreen(
     var selectedMode by remember { mutableStateOf(ChatMode.BOT) }
     var selectedAccount by remember { mutableStateOf(0) }
     var accountPanelExpanded by remember { mutableStateOf(false) }
+    var rightSidebarTab by remember { mutableStateOf("trajectory") }
     val folders = remember {
         mutableStateListOf<ReplicaFolder>().apply { addAll(ChatReplicaUiState().folders) }
     }
@@ -539,7 +579,7 @@ fun ChatReplicaScreen(
             )
         }
         override fun onCloseSidebar() {
-            // 显隐归完整入口内部管，这里不用再做
+            accountPanelExpanded = false
         }
         override fun onFolderToggle(folderId: String) {
             val index = folders.indexOfFirst { it.id == folderId }
@@ -573,6 +613,7 @@ fun ChatReplicaScreen(
             updateSession(sessionId) { it.copy(archived = true) }
         }
         override fun onAccountToggle() { accountPanelExpanded = !accountPanelExpanded }
+        override fun onAccountCollapse() { accountPanelExpanded = false }
         override fun onAccountSelect(index: Int) {
             selectedAccount = index
             accountPanelExpanded = false
@@ -583,6 +624,9 @@ fun ChatReplicaScreen(
         override fun onSettingsClick() {
             // 独立运行默认空实现：等 remote 的设置页
         }
+        override fun onRightSidebarTabSelect(tab: String) {
+            rightSidebarTab = tab
+        }
     }
 
     val state = ChatReplicaUiState(
@@ -591,7 +635,8 @@ fun ChatReplicaScreen(
         selectedAccount = selectedAccount,
         accountPanelExpanded = accountPanelExpanded,
         folders = folders,
-        traceItems = emptyList()
+        traceItems = emptyList(),
+        rightSidebarTab = rightSidebarTab,
     )
     ChatReplicaScreen(state, actions, dataSource, onMenuClick, onInviteClick)
 }

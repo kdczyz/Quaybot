@@ -34,7 +34,11 @@ import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
+import com.dsh.remote.ui.md.LocalDshCodeFontSizeSp
+import com.dsh.remote.ui.md.LocalDshFontFamily
+import com.dsh.remote.ui.md.LocalDshTextFontSizeSp
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
@@ -45,6 +49,7 @@ import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
@@ -83,48 +88,56 @@ internal fun RemoteMessageList(
     onCardAnswer: (String, List<DshCards.AnswerItem>) -> Unit = { _, _ -> },
     onCardAct: (String, String) -> Unit = { _, _ -> },
     onApprovalRespond: (String, Boolean) -> Unit = { _, _ -> },
+    onVisibleAnchorChanged: (turn: Int, seq: Int) -> Unit = { _, _ -> },
 ) {
-    if (light) {
-        MaterialTheme(
-            colorScheme = lightColorScheme(
-                primary = Color(0xFF0A7CFF),
-                onSurface = Color(0xFF1F2329),
-                onSurfaceVariant = Color(0xFF6B7280),
-                surface = Color(0xFFFFFFFF),
-                surfaceVariant = Color(0xFFE6E9EF),
-                outlineVariant = Color(0xFFE2E5EE),
-            )
-        ) {
-            CompositionLocalProvider(LocalContentColor provides Color(0xFF1F2329)) {
-                RemoteMessageListContent(
-                    live = live,
-                    listState = listState,
-                    modifier = modifier,
-                    contentPadding = contentPadding,
-                    light = true,
-                    cards = cards,
-                    todos = todos,
-                    approvals = approvals,
-                    onCardAnswer = onCardAnswer,
-                    onCardAct = onCardAct,
-                    onApprovalRespond = onApprovalRespond,
-                )
-            }
-        }
-    } else {
-        RemoteMessageListContent(
-            live = live,
-            listState = listState,
-            modifier = modifier,
-            contentPadding = contentPadding,
-            light = false,
-            cards = cards,
-            todos = todos,
-            approvals = approvals,
-            onCardAnswer = onCardAnswer,
-            onCardAct = onCardAct,
-            onApprovalRespond = onApprovalRespond,
+    val uiPrefs = DshTheme.prefs
+    val textSp = DshTheme.textFontSizeSp
+    val codeSp = DshTheme.codeFontSizeSp
+    val fontFam = DshTheme.fontFamily
+    val scheme = if (light) {
+        lightColorScheme(
+            primary = LinkBlue,
+            onSurface = TextWhite,
+            onSurfaceVariant = TextGray,
+            surface = SurfaceWhite,
+            surfaceVariant = ChipBg,
+            outlineVariant = BorderLight,
         )
+    } else {
+        darkColorScheme(
+            primary = LinkBlue,
+            onSurface = TextWhite,
+            onSurfaceVariant = TextGray,
+            surface = SurfaceWhite,
+            surfaceVariant = ChipBg,
+            outlineVariant = BorderLight,
+        )
+    }
+    MaterialTheme(colorScheme = scheme) {
+        CompositionLocalProvider(
+            LocalContentColor provides TextWhite,
+            LocalDshTextFontSizeSp provides textSp,
+            LocalDshCodeFontSizeSp provides codeSp,
+            LocalDshFontFamily provides fontFam,
+        ) {
+            RemoteMessageListContent(
+                live = live,
+                listState = listState,
+                modifier = modifier,
+                contentPadding = contentPadding,
+                light = light,
+                transcriptView = uiPrefs.transcriptView,
+                collapseTiming = uiPrefs.collapseTiming,
+                foldedReplies = uiPrefs.foldedReplies,
+                cards = cards,
+                todos = todos,
+                approvals = approvals,
+                onCardAnswer = onCardAnswer,
+                onCardAct = onCardAct,
+                onApprovalRespond = onApprovalRespond,
+                onVisibleAnchorChanged = onVisibleAnchorChanged,
+            )
+        }
     }
 }
 
@@ -135,20 +148,34 @@ private fun RemoteMessageListContent(
     modifier: Modifier = Modifier,
     contentPadding: PaddingValues = PaddingValues(0.dp),
     light: Boolean = false,
+    transcriptView: String = "detailed",
+    collapseTiming: String = "completion",
+    foldedReplies: String = "all",
     cards: List<DshCards.Card> = emptyList(),
     todos: List<DshCards.Todo> = emptyList(),
     approvals: List<LiveSession.PendingApproval> = emptyList(),
     onCardAnswer: (String, List<DshCards.AnswerItem>) -> Unit = { _, _ -> },
     onCardAct: (String, String) -> Unit = { _, _ -> },
     onApprovalRespond: (String, Boolean) -> Unit = { _, _ -> },
+    onVisibleAnchorChanged: (turn: Int, seq: Int) -> Unit = { _, _ -> },
 ) {
     val items by live.itemsFlow.collectAsState()
     val running by live.runningFlow.collectAsState()
     val turnStartTime by live.turnStartTimeFlow.collectAsState()
     val activeSessionId by live.sessionIdFlow.collectAsState()
 
-    val flowEntries = remember(items, running) {
-        DshChatModel.buildFlowEntries(items, running)
+    val flowEntries = remember(items, running, transcriptView, foldedReplies) {
+        DshChatModel.buildFlowEntries(items, running, transcriptView, foldedReplies)
+    }
+    val latestTurn = remember(flowEntries) {
+        flowEntries.maxOfOrNull {
+            when (it) {
+                is DshChatModel.FlowEntry.UserRow -> it.item.turn
+                is DshChatModel.FlowEntry.AssistantRow -> it.item.turn
+                is DshChatModel.FlowEntry.ProcessGroup -> it.turn
+                else -> 0
+            }
+        } ?: 0
     }
     val entryKeys = remember(flowEntries) { uniqueKeysFor(flowEntries) { it.key } }
     val approvalKeys = remember(approvals) { uniqueKeysFor(approvals) { "approval#${it.eventId}" } }
@@ -211,13 +238,56 @@ private fun RemoteMessageListContent(
         (if (running) 1 else 0) +
         cards.size +
         approvals.size
+    val tailTextLen = items.lastOrNull()?.text?.length ?: 0
 
-    LaunchedEffect(items, totalRenderCount, autoFollow) {
+    LaunchedEffect(totalRenderCount, tailTextLen, autoFollow) {
         if (!autoFollow || totalRenderCount <= 0) return@LaunchedEffect
         val last = totalRenderCount - 1
         val isNewRow = totalRenderCount > rememberedCount
         rememberedCount = totalRenderCount
-        safeScrollTo(listState, last, animate = isNewRow && rememberedCount > 1)
+        // 新增一条独立消息时柔和滚动；流式逐字变长时直接无动画跟底，避免每 50ms 重建协程打断帧率
+        safeScrollTo(listState, last, animate = isNewRow && rememberedCount > 1 && !running)
+    }
+
+    // 追踪主聊天视口当前停留的消息轮次与 seq，供右侧轨迹侧边栏打开时自动定位
+    val todosOffset = if (todos.isNotEmpty()) 1 else 0
+    val anchorCallback by rememberUpdatedState(onVisibleAnchorChanged)
+    LaunchedEffect(listState, flowEntries, todosOffset, autoFollow) {
+        snapshotFlow {
+            if (flowEntries.isEmpty()) return@snapshotFlow null
+            val entry = if (autoFollow) {
+                flowEntries.last()
+            } else {
+                val info = listState.layoutInfo
+                val visible = info.visibleItemsInfo
+                if (visible.isEmpty()) {
+                    flowEntries.last()
+                } else {
+                    val midY = (info.viewportStartOffset + info.viewportEndOffset) / 2
+                    val picked = visible.minByOrNull { item ->
+                        val center = item.offset + item.size / 2
+                        kotlin.math.abs(center - midY)
+                    } ?: visible.first()
+                    val flowIdx = (picked.index - todosOffset).coerceIn(0, flowEntries.lastIndex)
+                    flowEntries[flowIdx]
+                }
+            }
+            when (entry) {
+                is DshChatModel.FlowEntry.UserRow -> entry.item.turn to entry.item.seq
+                is DshChatModel.FlowEntry.AssistantRow -> entry.item.turn to entry.item.seq
+                is DshChatModel.FlowEntry.ProcessGroup -> {
+                    val seq = entry.members.lastOrNull()?.item?.seq
+                        ?: entry.members.firstOrNull()?.item?.seq
+                        ?: 0
+                    entry.turn to seq
+                }
+                is DshChatModel.FlowEntry.RetryRow -> entry.item.turn to entry.item.seq
+                is DshChatModel.FlowEntry.CompactionRow -> entry.item.turn to entry.item.seq
+                is DshChatModel.FlowEntry.NoticeRow -> entry.item.turn to entry.item.seq
+            }
+        }.collect { anchor ->
+            if (anchor != null) anchorCallback(anchor.first, anchor.second)
+        }
     }
 
     if (flowEntries.isEmpty() && !running && cards.isEmpty() && approvals.isEmpty() && todos.isEmpty()) {
@@ -268,10 +338,13 @@ private fun RemoteMessageListContent(
                     Spacer(Modifier.height(10.dp))
                 }
                 is DshChatModel.FlowEntry.ProcessGroup -> {
+                    val defaultOpen = transcriptView == "verbose" ||
+                        (collapseTiming == "next-input" && entry.turn > 0 && entry.turn == latestTurn)
+                    val curExpanded = expandedGroups[entry.key] ?: defaultOpen
                     DshProcessGroupRow(
                         group = entry,
-                        expanded = expandedGroups[entry.key] ?: false,
-                        onToggle = { expandedGroups[entry.key] = !(expandedGroups[entry.key] ?: false) },
+                        expanded = curExpanded,
+                        onToggle = { expandedGroups[entry.key] = !curExpanded },
                         expandedTools = expandedTools,
                         light = light,
                     )
@@ -431,11 +504,13 @@ private fun UserBubble(text: String, light: Boolean = false, images: Int = 0, fi
         ) {
             Column(Modifier.padding(horizontal = 14.dp, vertical = 10.dp)) {
                 if (text.isNotBlank()) {
+                    val bodySp = DshTheme.textFontSizeSp
                     Text(
                         text,
-                        color = if (light) Color(0xFF1F2329) else Color.Unspecified,
-                        fontSize = 15.5.sp,
-                        lineHeight = 23.sp,
+                        color = if (light) Color(0xFF1F2329) else Color(0xFFECEEF4),
+                        fontFamily = DshTheme.fontFamily,
+                        fontSize = bodySp.sp,
+                        lineHeight = (bodySp * 1.5f).sp,
                     )
                 }
                 if (images > 0 || files > 0) {
@@ -610,11 +685,13 @@ private fun DshNoticeRow(item: ChatTranscript.ChatItem, light: Boolean) {
  */
 @Composable
 private fun StreamingPlainText(text: String) {
+    val bodySp = DshTheme.textFontSizeSp
     Column(Modifier.fillMaxWidth()) {
         Text(
             text = "$text ▍",
-            fontSize = 15.5.sp,
-            lineHeight = 26.sp,
+            fontFamily = DshTheme.fontFamily,
+            fontSize = bodySp.sp,
+            lineHeight = (bodySp * 1.62f).sp,
         )
     }
 }

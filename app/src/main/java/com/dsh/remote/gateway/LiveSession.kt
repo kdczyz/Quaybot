@@ -8,6 +8,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
@@ -32,12 +33,14 @@ import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.doubleOrNull
 import kotlinx.serialization.json.intOrNull
+import kotlinx.serialization.json.longOrNull
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.put
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import kotlin.math.roundToInt
 
 /**
  * 一条可用会话连接：隧道/登录/ready 完成，可收发。
@@ -88,7 +91,22 @@ class LiveSession(
         val steps: Int,
         val speedText: String?,
         val cacheHitText: String?,
-        val totalText: String?
+        val totalText: String?,
+        val cacheHitPercent: Int? = null,
+        val totalTokens: Long = 0L,
+        val uncachedInputTokens: Long = 0L,
+        val cacheReadTokens: Long = 0L,
+        val cacheWriteTokens: Long = 0L,
+        val outputTokens: Long = 0L,
+        val modelMs: Long = 0L,
+        val toolMs: Long = 0L,
+        val avgTtftMs: Double? = null,
+        val contextUsedTokens: Long = 0L,
+        val contextWindowTokens: Long = 0L,
+        val compactionPercent: Int? = null,
+        val systemPromptTokens: Long = 0L,
+        val toolDefTokens: Long = 0L,
+        val conversationTokens: Long = 0L,
     )
     private val _usageFlow = MutableStateFlow<SessionUsageStats?>(null)
     val usageFlow: StateFlow<SessionUsageStats?> = _usageFlow
@@ -132,6 +150,7 @@ class LiveSession(
         val badge: String = "",
         val efforts: List<ReasoningEffort> = emptyList(),
         val defaultEffort: String? = null,
+        val contextWindow: Long? = null,
     )
     data class ModelSelection(
         val provider: String,
@@ -147,6 +166,39 @@ class LiveSession(
     val defaultModel: StateFlow<ModelSelection?> = _defaultModel
     @Volatile var lastModelError: String? = null
         private set
+
+    private val modelMutationGen = AtomicInteger(0)
+    @Volatile private var settledModelGen = 0
+    private val permMutationGen = AtomicInteger(0)
+    @Volatile private var settledPermGen = 0
+
+    /** 本地立即乐观更新当前模型与思考档位（不等待远端 RPC，防旧投影倒灌）。 */
+    fun setOptimisticModel(
+        provider: String,
+        model: String,
+        modelName: String? = null,
+        reasoningEffort: String? = null,
+    ): Int {
+        val gen = modelMutationGen.incrementAndGet()
+        val match = _modelCatalog.value?.firstOrNull { it.provider == provider && it.modelId == model }
+        _currentModel.value = ModelSelection(
+            provider = provider,
+            model = model,
+            modelName = modelName ?: match?.modelName ?: model,
+            reasoningEffort = reasoningEffort ?: match?.defaultEffort,
+        )
+        return gen
+    }
+
+    /** 本地立即乐观更新当前权限预设。 */
+    fun setOptimisticPermission(preset: String): Int {
+        val gen = permMutationGen.incrementAndGet()
+        _permissionFlow.value = preset
+        return gen
+    }
+
+    private fun hasPendingModelSync(): Boolean = modelMutationGen.get() > settledModelGen
+    private fun hasPendingPermSync(): Boolean = permMutationGen.get() > settledPermGen
 
     /** Prompt delivery mode: "queue" (append a turn) or "steer" (interrupt the
      *  running turn). DSH's only session-level behaviour control via RPC. */
@@ -258,8 +310,30 @@ class LiveSession(
     private val _approvalsFlow = MutableStateFlow<List<PendingApproval>>(emptyList())
     val approvalsFlow: StateFlow<List<PendingApproval>> = _approvalsFlow
 
+    /** 全局挂起的工具审批请求（按 eventId 存储，不随切会话或启动时 sessionId 尚未就绪而丢弃）。 */
+    private val pendingApprovalsById = java.util.concurrent.ConcurrentHashMap<String, PendingApproval>()
+
+    /** `$events` waterfall `user-questions/request`：阻塞/前台限时提问必须经 `$events/result` 提交。 */
+    private data class PendingQuestionWaterfall(
+        val eventId: String,
+        val agentId: String,
+        val card: DshCards.Card,
+    )
+    private val pendingQuestionWaterfalls = java.util.concurrent.ConcurrentHashMap<String, PendingQuestionWaterfall>()
+
     /** 从 tool/call 构建的卡片（按 callId 索引）；投影刷新时与投影卡片合并去重。 */
     private val toolCards = java.util.concurrent.ConcurrentHashMap<String, DshCards.Card>()
+
+    private fun publishApprovals() {
+        val sid = sessionId
+        if (sid.isBlank()) {
+            _approvalsFlow.value = emptyList()
+            return
+        }
+        _approvalsFlow.value = pendingApprovalsById.values
+            .filter { it.agentId == sid || it.agentId.isBlank() }
+            .toList()
+    }
 
     /**
      * 收到 ask_user_question / propose_action 的 tool/call：
@@ -273,14 +347,52 @@ class LiveSession(
         _cardsFlow.value = mergeCards()
     }
 
-    /** 投影卡片 + 工具行卡片合并（同一 callId 以投影为准，投影已含结算状态）。 */
+    /** 从当前 transcript 扫描尚未收到 tool/result 的 ask_user_question / propose_action，防止重启或 snapshot 重建丢失卡片。 */
+    private fun rebuildUnresolvedToolCardsFromTranscript() {
+        val settledIds = projectedCards.filter { it.settled }.mapTo(HashSet()) { it.callId }
+        val activeIds = HashSet<String>()
+        for (item in transcript.items()) {
+            if (item.kind != ChatTranscript.Kind.Tool) continue
+            val t = item.tool ?: continue
+            if (t.name != "ask_user_question" && t.name != "propose_action") continue
+            val cid = t.callId
+            if (cid.isBlank()) continue
+            val unresolved = item.toolStatus == ChatTranscript.ToolStatus.RUNNING ||
+                item.toolStatus == ChatTranscript.ToolStatus.AWAITING_APPROVAL ||
+                item.toolStatus == ChatTranscript.ToolStatus.STREAMING
+            if (unresolved && cid !in settledIds) {
+                activeIds += cid
+                if (!toolCards.containsKey(cid)) {
+                    DshCards.cardOfToolCall(cid, t.name, t.arguments)?.let { card ->
+                        toolCards[cid] = card
+                    }
+                }
+            } else {
+                toolCards.remove(cid)
+            }
+        }
+        _cardsFlow.value = mergeCards()
+    }
+
+    /** 投影卡片 + waterfall 提问卡 + 工具行卡片合并（同一 callId 以投影已结算/活跃状态优先）。 */
     private fun mergeCards(): List<DshCards.Card> {
         val projected = projectedCards
         val byId = projected.associateBy { it.callId }
         val out = mutableListOf<DshCards.Card>()
         out.addAll(projected)
+        val seenIds = HashSet(byId.keys)
+        val sid = sessionId
+        for (wf in pendingQuestionWaterfalls.values) {
+            if (sid.isNotBlank() && wf.agentId.isNotBlank() && wf.agentId != sid) continue
+            if (wf.card.callId in seenIds) continue
+            seenIds += wf.card.callId
+            out += wf.card
+        }
         for ((id, c) in toolCards) {
-            if (!byId.containsKey(id)) out.add(c)
+            if (id !in seenIds) {
+                seenIds += id
+                out += c
+            }
         }
         return out
     }
@@ -308,13 +420,13 @@ class LiveSession(
         (values["permissions"] as? JsonObject)?.get("currentValue")
             ?.let { runCatching { it.jsonPrimitive.content }.getOrNull() }
             ?.takeIf { it.isNotEmpty() }
-            ?.let { _permissionFlow.value = it }
+            ?.let { if (!hasPendingPermSync()) _permissionFlow.value = it }
         (values["modelSelection"] as? JsonObject)?.let { ms ->
             val next = (ms["next"] as? JsonObject) ?: (ms["current"] as? JsonObject)
             val provider = next.str("provider")
             val model = next.str("model")
             val effort = next.str("reasoningEffort")
-            if (!provider.isNullOrBlank() && !model.isNullOrBlank()) {
+            if (!provider.isNullOrBlank() && !model.isNullOrBlank() && !hasPendingModelSync()) {
                 val matched = _modelCatalog.value?.firstOrNull { it.provider == provider && it.modelId == model }
                 _currentModel.value = ModelSelection(
                     provider = provider,
@@ -324,9 +436,16 @@ class LiveSession(
                 )
             }
         }
-        if (!partial || values.containsKey("sessionStats") || values.containsKey("tokenUsage")) {
+        if (!partial || values.containsKey("sessionStats") || values.containsKey("tokenUsage") ||
+            values.containsKey("contextUsage") || values.containsKey("contextStats") ||
+            values.containsKey("context") || values.containsKey("compaction")
+        ) {
             if (values.containsKey("sessionStats")) latestStatsObj = values["sessionStats"] as? JsonObject
             if (values.containsKey("tokenUsage")) latestUsageObj = values["tokenUsage"] as? JsonObject
+            if (values.containsKey("contextUsage")) latestContextObj = values["contextUsage"] as? JsonObject
+            else if (values.containsKey("contextStats")) latestContextObj = values["contextStats"] as? JsonObject
+            else if (values.containsKey("context")) latestContextObj = values["context"] as? JsonObject
+            if (values.containsKey("compaction")) latestCompactionObj = values["compaction"] as? JsonObject
             recomputeUsageStats()
         }
     }
@@ -335,31 +454,107 @@ class LiveSession(
     @Volatile private var latestProjectedActions: List<DshCards.Card> = emptyList()
     @Volatile private var latestStatsObj: JsonObject? = null
     @Volatile private var latestUsageObj: JsonObject? = null
+    @Volatile private var latestContextObj: JsonObject? = null
+    @Volatile private var latestCompactionObj: JsonObject? = null
+
+    private fun JsonObject?.numLong(vararg keys: String): Long? {
+        if (this == null) return null
+        for (k in keys) {
+            val v = (get(k) as? JsonPrimitive)?.let { it.longOrNull ?: it.doubleOrNull?.toLong() }
+            if (v != null) return v
+        }
+        return null
+    }
+
+    private fun JsonObject?.numDouble(vararg keys: String): Double? {
+        if (this == null) return null
+        for (k in keys) {
+            val v = (get(k) as? JsonPrimitive)?.doubleOrNull
+            if (v != null) return v
+        }
+        return null
+    }
 
     private fun recomputeUsageStats() {
         val stats = latestStatsObj
         val usage = latestUsageObj
-        if (stats == null && usage == null) return
+        val ctx = latestContextObj
+        val comp = latestCompactionObj
+        if (stats == null && usage == null && ctx == null && comp == null) return
         val turns = (stats?.get("turns") as? JsonPrimitive)?.intOrNull ?: 0
         val steps = (stats?.get("steps") as? JsonPrimitive)?.intOrNull ?: 0
-        val decodeMs = (stats?.get("decodeMs") as? JsonPrimitive)?.doubleOrNull ?: 0.0
-        val decodeTokens = (stats?.get("decodeTokens") as? JsonPrimitive)?.doubleOrNull ?: 0.0
-        val uncached = (usage?.get("uncachedInputTokens") as? JsonPrimitive)?.doubleOrNull ?: 0.0
-        val cacheRead = (usage?.get("cacheReadTokens") as? JsonPrimitive)?.doubleOrNull ?: 0.0
-        val cacheWrite = (usage?.get("cacheWriteTokens") as? JsonPrimitive)?.doubleOrNull ?: 0.0
-        val output = (usage?.get("outputTokens") as? JsonPrimitive)?.doubleOrNull ?: 0.0
-        val billed = uncached + cacheRead + cacheWrite
+        val decodeMs = stats.numDouble("decodeMs") ?: 0.0
+        val decodeTokens = stats.numDouble("decodeTokens") ?: 0.0
+        val modelMs = stats.numLong("modelMs", "llmMs", "modelDurationMs") ?: 0L
+        val toolMs = stats.numLong("toolMs", "toolsMs", "toolDurationMs") ?: 0L
+        val avgTtftMs = stats.numDouble("avgTtftMs", "ttftMs", "firstTokenAvgMs") ?: run {
+            val sum = stats.numDouble("ttftSumMs", "totalTtftMs") ?: 0.0
+            val cnt = stats.numDouble("ttftCount") ?: 0.0
+            if (sum > 0.0 && cnt > 0.0) sum / cnt else null
+        }
+
+        val uncached = usage.numLong("uncachedInputTokens", "uncachedTokens") ?: 0L
+        val cacheRead = usage.numLong("cacheReadTokens", "cachedInputTokens") ?: 0L
+        val cacheWrite = usage.numLong("cacheWriteTokens") ?: 0L
+        val output = usage.numLong("outputTokens", "completionTokens") ?: 0L
+        val billed = (uncached + cacheRead + cacheWrite).toDouble()
         val speedText = if (decodeMs > 0 && decodeTokens > 0) {
             val tps = decodeTokens / (decodeMs / 1000.0)
             val n = if (tps >= 10) tps.toLong().toString() else String.format("%.1f", tps)
             "$n tok/s"
         } else null
-        val cacheHitText = if (billed > 0) {
-            "缓存命中 ${(cacheRead / billed * 100).toInt()}%"
+        val cacheHitPercent = if (billed > 0) {
+            ((cacheRead / billed) * 100.0).roundToInt().coerceIn(0, 100)
         } else null
-        val total = billed + output
-        val totalText = if (total > 0) "${formatTokens(total.toLong())} tok" else null
-        _usageFlow.value = SessionUsageStats(turns, steps, speedText, cacheHitText, totalText)
+        val cacheHitText = cacheHitPercent?.let { "缓存命中 $it%" }
+        val totalLong = uncached + cacheRead + cacheWrite + output
+        val totalText = if (totalLong > 0L) "${formatTokens(totalLong)} tok" else null
+
+        val breakdown = (ctx?.get("breakdown") as? JsonObject)
+        val ctxUsed = ctx.numLong("usedTokens", "totalTokens", "tokens", "contextTokens")
+            ?: stats.numLong("contextTokens", "usedContextTokens")
+            ?: usage.numLong("contextTokens")
+            ?: 0L
+        val ctxWindow = ctx.numLong("contextWindow", "limit", "maxTokens", "windowTokens")
+            ?: stats.numLong("contextWindow")
+            ?: _currentModel.value?.let { sel ->
+                _modelCatalog.value?.firstOrNull { it.provider == sel.provider && it.modelId == sel.model }?.contextWindow
+            }
+            ?: 0L
+        val compactPct = ctx.numDouble("compactionPercent", "percent", "usedPercent")?.roundToInt()?.coerceIn(0, 100)
+            ?: comp.numDouble("percent", "compactionPercent")?.roundToInt()?.coerceIn(0, 100)
+        val sysTok = ctx.numLong("systemPromptTokens", "systemTokens")
+            ?: breakdown.numLong("system", "systemPrompt")
+            ?: 0L
+        val toolDefTok = ctx.numLong("toolDefTokens", "toolDefinitionTokens", "toolsTokens")
+            ?: breakdown.numLong("tools", "toolDefinitions")
+            ?: 0L
+        val convTok = ctx.numLong("conversationTokens", "messagesTokens", "historyTokens")
+            ?: breakdown.numLong("messages", "conversation")
+            ?: 0L
+
+        _usageFlow.value = SessionUsageStats(
+            turns = turns,
+            steps = steps,
+            speedText = speedText,
+            cacheHitText = cacheHitText,
+            totalText = totalText,
+            cacheHitPercent = cacheHitPercent,
+            totalTokens = totalLong,
+            uncachedInputTokens = uncached,
+            cacheReadTokens = cacheRead,
+            cacheWriteTokens = cacheWrite,
+            outputTokens = output,
+            modelMs = modelMs,
+            toolMs = toolMs,
+            avgTtftMs = avgTtftMs,
+            contextUsedTokens = ctxUsed,
+            contextWindowTokens = ctxWindow,
+            compactionPercent = compactPct,
+            systemPromptTokens = sysTok,
+            toolDefTokens = toolDefTok,
+            conversationTokens = convTok,
+        )
     }
 
     /** 拉取一次交互卡片投影（openSession 后与每次 follow snapshot 后调用）。 */
@@ -395,26 +590,70 @@ class LiveSession(
             false
         }
         if (ok) {
-            _approvalsFlow.value = _approvalsFlow.value.filterNot { it.eventId == eventId }
+            pendingApprovalsById.remove(eventId)
+            publishApprovals()
         }
         return ok
     }
 
     /**
-     * 回答一张提问卡（userQuestions/answer）。
-     * wire 参数：{ agentId, callId, answer: { answers: [...] } }（对齐 Typert FaceModel）。
-     * 失败返回 false，由 UI 提示；成功后立即刷新投影。
+     * 回答一张提问卡：
+     * 1. 若当前存在匹配的 `$events` waterfall（`user-questions/request`，含阻塞版与前台倒计时期间），
+     *    必须通过 `$events/result` 回传 `{ kind: "result", value: { answers: [...] } }`；
+     * 2. 若已是超时转后台的 `continued` 问题（或无活跃 waterfall），走 `userQuestions/answer`。
      */
     suspend fun answerQuestion(callId: String, items: List<DshCards.AnswerItem>): Boolean {
         if (sessionId.isBlank() || callId.isBlank()) return false
+        val encoded = DshCards.encodeAnswer(items)
+        val qIds = items.mapTo(HashSet()) { it.id }
+        val sid = sessionId
+        val matchedWf = pendingQuestionWaterfalls.values.firstOrNull { wf ->
+            (wf.agentId.isBlank() || wf.agentId == sid) && (
+                wf.card.callId == callId ||
+                    (qIds.isNotEmpty() && wf.card.questions.mapTo(HashSet()) { it.id } == qIds)
+                )
+        }
+        var waterfallOk = false
+        if (matchedWf != null) {
+            val clientId = mux.generation.value?.clientId
+            if (clientId != null) {
+                waterfallOk = runCatching {
+                    rpc.callRaw("\$events/result", buildJsonObject {
+                        put("clientId", clientId)
+                        put("eventId", matchedWf.eventId)
+                        put("outcome", buildJsonObject {
+                            put("kind", "result")
+                            put("value", encoded)
+                        })
+                    })
+                    true
+                }.getOrElse {
+                    android.util.Log.w("DshLive", "answerQuestion via waterfall failed: ${it.message}")
+                    false
+                }
+            }
+            if (waterfallOk) {
+                pendingQuestionWaterfalls.remove(matchedWf.eventId)
+                toolCards.remove(callId)
+                toolCards.remove(matchedWf.card.callId)
+                _cardsFlow.value = mergeCards()
+                refreshCards()
+                return true
+            }
+        }
         return runCatching {
-            rpc.call("userQuestions/answer", buildJsonObject {
+            val resp = rpc.callRaw("userQuestions/answer", buildJsonObject {
                 put("agentId", sessionId)      // wire 名为 agentId，值即 SessionId
                 put("callId", callId)
-                put("answer", DshCards.encodeAnswer(items))
+                put("answer", encoded)
             })
+            val accepted = runCatching { resp.jsonPrimitive.content != "false" }.getOrDefault(true)
+            if (accepted) {
+                toolCards.remove(callId)
+                _cardsFlow.value = mergeCards()
+            }
             refreshCards()
-            true
+            accepted
         }.getOrElse {
             android.util.Log.w("DshLive", "answerQuestion failed: ${it.message}")
             false
@@ -446,8 +685,17 @@ class LiveSession(
     /** 手动触发目录刷新信号（重命名/归档/置顶后）。 */
     fun catalogDirtyTrigger() { _catalogDirty.tryEmit(Unit) }
 
-    /** Host 的 Workspace 记账状态：归档集合与有序置顶集合（与桌面 Web 共用同一份数据）。 */
+    /** Host 的 Workspace 文件夹项（对应 workspace/follow 的 items[]）。 */
+    data class WorkspaceFolder(
+        val workspaceId: String,
+        val title: String,
+        val path: String,
+        val sessionIds: List<String>,
+    )
+
+    /** Host 的 Workspace 记账状态：工作区列表、归档集合与有序置顶集合（与桌面 Web 共用同一份数据）。 */
     data class WorkspaceState(
+        val workspaces: List<WorkspaceFolder> = emptyList(),
         val archivedIds: Set<String> = emptySet(),
         val pinnedIds: List<String> = emptyList(),
     )
@@ -555,19 +803,26 @@ class LiveSession(
         val blank: Boolean = false,
     )
 
+    private val _sessionsFlow = MutableStateFlow<List<SessionSummary>>(emptyList())
+    val sessionsFlow: StateFlow<List<SessionSummary>> = _sessionsFlow
+
     /** 历史会话列表：标题/工作目录取自 projections.values（title/workingDirectory/sessionStats.turns）。 */
     suspend fun listSessions(): List<SessionSummary> {
-        val v = rpc.call("session/list", buildJsonObject { put("_request", buildJsonObject {}) })
+        val v = rpc.call("session/list", buildJsonObject { put("_request", buildJsonObject {}) }, timeoutMs = 15_000)
         val items = v["items"] as? kotlinx.serialization.json.JsonArray ?: return emptyList()
         return items.mapNotNull { it0x ->
             val it0 = it0x as? JsonObject ?: return@mapNotNull null
+            if (it0.str("origin") == "subagent" || (it0["header"] as? JsonObject).str("origin") == "subagent") {
+                return@mapNotNull null
+            }
             val sid = it0.str("sessionId") ?: return@mapNotNull null
             val proj = it0["projections"] as? JsonObject
             val values = proj?.get("values") as? JsonObject
             val running = it0["running"]?.let { r -> runCatching { r.jsonPrimitive.content == "true" }.getOrNull() } ?: false
             val blank = it0["blank"]?.let { r -> runCatching { r.jsonPrimitive.content == "true" }.getOrNull() } ?: false
             val outTokens = values.obj("tokenUsage").long("outputTokens") ?: 0L
-            val turns = values.obj("sessionStats").int("turns") ?: if (outTokens > 0L) 1 else 0
+            val asOfSeq = proj.int("asOfSeq") ?: 0
+            val turns = values.obj("sessionStats").int("turns") ?: if (outTokens > 0L || (!blank && asOfSeq > 4)) 1 else 0
             SessionSummary(
                 sessionId = sid,
                 title = values.str("title")?.takeIf { it.isNotBlank() } ?: (if (blank) "(空会话)" else sid.take(13) + "…"),
@@ -577,7 +832,7 @@ class LiveSession(
                 running = running,
                 blank = blank,
             )
-        }
+        }.also { _sessionsFlow.value = it }
     }
 
     private fun JsonObject?.str(key: String): String? =
@@ -634,7 +889,8 @@ class LiveSession(
         val sub = scope.launch { mux.onReady.collect { ready.complete(it) } }
         if (!eventsWatching) {
             eventsWatching = true
-            scope.launch {
+            // UNDISPATCHED 保证订阅立即挂到 mux.events，不错过建连首刻重放的 waterfall 请求
+            scope.launch(start = CoroutineStart.UNDISPATCHED) {
                 mux.events.collect { ev ->
                     val kind = ev.str("type")
                     val name = ev.str("event") ?: ""
@@ -659,22 +915,34 @@ class LiveSession(
                             }
                         }
                         "waterfall" -> {
-                            if (name == "approval/request") {
-                                val eventId = ev.str("eventId") ?: return@collect
-                                val agentId = ev.str("agentId") ?: ""
-                                val req = ev["request"] as? JsonObject ?: JsonObject(emptyMap())
-                                val toolName = req.str("toolName") ?: "tool"
-                                val callId = req.str("callId") ?: ""
-                                val reason = req.str("reason") ?: "工具 $toolName 请求授权执行"
-                                if (agentId == sessionId || agentId.isBlank()) {
+                            val eventId = ev.str("eventId") ?: return@collect
+                            val agentId = ev.str("agentId") ?: ""
+                            val req = ev["request"] as? JsonObject ?: JsonObject(emptyMap())
+                            when (name) {
+                                "approval/request" -> {
+                                    val toolName = req.str("toolName") ?: "tool"
+                                    val callId = req.str("callId") ?: ""
+                                    val reason = req.str("reason") ?: "工具 $toolName 请求授权执行"
                                     val pa = PendingApproval(eventId, agentId, toolName, callId, reason)
-                                    _approvalsFlow.value = _approvalsFlow.value.filterNot { it.eventId == eventId } + pa
+                                    pendingApprovalsById[eventId] = pa
+                                    publishApprovals()
+                                }
+                                "user-questions/request" -> {
+                                    DshCards.parseWaterfallQuestion(eventId, req)?.let { card ->
+                                        pendingQuestionWaterfalls[eventId] = PendingQuestionWaterfall(eventId, agentId, card)
+                                        _cardsFlow.value = mergeCards()
+                                    }
                                 }
                             }
                         }
                         "cancel" -> {
                             val eventId = ev.str("eventId") ?: return@collect
-                            _approvalsFlow.value = _approvalsFlow.value.filterNot { it.eventId == eventId }
+                            if (pendingApprovalsById.remove(eventId) != null) {
+                                publishApprovals()
+                            }
+                            if (pendingQuestionWaterfalls.remove(eventId) != null) {
+                                _cardsFlow.value = mergeCards()
+                            }
                         }
                     }
                 }
@@ -809,6 +1077,12 @@ class LiveSession(
                     put("address", buildJsonObject { put("kind", "session"); put("sessionId", sid) })
                     put("assistantStream", true)
                     put("maxMessages", maxMessages)
+                    if (maxMessages >= 20) {
+                        put("turnWindow", buildJsonObject {
+                            put("minMessages", 3)
+                            put("minTurns", 1)
+                        })
+                    }
                 })
             })
             // 流直接 end/error 且首帧没到 → 立即放行重试，不干等超时
@@ -874,7 +1148,7 @@ class LiveSession(
             }
             val local = transcript.cursor
             val merge = transcript.hasSeed || local >= 0
-            val window = if (merge) 80 else 120
+            val window = 40
             android.util.Log.i(
                 "DshLive",
                 "resync follow session=$sid local=$local muxGen=$currentMuxGen window=$window merge=$merge"
@@ -906,7 +1180,11 @@ class LiveSession(
      * 3. 若命中缓存，立即触发 [onLocalReady] 让 UI 解除加载态（0ms 秒开可见可操作），随后后台静默建立 follow 流增量同步；
      * 4. 若无缓存，直接建立 follow 流（省去多余的 session/state 探测 RTT）。
      */
-    suspend fun openSession(sid: String?, onLocalReady: (() -> Unit)? = null): Boolean {
+    suspend fun openSession(
+        sid: String?,
+        onLocalReady: (() -> Unit)? = null,
+        clearOptimistic: Boolean = true,
+    ): Boolean {
         val myGen = ++openGeneration
         sessionOpening = true
         try {
@@ -927,7 +1205,7 @@ class LiveSession(
                 oldJobs.forEach { it.cancel() }
                 activeFollowMuxGen = -1
                 activeFollowSessionId = ""
-                optimistic.clear()
+                if (clearOptimistic) optimistic.clear()
 
                 sessionId = sid
                 _sessionIdFlow.value = sid
@@ -937,36 +1215,41 @@ class LiveSession(
                 latestProjectedActions = emptyList()
                 latestStatsObj = null
                 latestUsageObj = null
-                _approvalsFlow.value = emptyList()
+                latestContextObj = null
+                latestCompactionObj = null
+                publishApprovals()
                 _runningFlow.value = false
                 _turnStartTimeFlow.value = null
                 transcript.reset()
 
                 val hasPreloaded = when {
-                    memSnap != null && memSnap.items.isNotEmpty() -> {
+                    memSnap != null && (memSnap.items.isNotEmpty() || memSnap.cards.isNotEmpty()) -> {
                         transcript.seedFromCache(memSnap.items, memSnap.cursor, memSnap.cwd, memSnap.hasMore)
                         sessionCwd = memSnap.cwd
                         _usageFlow.value = memSnap.usage
                         _permissionFlow.value = memSnap.permission
-                        _cardsFlow.value = memSnap.cards
+                        projectedCards = memSnap.cards
                         _todosFlow.value = memSnap.todos
+                        rebuildUnresolvedToolCardsFromTranscript()
                         _itemsFlow.value = mergedItems()
                         true
                     }
-                    diskEntry != null && diskEntry.items.isNotEmpty() -> {
+                    diskEntry != null && (diskEntry.items.isNotEmpty() || diskEntry.cards.isNotEmpty()) -> {
                         transcript.seedFromCache(diskEntry.items, diskEntry.cursor, diskEntry.cwd, diskEntry.hasMore)
                         sessionCwd = diskEntry.cwd
                         _usageFlow.value = null
                         _permissionFlow.value = null
-                        _cardsFlow.value = emptyList()
-                        _todosFlow.value = emptyList()
+                        projectedCards = diskEntry.cards
+                        _todosFlow.value = diskEntry.todos
+                        rebuildUnresolvedToolCardsFromTranscript()
                         _itemsFlow.value = mergedItems()
                         true
                     }
                     else -> {
+                        sessionOpened = false
                         _usageFlow.value = null
                         _permissionFlow.value = null
-                        _cardsFlow.value = emptyList()
+                        _cardsFlow.value = mergeCards()
                         _todosFlow.value = emptyList()
                         _itemsFlow.value = emptyList()
                         false
@@ -1016,24 +1299,26 @@ class LiveSession(
                 oldJobs.forEach { it.cancel() }
                 activeFollowMuxGen = -1
                 activeFollowSessionId = ""
-                optimistic.clear()
+                if (clearOptimistic) optimistic.clear()
                 sessionId = createdId
                 _sessionIdFlow.value = createdId
                 _usageFlow.value = null
                 _permissionFlow.value = null
-                _cardsFlow.value = emptyList()
-                _todosFlow.value = emptyList()
-                _approvalsFlow.value = emptyList()
-                _runningFlow.value = false
-                _turnStartTimeFlow.value = null
-                toolCards.clear()
                 projectedCards = emptyList()
                 latestProjectedQuestions = emptyList()
                 latestProjectedActions = emptyList()
                 latestStatsObj = null
                 latestUsageObj = null
+                latestContextObj = null
+                latestCompactionObj = null
+                toolCards.clear()
+                publishApprovals()
+                _cardsFlow.value = mergeCards()
+                _todosFlow.value = emptyList()
+                _runningFlow.value = false
+                _turnStartTimeFlow.value = null
                 transcript.reset()
-                _itemsFlow.value = emptyList()
+                _itemsFlow.value = if (clearOptimistic) emptyList() else mergedItems()
             }
 
             // ---- 完整同步：首次打开无缓存会话 / 增量超时降级 ----
@@ -1044,10 +1329,12 @@ class LiveSession(
                     if (!transcript.hasSeed) _status.value = "重连中…(第${attempt}次)"
                     kotlinx.coroutines.delay(retryDelayMs)
                     retryDelayMs *= 2
+                    // 若首轮在当前通道超时，第 2/3 次主动重建底层链路（新 SSH TCP 连接），避免在已卡死的 socket 上空转重试
+                    runCatching { refreshLink?.invoke() }
                 }
                 if (superseded(myGen)) return false
                 if (!awaitReady(12_000)) continue
-                snap = openFollowStream(sessionId, 15_000, maxMessages = 120, mergeWithCache = transcript.hasSeed)
+                snap = openFollowStream(sessionId, 15_000, maxMessages = 40, mergeWithCache = transcript.hasSeed)
                 if (superseded(myGen)) return false
                 android.util.Log.i("DshLive", "openSession attempt=$attempt snap=${snap != null} status=${_status.value}")
                 if (snap != null) break
@@ -1069,7 +1356,9 @@ class LiveSession(
             startUsageLoop()
             return true
         } finally {
-            sessionOpening = false
+            if (myGen == openGeneration) {
+                sessionOpening = false
+            }
         }
     }
 
@@ -1252,6 +1541,7 @@ class LiveSession(
                         badge = badge,
                         efforts = efforts,
                         defaultEffort = defaultEffort,
+                        contextWindow = mo.long("contextWindow") ?: mo.long("contextLength"),
                     )
                 }
             }
@@ -1291,13 +1581,19 @@ class LiveSession(
     }
 
     /** Switch the session model (session/selectModel). Returns true on success. */
-    suspend fun selectModel(provider: String, model: String, reasoningEffort: String? = null): Boolean {
+    suspend fun selectModel(
+        provider: String,
+        model: String,
+        reasoningEffort: String? = null,
+        expectedGen: Int? = null,
+    ): Boolean {
+        val gen = expectedGen ?: modelMutationGen.incrementAndGet()
         if (!::rpc.isInitialized) {
             lastModelError = "RPC 尚未就绪"
             return false
         }
         if (sessionId.isBlank()) {
-            val opened = openSession(null)
+            val opened = openSession(null, clearOptimistic = false)
             if (!opened || sessionId.isBlank()) {
                 lastModelError = "未打开会话"
                 return false
@@ -1314,21 +1610,26 @@ class LiveSession(
                     }
                 })
             })
-            val selected = v["selected"] as? JsonObject
-            val selProvider = selected.str("provider") ?: provider
-            val selModel = selected.str("model") ?: model
-            val selEffort = selected.str("reasoningEffort") ?: reasoningEffort
-            val match = _modelCatalog.value
-                ?.firstOrNull { it.provider == selProvider && it.modelId == selModel }
-            _currentModel.value = ModelSelection(
-                provider = selProvider,
-                model = selModel,
-                modelName = match?.modelName ?: selModel,
-                reasoningEffort = selEffort ?: match?.defaultEffort,
-            )
+            settledModelGen = maxOf(settledModelGen, gen)
+            // 仅当当前没有更新的本地操作时才以服务端确认值刷新投影，绝不用旧返回覆盖新操作
+            if (gen >= modelMutationGen.get()) {
+                val selected = v["selected"] as? JsonObject
+                val selProvider = selected.str("provider") ?: provider
+                val selModel = selected.str("model") ?: model
+                val selEffort = selected.str("reasoningEffort") ?: reasoningEffort
+                val match = _modelCatalog.value
+                    ?.firstOrNull { it.provider == selProvider && it.modelId == selModel }
+                _currentModel.value = ModelSelection(
+                    provider = selProvider,
+                    model = selModel,
+                    modelName = match?.modelName ?: selModel,
+                    reasoningEffort = selEffort ?: match?.defaultEffort,
+                )
+            }
             lastModelError = null
             true
         }.getOrElse { e ->
+            settledModelGen = maxOf(settledModelGen, gen)
             lastModelError = e.message ?: e.javaClass.simpleName
             android.util.Log.w("DshLive", "selectModel failed: $lastModelError")
             false
@@ -1466,6 +1767,257 @@ class LiveSession(
             rpc.callRaw("credentials/unset", buildJsonObject { put("ref", ref) })
             Unit
         }
+    }
+
+    /** 上游模型发现结果条目（`llm/discoverModels`）。 */
+    data class DiscoveredModel(
+        val id: String,
+        val name: String = "",
+        val contextWindow: Long? = null,
+        val maxTokens: Long? = null,
+        val inputModalities: List<String>? = null,
+    )
+
+    /** 拉取提供商上游/适配器可用模型列表（`llm/discoverModels`，不写配置）。 */
+    suspend fun discoverModels(
+        settingsNs: String,
+        provider: String? = null,
+        baseURL: String? = null,
+        api: String? = null,
+        apiKey: String? = null,
+    ): Result<List<DiscoveredModel>> {
+        if (!::rpc.isInitialized) return Result.failure(IllegalStateException("网关连接尚未就绪"))
+        return runCatching {
+            val args = buildJsonObject {
+                put("settingsNs", settingsNs)
+                put("request", buildJsonObject {
+                    if (!provider.isNullOrBlank()) put("provider", provider.trim())
+                    if (!baseURL.isNullOrBlank()) put("baseURL", baseURL.trim())
+                    if (!api.isNullOrBlank()) put("api", api.trim())
+                    if (!apiKey.isNullOrBlank()) put("apiKey", apiKey.trim())
+                })
+            }
+            val raw = rpc.callRaw("llm/discoverModels", args)
+            val arr = (raw as? JsonArray)
+                ?: (raw as? JsonObject)?.get("models") as? JsonArray
+                ?: (raw as? JsonObject)?.get("value") as? JsonArray
+                ?: JsonArray(emptyList())
+            val seen = HashSet<String>()
+            arr.mapNotNull { el ->
+                val o = el as? JsonObject ?: return@mapNotNull null
+                val id = o.str("id")?.trim()?.takeIf { it.isNotEmpty() } ?: return@mapNotNull null
+                if (!seen.add(id)) return@mapNotNull null
+                val mods = (o["inputModalities"] as? JsonArray)?.mapNotNull { m ->
+                    runCatching { m.jsonPrimitive.content }.getOrNull()?.takeIf { it == "text" || it == "image" }
+                }
+                DiscoveredModel(
+                    id = id,
+                    name = o.str("name") ?: "",
+                    contextWindow = o.long("contextWindow"),
+                    maxTokens = o.long("maxTokens"),
+                    inputModalities = mods,
+                )
+            }
+        }
+    }
+
+    /** 模型提供商目录条目（合并 `llm/listProviders` 与 `llm/listConfigurableProviders`）。 */
+    data class ProviderDirectoryItem(
+        val provider: String,
+        val displayName: String,
+        val settingsNs: String,
+        val settingsPath: List<String>,
+        val active: Boolean,
+        val declared: Boolean = false,
+        val defaultBaseUrl: String = "",
+        val baseUrlEnv: List<String> = emptyList(),
+    )
+
+    /** 内置插件清单条目（来自 `pluginInventory/list`）。 */
+    data class PluginInventoryItem(
+        val entryId: String,
+        val moduleName: String,
+        val title: String,
+        val description: String,
+        val enabled: Boolean,
+        val conditional: Boolean = false,
+        val fiberPhase: String = "",
+        val diagnostic: String = "",
+    )
+
+    data class PluginPresetGroup(
+        val id: String,
+        val name: String,
+        val isDefault: Boolean,
+        val broken: String = "",
+        val rows: List<PluginInventoryItem>,
+    )
+
+    data class PluginInventoryData(
+        val managementAvailable: Boolean = false,
+        val entries: List<PluginInventoryItem> = emptyList(),
+        val agentPresets: List<PluginPresetGroup> = emptyList(),
+    )
+
+    /** Agent 预设条目（来自 `agentPresetRegistry/list`）。 */
+    data class AgentPresetItem(
+        val id: String,
+        val name: String,
+        val description: String,
+        val isDefault: Boolean,
+        val builtIn: Boolean,
+        val broken: String = "",
+    )
+
+    /** 批量修改 DSH 设置（`settings/mutate`），支持单次原子更新多个路径（如自定义提供商配置）。 */
+    suspend fun mutateSettings(
+        ns: String,
+        ops: List<Triple<String, List<String>, kotlinx.serialization.json.JsonElement?>>,
+        expectedRevision: Long? = null,
+    ): Result<JsonObject> {
+        if (!::rpc.isInitialized) return Result.failure(IllegalStateException("RPC 尚未就绪"))
+        return runCatching {
+            val opsJson = buildJsonArray {
+                for ((opName, path, value) in ops) {
+                    add(buildJsonObject {
+                        put("op", opName)
+                        put("path", buildJsonArray { path.forEach { add(JsonPrimitive(it)) } })
+                        if (opName != "unset" && value != null) put("value", value)
+                    })
+                }
+            }
+            val args = buildJsonObject {
+                put("ns", ns)
+                put("ops", opsJson)
+                if (expectedRevision != null) put("expectedRevision", expectedRevision.toInt())
+            }
+            val res = rpc.call("settings/mutate", args)
+            if (ns == "ui-conversation") {
+                val m = (res["value"] as? JsonObject).str("busyEnter")
+                if (m == "queue" || m == "steer") promptMode = m
+            }
+            res
+        }
+    }
+
+    /** 拉取模型提供商目录（`llm/listProviders` + `llm/listConfigurableProviders`）。 */
+    suspend fun fetchProviderDirectory(): List<ProviderDirectoryItem> {
+        if (!::rpc.isInitialized) return emptyList()
+        return runCatching {
+            val activeRaw = runCatching { rpc.callRaw("llm/listProviders", JsonObject(emptyMap())) as? JsonArray }.getOrNull()
+            val configRaw = runCatching { rpc.callRaw("llm/listConfigurableProviders", JsonObject(emptyMap())) as? JsonArray }.getOrNull()
+            val activeIds = LinkedHashMap<String, String>()
+            activeRaw.orEmpty().forEach { el ->
+                val o = el as? JsonObject ?: return@forEach
+                val id = o.str("id") ?: return@forEach
+                activeIds[id] = o.str("name") ?: id
+            }
+            val out = mutableListOf<ProviderDirectoryItem>()
+            val seen = HashSet<String>()
+            configRaw.orEmpty().forEach { el ->
+                val o = el as? JsonObject ?: return@forEach
+                val pid = o.str("provider") ?: return@forEach
+                seen += pid
+                val path = (o["settingsPath"] as? JsonArray).orEmpty().mapNotNull { p ->
+                    runCatching { p.jsonPrimitive.content }.getOrNull()
+                }
+                val envList = (o["baseURLEnv"] as? JsonArray).orEmpty().mapNotNull { p ->
+                    runCatching { p.jsonPrimitive.content }.getOrNull()
+                }
+                out += ProviderDirectoryItem(
+                    provider = pid,
+                    displayName = o.str("displayName") ?: pid,
+                    settingsNs = o.str("settingsNs") ?: "",
+                    settingsPath = path,
+                    active = pid in activeIds,
+                    declared = o.str("declared") == "true",
+                    defaultBaseUrl = o.str("defaultBaseURL") ?: "",
+                    baseUrlEnv = envList,
+                )
+            }
+            for ((id, name) in activeIds) {
+                if (id !in seen) {
+                    out += ProviderDirectoryItem(
+                        provider = id,
+                        displayName = name,
+                        settingsNs = "",
+                        settingsPath = emptyList(),
+                        active = true,
+                    )
+                }
+            }
+            out.sortedBy {
+                when (it.provider) {
+                    "deepseek-account" -> 0
+                    "deepseek-official" -> 1
+                    else -> 2
+                }
+            }
+        }.getOrDefault(emptyList())
+    }
+
+    /** 拉取内置插件清单（`pluginInventory/list`）。 */
+    suspend fun fetchPluginInventory(): PluginInventoryData? {
+        if (!::rpc.isInitialized) return null
+        return runCatching {
+            val v = rpc.call("pluginInventory/list", buildJsonObject {})
+            fun parsePluginRow(o: JsonObject): PluginInventoryItem? {
+                val mod = o.str("moduleName") ?: return null
+                val meta = o["meta"] as? JsonObject
+                val title = meta.str("title") ?: ""
+                val desc = meta.str("description") ?: ""
+                val enVal = o.str("enabled")
+                return PluginInventoryItem(
+                    entryId = o.str("entryId") ?: mod,
+                    moduleName = mod,
+                    title = title,
+                    description = desc,
+                    enabled = enVal == "true",
+                    conditional = enVal == "conditional",
+                    fiberPhase = o.str("fiberPhase") ?: "",
+                    diagnostic = o.str("diagnostic") ?: "",
+                )
+            }
+            val entries = (v["entries"] as? JsonArray).orEmpty().mapNotNull { (it as? JsonObject)?.let(::parsePluginRow) }
+            val presets = (v["agentPresets"] as? JsonArray).orEmpty().mapNotNull { el ->
+                val go = el as? JsonObject ?: return@mapNotNull null
+                val id = go.str("id") ?: return@mapNotNull null
+                val rows = (go["rows"] as? JsonArray).orEmpty().mapNotNull { (it as? JsonObject)?.let(::parsePluginRow) }
+                PluginPresetGroup(
+                    id = id,
+                    name = go.str("name") ?: id,
+                    isDefault = go.str("isDefault") == "true",
+                    broken = go.str("broken") ?: "",
+                    rows = rows,
+                )
+            }
+            PluginInventoryData(
+                managementAvailable = v.str("managementAvailable") == "true",
+                entries = entries,
+                agentPresets = presets,
+            )
+        }.getOrNull()
+    }
+
+    /** 拉取 Agent 预设列表（`agentPresetRegistry/list`）。 */
+    suspend fun fetchAgentPresets(): List<AgentPresetItem> {
+        if (!::rpc.isInitialized) return emptyList()
+        return runCatching {
+            val v = rpc.call("agentPresetRegistry/list", buildJsonObject {})
+            val arr = v["presets"] as? JsonArray ?: return emptyList()
+            arr.mapNotNull { el ->
+                val o = el as? JsonObject ?: return@mapNotNull null
+                val id = o.str("id") ?: return@mapNotNull null
+                AgentPresetItem(
+                    id = id,
+                    name = o.str("name") ?: id,
+                    description = o.str("description") ?: "",
+                    isDefault = o.str("isDefault") == "true",
+                    builtIn = id in setOf("standard", "ptc", "minimal", "cordis"),
+                    broken = o.str("broken") ?: "",
+                )
+            }
+        }.getOrDefault(emptyList())
     }
 
     /** 原始有序 DSH 事件快照（供右侧官方轨迹账本渲染）。 */
@@ -1606,14 +2158,52 @@ class LiveSession(
         }
     }
 
+    private fun parseWorkspaceFolder(o: JsonObject): WorkspaceFolder? {
+        val id = o.str("workspaceId") ?: o.str("id") ?: return null
+        val path = o.str("path") ?: ""
+        val title = o.str("title") ?: path.substringAfterLast('/').ifBlank { path }
+        val sids = o.stringArray("sessionIds")
+        return WorkspaceFolder(workspaceId = id, title = title, path = path, sessionIds = sids)
+    }
+
     private fun applyWorkspaceFrame(frame: JsonObject) {
         when (frame.str("type")) {
             "baseline", "replace" -> {
                 val v = frame["value"] as? JsonObject ?: return
+                val wsList = (v["items"] as? JsonArray)?.mapNotNull { (it as? JsonObject)?.let(::parseWorkspaceFolder) }
+                    ?: _workspaceState.value.workspaces
                 _workspaceState.value = WorkspaceState(
+                    workspaces = wsList,
                     archivedIds = v.stringArray("archivedSessionIds").toSet(),
                     pinnedIds = v.stringArray("pinnedSessionIds"),
                 )
+                _catalogDirty.tryEmit(Unit)
+            }
+            "upsert" -> {
+                val wsObj = frame["workspace"] as? JsonObject ?: return
+                val folder = parseWorkspaceFolder(wsObj) ?: return
+                val cur = _workspaceState.value.workspaces.toMutableList()
+                val idx = cur.indexOfFirst { it.workspaceId == folder.workspaceId }
+                if (idx >= 0) cur[idx] = folder else cur.add(0, folder)
+                _workspaceState.value = _workspaceState.value.copy(workspaces = cur)
+                _catalogDirty.tryEmit(Unit)
+            }
+            "remove" -> {
+                val wid = frame.str("workspaceId") ?: return
+                _workspaceState.value = _workspaceState.value.copy(
+                    workspaces = _workspaceState.value.workspaces.filterNot { it.workspaceId == wid },
+                )
+                _catalogDirty.tryEmit(Unit)
+            }
+            "order" -> {
+                val orderIds = frame.stringArray("workspaceIds")
+                if (orderIds.isNotEmpty()) {
+                    val byId = _workspaceState.value.workspaces.associateBy { it.workspaceId }
+                    val ordered = orderIds.mapNotNull { byId[it] } +
+                        _workspaceState.value.workspaces.filter { it.workspaceId !in orderIds }
+                    _workspaceState.value = _workspaceState.value.copy(workspaces = ordered)
+                    _catalogDirty.tryEmit(Unit)
+                }
             }
             "archived" -> applyArchived(frame)
             "pinned" -> applyPinned(frame)
@@ -1796,16 +2386,17 @@ class LiveSession(
     }
 
     suspend fun prompt(text: String, images: List<OutImage> = emptyList()): String {
+        // 乐观插入放在最前（0ms 本地视觉立即生效），哪怕当前 sessionId 尚待建立也不阻塞界面气泡显示
+        val localKey = "opt-${UUID.randomUUID()}"
+        optimistic.add(Optimistic(localKey, text, images.size))
+        emitItemsChanged(force = true)
+
         if (sessionId.isBlank()) {
-            val opened = openSession(null)
+            val opened = openSession(null, clearOptimistic = false)
             if (!opened || sessionId.isBlank()) {
                 throw IllegalStateException("未打开会话且新建会话失败")
             }
         }
-        // 乐观插入：先把用户气泡放进聊天框（0ms 响应），再走后台链路保障与网络发送。
-        val localKey = "opt-${UUID.randomUUID()}"
-        optimistic.add(Optimistic(localKey, text, images.size))
-        emitItemsChanged(force = true)
 
         // 发送前确认链路与 follow 存活：若退后台或网络切换导致 WS 假连，先温和唤醒自愈再重挂 follow
         if (!::mux.isInitialized || !::rpc.isInitialized) {
@@ -1864,8 +2455,12 @@ class LiveSession(
      * preset: read-only（只读）/ workspace-write（工作区写入）/
      * danger-full-access（完全访问）/ auto（自动）。成功后刷新当前权限。
      */
-    suspend fun setPermission(preset: String): Boolean {
-        if (sessionId.isBlank()) return false
+    suspend fun setPermission(preset: String, expectedGen: Int? = null): Boolean {
+        val gen = expectedGen ?: permMutationGen.incrementAndGet()
+        if (sessionId.isBlank()) {
+            settledPermGen = maxOf(settledPermGen, gen)
+            return false
+        }
         val ok = runCatching {
             rpc.call("session/command", buildJsonObject {
                 put("request", buildJsonObject {
@@ -1874,7 +2469,8 @@ class LiveSession(
                 })
             })
         }.isSuccess
-        if (ok) refreshProjections()
+        settledPermGen = maxOf(settledPermGen, gen)
+        if (ok && gen >= permMutationGen.get()) refreshProjections()
         return ok
     }
 
@@ -1885,10 +2481,12 @@ class LiveSession(
         val sid = sessionId
         if (sid.isBlank()) return
         val items = mergedItems()
-        if (items.isEmpty()) return
+        val cards = _cardsFlow.value
+        val todos = _todosFlow.value
+        if (items.isEmpty() && cards.isEmpty()) return
         // 只持久化 durable 行（seq>=0）；流式草稿（seq<0）下次会从 snapshot 重建
         val durable = items.filter { it.seq >= 0 }
-        if (durable.isEmpty()) return
+        if (durable.isEmpty() && cards.isEmpty()) return
         val cur = transcript.cursor
         val cwd = transcript.headerCwd.ifBlank { sessionCwd }
         val hasMore = transcript.hasMoreHistory
@@ -1899,10 +2497,10 @@ class LiveSession(
             hasMore = hasMore,
             usage = _usageFlow.value,
             permission = _permissionFlow.value,
-            cards = _cardsFlow.value,
-            todos = _todosFlow.value,
+            cards = cards,
+            todos = todos,
         )
-        cache?.save(sid, durable, cur, cwd, hasMore)
+        cache?.save(sid, durable, cur, cwd, hasMore, cards = cards, todos = todos)
     }
 
     /**
@@ -1940,6 +2538,7 @@ class LiveSession(
             }
             if (evs.isNotEmpty()) {
                 transcript.prependHistory(evs, hasMore)
+                rebuildUnresolvedToolCardsFromTranscript()
                 emitItemsChanged(force = true)
                 scheduleCacheSave()
             }
@@ -2036,10 +2635,13 @@ class LiveSession(
                         fetchHistoryPage(targetSid, beforeSeq = minSnapSeq, limit = gapSize)
                     }
                 }
-                // 首帧 snapshot 自带 projections 基线：立刻同步卡片/todos/统计/权限
+                // 首帧 snapshot 自带 projections 基线：立刻同步卡片/todos/统计/权限，
+                // 并从 snapshot 中的未结束 ask_user_question / propose_action 工具调用重建阻塞式交互卡片
                 ((item["projections"] as? JsonObject)?.get("values") as? JsonObject)?.let { values ->
                     applyProjectionValues(values, partial = false)
                 }
+                rebuildUnresolvedToolCardsFromTranscript()
+                publishApprovals()
                 emitItemsChanged(force = true)
                 saveCache()
             }
@@ -2069,7 +2671,12 @@ class LiveSession(
                     if (name == "ask_user_question" || name == "propose_action") {
                         android.util.Log.i("DshCards", "tool/call name=$name args=${e.data.str("arguments")?.take(600)}")
                         onCardToolCall(e)
+                        emitItemsChanged(force = true)
+                        saveCache()
                     }
+                }
+                if (e.type == "tool/result" || e.type == "turn/end") {
+                    rebuildUnresolvedToolCardsFromTranscript()
                 }
                 if (e.type == "tool/call" || e.type == "tool/result" ||
                     (e.type == "user/message" &&
