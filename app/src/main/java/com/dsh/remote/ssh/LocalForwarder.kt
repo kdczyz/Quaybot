@@ -4,6 +4,7 @@ import com.jcraft.jsch.ChannelDirectTCPIP
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import java.net.InetAddress
 import java.net.ServerSocket
@@ -22,11 +23,15 @@ import java.util.concurrent.atomic.AtomicBoolean
 class LocalForwarder private constructor(
     private val server: ServerSocket,
     private val opener: suspend () -> Pair<SshSession, Int>,
+    private val onChannelError: ((Throwable) -> Unit)? = null,
 ) {
     companion object {
-        suspend fun bind(opener: suspend () -> Pair<SshSession, Int>): LocalForwarder {
+        suspend fun bind(
+            onChannelError: ((Throwable) -> Unit)? = null,
+            opener: suspend () -> Pair<SshSession, Int>,
+        ): LocalForwarder {
             val server = ServerSocket(0, 50, InetAddress.getByName("127.0.0.1"))
-            return LocalForwarder(server, opener).also { it.startAcceptLoop() }
+            return LocalForwarder(server, opener, onChannelError).also { it.startAcceptLoop() }
         }
     }
 
@@ -56,19 +61,24 @@ class LocalForwarder private constructor(
             runCatching { local.close() }; live.remove(local); return
         }
         val (session, remotePort) = target
+        val remoteIn: java.io.InputStream
+        val remoteOut: java.io.OutputStream
         val channel = try {
             (session.session.openChannel("direct-tcpip") as ChannelDirectTCPIP).apply {
                 setHost("127.0.0.1")
                 setPort(remotePort)
-                connect(15_000)
+                // JSch 规范：getInputStream/getOutputStream 必须在 connect() 之前调用，
+                // 否则 connect() 瞬间到达的首包会因 io.out 为 null 被丢弃。
+                remoteIn = inputStream
+                remoteOut = outputStream
+                connect(10_000)
             }
         } catch (e: Exception) {
+            onChannelError?.invoke(e)
             runCatching { local.close() }; live.remove(local); return
         }
 
         try {
-            val remoteIn = channel.inputStream
-            val remoteOut = channel.outputStream
             val localIn = local.getInputStream()
             val localOut = local.getOutputStream()
 
@@ -113,5 +123,6 @@ class LocalForwarder private constructor(
         if (!closed.compareAndSet(false, true)) return
         dropConnections()
         runCatching { server.close() }
+        scope.cancel()
     }
 }

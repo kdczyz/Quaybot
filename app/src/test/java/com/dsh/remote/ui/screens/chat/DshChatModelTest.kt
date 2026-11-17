@@ -1,0 +1,133 @@
+package com.dsh.remote.ui.screens.chat
+
+import com.dsh.remote.gateway.ChatTranscript
+import com.dsh.remote.gateway.ChatTranscript.ChatItem
+import com.dsh.remote.gateway.ChatTranscript.Kind
+import com.dsh.remote.gateway.ChatTranscript.ToolInfo
+import com.dsh.remote.gateway.ChatTranscript.ToolStatus
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.jsonObject
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class DshChatModelTest {
+
+    @Test
+    fun `closed process group composes official DSH Chinese titles`() {
+        val bashOnly = listOf(
+            ChatItem(Kind.Tool, 1, "t1", turn = 1, tool = ToolInfo("c1", "bash", """{"command":"ls"}"""), toolStatus = ToolStatus.SUCCEEDED),
+        )
+        val entries1 = DshChatModel.buildFlowEntries(bashOnly, sessionRunning = false)
+        assertEquals(1, entries1.size)
+        val g1 = entries1[0] as DshChatModel.FlowEntry.ProcessGroup
+        assertTrue(g1.closed)
+        assertEquals("执行了命令", g1.title)
+
+        val bashAndEdit = listOf(
+            ChatItem(Kind.Tool, 1, "t1", turn = 1, tool = ToolInfo("c1", "bash", "{}"), toolStatus = ToolStatus.SUCCEEDED),
+            ChatItem(Kind.Tool, 2, "t2", turn = 1, tool = ToolInfo("c2", "edit", "{}"), toolStatus = ToolStatus.SUCCEEDED),
+        )
+        val g2 = DshChatModel.buildFlowEntries(bashAndEdit, sessionRunning = false)[0] as DshChatModel.FlowEntry.ProcessGroup
+        assertEquals("执行了命令并修改了文件", g2.title)
+
+        val readAndSearch = listOf(
+            ChatItem(Kind.Tool, 1, "t1", turn = 1, tool = ToolInfo("c1", "read", "{}"), toolStatus = ToolStatus.SUCCEEDED),
+            ChatItem(Kind.Tool, 2, "t2", turn = 1, tool = ToolInfo("c2", "grep", "{}"), toolStatus = ToolStatus.SUCCEEDED),
+        )
+        val g3 = DshChatModel.buildFlowEntries(readAndSearch, sessionRunning = false)[0] as DshChatModel.FlowEntry.ProcessGroup
+        assertEquals("已读取文件并搜索代码", g3.title)
+    }
+
+    @Test
+    fun `assistant reply splits consecutive process groups`() {
+        val items = listOf(
+            ChatItem(Kind.User, 1, "u1", text = "帮我查一下", turn = 1),
+            ChatItem(Kind.Thinking, 2, "th1", text = "先看看目录", turn = 1),
+            ChatItem(Kind.Tool, 3, "t1", turn = 1, tool = ToolInfo("c1", "bash", """{"description":"列目录"}"""), toolStatus = ToolStatus.SUCCEEDED),
+            ChatItem(Kind.Assistant, 4, "a1", text = "我看到代码了，下面修改：", turn = 1),
+            ChatItem(Kind.Tool, 5, "t2", turn = 1, tool = ToolInfo("c2", "web_search", """{"queries":["deepseek harness"]}"""), toolStatus = ToolStatus.RUNNING),
+        )
+        val entries = DshChatModel.buildFlowEntries(items, sessionRunning = true)
+        assertEquals(4, entries.size)
+        assertTrue(entries[0] is DshChatModel.FlowEntry.UserRow)
+        val firstGroup = entries[1] as DshChatModel.FlowEntry.ProcessGroup
+        assertTrue(firstGroup.closed)
+        assertEquals("执行了命令", firstGroup.title)
+        assertTrue(entries[2] is DshChatModel.FlowEntry.AssistantRow)
+        val liveGroup = entries[3] as DshChatModel.FlowEntry.ProcessGroup
+        assertFalse(liveGroup.closed)
+        assertEquals("正在搜索网页", liveGroup.title)
+        assertEquals("deepseek harness", liveGroup.detail)
+    }
+
+    @Test
+    fun `web search and fetch cards parse real DSH meta`() {
+        val meta = Json.parseToJsonElement(
+            """{"truncated":false,"answer":"DSH 是插件化 Agent 框架","sources":[{"url":"https://github.com/deepseek-ai/deepseek-harness","title":"DeepSeek Harness","snippet":"Everything is a plugin","publishedAt":"2026-11-01"}]}"""
+        ).jsonObject
+        val item = ChatItem(
+            Kind.Tool, 1, "tw1",
+            tool = ToolInfo("cw1", "web_search", """{"queries":["deepseek-harness"]}"""),
+            toolStatus = ToolStatus.SUCCEEDED,
+            toolMeta = meta,
+        )
+        val card = DshChatModel.webSearchCard(item)
+        assertNotNull(card)
+        assertEquals(listOf("deepseek-harness"), card!!.queries)
+        assertEquals("DSH 是插件化 Agent 框架", card.answer)
+        assertEquals(1, card.sources.size)
+        assertEquals("DeepSeek Harness", card.sources[0].title)
+    }
+
+    @Test
+    fun `reasoning text strips signature tag`() {
+        val raw = "<signature>abc123==</signature>\n\n先检查配置"
+        assertEquals("先检查配置", ChatTranscript.reasoningText(raw))
+        assertEquals("", ChatTranscript.reasoningText("<signature>partial"))
+    }
+
+    @Test
+    fun `uniqueKeysFor disambiguates duplicates and blank keys while keeping first stable`() {
+        val keys = uniqueKeysFor(listOf("a", "a", "", "b", "", "a")) { it }
+        assertEquals(listOf("a", "a#1", "blank#2", "b", "blank#4", "a#2"), keys)
+        assertEquals(keys.size, keys.toSet().size)
+    }
+
+    @Test
+    fun `trajectory ledger groups turns computes tool duration and filters by kind and query`() {
+        fun ev(seq: Int, time: Long, type: String, body: String) = ChatTranscript.Event(
+            seq = seq,
+            type = type,
+            time = time,
+            data = Json.parseToJsonElement(body).jsonObject,
+        )
+        val events = listOf(
+            ev(1, 1000L, "turn/start", """{"turn":1}"""),
+            ev(2, 1010L, "user/message", """{"turn":1,"source":{"kind":"user"},"content":[{"type":"text","text":"查一下文件"}]}"""),
+            ev(3, 1100L, "step/start", """{"turn":1,"step":1}"""),
+            ev(4, 1600L, "assistant/message", """{"turn":1,"step":1,"usage":{"inputTokens":120,"outputTokens":45,"reasoningTokens":10},"message":{"content":[{"type":"reasoning","text":"先列目录"},{"type":"tool-call","id":"c1","name":"bash","arguments":"{}"}]}}"""),
+            ev(5, 1610L, "tool/call", """{"turn":1,"step":1,"callId":"c1","name":"bash","arguments":"{\"command\":\"ls\"}"}"""),
+            ev(6, 1950L, "tool/result", """{"turn":1,"step":1,"message":{"toolCallId":"c1","isError":false,"content":[{"type":"text","text":"README.md"}]}}"""),
+            ev(7, 2000L, "turn/end", """{"turn":1,"reason":{"kind":"completed"}}"""),
+        )
+        val ledger = TrajectoryModel.build(events, emptyList())
+        assertEquals(1, ledger.turns.size)
+        assertEquals(1, ledger.callCount)
+        assertEquals(0, ledger.errorCount)
+        val turn = ledger.turns.first()
+        assertEquals(3, turn.records.size)
+        val modelRec = turn.records.first { it.kind == TrajectoryModel.RecordKind.MODEL }
+        assertEquals(500L, modelRec.durationMs)
+        assertEquals(120, modelRec.inputTokens)
+        assertEquals(45, modelRec.outputTokens)
+        assertEquals(10, modelRec.thinkTokens)
+        val toolRec = turn.records.first { it.kind == TrajectoryModel.RecordKind.TOOL }
+        assertEquals(340L, toolRec.durationMs)
+        assertTrue(toolRec.matchesQuery("README"))
+        assertTrue(toolRec.matchesFilter(TrajectoryModel.RecordFilter.TOOL))
+        assertFalse(toolRec.matchesFilter(TrajectoryModel.RecordFilter.MODEL))
+    }
+}

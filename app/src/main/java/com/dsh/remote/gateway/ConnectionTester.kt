@@ -43,6 +43,7 @@ class ConnectionTester {
             remotePortRequested = entry.remotePort,
             password = entry.password,
             keyName = entry.keyName,
+            adopt = entry.adopt,
         )
         try {
             // Leg 1+2: SSH 会话 + dsh 解析（connector 内部一条会话完成）
@@ -55,7 +56,14 @@ class ConnectionTester {
             val reused = logs.any { it.contains("reusing existing gateway") }
             legs += Leg.Step(
                 "网关进程", true,
-                if (reused) "复用远端实例（端口 $remotePort）" else "新启动（本次 Test 在远端拉起了网关，端口 $remotePort）"
+                when {
+                    // 接管模式：端口是用户手填的，那个实例不是本 App 启动的，
+                    // 它的启动 token 我们拿不到 —— 必须如实说明，否则下一步必然失败。
+                    connector.attached ->
+                        "接管已有实例（端口 $remotePort，非本 App 启动 → 无 token 来源）"
+                    reused -> "复用远端实例（端口 $remotePort）"
+                    else -> "新启动（本次 Test 在远端拉起了网关，端口 $remotePort）"
+                }
             )
             legs += Leg.Step("本地隧道", true, "127.0.0.1:$localPort → 远端 :$remotePort")
 

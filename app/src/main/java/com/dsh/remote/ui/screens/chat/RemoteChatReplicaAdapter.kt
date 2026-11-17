@@ -68,12 +68,17 @@ internal fun ChatTranscript.ChatItem.toReplicaMessage(): ReplicaMessage? = when 
 internal fun ChatTranscript.ChatItem.toTraceItem(): TraceItem? = when (kind) {
     ChatTranscript.Kind.Tool -> TraceItem(
         TraceType.TOOL,
-        (tool?.name ?: "tool") + (tool?.arguments?.takeIf { it.isNotBlank() }?.let { " $it" } ?: "")
+        buildString {
+            val name = tool?.name ?: "tool"
+            append(DshChatModel.toolDisplayTitle(name))
+            val d = DshChatModel.liveToolDetail(name, tool?.arguments ?: "")
+            if (d.isNotBlank()) append(" · ").append(d)
+        }
     )
-    ChatTranscript.Kind.Thinking -> TraceItem(
-        TraceType.MODEL,
-        reasoning.takeIf { it.isNotBlank() } ?: text.takeIf { it.isNotBlank() } ?: "思考中"
-    )
+    ChatTranscript.Kind.Thinking -> {
+        val clean = ChatTranscript.reasoningText(reasoning.takeIf { it.isNotBlank() } ?: text)
+        clean.takeIf { it.isNotBlank() }?.let { TraceItem(TraceType.MODEL, it) }
+    }
     ChatTranscript.Kind.Context -> if (contextKind.startsWith("time")) TraceItem(TraceType.TIME, text) else null
     else -> null
 }

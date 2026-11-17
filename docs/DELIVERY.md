@@ -3,6 +3,130 @@
 > **状态：已交付并在模拟器 + 真实远端服务器（ubuntu@203.0.113.10）端到端验证通过。**
 > SSH 远程网关连接 DSH，可发送任务、接收流式回复、工具调用实时渲染，全部可用。
 
+## 第十五轮更新（2026-11-17 00:00）— 官方对话页卡片一比一对接 + 网关卡住根治
+
+### 一、网关卡住 / 断开无法无感重连（新根因，真机日志实锤）
+
+上一轮修了 `return@collect`，但真机日志暴露出**第二个并发根因**：
+
+```
+23:06:28 ws failure: SocketTimeoutException (ping pong)
+23:06:31 READY gen=2 → mux reconnected → resync follow
+23:06:40 openSession attempt=2 snap=false   ← 首帧丢了
+23:07:01 ws failure → reconnect → READY gen=3
+23:07:44 openSession attempt=1 snap=false status=follow 超时（已自动重连 3 次）
+```
+`resyncFollow()` 与 `openSession()` 会**并发**在同一个 mux 上开 `session/follow`，
+互相 cancel 掉对方的 job → 双方都拿不到首帧 → 卡"加载会话历史"。
+
+**修复**：
+1. `openFollowStream()` 统一 follow 入口 + `followGeneration` 代际号：
+   每次建立 follow 都把代际 +1，旧代际的流在 `collect` 里直接丢弃，只保留最新一次。
+   `resyncFollow` 与 `openSession` 都走它，彻底消除互抢。
+2. `beforeReconnect` 只在**真重连**（`genCounter > 0`）时执行，首次连接不再重复兑换 token。
+3. SSH 分支：只有 SSH 会话真的死了（`connector.isAlive() == false`）才重建隧道 + 重兑 token；
+   纯 WS 断开（EOF / ping 超时）时 SSH 与 cookie 仍有效，沿用即可 ——
+   否则反复兑换会挥霍一次性凭证，导致 `beforeReconnect failed` 重连死循环。
+
+### 二、官方对话页卡片一比一对接（本轮主体）
+
+读 DSH 0.2.2-rc.2 源码确认：卡片的**权威来源是 Session Projection**，不是自定义 follow 事件。
+
+| 卡片 | 投影 key | wire 结构 |
+|---|---|---|
+| 提问卡 `ask_user_question` | `userQuestions` | `{active:[{callId,questions[],state}], settled:[{callId,answers[]}]}` |
+| 计划审查 / 审批 | `userQuestions` 的 `question.intent` | `intent.kind = "plan-review" \| "approval"`，`approve` 指定批准选项 |
+| 行动卡 `propose_action` | `actionCards` | `{proposals:{callId:{title,brief,action,details}}, decisions:{callId:{phase}}}` |
+| 任务清单 | `todos` | `TodoItem[]`，`{content, status: pending\|in_progress\|completed}` |
+
+回答/操作走 Typert Remote（`lib/typert.remote-client.js` 的 FaceModel，逐字核对）：
+- `userQuestions/answer` — args `{ agentId(=SessionId), callId, answer:{answers:[{id,selected[],custom?}]} }`
+- `actionCards/act` — args `{ agentId, callId, verb, payload? }`
+
+**新增文件**
+- `gateway/DshCards.kt` — 卡片模型 + 三个投影的解析器 + 回答编码器
+- `ui/screens/chat/DshCardView.kt` — 卡片 UI（单选/多选/自定义输入/批准拒绝/只读回显）+ `DshTodoList`
+
+**接入点**
+- `LiveSession`：`refreshCards()` 拉 `session/projections` 并解析 `userQuestions`/`actionCards`/`todos`；
+  `answerQuestion()` / `actOnCard()` 发 RPC；`tool/call`、`tool/result`、
+  `user-question-reply` 事件即时刷新（不用等 10s 轮询）。
+- `RemoteMessageList`：任务清单置顶、交互卡片贴消息末尾。
+- `GatewayApp` / `GatewayViewModel`：订阅 `cardsFlow` / `todosFlow`，回调 `answerCard` / `actOnCard`。
+
+### 实测
+- 真机日志确认投影拉取成功：`refresh uqActive=0 uqSettled=0 parsed=0+0 todos=0`
+  （keys 含 `userQuestions / plan / todos / inbox / permissions / tokenUsage …` 全部投影）。
+- 会话正常打开、消息完整渲染；`clean assembleDebug` + `testDebugUnitTest` 全绿。
+- 运行期未出现 `refreshCards failed` / `answerQuestion failed`。
+
+---
+
+## 第十四轮更新（2026-11-16 22:45）— 加载会话卡住 + 断开无法无感重连（真机日志定位并修复）
+
+### 症状
+MuMu 真机：切会话卡在"加载会话历史..."；WebSocket 断开后无法无感重连，发消息/切会话超时。
+
+### 真机日志证据链（按 pid 抓 logcat 到设备文件再 pull，绕开系统刷屏）
+```
+22:38:50 DshMux READY gen=1 → open workspace/follow → baseline ✓
+22:38:57 open session/follow state=READY wsOpen=true
+22:39:00 DshWs ws failure: EOFException   ← WS 断开
+（旧代码在此之后无任何 DshMux 重连日志 → 重连循环死了）
+```
+修复后复测（退后台→回前台→WS 连续断 2 次）：
+```
+22:42:51 DshWs EOFException
+22:42:51 DshMux reconnect in 500ms (attempt 1)   ← 重连循环立即启动
+22:42:54 DshHttp exchange token 自动重兑
+22:43:00 DshMux READY gen=2 → mux reconnected → resync follow → session/follow snapshot ✓
+22:43:09 又断 → 500ms 重连 → gen=3 → resync → snapshot ✓
+```
+
+### 根因（两个，均已修复）
+1. **`DshMux.connectOnce()` 的 `return@collect` 不终止 collect**（DELIVERY 第 505 行早已记录此坑，上一轮修复时又踩）：`Socket.events.collect{}` 里 Closed/Failed 用 `return@collect` 只跳过本次 lambda，`SharedFlow.collect` 永久挂起 → `collectorDone` 永不 complete → `connectOnce` 卡在 `collectorDone.await()` → `reconnectLoop` 停止 → WS 断开后再无重连 → follow 首帧永不到达 → 卡"加载会话历史"。
+   **修复**：改用 `events.takeWhile { ...返回 false 终止... }.collect{}`，Closed/Failed 时 `takeWhile` 谓词返回 false 真正结束流，finally 触发 `collectorDone.complete`。
+2. **首次连接重复兑换 token**：`beforeReconnect`（refreshLink）在首次 connectOnce 也执行，把 connectAndChat 已兑换的一次性 token 又用一次（真机看到 2 次 exchange），第二次因 token 已消费可能失败 → 卡连接。
+   **修复**：`connectOnce` 仅当 `genCounter > 0`（确为重连）才调用 `beforeReconnect`。
+
+### 附带
+- 删除高频 `item stream=...` 诊断日志（每帧一条会拖慢流式），保留 `READY gen` / `reconnect in` 等低频关键日志。
+- 修复 `RemoteMessageList.kt` 缺失的 `kotlinx.coroutines.flow.sample` import（增量编译未暴露，clean 编译发现）。
+
+### 验证
+- `clean assembleDebug` / `testDebugUnitTest` 全绿；APK 已重装 MuMu。
+- 真机日志证实：WS 连续断 2 次均 500ms 内重连、自动重兑 token、resync follow 恢复会话，用户无感知；消息收发正常（截图确认完整回复渲染）。
+
+---
+
+## 第十三轮更新（2026-11-16 21:00）— 退后台重连失效修复
+
+### 症状
+退后台再回到 App：发消息、切换会话都连不上，连接超时，必须返回列表重新请求 token 重新连接，且加载慢。
+
+### 根因（实测链路）
+1. **核心**：`DshMux.connectOnce()` 用 `collector.join()` 等长连，但 `SharedFlow.collect` 在 WS 断开后不会正常结束（OkHttp WebSocket 的 events 流不 close），导致 `join()` 永久挂起 → `reconnectLoop()` 再也不执行 → 链路假死在 READY，显示已连接却发不出消息。
+2. SSH 会话（`SshSession`）在后台被系统回收后，`SshTunnelConnector` 无存活检测/重连，`LocalForwarder` 的 opener 拿到死 session。
+3. 网关进程重启后签名 cookie 失效，无自动重兑 token 机制。
+4. 应用无前后台生命周期监听，回到前台不触发任何链路探测。
+5. `DshRpc.callRaw` 的 `timeoutMs` 参数未生效，半开连接长时间挂起。
+
+### 修复
+| 文件 | 改动 |
+|---|---|
+| `GatewayWebSocket.kt` | 增 `isOpen` 可观测状态，Closed/Failed/close 都翻转，供上层识破假连接 |
+| `DshMux.kt` | ① collector 用 `collectorDone` CompletableDeferred + `select` 取代 `join()`，断开即返回交给重连循环；② 增 `beforeReconnect` 挂起钩子（重连前恢复链路+cookie）；③ 增 `isHealthy()`/`forceReconnect()`；④ `open()` 在 READY 前不发送 open 帧，避免挂在死代际 |
+| `SshSession.kt` | 增 `isAlive()` |
+| `SshTunnelConnector.kt` | 增 `ensureAlive()`：SSH 死了重连、重解 endpoint/token、保留本地转发端口；forwarder opener 改读当前 endpoint |
+| `LiveSession.kt` | ① 构造注入 `refreshLink` 回调接到 mux 的 `beforeReconnect`；② 增 `resumeHealthy()` 前台自愈总入口；③ `prompt()` 发送前识破假连接先强制重连 |
+| `GatewayViewModel.kt` | ① 注入 `refreshLink`（SSH 重连+重兑 token / GATEWAY 内存 token 重兑）；② 内存副本保存 GATEWAY token（绝不落盘）；③ `onAppResumed()` 生命周期自愈入口 |
+| `MainActivity.kt` | 注册 Activity `ON_RESUME` → `vm.onAppResumed()` |
+| `DshRpc.kt` | `callRaw` 的 `timeoutMs` 经 OkHttp `callTimeout` 真正生效，IOException 转可读错误 |
+
+### 验证
+- `compileDebugKotlin` / `assembleDebug` / `testDebugUnitTest` 全绿。
+- 真机回归待做：退后台 30s+ 再回来 → 自动重连 → 发消息/切会话正常，无需重新请求 token。
+
 ## 第七轮更新（本日 21:00）— 实时性深度修复
 
 ### 新增根因与修复（实测定位）
@@ -374,6 +498,13 @@ CPU        ARM Ampere Neoverse-N1，4 核（无超线程），aarch64
 | **连接后默认页 = 会话选择页**；聊天页返回 → 选择页（保持连接）；选择页返回（`BackHandler`）→ 断开并回网关列表 | ✓ 无 BACK 退桌面问题 |
 | **手动断开后不再自动重连**（清除 `lastEntryId`）；再次点「连接」可重新进入 | ✓ 重启后停在网关列表 |
 | 顶栏显示同步状态（`同步中… / 已同步 · N 个会话`） | ✓ |
+
+## 第四轮新增（本日 23:45 更新）
+
+| 能力 | 实测 |
+|---|---|
+| **推开侧边栏时中间会话页加灰色透明遮罩**：遮罩在主页面 Box 内部、`clip(mainShape)` 之后，天然被弧线圆角裁剪，只出现在卡片轮廓以内（不会漫到侧边栏/屏幕边缘）；透明度 = `0.14 × 拖动进度`，跟手拖动与落位动画中渐显渐隐，不用 `graphicsLayer`/`drawWithContent`（沿用组合阶段插值，1:1 生效） | ✓ MX 端实测：卡片内背景 `#F5F6F7` → `#D2D3D4`（黑 14%），弧线外仍为 `#F5F6F7`；见 docs/assets-sidebar-dimmer-left.png、docs/assets-sidebar-dimmer-right.png |
+| 遮罩即“点空白收起侧边栏”的点击层（左/右两侧共用同一层），关到底（总偏移 0）时整层卸载，不残留点击拦截 | ✓ 左右各开一次、点遮罩均正常收起 |
 
 ## 第三轮新增（本日 15:50 更新）
 

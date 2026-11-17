@@ -4,6 +4,7 @@ import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.jsonObject
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -110,5 +111,126 @@ class ChatTranscriptTest {
         val settled = t.items()
         assertTrue(settled.none { it.streaming })
         assertTrue(settled.any { it.kind == ChatTranscript.Kind.Assistant && it.text == "你好！" })
+    }
+
+    @Test
+    fun `tool result boolean isError and meta are parsed accurately`() {
+        val t = ChatTranscript()
+        t.applySnapshot(
+            listOf(
+                ev(1, "turn/start", """{"turn":1}"""),
+                ev(2, "tool/call", """{"turn":1,"step":1,"callId":"c_err","name":"web_search","arguments":"{\"queries\":[\"test\"]}"}"""),
+                ev(3, "tool/result", """{"turn":1,"step":1,"message":{"role":"tool","toolCallId":"c_err","isError":true,"content":[{"type":"text","text":"network timeout"}]},"error":{"name":"ToolError","code":"TIMEOUT","reason":"timed out"},"meta":{"truncated":false,"sources":[]}}"""),
+                ev(4, "turn/end", """{"turn":1,"reason":{"kind":"completed"}}"""),
+            ),
+            newCursor = 4, hasMore = false, cwd = "/home/ubuntu", isResync = false,
+        )
+        val tool = t.items().first { it.kind == ChatTranscript.Kind.Tool }
+        assertEquals(ChatTranscript.ToolStatus.FAILED, tool.toolStatus)
+        assertTrue(tool.toolError)
+        assertEquals("TIMEOUT", tool.toolErrorCode)
+        assertNotNull(tool.toolMeta)
+    }
+
+    @Test
+    fun `streaming tool-call-delta creates preparing tool item`() {
+        val t = ChatTranscript()
+        t.applySnapshot(emptyList(), newCursor = 0, hasMore = false, cwd = "/home/ubuntu", isResync = false)
+        t.applyStreamStarted("att2", 1, 1)
+        t.applyChunk("att2", 0, ChatTranscript.StreamChunk(
+            type = "tool-call-delta",
+            blockIndex = 0,
+            toolId = "call_live_1",
+            toolName = "web_search",
+            argumentsDelta = """{"queries":["dsh"]}""",
+        ))
+        val items = t.items()
+        val tool = items.firstOrNull { it.kind == ChatTranscript.Kind.Tool }
+        assertNotNull(tool)
+        assertEquals(ChatTranscript.ToolStatus.STREAMING, tool!!.toolStatus)
+        assertEquals("web_search", tool.tool?.name)
+    }
+
+    @Test
+    fun `llm retry and compaction events fold into transcript`() {
+        val t = ChatTranscript()
+        t.applySnapshot(
+            listOf(
+                ev(1, "llm/retry", """{"turn":1,"step":1,"retryId":"r1","retry":1,"maxRetries":3,"delayMs":2000,"failure":{"code":"RATE_LIMIT","message":"429"}}"""),
+                ev(2, "compaction/start", """{"compactionId":"cmp1"}"""),
+                ev(3, "compaction/summary", """{"compactionId":"cmp1","compactedCount":12,"estimatedTokens":3400,"summary":"摘要内容"}"""),
+                ev(4, "compaction/end", """{"compactionId":"cmp1"}"""),
+            ),
+            newCursor = 4, hasMore = false, cwd = "/home/ubuntu", isResync = false,
+        )
+        val items = t.items()
+        val retry = items.first { it.kind == ChatTranscript.Kind.Retry }
+        assertEquals(1, retry.retryInfo?.retry)
+        assertEquals("429", retry.retryInfo?.failureMessage)
+        val cmp = items.first { it.kind == ChatTranscript.Kind.Compaction }
+        assertEquals(false, cmp.compactionInfo?.running)
+        assertEquals(12, cmp.compactionInfo?.itemsCount)
+    }
+
+    @Test
+    fun `merge preserves both Thinking and Assistant sharing same seq`() {
+        val t = ChatTranscript()
+        t.seedFromCache(
+            listOf(
+                ChatTranscript.ChatItem(ChatTranscript.Kind.User, 1, "u1", text = "hi"),
+                ChatTranscript.ChatItem(ChatTranscript.Kind.Thinking, 2, "th2", text = "think"),
+                ChatTranscript.ChatItem(ChatTranscript.Kind.Assistant, 2, "m1.0", text = "hello"),
+            ),
+            cachedCursor = 2,
+        )
+        t.applySnapshot(
+            events = listOf(
+                ev(2, "assistant/message", """{"turn":1,"step":0,"message":{"content":[
+                    {"type":"reasoning","text":"think"},
+                    {"type":"text","text":"hello"}
+                ]}}"""),
+                ev(3, "user/message", """{"source":{"kind":"user"},"content":[{"type":"text","text":"next"}]}"""),
+            ),
+            newCursor = 3,
+            hasMore = false,
+            cwd = "/home/ubuntu",
+            isResync = true,
+        )
+        val items = t.items()
+        assertTrue(items.any { it.kind == ChatTranscript.Kind.Thinking && it.seq == 2 })
+        assertTrue(items.any { it.kind == ChatTranscript.Kind.Assistant && it.seq == 2 })
+        assertTrue(items.any { it.kind == ChatTranscript.Kind.User && it.seq == 3 })
+    }
+
+    @Test
+    fun `concurrent mutations and reads do not throw ConcurrentModificationException`() {
+        val t = ChatTranscript()
+        val errors = java.util.concurrent.CopyOnWriteArrayList<Throwable>()
+        val writer = Thread {
+            runCatching {
+                for (i in 1..400) {
+                    t.applyEvent(ev(i * 3 - 2, "turn/start", """{"turn":$i}"""))
+                    t.applyStreamStarted("att$i", i, 0)
+                    t.applyChunk("att$i", 0, ChatTranscript.StreamChunk("text-delta", blockIndex = 0, text = "chunk-$i"))
+                    t.applyEvent(ev(i * 3 - 1, "assistant/message", """{"turn":$i,"step":0,"message":{"content":[{"type":"text","text":"msg-$i"}]}}"""))
+                    t.applyEvent(ev(i * 3, "turn/end", """{"turn":$i,"reason":{"kind":"completed"}}"""))
+                }
+            }.onFailure { errors.add(it) }
+        }
+        val reader = Thread {
+            runCatching {
+                repeat(400) {
+                    t.items()
+                    t.running
+                    t.activeTurnStartTime
+                    t.minLogSeq
+                }
+            }.onFailure { errors.add(it) }
+        }
+        writer.start()
+        reader.start()
+        writer.join()
+        reader.join()
+        assertTrue("Unexpected concurrent errors: $errors", errors.isEmpty())
     }
 }

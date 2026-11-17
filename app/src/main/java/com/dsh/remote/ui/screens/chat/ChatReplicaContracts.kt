@@ -118,6 +118,9 @@ data class ChatReplicaUiState(
     val avatarExpanded: Boolean = false,
     val nameExpanded: Boolean = false,
     val traceItems: List<TraceItem> = emptyList(),
+    val traceEvents: List<com.dsh.remote.gateway.ChatTranscript.Event> = emptyList(),
+    val traceChatItems: List<com.dsh.remote.gateway.ChatTranscript.ChatItem> = emptyList(),
+    val traceHasMoreHistory: Boolean = false,
     val traceTurns: Int = 0,
     val traceSteps: Int = 0,
     val sessionLoadingText: String? = null,
@@ -126,7 +129,8 @@ data class ChatReplicaUiState(
     val statTotal: String? = null,
     val currentModelName: String = "选择模型",
     // 当前会话权限的中文标签（只读 / 工作区写入 / 完全访问 / 自动 / 权限）
-    val permissionLabel: String = "权限"
+    val permissionLabel: String = "权限",
+    val isRunning: Boolean = false
 )
 
 // ---- UI 动作：各叶子组件的回调收拢到这里 ----
@@ -144,8 +148,10 @@ interface ChatReplicaActions {
     fun onNameClick()
     fun onInputChange(text: String)
     fun onSend(text: String)
+    fun onCancel() {}
     fun onModelClick() {}
     fun onPermissionClick() {}
+    fun onLoadOlderHistory() {}
     fun onModeToggle()
     fun onNewSession()
     fun onCloseSidebar()

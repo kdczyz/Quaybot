@@ -2,11 +2,12 @@ package com.dsh.remote.gateway
 
 import android.content.Context
 import com.dsh.remote.gateway.ChatTranscript.ChatItem
+import com.dsh.remote.gateway.ChatTranscript.CompactionInfo
 import com.dsh.remote.gateway.ChatTranscript.Kind
+import com.dsh.remote.gateway.ChatTranscript.RetryInfo
 import com.dsh.remote.gateway.ChatTranscript.ToolInfo
 import com.dsh.remote.gateway.ChatTranscript.ToolStatus
 import kotlinx.serialization.json.Json
-import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonArray
@@ -16,16 +17,39 @@ import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import java.io.File
+import java.util.concurrent.ConcurrentHashMap
 
 /**
- * 会话消息本地缓存：把最近打开过的会话消息存到本机文件，下次切会话时先显示
- * 缓存内容（秒开），再由 follow 流拉取最新数据刷新。减少每次切会话都要等
- * 网关回 snapshot 的时间。设置里可开关、可改上限、可清缓存。
+ * 会话消息本地缓存（内存热缓存 + 磁盘持久化 + 增量同步元数据）。
+ *
+ * 文件格式：
+ * ```
+ * { "version": 2, "cursor": 303, "cwd": "/home/...", "hasMore": false, "savedAt": 1700000000000, "items": [ … ] }
+ * ```
+ *
+ * `cursor` 是这份缓存覆盖到的远端 seq（DSH 的 session log 序号）。
+ * 打开会话时先从内存/磁盘秒开渲染底座，随后 `session/follow` 增量补齐缺口。
  */
 class SessionCache(context: Context) {
     private val prefs = context.getSharedPreferences("dsh_cache", Context.MODE_PRIVATE)
     private val dir = File(context.filesDir, "session_cache").apply { mkdirs() }
     private val json = Json { ignoreUnknownKeys = true }
+    /** 内存级热缓存：同一应用周期内切换会话 0 磁盘 IO、0 反序列化延迟 */
+    private val memoryCache = ConcurrentHashMap<String, Entry>()
+
+    /** 一份缓存：渲染行 + 它覆盖到的远端 seq。 */
+    data class Entry(
+        val items: List<ChatItem>,
+        /** 覆盖到的最新 seq；-1 = 旧格式/未知。 */
+        val cursor: Int = -1,
+        val savedAt: Long = 0L,
+        val cwd: String = "",
+        val hasMore: Boolean = false,
+    ) {
+        /** 缓存里最旧的 seq（用于判断哪些行还能跟远端窗口拼接）。 */
+        val minSeq: Int get() = items.minOfOrNull { it.seq } ?: Int.MAX_VALUE
+        val maxSeq: Int get() = items.maxOfOrNull { it.seq } ?: -1
+    }
 
     var isEnabled: Boolean
         get() = prefs.getBoolean("enabled", true)
@@ -37,83 +61,246 @@ class SessionCache(context: Context) {
 
     fun fileFor(sessionId: String): File = File(dir, sessionId.replace('/', '_') + ".json")
 
-    fun save(sessionId: String, items: List<ChatItem>) {
+    /** 快速判断某会话是否有可用缓存（内存或磁盘），用于决定切会话是否完全静默無遮罩。 */
+    fun hasCache(sessionId: String): Boolean {
+        if (!isEnabled || sessionId.isBlank()) return false
+        if (memoryCache.containsKey(sessionId)) return true
+        val f = fileFor(sessionId)
+        return f.exists() && f.length() > 2L
+    }
+
+    // ---------------------------------------------------------------- 写
+
+    private fun encodeItem(it: ChatItem): JsonObject = buildJsonObject {
+        put("kind", JsonPrimitive(it.kind.name))
+        put("seq", JsonPrimitive(it.seq))
+        put("key", JsonPrimitive(it.key))
+        put("text", JsonPrimitive(it.text))
+        put("reasoning", JsonPrimitive(it.reasoning))
+        put("interrupted", JsonPrimitive(it.interrupted))
+        put("turn", JsonPrimitive(it.turn))
+        put("step", JsonPrimitive(it.step))
+        put("time", JsonPrimitive(it.time))
+        it.tool?.let { t ->
+            put("tool", buildJsonObject {
+                put("callId", JsonPrimitive(t.callId))
+                put("name", JsonPrimitive(t.name))
+                put("arguments", JsonPrimitive(t.arguments))
+            })
+        }
+        put("toolStatus", JsonPrimitive(it.toolStatus.name))
+        put("toolResult", JsonPrimitive(it.toolResult))
+        put("toolError", JsonPrimitive(it.toolError))
+        if (it.toolErrorCode.isNotEmpty()) put("toolErrorCode", JsonPrimitive(it.toolErrorCode))
+        if (it.toolErrorMessage.isNotEmpty()) put("toolErrorMessage", JsonPrimitive(it.toolErrorMessage))
+        it.toolMeta?.let { meta -> put("toolMeta", meta) }
+        if (it.subCalls.isNotEmpty()) {
+            put("subCalls", buildJsonArray { it.subCalls.forEach { sub -> add(encodeItem(sub)) } })
+        }
+        put("images", JsonPrimitive(it.images))
+        if (it.files > 0) put("files", JsonPrimitive(it.files))
+        if (it.assistantImages > 0) put("assistantImages", JsonPrimitive(it.assistantImages))
+        put("contextKind", JsonPrimitive(it.contextKind))
+        put("contextDetail", JsonPrimitive(it.contextDetail))
+        if (it.producerLabel.isNotEmpty()) put("producerLabel", JsonPrimitive(it.producerLabel))
+        it.retryInfo?.let { r ->
+            put("retryInfo", buildJsonObject {
+                put("retryId", JsonPrimitive(r.retryId))
+                put("retry", JsonPrimitive(r.retry))
+                r.maxRetries?.let { m -> put("maxRetries", JsonPrimitive(m)) }
+                put("delayMs", JsonPrimitive(r.delayMs))
+                put("state", JsonPrimitive(r.state))
+                if (r.failureCode.isNotEmpty()) put("failureCode", JsonPrimitive(r.failureCode))
+                if (r.failureMessage.isNotEmpty()) put("failureMessage", JsonPrimitive(r.failureMessage))
+            })
+        }
+        it.compactionInfo?.let { c ->
+            put("compactionInfo", buildJsonObject {
+                put("compactionId", JsonPrimitive(c.compactionId))
+                put("running", JsonPrimitive(c.running))
+                put("itemsCount", JsonPrimitive(c.itemsCount))
+                put("tokens", JsonPrimitive(c.tokens))
+                if (c.summary.isNotEmpty()) put("summary", JsonPrimitive(c.summary))
+            })
+        }
+    }
+
+    fun save(
+        sessionId: String,
+        items: List<ChatItem>,
+        cursor: Int,
+        cwd: String = "",
+        hasMore: Boolean = false,
+    ) {
         if (!isEnabled || sessionId.isBlank() || items.isEmpty()) return
+        val now = System.currentTimeMillis()
+        val sorted = items.sortedBy { it.seq }
+        memoryCache[sessionId] = Entry(
+            items = sorted,
+            cursor = cursor,
+            savedAt = now,
+            cwd = cwd,
+            hasMore = hasMore,
+        )
         runCatching {
             val arr = buildJsonArray {
-                items.forEach { it ->
-                    add(buildJsonObject {
-                        put("kind", JsonPrimitive(it.kind.name))
-                        put("seq", JsonPrimitive(it.seq))
-                        put("key", JsonPrimitive(it.key))
-                        put("text", JsonPrimitive(it.text))
-                        put("reasoning", JsonPrimitive(it.reasoning))
-                        put("interrupted", JsonPrimitive(it.interrupted))
-                        it.tool?.let { t ->
-                            put("tool", buildJsonObject {
-                                put("callId", JsonPrimitive(t.callId))
-                                put("name", JsonPrimitive(t.name))
-                                put("arguments", JsonPrimitive(t.arguments))
-                            })
-                        }
-                        put("toolStatus", JsonPrimitive(it.toolStatus.name))
-                        put("toolResult", JsonPrimitive(it.toolResult))
-                        put("toolError", JsonPrimitive(it.toolError))
-                        put("images", JsonPrimitive(it.images))
-                        put("contextKind", JsonPrimitive(it.contextKind))
-                        put("contextDetail", JsonPrimitive(it.contextDetail))
-                    })
-                }
+                sorted.forEach { add(encodeItem(it)) }
             }
-            fileFor(sessionId).writeText(arr.toString())
+            val root = buildJsonObject {
+                put("version", JsonPrimitive(2))
+                put("cursor", JsonPrimitive(cursor))
+                put("savedAt", JsonPrimitive(now))
+                if (cwd.isNotEmpty()) put("cwd", JsonPrimitive(cwd))
+                if (hasMore) put("hasMore", JsonPrimitive(true))
+                put("items", arr)
+            }
+            fileFor(sessionId).writeText(root.toString())
             enforceLimit()
         }
     }
 
-    fun load(sessionId: String): List<ChatItem>? {
+    /** 只更新 cursor（服务端确认已同步到底时用，避免重写整份 items）。 */
+    fun touchCursor(sessionId: String, cursor: Int) {
+        if (!isEnabled || sessionId.isBlank() || cursor < 0) return
+        memoryCache[sessionId]?.let { existing ->
+            memoryCache[sessionId] = existing.copy(cursor = cursor, savedAt = System.currentTimeMillis())
+        }
+        runCatching {
+            val f = fileFor(sessionId)
+            if (!f.exists()) return
+            val root = json.parseToJsonElement(f.readText()).jsonObject
+            val updated = buildJsonObject {
+                put("version", JsonPrimitive(2))
+                put("cursor", JsonPrimitive(cursor))
+                put("savedAt", JsonPrimitive(System.currentTimeMillis()))
+                root["cwd"]?.let { put("cwd", it) }
+                root["hasMore"]?.let { put("hasMore", it) }
+                put("items", root["items"] ?: buildJsonArray { })
+            }
+            f.writeText(updated.toString())
+        }
+    }
+
+    // ---------------------------------------------------------------- 读
+
+    fun loadEntry(sessionId: String): Entry? {
         if (!isEnabled || sessionId.isBlank()) return null
+        memoryCache[sessionId]?.let { return it }
         val f = fileFor(sessionId)
         if (!f.exists()) return null
         return runCatching {
-            val arr = json.parseToJsonElement(f.readText()).jsonArray
-            arr.mapNotNull { el ->
-                runCatching {
-                    val o = el.jsonObject
-                    val kind = runCatching { Kind.valueOf(o["kind"]?.jsonPrimitive?.content ?: "Context") }.getOrDefault(Kind.Context)
-                    val status = runCatching { ToolStatus.valueOf(o["toolStatus"]?.jsonPrimitive?.content ?: "RUNNING") }.getOrDefault(ToolStatus.RUNNING)
-                    val toolObj = o["tool"] as? JsonObject
-                    ChatItem(
-                        kind = kind,
-                        seq = o["seq"]?.jsonPrimitive?.intOrNull ?: 0,
-                        key = o["key"]?.jsonPrimitive?.content ?: "",
-                        text = o["text"]?.jsonPrimitive?.content ?: "",
-                        reasoning = o["reasoning"]?.jsonPrimitive?.content ?: "",
-                        streaming = false,
-                        interrupted = o["interrupted"]?.jsonPrimitive?.content == "true",
-                        tool = toolObj?.let {
-                            ToolInfo(
-                                callId = it["callId"]?.jsonPrimitive?.content ?: "",
-                                name = it["name"]?.jsonPrimitive?.content ?: "",
-                                arguments = it["arguments"]?.jsonPrimitive?.content ?: "",
-                            )
-                        },
-                        toolStatus = status,
-                        toolResult = o["toolResult"]?.jsonPrimitive?.content ?: "",
-                        toolError = o["toolError"]?.jsonPrimitive?.content == "true",
-                        images = o["images"]?.jsonPrimitive?.intOrNull ?: 0,
-                        contextKind = o["contextKind"]?.jsonPrimitive?.content ?: "",
-                        contextDetail = o["contextDetail"]?.jsonPrimitive?.content ?: "",
-                    )
-                }.getOrNull()
-            }.takeIf { it.isNotEmpty() }
+            val root = json.parseToJsonElement(f.readText())
+            // 新格式：对象；旧格式：数组（version 1）
+            val itemsEl: kotlinx.serialization.json.JsonArray?
+            val cursor: Int
+            val savedAt: Long
+            val cwd: String
+            val hasMore: Boolean
+            if (root is JsonObject) {
+                itemsEl = root["items"]?.jsonArray
+                cursor = (root["cursor"] as? JsonPrimitive)?.intOrNull ?: -1
+                savedAt = (root["savedAt"] as? JsonPrimitive)?.jsonPrimitive?.content?.toLongOrNull() ?: 0L
+                cwd = (root["cwd"] as? JsonPrimitive)?.content ?: ""
+                hasMore = (root["hasMore"] as? JsonPrimitive)?.content == "true"
+            } else {
+                itemsEl = root.jsonArray
+                cursor = -1
+                savedAt = f.lastModified()
+                cwd = ""
+                hasMore = false
+            }
+            if (itemsEl == null) return null
+            val items = itemsEl.mapNotNull { el -> decodeItem(el.jsonObject) }
+            if (items.isEmpty()) return null
+            Entry(
+                items = items.sortedBy { it.seq },
+                cursor = cursor,
+                savedAt = savedAt,
+                cwd = cwd,
+                hasMore = hasMore,
+            ).also { memoryCache[sessionId] = it }
         }.getOrNull()
     }
+
+    /** 兼容旧调用：只要渲染行。 */
+    fun load(sessionId: String): List<ChatItem>? = loadEntry(sessionId)?.items
+
+    private fun decodeItem(o: JsonObject): ChatItem? = runCatching {
+        val kind = runCatching { Kind.valueOf(o["kind"]?.jsonPrimitive?.content ?: "Context") }
+            .getOrDefault(Kind.Context)
+        val status = runCatching { ToolStatus.valueOf(o["toolStatus"]?.jsonPrimitive?.content ?: "RUNNING") }
+            .getOrDefault(ToolStatus.RUNNING)
+        val toolObj = o["tool"] as? JsonObject
+        val subCalls = (o["subCalls"] as? kotlinx.serialization.json.JsonArray)
+            ?.mapNotNull { el -> (el as? JsonObject)?.let { decodeItem(it) } }
+            ?: emptyList()
+        val retryObj = o["retryInfo"] as? JsonObject
+        val compObj = o["compactionInfo"] as? JsonObject
+        ChatItem(
+            kind = kind,
+            seq = o["seq"]?.jsonPrimitive?.intOrNull ?: 0,
+            key = o["key"]?.jsonPrimitive?.content ?: "",
+            text = o["text"]?.jsonPrimitive?.content ?: "",
+            reasoning = o["reasoning"]?.jsonPrimitive?.content ?: "",
+            streaming = false,
+            interrupted = o["interrupted"]?.jsonPrimitive?.content == "true",
+            turn = o["turn"]?.jsonPrimitive?.intOrNull ?: 0,
+            step = o["step"]?.jsonPrimitive?.intOrNull ?: 0,
+            time = o["time"]?.jsonPrimitive?.content?.toLongOrNull() ?: 0L,
+            tool = toolObj?.let {
+                ToolInfo(
+                    callId = it["callId"]?.jsonPrimitive?.content ?: "",
+                    name = it["name"]?.jsonPrimitive?.content ?: "",
+                    arguments = it["arguments"]?.jsonPrimitive?.content ?: "",
+                )
+            },
+            toolStatus = status,
+            toolResult = o["toolResult"]?.jsonPrimitive?.content ?: "",
+            toolError = o["toolError"]?.jsonPrimitive?.content == "true",
+            toolErrorCode = o["toolErrorCode"]?.jsonPrimitive?.content ?: "",
+            toolErrorMessage = o["toolErrorMessage"]?.jsonPrimitive?.content ?: "",
+            toolMeta = o["toolMeta"] as? JsonObject,
+            subCalls = subCalls,
+            images = o["images"]?.jsonPrimitive?.intOrNull ?: 0,
+            files = o["files"]?.jsonPrimitive?.intOrNull ?: 0,
+            assistantImages = o["assistantImages"]?.jsonPrimitive?.intOrNull ?: 0,
+            contextKind = o["contextKind"]?.jsonPrimitive?.content ?: "",
+            contextDetail = o["contextDetail"]?.jsonPrimitive?.content ?: "",
+            producerLabel = o["producerLabel"]?.jsonPrimitive?.content ?: "",
+            retryInfo = retryObj?.let {
+                RetryInfo(
+                    retryId = it["retryId"]?.jsonPrimitive?.content ?: "",
+                    retry = it["retry"]?.jsonPrimitive?.intOrNull ?: 1,
+                    maxRetries = it["maxRetries"]?.jsonPrimitive?.intOrNull,
+                    delayMs = it["delayMs"]?.jsonPrimitive?.content?.toLongOrNull() ?: 0L,
+                    state = it["state"]?.jsonPrimitive?.content ?: "scheduled",
+                    failureCode = it["failureCode"]?.jsonPrimitive?.content ?: "",
+                    failureMessage = it["failureMessage"]?.jsonPrimitive?.content ?: "",
+                )
+            },
+            compactionInfo = compObj?.let {
+                CompactionInfo(
+                    compactionId = it["compactionId"]?.jsonPrimitive?.content ?: "",
+                    running = it["running"]?.jsonPrimitive?.content == "true",
+                    itemsCount = it["itemsCount"]?.jsonPrimitive?.intOrNull ?: 0,
+                    tokens = it["tokens"]?.jsonPrimitive?.intOrNull ?: 0,
+                    summary = it["summary"]?.jsonPrimitive?.content ?: "",
+                )
+            },
+        )
+    }.getOrNull()
+
+    // ---------------------------------------------------------------- 维护
 
     private fun enforceLimit() {
         val max = maxSessions.coerceAtLeast(1)
         val files = dir.listFiles()?.sortedByDescending { it.lastModified() } ?: return
         if (files.size > max) {
-            files.drop(max).forEach { runCatching { it.delete() } }
+            files.drop(max).forEach {
+                val sid = it.nameWithoutExtension
+                memoryCache.remove(sid)
+                runCatching { it.delete() }
+            }
         }
     }
 
@@ -129,6 +316,7 @@ class SessionCache(context: Context) {
     }
 
     fun clearAll() {
+        memoryCache.clear()
         dir.listFiles()?.forEach { runCatching { it.delete() } }
     }
 }

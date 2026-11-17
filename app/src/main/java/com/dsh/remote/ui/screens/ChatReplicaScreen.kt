@@ -2,7 +2,6 @@ package com.dsh.remote.ui.screens
 
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FastOutSlowInEasing
-import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -40,6 +39,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.platform.LocalConfiguration
@@ -157,13 +157,7 @@ fun ChatReplicaScreen(
     // 瞬态 UI 状态：初始值取 state，之后由本函数内部改
     var showSidebar by remember { mutableStateOf(state.showLeftSidebar) }
     var showRightSidebar by remember { mutableStateOf(state.showRightSidebar) }
-    // 中间两个气泡各自独立：圆头像和“豆包”胶囊分别点击向下/向左右延伸变大，再点收回
-    var avatarExpanded by remember { mutableStateOf(state.avatarExpanded) }
-    var nameExpanded by remember { mutableStateOf(state.nameExpanded) }
-    val avatarSize by animateDpAsState(if (avatarExpanded) 96.dp else 44.dp, label = "avatarSize")
-    // “豆包”胶囊在原来基础上增大 30%：收起 8/2dp→10/3dp，展开 20/8dp→26/10dp
-    val nameHPadding by animateDpAsState(if (nameExpanded) 26.dp else 10.dp, label = "nameHPadding")
-    val nameVPadding by animateDpAsState(if (nameExpanded) 10.dp else 3.dp, label = "nameVPadding")
+    // 顶部中间的头像/名字胶囊气泡已移除（见 TopBar.kt），对应瞬态状态一并删除。
     // 跟手滑动：静止位 offsetAnim（px，松手动画落位）+ 手指位 dragOffsetPx（px，拖动中同步改），
     // 两者之和经 offset{} lambda 以 IntOffset 应用，只走 layout 不重组内容
     var isDragging by remember { mutableStateOf(false) }
@@ -189,7 +183,7 @@ fun ChatReplicaScreen(
     var previousBottomInsetPx by remember { mutableIntStateOf(currentBottomInsetPx) }
     LaunchedEffect(currentBottomInsetPx) {
         val delta = currentBottomInsetPx - previousBottomInsetPx
-        if (delta > 0) {
+        if (delta > 0 && listState.layoutInfo.totalItemsCount > 0) {
             listState.dispatchRawDelta(delta.toFloat())
         }
         previousBottomInsetPx = currentBottomInsetPx
@@ -376,16 +370,19 @@ fun ChatReplicaScreen(
             )
         }
 
-        // ---- 右侧边栏（在主页面下层）：轨迹时间线面板，只在右开或向左拖时渲染 ----
+        // ---- 右侧边栏（在主页面下层）：DSH 官方原版轨迹时间线与事件账本，只在右开或向左拖时渲染 ----
         if (showRight) {
             ReplicaRightSidebar(
                 modifier = Modifier.align(Alignment.CenterEnd).statusBarsPadding(),
-                traceItems = state.traceItems,
+                events = state.traceEvents,
+                items = state.traceChatItems,
+                hasMoreHistory = state.traceHasMoreHistory,
+                onLoadOlderHistory = { actions.onLoadOlderHistory() },
                 turns = state.traceTurns,
                 steps = state.traceSteps,
                 speedText = state.statSpeed,
                 cacheHitText = state.statCacheHit,
-                totalText = state.statTotal
+                totalText = state.statTotal,
             )
         }
 
@@ -413,21 +410,13 @@ fun ChatReplicaScreen(
             // 消息区：默认是 dataSource 的复刻气泡列表；接 remote 时由调用方传 RemoteMessageList
             messageContent(listState, bottomContentPaddingDp)
 
-            // 切会话加载中：只在中间会话页内居中显示，跟着主页面一起位移，不盖侧边栏
-            if (state.sessionLoadingText != null) {
-                Box(
-                    modifier = Modifier.fillMaxSize(),
-                    contentAlignment = Alignment.Center
-                ) {
-                    Text(state.sessionLoadingText!!, color = TextWhite, fontSize = 15.sp)
-                }
-            }
-
             // 悬浮底部输入栏
             ReplicaInputBar(
                 input = state.input,
                 onInputChange = { actions.onInputChange(it) },
                 onSend = { actions.onSend(it) },
+                onCancel = { actions.onCancel() },
+                isRunning = state.isRunning,
                 modelName = state.currentModelName,
                 permissionLabel = state.permissionLabel,
                 onModelClick = { actions.onModelClick() },
@@ -443,9 +432,20 @@ fun ChatReplicaScreen(
                     .padding(start = 16.dp, end = 16.dp, bottom = 16.dp)
             )
 
-            // 展开时点主页面任意处收起侧边栏（左或右）
+            // 展开时点主页面任意处收起侧边栏（左或右）。
+            // 灰色透明遮罩：盖在中间会话页内容（消息列表 + 输入栏）之上，
+            // 位置在主页面 Box 内部、clip(mainShape) 之后，所以它天然被弧线圆角裁剪，
+            // 只出现在卡片轮廓以内，不会漫到侧边栏或屏幕边缘。
+            // 透明度跟拖动进度 dragFraction 插值（完全展开约 14% 黑，视觉上是灰化），
+            // 跟手拖动与落位动画过程中渐显渐隐，不会「啪」地一下跳出来；
+            // 关到底（总偏移 0）时 overlayVisible 变 false，遮罩直接卸载，不残留点击拦截。
             if (overlayVisible) {
-                Box(modifier = Modifier.fillMaxSize().clickable { closeSidebars() })
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .background(Color.Black.copy(alpha = 0.14f * dragFraction))
+                        .clickable { closeSidebars() }
+                )
             }
         }
 
@@ -464,19 +464,6 @@ fun ChatReplicaScreen(
                 .align(Alignment.TopCenter)
                 .statusBarsPadding()
                 .padding(top = 8.dp, start = 16.dp, end = 16.dp),
-            avatarExpanded = avatarExpanded,
-            onAvatarClick = {
-                avatarExpanded = !avatarExpanded
-                actions.onAvatarClick()
-            },
-            avatarSize = avatarSize,
-            nameExpanded = nameExpanded,
-            onNameClick = {
-                nameExpanded = !nameExpanded
-                actions.onNameClick()
-            },
-            nameHPadding = nameHPadding,
-            nameVPadding = nameVPadding,
             onMenuClick = {
                 showSidebar = true
                 showRightSidebar = false
@@ -485,6 +472,9 @@ fun ChatReplicaScreen(
                 onMenuClick()
             },
             onInviteClick = {
+                showSidebar = false
+                showRightSidebar = true
+                animateOffsetTo(-rightSidebarWidthPx)
                 actions.onInviteClick()
                 onInviteClick()
             }

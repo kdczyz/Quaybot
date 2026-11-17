@@ -20,6 +20,7 @@ import androidx.compose.ui.unit.sp
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.dsh.remote.gateway.ConnectionKind
 import com.dsh.remote.gateway.ConnectionTester
+import com.dsh.remote.gateway.detectConnectionKind
 import com.dsh.remote.gateway.GatewayEntry
 import com.dsh.remote.gateway.LiveSession
 import com.dsh.remote.ui.GatewayViewModel
@@ -30,9 +31,12 @@ import com.dsh.remote.ui.screens.chat.GatewayChatReplicaDataSource
 import com.dsh.remote.ui.screens.chat.ReplicaAccount
 import com.dsh.remote.ui.screens.chat.ReplicaFolder
 import com.dsh.remote.ui.screens.chat.ReplicaSession
+import com.dsh.remote.ui.screens.chat.DshSettingsUiState
 import com.dsh.remote.ui.screens.chat.RemoteMessageList
 import com.dsh.remote.ui.screens.chat.LinkBlue
+import com.dsh.remote.ui.screens.chat.ModelSelectorSheet
 import com.dsh.remote.ui.screens.chat.SettingsScreen
+import com.dsh.remote.ui.screens.chat.SurfaceWhite
 import com.dsh.remote.ui.screens.chat.TextGray
 import com.dsh.remote.ui.screens.chat.TextWhite
 import com.dsh.remote.ui.screens.chat.toTraceItem
@@ -52,8 +56,10 @@ import java.util.Locale
 fun GatewayApp(vm: GatewayViewModel = viewModel()) {
     var showAddSsh by remember { mutableStateOf(false) }
     var showAddGateway by remember { mutableStateOf(false) }
+    var showAddAuto by remember { mutableStateOf(false) }
     var showKeyManager by remember { mutableStateOf(false) }
     var showSettings by remember { mutableStateOf(false) }
+    var showListSettings by remember { mutableStateOf(false) }
     var showModelPicker by remember { mutableStateOf(false) }
     var showPermissionPicker by remember { mutableStateOf(false) }
     var editingEntry by remember { mutableStateOf<GatewayEntry?>(null) }
@@ -72,23 +78,46 @@ fun GatewayApp(vm: GatewayViewModel = viewModel()) {
     // 这样复刻界面的“添加连接”在聊天页也能弹出来；旧 ChatScreen 留着当 fallback
     if (showAddSsh) AddSshDialog(vm) { showAddSsh = false }
     if (showAddGateway) AddGatewayDialog(vm) { showAddGateway = false }
+    if (showAddAuto) AddAutoDialog(vm) { showAddAuto = false }
     if (showKeyManager) KeyManagerDialog(vm) { showKeyManager = false }
 
     // 聊天页接管整个界面（复刻界面 ChatReplicaScreen + remote 适配器）。
     // 选择会话页已移除（2026-11-16）：会话改在左侧边栏展示，不再经过选择页。
-    if (vm.inChat && vm.activeLive != null) {
+    val currentLive = vm.activeLive
+    if (vm.inChat && currentLive != null) {
         BackHandler {
             // 设置页开着时返回先关设置页，否则断开并回网关列表
             if (showSettings) showSettings = false
             else vm.disconnectAndReturn()
         }
-        val live = vm.activeLive!!
+        val live = currentLive
         val scope = rememberCoroutineScope()
+        // 会话切换失败等一次性反馈（打开历史会话失败不再踢回选择页，改为在这里 toast）
+        val toastContext = androidx.compose.ui.platform.LocalContext.current
+        LaunchedEffect(vm.actionMessage) {
+            vm.actionMessage?.let { msg ->
+                android.widget.Toast.makeText(toastContext, msg, android.widget.Toast.LENGTH_SHORT).show()
+                vm.clearActionMessage()
+            }
+        }
         val items by live.itemsFlow.collectAsState()
         val usage by live.usageFlow.collectAsState()
+        // 官方交互卡片（提问 / 计划审查 / 审批 / 行动卡）：比一对接 DSH 的 session/projections
+        val cards by live.cardsFlow.collectAsState()
+        val todos by live.todosFlow.collectAsState()
+        val approvals by live.approvalsFlow.collectAsState()
+        val running by live.runningFlow.collectAsState()
         val permission by live.permissionFlow.collectAsState()
-        val modelCatalog by vm.modelCatalog.collectAsState()
-        val currentModel by vm.currentModel.collectAsState()
+        val permissionCatalog by live.permissionCatalogFlow.collectAsState()
+        val liveCatalog by live.modelCatalog.collectAsState()
+        val vmCatalog by vm.modelCatalog.collectAsState()
+        val modelCatalog = liveCatalog ?: vmCatalog
+        val liveModel by live.currentModel.collectAsState()
+        val vmModel by vm.currentModel.collectAsState()
+        val currentModel = liveModel ?: vmModel
+        val liveDefaultModel by live.defaultModel.collectAsState()
+        val vmDefaultModel by vm.defaultModel.collectAsState()
+        val defaultModel = liveDefaultModel ?: vmDefaultModel
         val workspaceState by live.workspaceState.collectAsState()
         val liveStatus by live.status.collectAsState()
         var input by remember(live) { mutableStateOf("") }
@@ -157,6 +186,9 @@ fun GatewayApp(vm: GatewayViewModel = viewModel()) {
         val traceItems = remember(items) {
             items.mapNotNull { it.toTraceItem() }.takeLast(18)
         }
+        val traceEvents = remember(items, live.sessionId) {
+            live.rawEventsSnapshot()
+        }
         // 账号状态用 LiveSession 的真实状态（“ready: …”→已连接、“重连中…”→重新连接中），
         // 不再写死“已连接”/“重新连接中”
         val accounts = remember(vm.registry, liveStatus) {
@@ -190,11 +222,18 @@ fun GatewayApp(vm: GatewayViewModel = viewModel()) {
                 vm.sendPrompt(text)
                 input = ""
             }
+            override fun onCancel() { vm.cancelRun() }
             override fun onModelClick() {
                 vm.loadModelCatalog()
                 showModelPicker = true
             }
-            override fun onPermissionClick() { showPermissionPicker = true }
+            override fun onPermissionClick() {
+                vm.loadModelCatalog()
+                showPermissionPicker = true
+            }
+            override fun onLoadOlderHistory() {
+                scope.launch { runCatching { live.loadMoreHistory() } }
+            }
             override fun onModeToggle() { selectedMode = selectedMode.toggle() }
             override fun onNewSession() {
                 vm.startNewSession()
@@ -245,9 +284,12 @@ fun GatewayApp(vm: GatewayViewModel = viewModel()) {
             accountPanelExpanded = accountPanelExpanded,
             folders = folders,
             traceItems = traceItems,
+            traceEvents = traceEvents,
+            traceChatItems = items,
+            traceHasMoreHistory = live.transcript.hasMoreHistory,
             traceTurns = usage?.turns ?: (summaries.firstOrNull { it.sessionId == live.sessionId }?.turns ?: 0),
             traceSteps = usage?.steps ?: items.size,
-            sessionLoadingText = vm.connectingStatus,
+            sessionLoadingText = null,
             statSpeed = usage?.speedText,
             statCacheHit = usage?.cacheHitText,
             statTotal = usage?.totalText,
@@ -255,11 +297,9 @@ fun GatewayApp(vm: GatewayViewModel = viewModel()) {
             permissionLabel = permissionLabelFor(permission),
             currentSessionId = live.sessionId,
             switchingSessionId = vm.switchingSessionId,
+            isRunning = running,
         )
-        // 消息区沿用 remote ChatScreen 的行渲染（气泡/Markdown/工具卡），不走复刻的浅色假气泡；
-        // light = true：复刻入口是浅色页，消息用浅色主题（黑字）+ 助手灰气泡底 + 用户浅蓝气泡，
-        // 否则深色主题的浅色文字在浅色页上发白、行内代码变黑块；
-        // 顶栏/输入栏是悬浮覆盖层，列表上下各留 88/100dp 避开
+        // 消息区采用官方 DSH 对话流渲染（无气泡 Markdown / 过程分组 / 搜索 / 工具卡 / 实时状态 / 交互卡片）
         ChatReplicaScreen(state, actions, dataSource) { listState, bottomPadding ->
             RemoteMessageList(
                 live = live,
@@ -267,126 +307,143 @@ fun GatewayApp(vm: GatewayViewModel = viewModel()) {
                 modifier = Modifier.fillMaxSize(),
                 contentPadding = PaddingValues(top = 88.dp, bottom = bottomPadding),
                 light = true,
+                cards = cards,
+                todos = todos,
+                approvals = approvals,
+                onCardAnswer = { callId, answers -> vm.answerCard(callId, answers) },
+                onCardAct = { callId, verb -> vm.actOnCard(callId, verb) },
+                onApprovalRespond = { eventId, allow -> vm.respondApproval(eventId, allow) },
             )
         }
-        // 权限选择器：DSH permission preset（只读 / 工作区写入 / 完全访问 / 自动）
+        // 权限选择器：优先使用服务端 permissionPresets/catalog
         if (showPermissionPicker) {
+            val presets = if (permissionCatalog.isNotEmpty()) permissionCatalog else listOf(
+                LiveSession.PermissionOption("read-only", "只读", "只能读文件、不能改、不能执行命令"),
+                LiveSession.PermissionOption("workspace-write", "工作区写入", "可在工作区内读写文件、执行命令"),
+                LiveSession.PermissionOption("danger-full-access", "完全访问", "危险：可读写任意文件、执行任意命令"),
+                LiveSession.PermissionOption("auto", "自动", "实验性：按需自动确认"),
+            )
             AlertDialog(
                 onDismissRequest = { showPermissionPicker = false },
-                title = { Text("会话权限") },
+                containerColor = SurfaceWhite,
+                titleContentColor = TextWhite,
+                textContentColor = TextWhite,
+                title = { Text("会话权限", color = TextWhite) },
                 text = {
                     LazyColumn(modifier = Modifier.fillMaxWidth()) {
-                        val presets = listOf(
-                            Triple("read-only", "只读", "只能读文件、不能改、不能执行命令"),
-                            Triple("workspace-write", "工作区写入", "可在工作区内读写文件、执行命令"),
-                            Triple("danger-full-access", "完全访问", "危险：可读写任意文件、执行任意命令"),
-                            Triple("auto", "自动", "实验性：按需自动确认"),
-                        )
                         items(presets.size) { idx ->
-                            val (value, label, desc) = presets[idx]
+                            val opt = presets[idx]
                             Row(
                                 verticalAlignment = Alignment.CenterVertically,
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .clickable {
-                                        vm.setPermission(value)
+                                        vm.setPermission(opt.value)
                                         showPermissionPicker = false
                                     }
                                     .padding(vertical = 10.dp)
                             ) {
                                 Column(modifier = Modifier.weight(1f)) {
-                                    Text(label, color = TextWhite, fontSize = 16.sp)
-                                    Text(desc, color = TextGray, fontSize = 13.sp)
+                                    Text(opt.name.ifBlank { opt.value }, color = TextWhite, fontSize = 16.sp)
+                                    if (opt.description.isNotBlank()) {
+                                        Text(opt.description, color = TextGray, fontSize = 13.sp)
+                                    }
                                 }
-                                if (permission == value) {
+                                if (permission == opt.value) {
                                     Icon(Icons.Filled.Check, contentDescription = "当前", tint = LinkBlue)
                                 }
                             }
                         }
                     }
                 },
-                confirmButton = {},
-            )
-        }
-        // 设置页：全屏覆盖在聊天页之上，返回先关设置页（见上方 BackHandler）
-        if (showModelPicker) {
-            AlertDialog(
-                onDismissRequest = { showModelPicker = false },
-                title = { Text("选择模型") },
-                text = {
-                    when {
-                        modelCatalog == null -> Text("加载中…")
-                        modelCatalog!!.isEmpty() -> Text("暂无可用模型")
-                        else -> LazyColumn(modifier = Modifier.fillMaxWidth()) {
-                            val grouped = modelCatalog!!.groupBy { it.providerName }
-                            grouped.forEach { (providerName, models) ->
-                                item {
-                                    Text(
-                                        providerName,
-                                        fontSize = 13.sp,
-                                        color = TextGray,
-                                        modifier = Modifier.padding(top = 8.dp, bottom = 4.dp)
-                                    )
-                                }
-                                items(models, key = { it.provider + "/" + it.modelId }) { model ->
-                                    Row(
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .clickable {
-                                                vm.selectModel(model.provider, model.modelId)
-                                                showModelPicker = false
-                                            }
-                                            .padding(vertical = 10.dp)
-                                    ) {
-                                        Text(
-                                            model.modelName,
-                                            fontSize = 16.sp,
-                                            color = TextWhite,
-                                            modifier = Modifier.weight(1f)
-                                        )
-                                        if (currentModel?.provider == model.provider &&
-                                            currentModel?.model == model.modelId
-                                        ) {
-                                            Icon(
-                                                Icons.Filled.Check,
-                                                contentDescription = "当前模型",
-                                                tint = LinkBlue,
-                                                modifier = Modifier.size(20.dp)
-                                            )
-                                        }
-                                    }
-                                }
-                            }
-                        }
+                confirmButton = {
+                    TextButton(onClick = { showPermissionPicker = false }) {
+                        Text("关闭", color = LinkBlue)
                     }
                 },
-                confirmButton = {
-                    TextButton(onClick = { showModelPicker = false }) {
-                        Text("取消")
-                    }
-                }
+            )
+        }
+        // 模型与推理配置弹窗（思考程度 / 投递方式 / 权限 全部对接 DSH 服务器）
+        if (showModelPicker) {
+            ModelSelectorSheet(
+                modelCatalog = modelCatalog,
+                currentModel = currentModel,
+                defaultModel = defaultModel,
+                favouriteIds = vm.favouriteModelIds,
+                promptMode = vm.promptMode,
+                permission = permission,
+                permissionCatalog = permissionCatalog,
+                permissionLabel = permissionLabelFor(permission),
+                onSelectModel = { p, m, effort -> vm.selectModel(p, m, effort) },
+                onToggleFavourite = { p, m -> vm.toggleFavouriteModel(p, m) },
+                onSetPromptMode = { mode -> vm.setPromptMode(mode) },
+                onSetPermission = { preset -> vm.setPermission(preset) },
+                onRefreshCatalog = { vm.loadModelCatalog() },
+                onDismiss = { showModelPicker = false },
             )
         }
         if (showSettings) {
-            val activeEntry = vm.registry.entries.firstOrNull { it.name == vm.activeEntryName }
+            LaunchedEffect(Unit) { vm.startSettingsSync() }
+            DisposableEffect(Unit) { onDispose { vm.stopSettingsSync() } }
             SettingsScreen(
-                entry = activeEntry,
-                liveStatus = liveStatus,
-                sessionId = live.sessionId,
-                sessionCwd = live.sessionCwd,
-                selectedMode = selectedMode,
-                onModeToggle = { actions.onModeToggle() },
-                onDisconnect = { showSettings = false; vm.disconnectAndReturn() },
+                dsh = dshUi(
+                    vm = vm,
+                    modelCatalog = modelCatalog,
+                    currentModel = currentModel,
+                    defaultModel = defaultModel,
+                    permission = permission,
+                    permissionCatalog = permissionCatalog,
+                    liveStatus = liveStatus,
+                    sessionId = live.sessionId,
+                    sessionCwd = live.sessionCwd,
+                ),
                 onClose = { showSettings = false },
-                cacheEnabled = vm.cacheEnabled,
-                cacheMaxSessions = vm.cacheMaxSessions,
-                cacheUsageText = vm.cacheUsageText,
-                onCacheEnabledChange = { vm.updateCacheEnabled(it) },
-                onCacheMaxSessionsChange = { vm.updateCacheMaxSessions(it) },
-                onClearCache = { vm.clearCache() },
+                onDisconnect = { showSettings = false; vm.disconnectAndReturn() },
+                onRefresh = { vm.refreshDshSettings(); vm.refreshDshAccount() },
+                onAcknowledgeChange = { vm.clearSettingsChangeNotice() },
+                onOpenDocument = { vm.openDshSettingsDocument() },
+                onMutateSetting = { ns, path, v, unset -> vm.mutateDshSetting(ns, path, v, unset) },
+                onSetPromptMode = { mode -> vm.setPromptMode(mode) },
+                onSelectModel = { p, m, effort -> vm.selectModel(p, m, effort) },
+                onSetPermission = { vm.setPermission(it) },
+                onSaveCredential = { ref, secret -> vm.saveCredential(ref, secret) },
+                onClearCredential = { ref -> vm.clearCredential(ref) },
             )
         }
+        return
+    }
+
+    // 网关列表也能进设置：展示离线快照与官方结构，连接后自动同步全部 DSH 服务端配置
+    if (showListSettings) {
+        BackHandler { showListSettings = false }
+        val liveRef = vm.activeLive
+        LaunchedEffect(liveRef) { vm.startSettingsSync() }
+        DisposableEffect(Unit) { onDispose { vm.stopSettingsSync() } }
+        val permission by vm.permission.collectAsState()
+        SettingsScreen(
+            dsh = dshUi(
+                vm = vm,
+                modelCatalog = null,
+                currentModel = null,
+                defaultModel = null,
+                permission = permission,
+                permissionCatalog = emptyList(),
+                liveStatus = "未连接",
+                sessionId = "",
+                sessionCwd = "",
+            ),
+            onClose = { showListSettings = false },
+            onDisconnect = { showListSettings = false },
+            onRefresh = { vm.refreshDshSettings(); vm.refreshDshAccount() },
+            onAcknowledgeChange = { vm.clearSettingsChangeNotice() },
+            onOpenDocument = { vm.openDshSettingsDocument() },
+            onMutateSetting = { ns, path, v, unset -> vm.mutateDshSetting(ns, path, v, unset) },
+            onSetPromptMode = { mode -> vm.setPromptMode(mode) },
+            onSelectModel = { p, m, effort -> vm.selectModel(p, m, effort) },
+            onSetPermission = { vm.setPermission(it) },
+            onSaveCredential = { ref, secret -> vm.saveCredential(ref, secret) },
+            onClearCredential = { ref -> vm.clearCredential(ref) },
+        )
         return
     }
 
@@ -394,6 +451,7 @@ fun GatewayApp(vm: GatewayViewModel = viewModel()) {
         topBar = {
             TopAppBar(title = { Text("网关") }, actions = {
                 TextButton(onClick = { showKeyManager = true }) { Text("密钥") }
+                TextButton(onClick = { showListSettings = true }) { Text("设置") }
             })
         },
         floatingActionButton = {
@@ -401,6 +459,7 @@ fun GatewayApp(vm: GatewayViewModel = viewModel()) {
             Box {
                 FloatingActionButton(onClick = { menu = true }) { Icon(Icons.Default.Add, "添加连接") }
                 DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
+                    DropdownMenuItem(text = { Text("智能连接（自动识别）") }, onClick = { menu = false; showAddAuto = true })
                     DropdownMenuItem(text = { Text("添加 SSH 连接") }, onClick = { menu = false; showAddSsh = true })
                     DropdownMenuItem(text = { Text("添加 Remote Gateway") }, onClick = { menu = false; showAddGateway = true })
                 }
@@ -414,8 +473,8 @@ fun GatewayApp(vm: GatewayViewModel = viewModel()) {
         } else {
             LazyColumn(Modifier.padding(padding).fillMaxSize().padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 item {
-                    if (vm.connectingStatus != null) {
-                        Text(vm.connectingStatus!!, color = MaterialTheme.colorScheme.primary)
+                    vm.connectingStatus?.let { statusText ->
+                        Text(statusText, color = MaterialTheme.colorScheme.primary)
                     }
                 }
                 items(vm.registry.entries, key = { it.id }) { entry ->
@@ -467,6 +526,13 @@ private fun GatewayCard(
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
             }
+            if (entry.kind == ConnectionKind.SSH && entry.adopt) {
+                Text(
+                    "接管模式: 复用远端已有网关，不主动重启",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.primary,
+                )
+            }
             if (entry.lastTestedAt > 0) {
                 val fmt = remember { SimpleDateFormat("MM-dd HH:mm", Locale.getDefault()) }
                 Text(
@@ -499,6 +565,85 @@ private fun GatewayCard(
     }
 }
 
+/**
+ * 智能连接对话框：只填一个地址，自动识别 SSH / GATEWAY 两种连接方式。
+ * - http(s)://… 或 host:port/path → 本地部署版（GATEWAY 直连）
+ * - user@host[:port] / ssh://… / host[:port] → 客户端托管隧道（SSH）
+ */
+@OptIn(androidx.compose.material3.ExperimentalMaterial3Api::class)
+@Composable
+private fun AddAutoDialog(vm: GatewayViewModel, onDismiss: () -> Unit) {
+    var name by remember { mutableStateOf("") }
+    var input by remember { mutableStateOf("") }
+    var token by remember { mutableStateOf("") }
+    var adopt by remember { mutableStateOf(false) }
+    val detected = remember(input) { if (input.isBlank()) null else detectConnectionKind(input) }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("智能连接（自动识别）") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(
+                    "填一个地址即可，App 自动判断连接方式：\n" +
+                        "• user@host[:port] → SSH 客户端隧道\n" +
+                        "• http(s)://地址 或 host:port → 本地部署直连",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                OutlinedTextField(name, { name = it }, label = { Text("名称（可选）") }, singleLine = true)
+                OutlinedTextField(
+                    input, { input = it },
+                    label = { Text("地址，如 a1412@192.168.1.173:22 或 http://192.168.1.173:58967") },
+                    singleLine = true,
+                )
+                if (detected != null) {
+                    AssistChip(
+                        onClick = {},
+                        label = {
+                            Text(
+                                if (detected == ConnectionKind.SSH) "识别为：SSH 客户端隧道" else "识别为：本地部署直连"
+                            )
+                        },
+                    )
+                }
+                // GATEWAY 直连需要一次性启动 token；SSH 模式从远端日志自动取，无需填。
+                if (detected == ConnectionKind.GATEWAY) {
+                    OutlinedTextField(
+                        token, { token = it },
+                        label = { Text("启动 token（直连必填，从启动 URL 复制）") },
+                        singleLine = true,
+                    )
+                }
+                if (detected == ConnectionKind.SSH) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Checkbox(checked = adopt, onCheckedChange = { adopt = it })
+                        Column(Modifier.weight(1f)) {
+                            Text("接管已有实例", style = MaterialTheme.typography.bodyMedium)
+                            Text(
+                                "远端已有网关时直接复用它，不报错也不重启",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(
+                enabled = input.isNotBlank(),
+                onClick = {
+                    val entry = vm.addAuto(name, input, token, adopt)
+                    onDismiss()
+                    vm.runTest(entry)   // 建好后立即测试，结果在卡片上展示
+                },
+            ) { Text("添加并测试") }
+        },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("取消") } },
+    )
+}
+
 @Composable
 private fun AddSshDialog(vm: GatewayViewModel, onDismiss: () -> Unit) {
     var name by remember { mutableStateOf("") }
@@ -509,6 +654,7 @@ private fun AddSshDialog(vm: GatewayViewModel, onDismiss: () -> Unit) {
     var password by remember { mutableStateOf("") }
     var selectedKey by remember { mutableStateOf("") }
     var showAuth by remember { mutableStateOf(false) }
+    var adopt by remember { mutableStateOf(false) }
 
     val keys = remember(showAuth) { vm.listSshKeys() }
 
@@ -519,7 +665,15 @@ private fun AddSshDialog(vm: GatewayViewModel, onDismiss: () -> Unit) {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 OutlinedTextField(name, { name = it }, label = { Text("名称（唯一）") }, singleLine = true)
                 OutlinedTextField(sshHost, { sshHost = it }, label = { Text("SSH host（user@host:22）") }, singleLine = true)
-                OutlinedTextField(dshPath, { dshPath = it }, label = { Text("远端 dsh 路径（可选，探测失败时手填）") }, singleLine = true)
+                OutlinedTextField(
+                    value = dshPath,
+                    onValueChange = { dshPath = it },
+                    label = { Text("远端 dsh 路径（留空自动检索 CLI / 桌面客户端）") },
+                    trailingIcon = if (dshPath.isNotEmpty()) {
+                        { TextButton(onClick = { dshPath = "" }) { Text("清空") } }
+                    } else null,
+                    singleLine = true,
+                )
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     OutlinedTextField(remotePort, { remotePort = it }, label = { Text("远端端口(0=自动)") }, singleLine = true, modifier = Modifier.weight(1f))
                     OutlinedTextField(localPort, { localPort = it }, label = { Text("本地端口(0=自动)") }, singleLine = true, modifier = Modifier.weight(1f))
@@ -545,13 +699,26 @@ private fun AddSshDialog(vm: GatewayViewModel, onDismiss: () -> Unit) {
                     }
                     Text("没有密钥？先在顶栏「密钥」里导入（粘贴 PEM）", style = MaterialTheme.typography.labelSmall)
                 }
+                HorizontalDivider()
+                // 接管已有实例：远端已有「用别的命令启动」的网关时，照样复用它（不重启 → 会话不中断）
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Checkbox(checked = adopt, onCheckedChange = { adopt = it })
+                    Column(Modifier.weight(1f)) {
+                        Text("接管已有实例", style = MaterialTheme.typography.bodyMedium)
+                        Text(
+                            "远端已有网关时直接复用它，不报错也不重启（重启会打断正在跑的会话）",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                }
             }
         },
         confirmButton = {
             TextButton(
                 enabled = name.isNotBlank() && sshHost.isNotBlank(),
                 onClick = {
-                    vm.addSsh(name, sshHost, dshPath, remotePort.toIntOrNull() ?: 0, localPort.toIntOrNull() ?: 0, password, selectedKey)
+                    vm.addSsh(name, sshHost, dshPath, remotePort.toIntOrNull() ?: 0, localPort.toIntOrNull() ?: 0, password, selectedKey, adopt)
                     onDismiss()
                 }
             ) { Text("保存") }
@@ -598,6 +765,7 @@ private fun EditSshDialog(vm: GatewayViewModel, entry: GatewayEntry, onDismiss: 
     var password by remember { mutableStateOf(entry.password) }
     var selectedKey by remember { mutableStateOf(entry.keyName) }
     var showAuth by remember { mutableStateOf(entry.password.isNotBlank() || entry.keyName.isNotBlank()) }
+    var adopt by remember { mutableStateOf(entry.adopt) }
     val keys = remember(showAuth) { vm.listSshKeys() }
 
     AlertDialog(
@@ -607,7 +775,15 @@ private fun EditSshDialog(vm: GatewayViewModel, entry: GatewayEntry, onDismiss: 
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 OutlinedTextField(name, { name = it }, label = { Text("名称（唯一）") }, singleLine = true)
                 OutlinedTextField(sshHost, { sshHost = it }, label = { Text("SSH host（user@host:22）") }, singleLine = true)
-                OutlinedTextField(dshPath, { dshPath = it }, label = { Text("远端 dsh 路径（可选）") }, singleLine = true)
+                OutlinedTextField(
+                    value = dshPath,
+                    onValueChange = { dshPath = it },
+                    label = { Text("远端 dsh 路径（留空自动检索 CLI / 桌面客户端）") },
+                    trailingIcon = if (dshPath.isNotEmpty()) {
+                        { TextButton(onClick = { dshPath = "" }) { Text("清空") } }
+                    } else null,
+                    singleLine = true,
+                )
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     OutlinedTextField(remotePort, { remotePort = it }, label = { Text("远端端口(0=自动)") }, singleLine = true, modifier = Modifier.weight(1f))
                     OutlinedTextField(localPort, { localPort = it }, label = { Text("本地端口(0=自动)") }, singleLine = true, modifier = Modifier.weight(1f))
@@ -630,6 +806,18 @@ private fun EditSshDialog(vm: GatewayViewModel, entry: GatewayEntry, onDismiss: 
                         }
                     }
                 }
+                HorizontalDivider()
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Checkbox(checked = adopt, onCheckedChange = { adopt = it })
+                    Column(Modifier.weight(1f)) {
+                        Text("接管已有实例", style = MaterialTheme.typography.bodyMedium)
+                        Text(
+                            "远端已有网关时直接复用它，不报错也不重启（重启会打断正在跑的会话）",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                }
             }
         },
         confirmButton = {
@@ -644,6 +832,7 @@ private fun EditSshDialog(vm: GatewayViewModel, entry: GatewayEntry, onDismiss: 
                         localPort = localPort.toIntOrNull() ?: 0,
                         password = password,
                         keyName = selectedKey,
+                        adopt = adopt,
                     ))
                     onDismiss()
                 }
@@ -735,3 +924,36 @@ private fun permissionLabelFor(value: String?): String = when (value) {
     "custom" -> "自定义"
     else -> "权限"
 }
+
+/**
+ * 把 GatewayViewModel 的 DSH 实时数据投影成官方设置中心 UI 状态。
+ */
+private fun dshUi(
+    vm: GatewayViewModel,
+    modelCatalog: List<LiveSession.ModelOption>?,
+    currentModel: LiveSession.ModelSelection?,
+    defaultModel: LiveSession.ModelSelection?,
+    permission: String?,
+    permissionCatalog: List<LiveSession.PermissionOption>,
+    liveStatus: String,
+    sessionId: String,
+    sessionCwd: String,
+): DshSettingsUiState = DshSettingsUiState(
+    settings = vm.dshSettings,
+    account = vm.dshAccount,
+    credentials = vm.dshCredentials,
+    syncStatus = vm.settingsSyncStatus,
+    connected = vm.activeLive != null,
+    saving = vm.settingsSaving,
+    changedElsewhere = vm.settingsChangedElsewhere,
+    currentModel = currentModel,
+    defaultModel = defaultModel,
+    modelCatalog = modelCatalog.orEmpty(),
+    permission = permission.orEmpty(),
+    permissionCatalog = permissionCatalog,
+    promptMode = vm.promptMode,
+    hostTitle = vm.activeEntryName,
+    liveStatus = liveStatus,
+    sessionId = sessionId,
+    sessionCwd = sessionCwd,
+)

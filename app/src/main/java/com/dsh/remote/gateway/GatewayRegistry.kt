@@ -13,6 +13,25 @@ enum class ConnectionKind {
 }
 
 /**
+ * 从用户输入自动识别连接类型。
+ * - `http://` / `https://` 开头，或形如 host:port/path 且带 URL 特征 → GATEWAY（本地部署版/直连）
+ * - `user@host` / `user@host:port`，或纯 host:port / host → SSH（客户端托管隧道）
+ * - 显式 scheme `ssh://` → SSH
+ */
+fun detectConnectionKind(input: String): ConnectionKind {
+    val s = input.trim()
+    return when {
+        s.startsWith("http://", true) || s.startsWith("https://", true) -> ConnectionKind.GATEWAY
+        s.startsWith("ssh://", true) -> ConnectionKind.SSH
+        // user@host(:port) —— 典型 SSH 记法
+        Regex("^[^@\\s/]+@[^@\\s/]+").containsMatchIn(s) -> ConnectionKind.SSH
+        // 裸 host:port 或 host（无 scheme、无路径）—— 默认按 SSH 主机处理
+        Regex("^[A-Za-z0-9._:-]+(?:/.*)?$").matches(s) && !s.contains("?") -> ConnectionKind.SSH
+        else -> ConnectionKind.GATEWAY
+    }
+}
+
+/**
  * 一条命名网关连接（学 Hermes Desktop 的 Gateway Registry）。
  * name 大小写不敏感唯一。
  */
@@ -34,6 +53,11 @@ data class GatewayEntry(
     val password: String = "",
     /** 关联导入的私钥文件名（可选）；空 = 用密码或扫描全部已导入密钥 */
     val keyName: String = "",
+    /**
+     * 接管已有实例：远端若存在「用别的命令启动」的 dsh 网关，照样接管复用，
+     * 不报错、尽量不重启进程（重启会打断该实例上正在跑的会话）。
+     */
+    val adopt: Boolean = false,
     // --- Remote Gateway 连接字段 ---
     /** 对外通告根 URL，可含挂载前缀，如 https://dsh.example.com/dsh/ */
     val url: String = "",

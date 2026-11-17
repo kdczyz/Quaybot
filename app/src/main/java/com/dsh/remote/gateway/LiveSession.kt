@@ -4,17 +4,22 @@ import com.dsh.remote.net.DshMux
 import com.dsh.remote.net.DshRpc
 import com.dsh.remote.net.MemoryCookieJar
 import com.dsh.remote.ssh.SshTunnelConnector
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.Json
@@ -46,14 +51,29 @@ import java.util.concurrent.atomic.AtomicInteger
 class LiveSession(
     val entryId: String,
     val localPort: Int,
-    val hostHeader: String,
+    /**
+     * Host fence 用的 authority。SSH 隧道下网关端口可能随重启而变化，
+     * 所以这里可变；refreshLink 成功后调用 [updateRemotePort] 同步。
+     */
+    @Volatile var hostHeader: String,
     val cookieJar: MemoryCookieJar,
     private val tunnel: SshTunnelConnector?,
     /** Remote Gateway 直连基址（可含挂载前缀，如 https://dsh.example.com/dsh）；SSH 隧道为 null。 */
     private val baseUrl: String? = null,
     private val cache: SessionCache? = null,
+    /**
+     * 链路刷新回调：重连前恢复底层链路（SSH 重连 / 重新兑换 cookie）。
+     * 由 GatewayViewModel 注入，因为它持有 entry 的 launchToken 与连接编排逻辑。
+     * 返回 true 表示链路可用、可以继续建 mux。
+     */
+    private val refreshLink: (suspend () -> Boolean)? = null,
 ) {
-    val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val scopeErrorHandler = CoroutineExceptionHandler { _, e ->
+        if (e !is CancellationException) {
+            android.util.Log.e("DshLive", "uncaught coroutine error: ${e.javaClass.simpleName}: ${e.message}", e)
+        }
+    }
+    val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO + scopeErrorHandler)
     lateinit var mux: DshMux
     lateinit var rpc: DshRpc
 
@@ -79,18 +99,54 @@ class LiveSession(
     private val _permissionFlow = MutableStateFlow<String?>(null)
     val permissionFlow: StateFlow<String?> = _permissionFlow
 
+    /** DSH 服务端权限预设选项（permissionPresets/catalog）。 */
+    data class PermissionOption(
+        val value: String,
+        val name: String,
+        val description: String = "",
+    )
+    private val _permissionCatalogFlow = MutableStateFlow<List<PermissionOption>>(emptyList())
+    val permissionCatalogFlow: StateFlow<List<PermissionOption>> = _permissionCatalogFlow
+
+    /** DSH 凭据状态（credentials/describe）。 */
+    data class CredentialStatus(
+        val ref: String,
+        val configured: Boolean,
+        val source: String = "",
+        val writable: Boolean = false,
+        val masked: String = "",
+    )
+
     /** DSH model catalog entries (session/modelCatalog). */
+    data class ReasoningEffort(
+        val id: String,
+        val name: String,
+        val description: String = "",
+    )
     data class ModelOption(
         val provider: String,
         val providerName: String,
         val modelId: String,
-        val modelName: String
+        val modelName: String,
+        val description: String = "",
+        val badge: String = "",
+        val efforts: List<ReasoningEffort> = emptyList(),
+        val defaultEffort: String? = null,
     )
-    data class ModelSelection(val provider: String, val model: String, val modelName: String)
+    data class ModelSelection(
+        val provider: String,
+        val model: String,
+        val modelName: String,
+        val reasoningEffort: String? = null,
+    )
     private val _modelCatalog = MutableStateFlow<List<ModelOption>?>(null)
     val modelCatalog: StateFlow<List<ModelOption>?> = _modelCatalog
     private val _currentModel = MutableStateFlow<ModelSelection?>(null)
     val currentModel: StateFlow<ModelSelection?> = _currentModel
+    private val _defaultModel = MutableStateFlow<ModelSelection?>(null)
+    val defaultModel: StateFlow<ModelSelection?> = _defaultModel
+    @Volatile var lastModelError: String? = null
+        private set
 
     /** Prompt delivery mode: "queue" (append a turn) or "steer" (interrupt the
      *  running turn). DSH's only session-level behaviour control via RPC. */
@@ -101,6 +157,68 @@ class LiveSession(
     private val _itemsFlow = MutableStateFlow<List<ChatTranscript.ChatItem>>(emptyList())
     val itemsFlow: StateFlow<List<ChatTranscript.ChatItem>> = _itemsFlow
 
+    // ---- 乐观发送层 ----
+    // prompt 发出后 follow 的 user/message 往往要等网络往返 + 渲染泵（50ms）才回灌，
+    // 旧逻辑只有成功回灌才显示用户气泡，表现为“发送后聊天框没反应”。
+    // 这里在发送瞬间先插入一条本地 User 项，UI 立刻可见；
+    // follow 回灌真正的 user/message 时按 (text, images) 队列配对移除，避免重复；
+    // 发送失败则原地转成错误提示。乐观层独立于 ChatTranscript，snapshot 重建不会冲掉它。
+    private data class Optimistic(
+        val localKey: String,
+        val text: String,
+        val images: Int,
+        var failed: String? = null,
+    )
+    private val optimistic = java.util.concurrent.CopyOnWriteArrayList<Optimistic>()
+
+    /** transcript 行 + 乐观行合并成 UI 看到的最终列表。 */
+    fun mergedItems(): List<ChatTranscript.ChatItem> {
+        val base = transcript.items()
+        if (optimistic.isEmpty()) return base
+        val out = base.toMutableList()
+        // 乐观 User 气泡：紧跟在最后一条真实 User 之后（视觉上就是“刚发出去的最后一句”）
+        val extra = optimistic.map { o ->
+            if (o.failed != null) {
+                ChatTranscript.ChatItem(
+                    kind = ChatTranscript.Kind.Notice, seq = Int.MAX_VALUE,
+                    key = o.localKey, text = "⚠ 发送失败：${o.failed}（可重新输入）",
+                    optimistic = true, localKey = o.localKey, sendFailed = true,
+                )
+            } else {
+                ChatTranscript.ChatItem(
+                    kind = ChatTranscript.Kind.User, seq = Int.MAX_VALUE,
+                    key = o.localKey, text = o.text, images = o.images,
+                    optimistic = true, localKey = o.localKey,
+                )
+            }
+        }
+        out.addAll(extra)
+        return out
+    }
+
+    /** follow 事件里的 user/message 文本（对齐 ChatTranscript.mdBlocksText）。 */
+    private fun mdTextOf(data: JsonObject): String {
+        val arr = data["blocks"] as? JsonArray ?: data["content"] as? JsonArray ?: return ""
+        return arr.joinToString("") { b ->
+            val bo = b as? JsonObject ?: return@joinToString ""
+            if (bo.str("type") == "text") bo.str("text") ?: "" else ""
+        }
+    }
+
+    /** follow 事件里的 user/message 图片数（对齐 ChatTranscript.mdImages）。 */
+    private fun mdImageCountOf(data: JsonObject): Int {
+        val arr = data["content"] as? JsonArray ?: data["blocks"] as? JsonArray ?: return 0
+        return arr.count { b -> (b as? JsonObject)?.str("type") == "image" }
+    }
+
+    /** follow 回灌真实 user/message：配对移除一条同内容的乐观项。 */
+    private fun confirmOptimistic(text: String, images: Int) {
+        val match = optimistic.firstOrNull { it.failed == null && it.text == text && it.images == images }
+            ?: return
+        optimistic.remove(match)
+        emitItemsChanged(force = true)
+    }
+
     // 兼容旧 UI 的流（reducer 切换完成后可删）：只发一个轻量信号
     private val _chat = MutableSharedFlow<ChatItem>(extraBufferCapacity = 16)
     val chat: SharedFlow<ChatItem> = _chat
@@ -108,6 +226,222 @@ class LiveSession(
     /** 会话目录变化信号（新增/删除/标题/运行状态）→ 选择页据此实时刷新。 */
     private val _catalogDirty = MutableSharedFlow<Unit>(extraBufferCapacity = 16)
     val catalogDirty: SharedFlow<Unit> = _catalogDirty
+
+    /** ---------------------------------------------------------------
+     * 官方交互卡片（提问 / 计划审查 / 审批 / 行动卡）——一比一对接 DSH。
+     * 来源是 session/projections 的 wire value，不是自定义 follow 事件：
+     *   values.userQuestions / values.actionCards / values.plan / values.todos
+     * ------------------------------------------------------------- */
+    private val _cardsFlow = MutableStateFlow<List<DshCards.Card>>(emptyList())
+    /** UI 订阅：当前会话所有待处理/已结算的卡片。 */
+    val cardsFlow: StateFlow<List<DshCards.Card>> = _cardsFlow
+
+    /** 任务清单（`todos` 投影）：官方对话页在会话顶部展示的计划进度。 */
+    private val _todosFlow = MutableStateFlow<List<DshCards.Todo>>(emptyList())
+    val todosFlow: StateFlow<List<DshCards.Todo>> = _todosFlow
+
+    /** 运行中状态与当前 Turn 开始时间戳（实时驱动“深度求索中，用时 Xs”）。 */
+    private val _runningFlow = MutableStateFlow(false)
+    val runningFlow: StateFlow<Boolean> = _runningFlow
+
+    private val _turnStartTimeFlow = MutableStateFlow<Long?>(null)
+    val turnStartTimeFlow: StateFlow<Long?> = _turnStartTimeFlow
+
+    /** 实时工具越权审批请求（来自 `$events` waterfall `approval/request`）。 */
+    data class PendingApproval(
+        val eventId: String,
+        val agentId: String,
+        val toolName: String,
+        val callId: String,
+        val reason: String,
+    )
+    private val _approvalsFlow = MutableStateFlow<List<PendingApproval>>(emptyList())
+    val approvalsFlow: StateFlow<List<PendingApproval>> = _approvalsFlow
+
+    /** 从 tool/call 构建的卡片（按 callId 索引）；投影刷新时与投影卡片合并去重。 */
+    private val toolCards = java.util.concurrent.ConcurrentHashMap<String, DshCards.Card>()
+
+    /**
+     * 收到 ask_user_question / propose_action 的 tool/call：
+     * 立即构建卡片并入流（投影不含阻塞版调用，这是唯一来源）。
+     */
+    private fun onCardToolCall(e: ChatTranscript.Event) {
+        val callId = e.data.str("callId") ?: e.data.str("id") ?: return
+        val name = e.data.str("name") ?: return
+        val card = DshCards.cardOfToolCall(callId, name, e.data.str("arguments")) ?: return
+        toolCards[callId] = card
+        _cardsFlow.value = mergeCards()
+    }
+
+    /** 投影卡片 + 工具行卡片合并（同一 callId 以投影为准，投影已含结算状态）。 */
+    private fun mergeCards(): List<DshCards.Card> {
+        val projected = projectedCards
+        val byId = projected.associateBy { it.callId }
+        val out = mutableListOf<DshCards.Card>()
+        out.addAll(projected)
+        for ((id, c) in toolCards) {
+            if (!byId.containsKey(id)) out.add(c)
+        }
+        return out
+    }
+
+    @Volatile private var projectedCards: List<DshCards.Card> = emptyList()
+
+    /** 应用服务端投影值字典（来自 `session/projections`、`session/follow` snapshot 或 `session/control` 增量推送）。 */
+    private fun applyProjectionValues(values: JsonObject, partial: Boolean = false) {
+        if (!partial || values.containsKey("userQuestions") || values.containsKey("actionCards")) {
+            val uq = values["userQuestions"] as? JsonObject
+            val ac = values["actionCards"] as? JsonObject
+            if (!partial || values.containsKey("userQuestions")) {
+                latestProjectedQuestions = DshCards.parseUserQuestions(uq)
+            }
+            if (!partial || values.containsKey("actionCards")) {
+                latestProjectedActions = DshCards.parseActionCards(ac)
+            }
+            projectedCards = latestProjectedQuestions + latestProjectedActions
+            for (c in projectedCards) if (c.settled) toolCards.remove(c.callId)
+            _cardsFlow.value = mergeCards()
+        }
+        if (!partial || values.containsKey("todos")) {
+            _todosFlow.value = DshCards.parseTodos(values["todos"])
+        }
+        (values["permissions"] as? JsonObject)?.get("currentValue")
+            ?.let { runCatching { it.jsonPrimitive.content }.getOrNull() }
+            ?.takeIf { it.isNotEmpty() }
+            ?.let { _permissionFlow.value = it }
+        (values["modelSelection"] as? JsonObject)?.let { ms ->
+            val next = (ms["next"] as? JsonObject) ?: (ms["current"] as? JsonObject)
+            val provider = next.str("provider")
+            val model = next.str("model")
+            val effort = next.str("reasoningEffort")
+            if (!provider.isNullOrBlank() && !model.isNullOrBlank()) {
+                val matched = _modelCatalog.value?.firstOrNull { it.provider == provider && it.modelId == model }
+                _currentModel.value = ModelSelection(
+                    provider = provider,
+                    model = model,
+                    modelName = matched?.modelName ?: model,
+                    reasoningEffort = effort ?: matched?.defaultEffort,
+                )
+            }
+        }
+        if (!partial || values.containsKey("sessionStats") || values.containsKey("tokenUsage")) {
+            if (values.containsKey("sessionStats")) latestStatsObj = values["sessionStats"] as? JsonObject
+            if (values.containsKey("tokenUsage")) latestUsageObj = values["tokenUsage"] as? JsonObject
+            recomputeUsageStats()
+        }
+    }
+
+    @Volatile private var latestProjectedQuestions: List<DshCards.Card> = emptyList()
+    @Volatile private var latestProjectedActions: List<DshCards.Card> = emptyList()
+    @Volatile private var latestStatsObj: JsonObject? = null
+    @Volatile private var latestUsageObj: JsonObject? = null
+
+    private fun recomputeUsageStats() {
+        val stats = latestStatsObj
+        val usage = latestUsageObj
+        if (stats == null && usage == null) return
+        val turns = (stats?.get("turns") as? JsonPrimitive)?.intOrNull ?: 0
+        val steps = (stats?.get("steps") as? JsonPrimitive)?.intOrNull ?: 0
+        val decodeMs = (stats?.get("decodeMs") as? JsonPrimitive)?.doubleOrNull ?: 0.0
+        val decodeTokens = (stats?.get("decodeTokens") as? JsonPrimitive)?.doubleOrNull ?: 0.0
+        val uncached = (usage?.get("uncachedInputTokens") as? JsonPrimitive)?.doubleOrNull ?: 0.0
+        val cacheRead = (usage?.get("cacheReadTokens") as? JsonPrimitive)?.doubleOrNull ?: 0.0
+        val cacheWrite = (usage?.get("cacheWriteTokens") as? JsonPrimitive)?.doubleOrNull ?: 0.0
+        val output = (usage?.get("outputTokens") as? JsonPrimitive)?.doubleOrNull ?: 0.0
+        val billed = uncached + cacheRead + cacheWrite
+        val speedText = if (decodeMs > 0 && decodeTokens > 0) {
+            val tps = decodeTokens / (decodeMs / 1000.0)
+            val n = if (tps >= 10) tps.toLong().toString() else String.format("%.1f", tps)
+            "$n tok/s"
+        } else null
+        val cacheHitText = if (billed > 0) {
+            "缓存命中 ${(cacheRead / billed * 100).toInt()}%"
+        } else null
+        val total = billed + output
+        val totalText = if (total > 0) "${formatTokens(total.toLong())} tok" else null
+        _usageFlow.value = SessionUsageStats(turns, steps, speedText, cacheHitText, totalText)
+    }
+
+    /** 拉取一次交互卡片投影（openSession 后与每次 follow snapshot 后调用）。 */
+    suspend fun refreshCards() {
+        if (sessionId.isBlank()) return
+        runCatching {
+            val v = rpc.call("session/projections", buildJsonObject {
+                put("request", buildJsonObject { put("sessionId", sessionId) })
+            })
+            val values = v["values"] as? JsonObject ?: return@runCatching
+            applyProjectionValues(values, partial = false)
+        }.onFailure {
+            android.util.Log.w("DshCards", "refreshCards failed: ${it.javaClass.simpleName}: ${it.message}")
+        }
+    }
+
+    /** 回答 `$events` waterfall 审批请求（`$events/result`）。 */
+    suspend fun respondApproval(eventId: String, allow: Boolean): Boolean {
+        val clientId = mux.generation.value?.clientId ?: return false
+        val outcome = if (allow) "allowed-once" else "rejected"
+        val ok = runCatching {
+            rpc.callRaw("\$events/result", buildJsonObject {
+                put("clientId", clientId)
+                put("eventId", eventId)
+                put("outcome", buildJsonObject {
+                    put("kind", "result")
+                    put("value", outcome)
+                })
+            })
+            true
+        }.getOrElse {
+            android.util.Log.w("DshLive", "respondApproval failed: ${it.message}")
+            false
+        }
+        if (ok) {
+            _approvalsFlow.value = _approvalsFlow.value.filterNot { it.eventId == eventId }
+        }
+        return ok
+    }
+
+    /**
+     * 回答一张提问卡（userQuestions/answer）。
+     * wire 参数：{ agentId, callId, answer: { answers: [...] } }（对齐 Typert FaceModel）。
+     * 失败返回 false，由 UI 提示；成功后立即刷新投影。
+     */
+    suspend fun answerQuestion(callId: String, items: List<DshCards.AnswerItem>): Boolean {
+        if (sessionId.isBlank() || callId.isBlank()) return false
+        return runCatching {
+            rpc.call("userQuestions/answer", buildJsonObject {
+                put("agentId", sessionId)      // wire 名为 agentId，值即 SessionId
+                put("callId", callId)
+                put("answer", DshCards.encodeAnswer(items))
+            })
+            refreshCards()
+            true
+        }.getOrElse {
+            android.util.Log.w("DshLive", "answerQuestion failed: ${it.message}")
+            false
+        }
+    }
+
+    /**
+     * 执行行动卡动作（actionCards/act）。
+     * wire 参数：{ agentId, callId, verb, payload? }（对齐 Typert FaceModel）。
+     * @param verb 动作名（accept / dismiss / …），payload 由卡片种类定义
+     */
+    suspend fun actOnCard(callId: String, verb: String, payload: JsonObject? = null): Boolean {
+        if (sessionId.isBlank() || callId.isBlank()) return false
+        return runCatching {
+            rpc.call("actionCards/act", buildJsonObject {
+                put("agentId", sessionId)
+                put("callId", callId)
+                put("verb", verb)
+                payload?.let { put("payload", it) }
+            })
+            refreshCards()
+            true
+        }.getOrElse {
+            android.util.Log.w("DshLive", "actOnCard failed: ${it.message}")
+            false
+        }
+    }
 
     /** 手动触发目录刷新信号（重命名/归档/置顶后）。 */
     fun catalogDirtyTrigger() { _catalogDirty.tryEmit(Unit) }
@@ -150,10 +484,34 @@ class LiveSession(
 
     @Volatile var sessionId: String = ""
         private set
+
+    /**
+     * 当前会话 id 的可观察镜像。
+     *
+     * `sessionId` 是普通 @Volatile 字段，Compose 读不到它的变化 →
+     * `LaunchedEffect(live.sessionId)` 切换会话时不会重跑（列表滚动/自动跟随卡在旧会话）。
+     */
+    private val _sessionIdFlow = MutableStateFlow("")
+    val sessionIdFlow: StateFlow<String> = _sessionIdFlow
+
+    /**
+     * 会话切换代际。快速连点两个会话时，先前那次 openSession 必须作废：
+     * 否则它稍后把自己那份 snapshot 写进共享的 transcript，就会出现
+     * 「已经切到 B，聊天页仍显示 A」的串台。
+     *
+     * 注意：openSession 内部多处用 runCatching 包住挂起调用，而 runCatching
+     * 会吞掉 CancellationException，所以 switchJob.cancel() 并不能真正中止它 ——
+     * 必须靠这个代际号自己检查。
+     */
+    @Volatile private var openGeneration = 0
+
+    /** 本次 openSession 是否已被更新的切换取代。 */
+    private fun superseded(gen: Int): Boolean = gen != openGeneration
+
     @Volatile var sessionCwd: String = ""
         private set
 
-    private val followJobs = mutableListOf<Job>()
+    private val followJobs = java.util.concurrent.CopyOnWriteArrayList<Job>()
     private val seq = AtomicInteger(0)
     private val json = Json { ignoreUnknownKeys = true }
 
@@ -194,6 +552,7 @@ class LiveSession(
         val createdAt: Long,
         val turns: Int,
         val running: Boolean = false,
+        val blank: Boolean = false,
     )
 
     /** 历史会话列表：标题/工作目录取自 projections.values（title/workingDirectory/sessionStats.turns）。 */
@@ -203,16 +562,20 @@ class LiveSession(
         return items.mapNotNull { it0x ->
             val it0 = it0x as? JsonObject ?: return@mapNotNull null
             val sid = it0.str("sessionId") ?: return@mapNotNull null
-            val values = ((it0["projections"] as? JsonObject)?.get("values") as? JsonObject)
+            val proj = it0["projections"] as? JsonObject
+            val values = proj?.get("values") as? JsonObject
             val running = it0["running"]?.let { r -> runCatching { r.jsonPrimitive.content == "true" }.getOrNull() } ?: false
             val blank = it0["blank"]?.let { r -> runCatching { r.jsonPrimitive.content == "true" }.getOrNull() } ?: false
+            val outTokens = values.obj("tokenUsage").long("outputTokens") ?: 0L
+            val turns = values.obj("sessionStats").int("turns") ?: if (outTokens > 0L) 1 else 0
             SessionSummary(
                 sessionId = sid,
                 title = values.str("title")?.takeIf { it.isNotBlank() } ?: (if (blank) "(空会话)" else sid.take(13) + "…"),
                 cwd = values.str("workingDirectory") ?: it0.str("cwd") ?: "",
                 createdAt = it0.long("updatedAt") ?: 0L,
-                turns = values.obj("sessionStats").int("turns") ?: 0,
+                turns = turns,
                 running = running,
+                blank = blank,
             )
         }
     }
@@ -240,11 +603,32 @@ class LiveSession(
         if (::mux.isInitialized && _generationReady()) return true
         val alreadyInit = ::mux.isInitialized
         if (!alreadyInit) {
-            mux = DshMux({ cookieJar.loadAllAsHeader() }, hostHeader, localPort, cookieJar, baseUrl)
-            rpc = DshRpc({ cookieJar.loadAllAsHeader() }, hostHeader, localPort, cookieJar, baseUrl)
+            mux = DshMux(
+                { cookieJar.loadAllAsHeader() }, { hostHeader }, localPort, cookieJar, baseUrl,
+                beforeReconnect = {
+                    // 每次重连前：先恢复 SSH 会话，再用当前 token 重新兑换 cookie
+                    val linkOk = refreshLink?.invoke() ?: true
+                    linkOk
+                },
+            )
+            rpc = DshRpc(
+                cookieProvider = { cookieJar.loadAllAsHeader() },
+                hostHeaderProvider = { hostHeader },
+                localPort = localPort,
+                cookieJar = cookieJar,
+                baseUrl = baseUrl,
+                onRecoverLink = { refreshLink?.invoke() ?: true },
+            )
         }
         if (!::rpc.isInitialized) {
-            rpc = DshRpc({ cookieJar.loadAllAsHeader() }, hostHeader, localPort, cookieJar, baseUrl)
+            rpc = DshRpc(
+                cookieProvider = { cookieJar.loadAllAsHeader() },
+                hostHeaderProvider = { hostHeader },
+                localPort = localPort,
+                cookieJar = cookieJar,
+                baseUrl = baseUrl,
+                onRecoverLink = { refreshLink?.invoke() ?: true },
+            )
         }
         val ready = CompletableDeferred<DshMux.Generation>()
         val sub = scope.launch { mux.onReady.collect { ready.complete(it) } }
@@ -254,14 +638,51 @@ class LiveSession(
                 mux.events.collect { ev ->
                     val kind = ev.str("type")
                     val name = ev.str("event") ?: ""
-                    if (kind == "emit" && (name.startsWith("api-session/") || name == "session/title")) {
-                        _catalogDirty.tryEmit(Unit)
+                    when (kind) {
+                        "emit" -> {
+                            if (name.startsWith("api-session/") || name == "session/title") {
+                                _catalogDirty.tryEmit(Unit)
+                            }
+                            if (name == "permission-presets/catalog-changed") {
+                                scope.launch { runCatching { fetchPermissionCatalog() } }
+                            }
+                            if (name == "api-session/status") {
+                                val args = ev["args"] as? JsonArray
+                                val sid = args?.getOrNull(0)?.let { runCatching { it.jsonPrimitive.content }.getOrNull() }
+                                val isRun = args?.getOrNull(1)?.let { runCatching { it.jsonPrimitive.content == "true" }.getOrNull() }
+                                if (sid != null && sid == sessionId && isRun != null) {
+                                    transcript.applyStatus(isRun)
+                                    _runningFlow.value = transcript.running
+                                    _turnStartTimeFlow.value = transcript.activeTurnStartTime
+                                    emitItemsChanged(force = true)
+                                }
+                            }
+                        }
+                        "waterfall" -> {
+                            if (name == "approval/request") {
+                                val eventId = ev.str("eventId") ?: return@collect
+                                val agentId = ev.str("agentId") ?: ""
+                                val req = ev["request"] as? JsonObject ?: JsonObject(emptyMap())
+                                val toolName = req.str("toolName") ?: "tool"
+                                val callId = req.str("callId") ?: ""
+                                val reason = req.str("reason") ?: "工具 $toolName 请求授权执行"
+                                if (agentId == sessionId || agentId.isBlank()) {
+                                    val pa = PendingApproval(eventId, agentId, toolName, callId, reason)
+                                    _approvalsFlow.value = _approvalsFlow.value.filterNot { it.eventId == eventId } + pa
+                                }
+                            }
+                        }
+                        "cancel" -> {
+                            val eventId = ev.str("eventId") ?: return@collect
+                            _approvalsFlow.value = _approvalsFlow.value.filterNot { it.eventId == eventId }
+                        }
                     }
                 }
             }
         }
         mux.start()
         watchWorkspaceState()
+        watchSessionControl()
         val gen = try {
             withTimeoutOrNull(20_000) { ready.await() } ?: run {
                 _status.value = "mux ready 超时"
@@ -290,125 +711,436 @@ class LiveSession(
 
     @Volatile private var resyncing = AtomicBoolean(false)
     @Volatile private var sessionOpened = false
+    /** openSession 进行中：此时 onReconnected 的 resyncFollow 必须让路，
+     *  否则它会 cancel 掉 openSession 刚打开的 follow job，first 首帧永不到达 → 卡在“加载会话历史”。 */
+    @Volatile private var sessionOpening = false
+    private val resyncMutex = Mutex()
+    /** 当前已成功收到首帧 snapshot 的 follow 流所属的 mux 代际号与会话 id，用于去重冗余 resync。 */
+    @Volatile private var activeFollowMuxGen = -1
+    @Volatile private var activeFollowSessionId = ""
 
-    /** 重连后重新 follow 当前会话：新代际的 snapshot 会带来断线期间的完整事件。 */
-    private suspend fun resyncFollow() {
-        if (sessionId.isBlank()) return
-        android.util.Log.i("DshLive", "resync follow after reconnect, session=$sessionId")
+    /** 会话运行期内存快照：同一次连接内来回切换会话时 0ms 瞬时恢复投影与消息，无白屏闪烁。 */
+    private data class RuntimeSessionSnapshot(
+        val items: List<ChatTranscript.ChatItem>,
+        val cursor: Int,
+        val cwd: String,
+        val hasMore: Boolean,
+        val usage: SessionUsageStats?,
+        val permission: String?,
+        val cards: List<DshCards.Card>,
+        val todos: List<DshCards.Todo>,
+    )
+    private val runtimeSnapshots = java.util.concurrent.ConcurrentHashMap<String, RuntimeSessionSnapshot>()
+
+    /** 目标会话是否有内存或磁盘缓存可供秒开。 */
+    fun hasCachedSession(sid: String): Boolean {
+        if (sid.isBlank()) return false
+        if (runtimeSnapshots.containsKey(sid)) return true
+        return cache?.hasCache(sid) == true
+    }
+
+    /**
+     * 回到前台自愈总入口：
+     * - 链路健康且当前代际已有活跃 follow 流：0 开销直接返回，不打断现有流；
+     * - 链路正在重连或处于假连接：温和唤醒/触发重连（ensureConnected），等待 READY 后静默增量同步。
+     */
+    suspend fun resumeHealthy(): Boolean {
+        if (!::mux.isInitialized) return startReady()
+        if (!mux.isHealthy()) {
+            mux.ensureConnected()
+            if (!awaitReady(15_000)) {
+                return false
+            }
+        }
+        // 链路健康后：仅当当前代际尚未建立该会话的 follow 流或流已断开时才补一次 follow
+        if (sessionId.isNotBlank() && sessionOpened) {
+            resyncFollow(force = false)
+        }
+        _status.value = "ready: $sessionCwd"
+        return true
+    }
+
+    /** 等 mux 到 READY（重连中也算：只有 state 真正为 READY 且底层 ws 打开才放行）。 */
+    private suspend fun awaitReady(timeoutMs: Long): Boolean {
+        if (::mux.isInitialized && mux.isHealthy()) return true
+        if (!::mux.isInitialized) return false
+        mux.ensureConnected()
+        val ready = CompletableDeferred<Unit>()
+        val sub = scope.launch {
+            mux.state.collect { st ->
+                if (st == DshMux.State.READY && mux.isHealthy()) ready.complete(Unit)
+            }
+        }
+        val ok = withTimeoutOrNull(timeoutMs) { ready.await(); Unit } != null
+        sub.cancel()
+        return ok && _generationReady()
+    }
+
+    /** follow 代际：每次建立 follow（openSession 或 resync）都 +1；旧代际的流一律作废。
+     *  这是 resyncFollow 与 openSession 并发时首帧互相丢失的根治手段。 */
+    private val followGeneration = AtomicInteger(0)
+
+    /**
+     * 统一的 follow 建立：取消旧流、建立新流、等首帧。
+     * 由 followGeneration 保证只有最后一次调用存活。
+     * @return 首帧 snapshot，超时/失败返回 null
+     */
+    private suspend fun openFollowStream(
+        sid: String,
+        timeoutMs: Long,
+        onFirst: (() -> Unit)? = null,
+        /** snapshot 窗口大小。有本地缓存底座时只拉近期窗口，若有缺口再由 session/page 自动补齐。 */
+        maxMessages: Int = 120,
+        /** true = 与缓存底座合并（不重放历史）；false = 清空重放 */
+        mergeWithCache: Boolean = false,
+    ): JsonObject? {
+        val gen = followGeneration.incrementAndGet()
         val oldJobs = followJobs.toList()
         followJobs.clear()
         oldJobs.forEach { it.cancel() }
-        // 直接重新 follow 当前会话（不重走 createSession 分支；mux 已 READY）
+
+        // 通知 snapshot 分支：本次是增量补帧，不要清空缓存底座
+        followMergesCache = mergeWithCache
+
         val first = CompletableDeferred<JsonObject>()
         val job = scope.launch {
-            val (flow, _) = mux.open("session/follow", buildJsonObject {
+            val (flow, end) = mux.open("session/follow", buildJsonObject {
                 put("request", buildJsonObject {
-                    put("address", buildJsonObject { put("kind", "session"); put("sessionId", sessionId) })
+                    put("address", buildJsonObject { put("kind", "session"); put("sessionId", sid) })
                     put("assistantStream", true)
-                    put("maxMessages", 120)
+                    put("maxMessages", maxMessages)
                 })
             })
-            var got = false
+            // 流直接 end/error 且首帧没到 → 立即放行重试，不干等超时
+            scope.launch {
+                val err = runCatching { end.await() }.getOrNull()
+                if (gen == followGeneration.get()) {
+                    activeFollowMuxGen = -1
+                }
+                if (!first.isCompleted) first.completeExceptionally(
+                    IllegalStateException("follow stream ended: ${err?.get("error") ?: "no snapshot"}")
+                )
+            }
+            var gotFirst = false
             flow.collect { item ->
-                if (!got) { got = true; first.complete(item) }
-                runCatching { onFollowItem(item) }
+                // 已被更新代际取代 → 丢弃（避免旧流灌进 transcript）
+                if (gen != followGeneration.get()) return@collect
+                // 先应用首帧 snapshot 更新 transcript 与 itemsFlow，再触发 first.complete 唤醒调用方
+                runCatching { onFollowItem(item) }.onFailure {
+                    android.util.Log.e("DshLive", "onFollowItem failed", it)
+                }
+                if (!gotFirst) {
+                    gotFirst = true
+                    activeFollowMuxGen = mux.generation.value?.number ?: -1
+                    activeFollowSessionId = sid
+                    onFirst?.invoke()
+                    first.complete(item)
+                }
             }
         }
         followJobs += job
-        withTimeoutOrNull(20_000) { first.await() }
-        Unit
+        val snap = runCatching { withTimeoutOrNull(timeoutMs) { first.await() } }.getOrNull()
+        if (snap == null && gen == followGeneration.get()) {
+            job.cancel()
+            followJobs.remove(job)
+            activeFollowMuxGen = -1
+        }
+        return snap
+    }
+
+    /** 本次 follow 的 snapshot 是否与缓存底座合并（由 openFollowStream 设置）。 */
+    @Volatile private var followMergesCache = false
+
+    /**
+     * 重连后重新 follow 当前会话：
+     * - 单飞锁（resyncMutex）防止 onReconnected 与 resumeHealthy 并发重开两次流互相取消；
+     * - 若当前 mux 代际已有正常工作的 follow 流且非强制，直接跳过；
+     * - 直接开启 session/follow（省去阻塞式 fetchRemoteCursor HTTP RTT），若有大缺口由 snapshot 自动补齐。
+     */
+    private suspend fun resyncFollow(force: Boolean = false) {
+        if (sessionOpening || sessionId.isBlank()) return
+        resyncMutex.withLock {
+            if (sessionOpening || sessionId.isBlank()) return
+            if (!awaitReady(8_000)) return
+            val sid = sessionId
+            val currentMuxGen = mux.generation.value?.number ?: -1
+            val alreadyFollowing = !force &&
+                currentMuxGen > 0 &&
+                activeFollowMuxGen == currentMuxGen &&
+                activeFollowSessionId == sid &&
+                followJobs.any { it.isActive }
+            if (alreadyFollowing) {
+                return
+            }
+            val local = transcript.cursor
+            val merge = transcript.hasSeed || local >= 0
+            val window = if (merge) 80 else 120
+            android.util.Log.i(
+                "DshLive",
+                "resync follow session=$sid local=$local muxGen=$currentMuxGen window=$window merge=$merge"
+            )
+            val snap = openFollowStream(sid, 15_000, maxMessages = window, mergeWithCache = merge)
+            android.util.Log.i("DshLive", "resync follow result snap=${snap != null}")
+        }
     }
 
     /** 每次回到 READY 时调用：有已打开的会话就补齐断线窗口。 */
     private fun scheduleResyncIfNeeded() {
-        if (!sessionOpened || sessionId.isBlank()) return
+        if (!sessionOpened || sessionOpening || sessionId.isBlank()) return
         if (!resyncing.compareAndSet(false, true)) return
         scope.launch {
-            kotlinx.coroutines.delay(800)
-            try { resyncFollow() } catch (e: Exception) {
+            try { resyncFollow(force = false) } catch (e: Exception) {
                 android.util.Log.w("DshLive", "resync failed: ${e.message}")
+            } finally {
+                resyncing.set(false)
             }
-            resyncing.set(false)
         }
     }
 
     private fun _generationReady(): Boolean = mux.state.value == DshMux.State.READY
 
-    suspend fun openSession(sid: String?): Boolean {
-        if (!::mux.isInitialized || !_generationReady()) {
-            if (!startReady()) return false
-        }
-        if (sid.isNullOrBlank()) sessionId = createSession() else sessionId = sid
-
-        // 切换会话：先停掉旧会话的 follow（否则旧会话事件继续灌进同一个 transcript，
-        // 页面看起来没反应/卡在上一页），并立即清空消息流让 UI 先响应；
-        // 新 follow 的 snapshot 会重建 transcript（applySnapshot 非 resync 时清 log）
-        val oldJobs = followJobs.toList()
-        followJobs.clear()
-        oldJobs.forEach { it.cancel() }
-        _itemsFlow.value = emptyList()
-        _usageFlow.value = null
-        _permissionFlow.value = null
-        // 先显示本地缓存（秒开），再由 follow 流拉最新数据刷新
-        cache?.load(sessionId)?.let { cached ->
-            if (cached.isNotEmpty()) _itemsFlow.value = cached
-        }
-
-        // follow 超时自动重连：退避重试（1s / 2s），最多 3 次；
-        // 每次重试前重建代际再 follow（会话日志较大或 mux 刚断时常见）
-        var snap: JsonObject? = null
-        var retryDelayMs = 1000L
-        for (attempt in 1..3) {
-            if (attempt > 1) {
-                _status.value = "重连中…(第${attempt}次)"
-                kotlinx.coroutines.delay(retryDelayMs)
-                retryDelayMs *= 2
-                if (!startReady()) break
+    /**
+     * 打开或切换会话（无感 Stale-While-Revalidate 模式）：
+     * 1. 先把旧会话快照存入内存与磁盘缓存；
+     * 2. 先读取目标会话的内存/磁盘缓存，在一次原子状态更新中替换 transcript 与 UI StateFlow（杜绝白屏闪烁）；
+     * 3. 若命中缓存，立即触发 [onLocalReady] 让 UI 解除加载态（0ms 秒开可见可操作），随后后台静默建立 follow 流增量同步；
+     * 4. 若无缓存，直接建立 follow 流（省去多余的 session/state 探测 RTT）。
+     */
+    suspend fun openSession(sid: String?, onLocalReady: (() -> Unit)? = null): Boolean {
+        val myGen = ++openGeneration
+        sessionOpening = true
+        try {
+            // 1) 切走前保存上一个会话的完整运行期快照与磁盘缓存
+            if (sessionId.isNotBlank()) {
+                saveCache()
             }
-            val first = CompletableDeferred<JsonObject>()
-            val job = scope.launch {
-                val (flow, _) = mux.open("session/follow", buildJsonObject {
-                    put("request", buildJsonObject {
-                        put("address", buildJsonObject { put("kind", "session"); put("sessionId", sessionId) })
-                        put("assistantStream", true)
-                        put("maxMessages", 120)
-                    })
-                })
-                var gotFirst = false
-                flow.collect { item ->
-                    if (!gotFirst) {
-                        gotFirst = true
-                        first.complete(item)
+
+            if (!sid.isNullOrBlank()) {
+                // 先在后台预加载目标会话缓存（在清旧状态前准备好，避免 UI 先变空白再出内容）
+                val memSnap = runtimeSnapshots[sid]
+                val diskEntry = if (memSnap == null) cache?.loadEntry(sid) else null
+                if (superseded(myGen)) return false
+
+                // 停掉旧会话的 follow 流
+                val oldJobs = followJobs.toList()
+                followJobs.clear()
+                oldJobs.forEach { it.cancel() }
+                activeFollowMuxGen = -1
+                activeFollowSessionId = ""
+                optimistic.clear()
+
+                sessionId = sid
+                _sessionIdFlow.value = sid
+                toolCards.clear()
+                projectedCards = emptyList()
+                latestProjectedQuestions = emptyList()
+                latestProjectedActions = emptyList()
+                latestStatsObj = null
+                latestUsageObj = null
+                _approvalsFlow.value = emptyList()
+                _runningFlow.value = false
+                _turnStartTimeFlow.value = null
+                transcript.reset()
+
+                val hasPreloaded = when {
+                    memSnap != null && memSnap.items.isNotEmpty() -> {
+                        transcript.seedFromCache(memSnap.items, memSnap.cursor, memSnap.cwd, memSnap.hasMore)
+                        sessionCwd = memSnap.cwd
+                        _usageFlow.value = memSnap.usage
+                        _permissionFlow.value = memSnap.permission
+                        _cardsFlow.value = memSnap.cards
+                        _todosFlow.value = memSnap.todos
+                        _itemsFlow.value = mergedItems()
+                        true
                     }
-                    runCatching { onFollowItem(item) }
+                    diskEntry != null && diskEntry.items.isNotEmpty() -> {
+                        transcript.seedFromCache(diskEntry.items, diskEntry.cursor, diskEntry.cwd, diskEntry.hasMore)
+                        sessionCwd = diskEntry.cwd
+                        _usageFlow.value = null
+                        _permissionFlow.value = null
+                        _cardsFlow.value = emptyList()
+                        _todosFlow.value = emptyList()
+                        _itemsFlow.value = mergedItems()
+                        true
+                    }
+                    else -> {
+                        _usageFlow.value = null
+                        _permissionFlow.value = null
+                        _cardsFlow.value = emptyList()
+                        _todosFlow.value = emptyList()
+                        _itemsFlow.value = emptyList()
+                        false
+                    }
                 }
-            }
-            followJobs += job
-            snap = withTimeoutOrNull(30_000) { first.await() }
-            if (snap != null) break
-            job.cancel()
-            followJobs.remove(job)
-        }
-        if (snap == null) {
-            _status.value = "follow 超时"
-            return false
-        }
 
-        // 事件已由 onFollowItem 的 snapshot 分支送入 transcript；cwd 从 transcript 取
-        sessionCwd = transcript.headerCwd
-        _status.value = "ready: $sessionCwd"
-        sessionOpened = true
-        // 首取一次，随后每 10 秒刷新（会话进行中轮次/token 会变）
+                if (hasPreloaded) {
+                    sessionOpened = true
+                    _status.value = "ready: $sessionCwd"
+                    onLocalReady?.invoke()
+                }
+
+                if (!::mux.isInitialized || !_generationReady()) {
+                    if (!startReady()) {
+                        if (hasPreloaded) _status.value = "离线（显示本地缓存）"
+                        return hasPreloaded
+                    }
+                }
+                if (superseded(myGen)) return false
+
+                // 有缓存底座时直接走增量合并流（省去阻塞式 fetchRemoteCursor HTTP RTT）
+                if (hasPreloaded) {
+                    val snap = openFollowStream(
+                        sessionId, 15_000,
+                        maxMessages = 80,
+                        mergeWithCache = true,
+                    )
+                    if (superseded(myGen)) return false
+                    if (snap != null) {
+                        sessionCwd = transcript.headerCwd.ifBlank { sessionCwd }
+                        _status.value = "ready: $sessionCwd"
+                        sessionOpened = true
+                        startUsageLoop()
+                        return true
+                    }
+                    android.util.Log.w("DshLive", "incremental follow timed out, falling back to full sync")
+                }
+            } else {
+                // 新建会话：需先确保 mux 就绪再调用 session/create
+                if (!::mux.isInitialized || !_generationReady()) {
+                    if (!startReady()) return false
+                }
+                val createdId = createSession()
+                if (createdId.isBlank() || superseded(myGen)) return false
+                val oldJobs = followJobs.toList()
+                followJobs.clear()
+                oldJobs.forEach { it.cancel() }
+                activeFollowMuxGen = -1
+                activeFollowSessionId = ""
+                optimistic.clear()
+                sessionId = createdId
+                _sessionIdFlow.value = createdId
+                _usageFlow.value = null
+                _permissionFlow.value = null
+                _cardsFlow.value = emptyList()
+                _todosFlow.value = emptyList()
+                _approvalsFlow.value = emptyList()
+                _runningFlow.value = false
+                _turnStartTimeFlow.value = null
+                toolCards.clear()
+                projectedCards = emptyList()
+                latestProjectedQuestions = emptyList()
+                latestProjectedActions = emptyList()
+                latestStatsObj = null
+                latestUsageObj = null
+                transcript.reset()
+                _itemsFlow.value = emptyList()
+            }
+
+            // ---- 完整同步：首次打开无缓存会话 / 增量超时降级 ----
+            var snap: JsonObject? = null
+            var retryDelayMs = 600L
+            for (attempt in 1..3) {
+                if (attempt > 1) {
+                    if (!transcript.hasSeed) _status.value = "重连中…(第${attempt}次)"
+                    kotlinx.coroutines.delay(retryDelayMs)
+                    retryDelayMs *= 2
+                }
+                if (superseded(myGen)) return false
+                if (!awaitReady(12_000)) continue
+                snap = openFollowStream(sessionId, 15_000, maxMessages = 120, mergeWithCache = transcript.hasSeed)
+                if (superseded(myGen)) return false
+                android.util.Log.i("DshLive", "openSession attempt=$attempt snap=${snap != null} status=${_status.value}")
+                if (snap != null) break
+            }
+            if (snap == null) {
+                if (transcript.hasSeed) {
+                    _status.value = "离线（显示本地缓存）"
+                    return true
+                }
+                _status.value = "follow 超时（已自动重连 3 次）"
+                return false
+            }
+
+            if (superseded(myGen)) return false
+            sessionCwd = transcript.headerCwd.ifBlank { sessionCwd }
+            _status.value = "ready: $sessionCwd"
+            sessionOpened = true
+            onLocalReady?.invoke()
+            startUsageLoop()
+            return true
+        } finally {
+            sessionOpening = false
+        }
+    }
+
+    /** 同步策略。 */
+    enum class SyncPlan {
+        /** 本地已是最新，只挂实时增量 */
+        UP_TO_DATE,
+        /** 远端多出少量事件，只补缺口 */
+        INCREMENTAL,
+        /** 无缓存或差距过大，走完整 snapshot */
+        FULL,
+    }
+
+    /** 增量窗口上限：超过这个缺口，零散补帧不如一次完整同步。 */
+    private val INCREMENTAL_MAX_GAP = 400
+
+    /** 比较本地缓存 cursor 与远端 cursor，决定同步方式。 */
+    private fun decideSyncPlan(cached: SessionCache.Entry?, remoteCursor: Int?): SyncPlan {
+        if (cached == null || cached.cursor < 0) return SyncPlan.FULL
+        if (remoteCursor == null) return SyncPlan.FULL
+        // 远端比缓存旧（例如会话被回滚/分叉重建）→ 必须完整同步，否则会残留陈旧行
+        if (remoteCursor < cached.cursor) return SyncPlan.FULL
+        if (remoteCursor == cached.cursor) return SyncPlan.UP_TO_DATE
+        val gap = remoteCursor - cached.cursor
+        return if (gap <= INCREMENTAL_MAX_GAP) SyncPlan.INCREMENTAL else SyncPlan.FULL
+    }
+
+    /**
+     * 一次性问 Host 当前 session 的 seq（`session/state` → `{cursor,…}`）。
+     *
+     * 实测 Host 的 Typert 参数形状是 `{request:{sessionId}}`（直传 `{sessionId}`
+     * 会被 gateway/arguments-invalid 拒绝）。这里保留一次降级重试，兼容不同版本。
+     */
+    private suspend fun fetchRemoteCursor(): Int? {
+        val shapes = listOf(
+            "request" to buildJsonObject { put("request", buildJsonObject { put("sessionId", sessionId) }) },
+            "direct" to buildJsonObject { put("sessionId", sessionId) },
+        )
+        for ((name, args) in shapes) {
+            val r = runCatching { rpc.call("session/state", args, timeoutMs = 8_000) }
+            val v = r.getOrNull()
+            if (v != null) {
+                val c = (v["cursor"] as? JsonPrimitive)?.intOrNull
+                if (c != null) {
+                    android.util.Log.i("DshLive", "remote cursor=$c (shape=$name)")
+                    return c
+                }
+            } else {
+                val e = r.exceptionOrNull()
+                android.util.Log.w(
+                    "DshLive",
+                    "session/state failed (shape=$name): ${e?.javaClass?.simpleName}: ${e?.message}"
+                )
+            }
+        }
+        return null
+    }
+
+    /** 会话统计刷新的公共启动段。 */
+    private fun startUsageLoop() {
         usageRefreshJob?.cancel()
         usageRefreshJob = scope.launch {
             runCatching { refreshProjections() }
+            runCatching { refreshCards() }
             while (!sessionClosed) {
                 delay(10_000)
                 if (sessionClosed) break
                 runCatching { refreshProjections() }
+                runCatching { refreshCards() }
             }
         }
-        return true
     }
 
     /** Fetch whole-session stats + token usage from DSH (session/projections, unary). */
@@ -419,89 +1151,188 @@ class LiveSession(
                 put("request", buildJsonObject { put("sessionId", sessionId) })
             })
             val values = v["values"] as? JsonObject ?: return
-            val stats = values["sessionStats"] as? JsonObject
-            val usage = values["tokenUsage"] as? JsonObject
-            // 当前权限：permissions.currentValue（read-only / workspace-write /
-            // danger-full-access / auto / custom）；键缺省 = 无 permission 服务
-            (values["permissions"] as? JsonObject)?.get("currentValue")
-                ?.let { runCatching { it.jsonPrimitive.content }.getOrNull() }
-                ?.takeIf { it.isNotEmpty() }
-                ?.let { _permissionFlow.value = it }
-            if (stats == null && usage == null) return
-            val turns = (stats?.get("turns") as? JsonPrimitive)?.intOrNull ?: 0
-            val steps = (stats?.get("steps") as? JsonPrimitive)?.intOrNull ?: 0
-            val decodeMs = (stats?.get("decodeMs") as? JsonPrimitive)?.doubleOrNull ?: 0.0
-            val decodeTokens = (stats?.get("decodeTokens") as? JsonPrimitive)?.doubleOrNull ?: 0.0
-            val uncached = (usage?.get("uncachedInputTokens") as? JsonPrimitive)?.doubleOrNull ?: 0.0
-            val cacheRead = (usage?.get("cacheReadTokens") as? JsonPrimitive)?.doubleOrNull ?: 0.0
-            val cacheWrite = (usage?.get("cacheWriteTokens") as? JsonPrimitive)?.doubleOrNull ?: 0.0
-            val output = (usage?.get("outputTokens") as? JsonPrimitive)?.doubleOrNull ?: 0.0
-            val billed = uncached + cacheRead + cacheWrite
-            val speedText = if (decodeMs > 0 && decodeTokens > 0) {
-                val tps = decodeTokens / (decodeMs / 1000.0)
-                val n = if (tps >= 10) tps.toLong().toString() else String.format("%.1f", tps)
-                "$n tok/s"
-            } else null
-            val cacheHitText = if (billed > 0) {
-                "缓存命中 ${(cacheRead / billed * 100).toInt()}%"
-            } else null
-            val total = billed + output
-            val totalText = if (total > 0) "${formatTokens(total.toLong())} tok" else null
-            _usageFlow.value = SessionUsageStats(turns, steps, speedText, cacheHitText, totalText)
+            applyProjectionValues(values, partial = false)
+        }
+    }
+
+    private val controlWatching = AtomicBoolean(false)
+
+    /**
+     * 订阅 DSH `session/control` 实时控制流：
+     * 服务端每次提交事件引起投影变更（`userQuestions`/`actionCards`/`todos`/`sessionStats`/`tokenUsage`/`permissions`）
+     * 会立刻下发 `projection` 增量帧，无需等待 10s 轮询。
+     */
+    private fun watchSessionControl() {
+        if (controlWatching.getAndSet(true)) return
+        scope.launch {
+            var generation = 0
+            launch {
+                mux.onReconnected.collect { generation++ }
+            }
+            while (!sessionClosed) {
+                if (!::mux.isInitialized || !_generationReady()) {
+                    kotlinx.coroutines.delay(400)
+                    continue
+                }
+                val seen = generation
+                val (flow, end) = mux.open("session/control", JsonObject(emptyMap()))
+                val job = launch { flow.collect { frame -> applySessionControlFrame(frame) } }
+                while (!sessionClosed && job.isActive && !end.isCompleted
+                    && generation == seen && _generationReady()) {
+                    kotlinx.coroutines.delay(400)
+                }
+                job.cancel()
+                kotlinx.coroutines.delay(500)
+            }
+        }
+    }
+
+    private fun applySessionControlFrame(frame: JsonObject) {
+        val sid = sessionId
+        if (sid.isBlank()) return
+        when (frame.str("type")) {
+            "baseline" -> {
+                val projs = (frame["value"] as? JsonObject)?.get("projections") as? JsonObject ?: return
+                val base = projs[sid] as? JsonObject ?: return
+                val values = base["values"] as? JsonObject ?: return
+                applyProjectionValues(values, partial = false)
+            }
+            "projection" -> {
+                if (frame.str("sessionId") != sid) return
+                val changes = frame["changes"] as? JsonArray ?: return
+                val patch = buildJsonObject {
+                    for (c in changes) {
+                        val co = c as? JsonObject ?: continue
+                        val k = co.str("key") ?: continue
+                        val v = co["val"] ?: continue
+                        put(k, v)
+                    }
+                }
+                if (patch.isNotEmpty()) {
+                    applyProjectionValues(patch, partial = true)
+                }
+            }
         }
     }
 
     /** Fetch the model catalog (session/modelCatalog, no args). */
     suspend fun fetchModelCatalog(): Boolean {
-        if (sessionId.isBlank()) return false
+        if (!::rpc.isInitialized) return false
         return runCatching {
             val v = rpc.call("session/modelCatalog", buildJsonObject {})
             val groups = v["groups"] as? JsonArray ?: return false
             val options = mutableListOf<ModelOption>()
             for (g in groups) {
                 val go = g as? JsonObject ?: continue
-                val pid = (go["id"] as? JsonPrimitive)?.content ?: continue
-                val pname = (go["name"] as? JsonPrimitive)?.content ?: pid
+                val pid = go.str("id") ?: continue
+                val pname = go.str("name") ?: pid
                 val models = go["models"] as? JsonArray ?: continue
                 for (m in models) {
                     val mo = m as? JsonObject ?: continue
-                    val mid = (mo["id"] as? JsonPrimitive)?.content ?: continue
-                    val mname = (mo["name"] as? JsonPrimitive)?.content ?: mid
-                    options += ModelOption(pid, pname, mid, mname)
+                    val mid = mo.str("id") ?: continue
+                    val mname = mo.str("name") ?: mid
+                    val desc = mo.str("description") ?: ""
+                    val badgeObj = mo["badge"] as? JsonObject
+                    val badge = badgeObj.str("label") ?: mo.str("badge") ?: ""
+                    val reasoningObj = mo["reasoning"] as? JsonObject
+                    val defaultEffort = reasoningObj.str("defaultEffort")
+                    val efforts = (reasoningObj?.get("efforts") as? JsonArray).orEmpty().mapNotNull { raw ->
+                        val eo = raw as? JsonObject ?: return@mapNotNull null
+                        val eid = eo.str("id") ?: return@mapNotNull null
+                        val ename = eo.str("name") ?: eid
+                        val edesc = eo.str("description") ?: ""
+                        ReasoningEffort(eid, ename, edesc)
+                    }
+                    options += ModelOption(
+                        provider = pid,
+                        providerName = pname,
+                        modelId = mid,
+                        modelName = mname,
+                        description = desc,
+                        badge = badge,
+                        efforts = efforts,
+                        defaultEffort = defaultEffort,
+                    )
                 }
             }
             val def = v["default"] as? JsonObject
-            val dProvider = (def?.get("provider") as? JsonPrimitive)?.content
-            val dModel = (def?.get("model") as? JsonPrimitive)?.content
+            val dProvider = def.str("provider")
+            val dModel = def.str("model")
+            val dEffort = def.str("reasoningEffort")
             if (dProvider != null && dModel != null) {
                 val match = options.firstOrNull { it.provider == dProvider && it.modelId == dModel }
-                _currentModel.value = ModelSelection(dProvider, dModel, match?.modelName ?: dModel)
+                val defSel = ModelSelection(
+                    provider = dProvider,
+                    model = dModel,
+                    modelName = match?.modelName ?: dModel,
+                    reasoningEffort = dEffort ?: match?.defaultEffort,
+                )
+                _defaultModel.value = defSel
+                val cur = _currentModel.value
+                if (cur == null) {
+                    _currentModel.value = defSel
+                } else {
+                    val curMatch = options.firstOrNull { it.provider == cur.provider && it.modelId == cur.model }
+                    if (curMatch != null) {
+                        _currentModel.value = cur.copy(
+                            modelName = curMatch.modelName,
+                            reasoningEffort = cur.reasoningEffort ?: curMatch.defaultEffort,
+                        )
+                    }
+                }
             }
             _modelCatalog.value = options
+            lastModelError = null
             true
-        }.getOrDefault(false)
+        }.getOrElse { e ->
+            lastModelError = e.message ?: e.javaClass.simpleName
+            false
+        }
     }
 
     /** Switch the session model (session/selectModel). Returns true on success. */
-    suspend fun selectModel(provider: String, model: String): Boolean {
-        if (sessionId.isBlank()) return false
+    suspend fun selectModel(provider: String, model: String, reasoningEffort: String? = null): Boolean {
+        if (!::rpc.isInitialized) {
+            lastModelError = "RPC 尚未就绪"
+            return false
+        }
+        if (sessionId.isBlank()) {
+            val opened = openSession(null)
+            if (!opened || sessionId.isBlank()) {
+                lastModelError = "未打开会话"
+                return false
+            }
+        }
         return runCatching {
             val v = rpc.call("session/selectModel", buildJsonObject {
                 put("request", buildJsonObject {
                     put("sessionId", sessionId)
                     put("provider", provider)
                     put("model", model)
+                    if (!reasoningEffort.isNullOrBlank()) {
+                        put("reasoningEffort", reasoningEffort)
+                    }
                 })
             })
             val selected = v["selected"] as? JsonObject
-            val selProvider = (selected?.get("provider") as? JsonPrimitive)?.content ?: provider
-            val selModel = (selected?.get("model") as? JsonPrimitive)?.content ?: model
-            val name = _modelCatalog.value
+            val selProvider = selected.str("provider") ?: provider
+            val selModel = selected.str("model") ?: model
+            val selEffort = selected.str("reasoningEffort") ?: reasoningEffort
+            val match = _modelCatalog.value
                 ?.firstOrNull { it.provider == selProvider && it.modelId == selModel }
-                ?.modelName ?: selModel
-            _currentModel.value = ModelSelection(selProvider, selModel, name)
+            _currentModel.value = ModelSelection(
+                provider = selProvider,
+                model = selModel,
+                modelName = match?.modelName ?: selModel,
+                reasoningEffort = selEffort ?: match?.defaultEffort,
+            )
+            lastModelError = null
             true
-        }.getOrDefault(false)
+        }.getOrElse { e ->
+            lastModelError = e.message ?: e.javaClass.simpleName
+            android.util.Log.w("DshLive", "selectModel failed: $lastModelError")
+            false
+        }
     }
 
     private fun formatTokens(n: Long): String {
@@ -515,6 +1346,190 @@ class LiveSession(
                 if (v == v.toLong().toDouble()) "${v.toLong()}K" else "%.1fK".format(v)
             }
             else -> "$n"
+        }
+    }
+
+    // ------------------------------------------------------------- 设置 / 账号（实时同步 DSH）
+
+    /**
+     * 读取 DSH 的设置表单描述（settings/describe，返回 SettingsDescribeValue），
+     * 并顺便将 `ui-conversation.busyEnter` 同步到 `promptMode`。
+     */
+    suspend fun fetchDshSettings(): JsonObject? = runCatching {
+        val v = rpc.call("settings/describe", buildJsonObject {})
+        val snap = DshSettingsSnapshot.parse(v)
+        snap.busyEnterMode()?.let { promptMode = it }
+        v
+    }.getOrNull()
+
+    /**
+     * 向 DSH 服务器提交按路径增量修改（settings/mutate）。
+     * 参数严格对齐 `@deepseek-ai/dsh-api-settings-controller`: `{ ns, ops, expectedRevision }`。
+     */
+    suspend fun mutateSetting(
+        ns: String,
+        path: List<String>,
+        value: kotlinx.serialization.json.JsonElement? = null,
+        unset: Boolean = false,
+        expectedRevision: Long? = null,
+    ): Result<JsonObject> {
+        if (!::rpc.isInitialized) return Result.failure(IllegalStateException("RPC 尚未就绪"))
+        return runCatching {
+            val op = buildJsonObject {
+                put("op", if (unset) "unset" else "set")
+                put("path", buildJsonArray { path.forEach { add(JsonPrimitive(it)) } })
+                if (!unset && value != null) put("value", value)
+            }
+            val args = buildJsonObject {
+                put("ns", ns)
+                put("ops", buildJsonArray { add(op) })
+                if (expectedRevision != null) put("expectedRevision", expectedRevision.toInt())
+            }
+            val res = rpc.call("settings/mutate", args)
+            if (ns == "ui-conversation" && path == listOf("busyEnter")) {
+                val m = (res["value"] as? JsonObject).str("busyEnter")
+                if (m == "queue" || m == "steer") promptMode = m
+            }
+            res
+        }
+    }
+
+    /** 读取 DSH 服务端权限预设目录（permissionPresets/catalog）。 */
+    suspend fun fetchPermissionCatalog(): List<PermissionOption> {
+        if (!::rpc.isInitialized) return _permissionCatalogFlow.value
+        return runCatching {
+            val v = rpc.call("permissionPresets/catalog", buildJsonObject {})
+            val opts = (v["options"] as? JsonArray).orEmpty().mapNotNull { raw ->
+                val o = raw as? JsonObject ?: return@mapNotNull null
+                val valStr = o.str("value") ?: return@mapNotNull null
+                PermissionOption(
+                    value = valStr,
+                    name = o.str("name") ?: valStr,
+                    description = o.str("description") ?: "",
+                )
+            }
+            if (opts.isNotEmpty()) _permissionCatalogFlow.value = opts
+            opts
+        }.getOrElse { _permissionCatalogFlow.value }
+    }
+
+    /** 切换服务器级投递方式（ui-conversation.busyEnter = queue | steer）。 */
+    suspend fun setBusyEnterMode(mode: String, expectedRevision: Long? = null): Boolean {
+        val normalized = if (mode == "steer") "steer" else "queue"
+        promptMode = normalized
+        val r = mutateSetting(
+            ns = "ui-conversation",
+            path = listOf("busyEnter"),
+            value = JsonPrimitive(normalized),
+            unset = false,
+            expectedRevision = expectedRevision,
+        )
+        return r.isSuccess
+    }
+
+    /** 描述凭据槽位状态（credentials/describe）。 */
+    suspend fun describeCredentials(refs: List<String>): Map<String, CredentialStatus> {
+        if (!::rpc.isInitialized || refs.isEmpty()) return emptyMap()
+        return runCatching {
+            val v = rpc.call("credentials/describe", buildJsonObject {
+                put("refs", buildJsonArray { refs.distinct().take(64).forEach { add(JsonPrimitive(it)) } })
+            })
+            buildMap {
+                for ((k, raw) in v) {
+                    val o = raw as? JsonObject ?: continue
+                    put(
+                        k,
+                        CredentialStatus(
+                            ref = k,
+                            configured = o.str("configured") == "true",
+                            source = o.str("source") ?: "",
+                            writable = o.str("writable") == "true",
+                            masked = o.str("masked") ?: "",
+                        ),
+                    )
+                }
+            }
+        }.getOrDefault(emptyMap())
+    }
+
+    suspend fun setCredential(ref: String, value: String): Result<Unit> {
+        if (!::rpc.isInitialized) return Result.failure(IllegalStateException("RPC 尚未就绪"))
+        return runCatching {
+            rpc.callRaw("credentials/set", buildJsonObject { put("ref", ref); put("value", value) })
+            Unit
+        }
+    }
+
+    suspend fun unsetCredential(ref: String): Result<Unit> {
+        if (!::rpc.isInitialized) return Result.failure(IllegalStateException("RPC 尚未就绪"))
+        return runCatching {
+            rpc.callRaw("credentials/unset", buildJsonObject { put("ref", ref) })
+            Unit
+        }
+    }
+
+    /** 原始有序 DSH 事件快照（供右侧官方轨迹账本渲染）。 */
+    fun rawEventsSnapshot(): List<ChatTranscript.Event> = transcript.rawEventsSnapshot()
+
+    /** 打开 DSH 设置文档（宿主机文本编辑器）。仅用户主动点击时调用。 */
+    suspend fun openDshSettingsDocument(): Boolean = runCatching {
+        rpc.call("settings/openSettingsDocument", buildJsonObject {})
+        true
+    }.getOrDefault(false)
+
+    /** 读取账号状态（account/getState，无参数）。 */
+    suspend fun fetchAccountState(): JsonObject? = runCatching {
+        rpc.call("account/getState", buildJsonObject {})
+    }.getOrNull()
+
+    /** 读取账号资料与余额；client 元数据对齐 DSH AccountClientMetadata。 */
+    suspend fun fetchAccountDetails(): Pair<JsonObject?, JsonObject?> {
+        val client = buildJsonObject {
+            put("version", "dsh-remote-android/0.1")
+            put("locale", java.util.Locale.getDefault().language.ifBlank { "zh" })
+            put("timezoneOffsetSeconds", java.util.TimeZone.getDefault().rawOffset / 1000)
+        }
+        val profile = runCatching {
+            rpc.call("account/getProfile", buildJsonObject { put("client", client) })
+        }.getOrNull()
+        val balance = runCatching {
+            rpc.call("account/getBalance", buildJsonObject { put("client", client) })
+        }.getOrNull()
+        return profile to balance
+    }
+
+    /**
+     * 订阅 DSH 转发的 settings/document-updated 事件。设置页打开期间任何配置变更
+     * （桌面端编辑、命令行 patch、本 App 之外写入）都会触发回调重新 describe，做到实时同步。
+     */
+    fun watchSettingsChanges(onChanged: () -> Unit): () -> Unit {
+        // mux 还没建立（连接未就绪）时没有事件源，直接给空的 dispose，别让上层崩
+        if (!::mux.isInitialized) return {}
+        val job = scope.launch {
+            mux.events.collect { ev ->
+                if (ev.str("type") != "emit") return@collect
+                when (ev.str("event")) {
+                    // 配置文档变更（桌面端/命令行/其它客户端写入）
+                    "settings/document-updated",
+                    // 凭据与模型路由变更会改变配置项的有效值与“已配置”徽标
+                    "credentials/reference-updated",
+                    "credentials/record-updated",
+                    "llm/adapters-updated",
+                    "llm/models-updated",
+                    // 账号登录态与预设/权限目录变更
+                    "deepseek-account/session-expired",
+                    "agent-preset/selected",
+                    "permission-presets/catalog-changed" -> onChanged()
+                }
+            }
+        }
+        // 重连后补一次：断线窗口内的事件不会重放，重连即视为可能变过
+        val reconnectJob = scope.launch {
+            mux.onReconnected.collect { onChanged() }
+        }
+        return {
+            job.cancel()
+            reconnectJob.cancel()
         }
     }
 
@@ -781,10 +1796,32 @@ class LiveSession(
     }
 
     suspend fun prompt(text: String, images: List<OutImage> = emptyList()): String {
-        // 发送前确认 follow 还活着：切会话/断线后 follow 可能已死，死了就先重建，
-        // 否则发出去的消息和回复都收不到（页面上什么都不显示）
+        if (sessionId.isBlank()) {
+            val opened = openSession(null)
+            if (!opened || sessionId.isBlank()) {
+                throw IllegalStateException("未打开会话且新建会话失败")
+            }
+        }
+        // 乐观插入：先把用户气泡放进聊天框（0ms 响应），再走后台链路保障与网络发送。
+        val localKey = "opt-${UUID.randomUUID()}"
+        optimistic.add(Optimistic(localKey, text, images.size))
+        emitItemsChanged(force = true)
+
+        // 发送前确认链路与 follow 存活：若退后台或网络切换导致 WS 假连，先温和唤醒自愈再重挂 follow
+        if (!::mux.isInitialized || !::rpc.isInitialized) {
+            if (!startReady()) {
+                throw IllegalStateException("网关连接尚未就绪")
+            }
+        }
+        if (!mux.isHealthy()) {
+            mux.ensureConnected()
+            awaitReady(12_000)
+        }
+        if (!::rpc.isInitialized) {
+            throw IllegalStateException("RPC 通道尚未初始化")
+        }
         if (sessionId.isNotBlank() && followJobs.none { it.isActive }) {
-            resyncFollow()
+            runCatching { resyncFollow(force = false) }
         }
         val id = "req-${seq.incrementAndGet()}-${UUID.randomUUID()}"
         val b64 = java.util.Base64.getEncoder()
@@ -810,9 +1847,15 @@ class LiveSession(
         return id
     }
 
-    /** 发送失败：聊天流里给出可见提示（错误原因），用户可重新输入。 */
+    /** 发送失败：把乐观项原地转成可见错误提示，用户可重新输入。 */
     suspend fun notifySendFailed(text: String, images: List<OutImage>, reason: String) {
-        _chat.emit(ChatItem("system", "⚠ 发送失败：$reason\n（连接可能中断，返回重连后再试）"))
+        val match = optimistic.lastOrNull { it.failed == null && it.text == text && it.images == images.size }
+        if (match != null) {
+            match.failed = reason
+        } else {
+            optimistic.add(Optimistic("opt-fail-${UUID.randomUUID()}", text, images.size, failed = reason))
+        }
+        emitItemsChanged(force = true)
     }
 
     /**
@@ -835,12 +1878,73 @@ class LiveSession(
         return ok
     }
 
-    /** 把当前消息列表写进本地缓存（切会话/关闭时调用，下次秒开）。 */
+    /**
+     * 把当前消息列表写进内存快照与本地缓存（切会话/关闭/增量落定后调用，下次 0ms 秒开）。
+     */
     fun saveCache() {
-        val items = _itemsFlow.value
-        if (sessionId.isNotBlank() && items.isNotEmpty()) {
-            cache?.save(sessionId, items)
-        }
+        val sid = sessionId
+        if (sid.isBlank()) return
+        val items = mergedItems()
+        if (items.isEmpty()) return
+        // 只持久化 durable 行（seq>=0）；流式草稿（seq<0）下次会从 snapshot 重建
+        val durable = items.filter { it.seq >= 0 }
+        if (durable.isEmpty()) return
+        val cur = transcript.cursor
+        val cwd = transcript.headerCwd.ifBlank { sessionCwd }
+        val hasMore = transcript.hasMoreHistory
+        runtimeSnapshots[sid] = RuntimeSessionSnapshot(
+            items = durable,
+            cursor = cur,
+            cwd = cwd,
+            hasMore = hasMore,
+            usage = _usageFlow.value,
+            permission = _permissionFlow.value,
+            cards = _cardsFlow.value,
+            todos = _todosFlow.value,
+        )
+        cache?.save(sid, durable, cur, cwd, hasMore)
+    }
+
+    /**
+     * 向前拉取更早的历史记录（`session/page`）或补齐断线期间超出 follow 窗口的缺口。
+     */
+    suspend fun loadMoreHistory(limit: Int = 80): Boolean {
+        val sid = sessionId
+        val beforeSeq = transcript.minLogSeq
+        if (sid.isBlank() || beforeSeq <= 1) return false
+        return fetchHistoryPage(sid, beforeSeq, limit)
+    }
+
+    private suspend fun fetchHistoryPage(sid: String, beforeSeq: Int, limit: Int = 100): Boolean {
+        if (sid.isBlank() || beforeSeq <= 1) return false
+        return runCatching {
+            val v = rpc.call("session/page", buildJsonObject {
+                put("request", buildJsonObject {
+                    put("address", buildJsonObject { put("kind", "session"); put("sessionId", sid) })
+                    put("beforeSeq", beforeSeq)
+                    put("limit", limit)
+                })
+            }, timeoutMs = 12_000)
+            if (sid != sessionId) return@runCatching false
+            val events = v["records"]?.let { r ->
+                (r as? JsonArray)?.mapNotNull { (it as? JsonObject)?.get("event") as? JsonObject }
+            } ?: emptyList()
+            val hasMore = v.str("hasMore") == "true"
+            val evs = events.map { e ->
+                ChatTranscript.Event(
+                    seq = e.int("seq") ?: 0,
+                    type = e.str("type") ?: "",
+                    time = e.long("time") ?: 0L,
+                    data = e["data"] as? JsonObject ?: JsonObject(emptyMap()),
+                )
+            }
+            if (evs.isNotEmpty()) {
+                transcript.prependHistory(evs, hasMore)
+                emitItemsChanged(force = true)
+                scheduleCacheSave()
+            }
+            evs.isNotEmpty()
+        }.getOrDefault(false)
     }
 
     suspend fun cancel() {
@@ -848,6 +1952,23 @@ class LiveSession(
             put("request", buildJsonObject { put("sessionId", sessionId) })
         })
     }
+
+    /**
+     * 增量事件后延迟落盘（合并 2s 内的多次变更）。
+     *
+     * 不能每帧都写：流式回复每秒几十帧，整份 JSON 重写会拖慢主流程。
+     * 关闭/切会话时 [saveCache] 会立即写一次，保证不丢。
+     */
+    private fun scheduleCacheSave() {
+        if (cacheSavePending.getAndSet(true)) return
+        scope.launch {
+            kotlinx.coroutines.delay(2000)
+            cacheSavePending.set(false)
+            runCatching { saveCache() }
+        }
+    }
+
+    private val cacheSavePending = AtomicBoolean(false)
 
     fun close() {
         saveCache()
@@ -857,42 +1978,14 @@ class LiveSession(
         if (::mux.isInitialized) mux.close()
         tunnel?.close()
         _status.value = "closed"
+        scope.cancel()
     }
 
-    // 流式草稿：attemptId -> (blockIndex -> 草稿块)
-    private data class DraftBlock(val type: String) {
-        val text = StringBuilder()
-        var toolId: String = ""
-        var toolName: String = ""
-    }
-    private val drafts = LinkedHashMap<String, java.util.TreeMap<Int, DraftBlock>>()
-    @Volatile private var settled = false
     @Volatile private var eventsWatching = false
     @Volatile private var watchingReconnect = false
     @Volatile private var workspaceWatching = AtomicBoolean(false)
     @Volatile private var sessionClosed = false
 
-    private fun draftFor(attemptId: String) =
-        drafts.getOrPut(attemptId) { java.util.TreeMap<Int, DraftBlock>() }
-
-    /**
-     * 流式 flush 节流：burst 逐字符 delta 合并，最多每 80ms 发一次 UI 更新。
-     * 参照 dsh-Go 官方客户端的行为——不必每帧都触发重组。
-     */
-    private val pendingFlush = java.util.concurrent.ConcurrentHashMap<String, kotlinx.coroutines.Job>()
-
-    private fun scheduleStreamFlush(attemptId: String, idx: Int, b: DraftBlock, isReasoning: Boolean) {
-        val key = "$attemptId/$idx"
-        if (pendingFlush.containsKey(key)) return   // 已有定时器在等，直接累积
-        pendingFlush[key] = scope.launch {
-            kotlinx.coroutines.delay(80)
-            pendingFlush.remove(key)
-            val t = b.text.toString()
-            if (t.isNotBlank()) {
-                _chat.emit(ChatItem("assistant", t, streaming = true, blockId = key, isReasoning = isReasoning))
-            }
-        }
-    }
     // ------------------------------------------------------------- follow 事件路由
 
     private suspend fun onFollowItem(item: JsonObject) {
@@ -905,7 +1998,7 @@ class LiveSession(
                 val cursor = item.str("cursor")?.toIntOrNull() ?: -1
                 val hasMore = item.str("hasMore") == "true"
                 val cwd = (item["header"] as? JsonObject).str("cwd") ?: ""
-                sessionCwd = cwd
+                if (cwd.isNotBlank()) sessionCwd = cwd
                 val evs = events.map { e ->
                     ChatTranscript.Event(
                         seq = e.int("seq") ?: 0,
@@ -919,16 +2012,34 @@ class LiveSession(
                 val attemptId = active.str("attemptId")
                 val chunks = mutableListOf<Pair<Int, ChatTranscript.StreamChunk>>()
                 (active?.get("chunks") as? JsonArray)?.forEachIndexed { i, c ->
-                    val idx = (c as? JsonObject).int("index") ?: i
-                    chunks += idx to ChatTranscript.parseChunk(c as JsonObject)
+                    val chunkObj = c as? JsonObject ?: return@forEachIndexed
+                    val idx = chunkObj.int("index") ?: i
+                    chunks += idx to ChatTranscript.parseChunk(chunkObj)
                 }
+                val prevSeedCursor = transcript.seedCursor
+                // 若远端 cursor 比本地缓存 cursor 还小（如会话被分叉重置），强制全量覆盖以防残留陈旧行
+                val effectiveMerge = followMergesCache && (prevSeedCursor < 0 || cursor < 0 || cursor >= prevSeedCursor)
                 transcript.applySnapshot(
-                    evs, cursor, hasMore, cwd, isResync = false,
+                    evs, cursor, hasMore, cwd,
+                    isResync = effectiveMerge,
                     activeAttemptId = attemptId,
                     activeTurn = active.int("turn") ?: 0,
                     activeStep = active.int("step") ?: 0,
                     activeChunks = chunks,
                 )
+                // 增量合并时自动检测并补齐断线期间可能超出 follow 窗口的缺口（Gap Filling）
+                val minSnapSeq = evs.minOfOrNull { it.seq } ?: -1
+                if (effectiveMerge && prevSeedCursor > 0 && minSnapSeq > prevSeedCursor + 1) {
+                    val gapSize = (minSnapSeq - prevSeedCursor).coerceIn(10, 300)
+                    val targetSid = sessionId
+                    scope.launch {
+                        fetchHistoryPage(targetSid, beforeSeq = minSnapSeq, limit = gapSize)
+                    }
+                }
+                // 首帧 snapshot 自带 projections 基线：立刻同步卡片/todos/统计/权限
+                ((item["projections"] as? JsonObject)?.get("values") as? JsonObject)?.let { values ->
+                    applyProjectionValues(values, partial = false)
+                }
                 emitItemsChanged(force = true)
                 saveCache()
             }
@@ -941,7 +2052,35 @@ class LiveSession(
                     data = ev["data"] as? JsonObject ?: JsonObject(emptyMap()),
                 )
                 transcript.applyEvent(e)
+                // follow 回灌真实用户消息 → 移除对应的乐观项（避免同一句显示两遍）
+                if (e.type == "user/message" &&
+                    (e.data["source"] as? JsonObject)?.str("kind") == "user"
+                ) {
+                    confirmOptimistic(
+                        mdTextOf(e.data),
+                        mdImageCountOf(e.data),
+                    )
+                }
+                // 卡片事件：投影 + 工具行双通道。
+                // 投影（userQuestions/actionCards）只收录 timed 版 ask_user_question，
+                // 普通阻塞版只出现在 tool/call 里 —— 所以必须同时从事件里构建卡片。
+                if (e.type == "tool/call") {
+                    val name = e.data.str("name") ?: ""
+                    if (name == "ask_user_question" || name == "propose_action") {
+                        android.util.Log.i("DshCards", "tool/call name=$name args=${e.data.str("arguments")?.take(600)}")
+                        onCardToolCall(e)
+                    }
+                }
+                if (e.type == "tool/call" || e.type == "tool/result" ||
+                    (e.type == "user/message" &&
+                        (e.data["source"] as? JsonObject)?.str("kind") == "user-question-reply")
+                ) {
+                    runCatching { refreshCards() }
+                }
                 emitItemsChanged()
+                // 增量事件到达即落盘：下次打开会话时 cursor 已经追上，可直接跳过同步。
+                // 用节流避免每个 token 都写文件（见 scheduleCacheSave）。
+                scheduleCacheSave()
             }
             "assistant-stream" -> {
                 val frame = item["frame"] as? JsonObject ?: return
@@ -986,10 +2125,11 @@ class LiveSession(
     private fun startRenderPump() {
         if (renderPumpStarted.getAndSet(true)) return
         scope.launch {
-            while (true) {
+            while (!sessionClosed) {
                 kotlinx.coroutines.delay(50)
+                if (sessionClosed) break
                 if (itemsDirty.getAndSet(false)) {
-                    runCatching { _itemsFlow.value = transcript.items() }
+                    runCatching { _itemsFlow.value = mergedItems() }
                 }
                 // 会话目录信号的旧流（可选保留）
                 if (catalogSignalDirty.getAndSet(false)) {
@@ -1007,11 +2147,14 @@ class LiveSession(
      * force=true 立即刷新一次（settle / turn-end 等关键节点，保证不延迟）。
      */
     private fun emitItemsChanged(force: Boolean = false) {
+        if (sessionClosed) return
+        _runningFlow.value = transcript.running
+        _turnStartTimeFlow.value = transcript.activeTurnStartTime
         itemsDirty.set(true)
         catalogSignalDirty.set(true)
         if (force) {
             itemsDirty.set(false)
-            _itemsFlow.value = transcript.items()
+            _itemsFlow.value = mergedItems()
         }
     }
 }

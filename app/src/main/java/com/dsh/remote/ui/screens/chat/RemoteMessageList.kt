@@ -1,5 +1,6 @@
 package com.dsh.remote.ui.screens.chat
 
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -8,21 +9,27 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Image
-import androidx.compose.material.icons.filled.MoveToInbox
-import androidx.compose.material.icons.filled.Psychology
-import androidx.compose.material3.Icon
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.AttachFile
+import androidx.compose.material.icons.filled.Compress
+import androidx.compose.material.icons.filled.Image
+import androidx.compose.material.icons.filled.KeyboardArrowDown
+import androidx.compose.material.icons.filled.KeyboardArrowUp
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
 import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
@@ -33,6 +40,8 @@ import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -40,29 +49,27 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontFamily
-import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.dsh.remote.gateway.ChatTranscript
+import com.dsh.remote.gateway.DshCards
 import com.dsh.remote.gateway.LiveSession
-import com.dsh.remote.ui.screens.contextLabel
-import com.dsh.remote.ui.screens.prettyArgs
-import com.dsh.remote.ui.screens.toolDisplayName
-import com.dsh.remote.ui.screens.toolSummary
+import com.dsh.remote.ui.md.MarkdownBody
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.delay
 
-// remote 原 ChatScreen.kt 里的消息列表，原样抽出，ChatScreen 和复刻入口共用：
-// 会话格式与气泡沿用 remote 的 —— 用户气泡（primaryContainer 右气泡）、
-// 流式纯文本 + ▍光标、MarkdownBody 最终回复、💭 思考、> 工具卡、📥 上下文注入、Notice。
-// 数据直接订阅 live.itemsFlow（ChatTranscript.ChatItem，按 kind 渲染，不走旧 mergeRows）。
-// contentPadding：ChatScreen 用默认（顶栏/输入栏在 Scaffold/Column 里）；
-// 复刻入口顶栏/输入栏是悬浮覆盖层，传 top=88dp/bottom=100dp 避开。
-// light：复刻入口的浅色页（true）——整个列表包一层浅色主题（黑字，行内代码/表格/代码块都变浅底黑字），
-// 助手消息套灰色气泡底（#E9EBEE），用户气泡用浅蓝底（#DCEBFE）黑字；
-// ChatScreen（false）保持 remote 原来的深色渲染，不动。
-// 注意：光包 lightColorScheme 不够 —— MainActivity 的 Surface 会提供浅色的 LocalContentColor，
-// MarkdownBody 的正文/列表/流式文本都没写死颜色，全靠继承它，所以 v5 里正文还是发白。
-// 这里在 light 模式下显式把 LocalContentColor 提供成黑色，正文才真正变黑。
+/**
+ * DSH 官方对话页消息渲染（对齐 `dsh-client-ui-chat`）：
+ * - 用户消息：右对齐柔和蓝气泡，带图片/文件附件徽章
+ * - 过程组（思考 + 工具调用 + 上下文注入）：按 DSH 规则自动折叠归类（如「执行了命令」「执行了命令并修改了文件」「已搜索网页」），点击展开逐条明细
+ * - 助手回复：无气泡全宽 Markdown 正文，流式期间纯文本零正则卡顿，落定后完整渲染标题/行内代码/代码块/表格/链接
+ * - 实时运行状态：「深度求索中，用时 X秒 ···」按秒刷新
+ * - 交互卡片：任务清单 todos + 提问卡 / 计划审查 / 行动卡 / 工具审批卡
+ */
 @Composable
 internal fun RemoteMessageList(
     live: LiveSession,
@@ -70,15 +77,54 @@ internal fun RemoteMessageList(
     modifier: Modifier = Modifier,
     contentPadding: PaddingValues = PaddingValues(0.dp),
     light: Boolean = false,
+    cards: List<DshCards.Card> = emptyList(),
+    todos: List<DshCards.Todo> = emptyList(),
+    approvals: List<LiveSession.PendingApproval> = emptyList(),
+    onCardAnswer: (String, List<DshCards.AnswerItem>) -> Unit = { _, _ -> },
+    onCardAct: (String, String) -> Unit = { _, _ -> },
+    onApprovalRespond: (String, Boolean) -> Unit = { _, _ -> },
 ) {
     if (light) {
-        MaterialTheme(colorScheme = lightColorScheme()) {
-            CompositionLocalProvider(LocalContentColor provides Color.Black) {
-                RemoteMessageListContent(live, listState, modifier, contentPadding, light = true)
+        MaterialTheme(
+            colorScheme = lightColorScheme(
+                primary = Color(0xFF0A7CFF),
+                onSurface = Color(0xFF1F2329),
+                onSurfaceVariant = Color(0xFF6B7280),
+                surface = Color(0xFFFFFFFF),
+                surfaceVariant = Color(0xFFE6E9EF),
+                outlineVariant = Color(0xFFE2E5EE),
+            )
+        ) {
+            CompositionLocalProvider(LocalContentColor provides Color(0xFF1F2329)) {
+                RemoteMessageListContent(
+                    live = live,
+                    listState = listState,
+                    modifier = modifier,
+                    contentPadding = contentPadding,
+                    light = true,
+                    cards = cards,
+                    todos = todos,
+                    approvals = approvals,
+                    onCardAnswer = onCardAnswer,
+                    onCardAct = onCardAct,
+                    onApprovalRespond = onApprovalRespond,
+                )
             }
         }
     } else {
-        RemoteMessageListContent(live, listState, modifier, contentPadding, light = false)
+        RemoteMessageListContent(
+            live = live,
+            listState = listState,
+            modifier = modifier,
+            contentPadding = contentPadding,
+            light = false,
+            cards = cards,
+            todos = todos,
+            approvals = approvals,
+            onCardAnswer = onCardAnswer,
+            onCardAct = onCardAct,
+            onApprovalRespond = onApprovalRespond,
+        )
     }
 }
 
@@ -89,247 +135,487 @@ private fun RemoteMessageListContent(
     modifier: Modifier = Modifier,
     contentPadding: PaddingValues = PaddingValues(0.dp),
     light: Boolean = false,
+    cards: List<DshCards.Card> = emptyList(),
+    todos: List<DshCards.Todo> = emptyList(),
+    approvals: List<LiveSession.PendingApproval> = emptyList(),
+    onCardAnswer: (String, List<DshCards.AnswerItem>) -> Unit = { _, _ -> },
+    onCardAct: (String, String) -> Unit = { _, _ -> },
+    onApprovalRespond: (String, Boolean) -> Unit = { _, _ -> },
 ) {
     val items by live.itemsFlow.collectAsState()
-    val expandedTools = remember(live) { mutableStateMapOf<String, Boolean>() }
-    var autoFollow by remember { mutableStateOf(true) }
+    val running by live.runningFlow.collectAsState()
+    val turnStartTime by live.turnStartTimeFlow.collectAsState()
+    val activeSessionId by live.sessionIdFlow.collectAsState()
 
-    // 用户手动上滚 → 暂停跟随；回到底部 → 恢复
-    LaunchedEffect(listState, items.size) {
+    val flowEntries = remember(items, running) {
+        DshChatModel.buildFlowEntries(items, running)
+    }
+    val entryKeys = remember(flowEntries) { uniqueKeysFor(flowEntries) { it.key } }
+    val approvalKeys = remember(approvals) { uniqueKeysFor(approvals) { "approval#${it.eventId}" } }
+    val cardKeys = remember(cards) { uniqueKeysFor(cards) { "card#${it.callId}#${it.phase}" } }
+
+    val expandedGroups = remember(live, activeSessionId) { mutableStateMapOf<String, Boolean>() }
+    val expandedTools = remember(live, activeSessionId) { mutableStateMapOf<String, Boolean>() }
+    var autoFollow by remember(live) { mutableStateOf(true) }
+    var rememberedCount by remember(live) { mutableIntStateOf(0) }
+
+    LaunchedEffect(listState) {
         snapshotFlow {
             val info = listState.layoutInfo
             val last = info.visibleItemsInfo.lastOrNull()?.index ?: 0
-            last >= items.size - 2
-        }.collect { autoFollow = it }
-    }
-    LaunchedEffect(items.size) {
-        if (autoFollow) listState.scrollToItem((items.size - 1).coerceAtLeast(0))
+            val total = info.totalItemsCount
+            total == 0 || last >= total - 2
+        }.collect { atBottom -> autoFollow = atBottom }
     }
 
-    // 切换会话时 items 会先被清空（LiveSession.openSession），此时恢复自动跟随，
-    // 新会话消息一到就自动滚到底部，不会卡在旧的滚动位置
-    LaunchedEffect(items.isEmpty()) {
-        if (items.isEmpty()) autoFollow = true
+    // 用户上滑到列表顶部且远端仍有更早历史时，静默向前分页补齐（session/page）
+    var loadingOlder by remember(live, activeSessionId) { mutableStateOf(false) }
+    LaunchedEffect(listState, activeSessionId) {
+        snapshotFlow {
+            val info = listState.layoutInfo
+            val first = info.visibleItemsInfo.firstOrNull()?.index ?: Int.MAX_VALUE
+            val total = info.totalItemsCount
+            total > 5 && first <= 1
+        }.collect { nearTop ->
+            if (nearTop && !autoFollow && !loadingOlder && live.transcript.hasMoreHistory) {
+                loadingOlder = true
+                try {
+                    live.loadMoreHistory()
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Throwable) {
+                } finally {
+                    loadingOlder = false
+                }
+            }
+        }
+    }
+
+    LaunchedEffect(activeSessionId) {
+        autoFollow = true
+        rememberedCount = flowEntries.size
+        if (flowEntries.isNotEmpty()) {
+            safeScrollTo(listState, flowEntries.lastIndex, animate = false)
+        }
+    }
+
+    val lastOptKey = items.lastOrNull()
+        ?.takeIf { it.optimistic && it.kind == ChatTranscript.Kind.User }
+        ?.localKey
+    LaunchedEffect(lastOptKey) {
+        if (lastOptKey != null) autoFollow = true
+    }
+
+    val totalRenderCount = flowEntries.size +
+        (if (todos.isNotEmpty()) 1 else 0) +
+        (if (running) 1 else 0) +
+        cards.size +
+        approvals.size
+
+    LaunchedEffect(items, totalRenderCount, autoFollow) {
+        if (!autoFollow || totalRenderCount <= 0) return@LaunchedEffect
+        val last = totalRenderCount - 1
+        val isNewRow = totalRenderCount > rememberedCount
+        rememberedCount = totalRenderCount
+        safeScrollTo(listState, last, animate = isNewRow && rememberedCount > 1)
+    }
+
+    if (flowEntries.isEmpty() && !running && cards.isEmpty() && approvals.isEmpty() && todos.isEmpty()) {
+        DshEmptyHero(
+            sessionReady = activeSessionId.isNotBlank(),
+            cwd = live.sessionCwd,
+            light = light,
+            modifier = modifier.padding(contentPadding),
+        )
+        return
     }
 
     LazyColumn(
-        // 键盘跟随走入口的 dispatchRawDelta + 动态底部 contentPadding（见 ChatReplicaScreen），
-        // 这里不再挂 imeNestedScroll（1.7.2 上它推不动列表，还会跟 dispatchRawDelta 打架）
-        modifier = modifier.padding(horizontal = 10.dp),
+        modifier = modifier.padding(horizontal = 14.dp),
         state = listState,
         contentPadding = contentPadding,
     ) {
-        itemsIndexed(
-            items = items,
-            key = { i, it -> "${it.key}#$i" },
-            contentType = { _, it -> it.kind.name },
-        ) { _, item ->
-            when (item.kind) {
-                com.dsh.remote.gateway.ChatTranscript.Kind.User -> UserBubble(
-                    item.text,
-                    light = light,
-                    images = item.images,
-                )
-                com.dsh.remote.gateway.ChatTranscript.Kind.Assistant ->
-                    if (item.streaming) {
-                        if (light) GrayBubble { StreamingPlainText(item.text) }
-                        else StreamingPlainText(item.text)
-                    } else {
-                        if (light) GrayBubble { MarkdownBlock(item.text, streaming = false) }
-                        else MarkdownBlock(item.text, streaming = false)
-                    }
-                com.dsh.remote.gateway.ChatTranscript.Kind.Thinking -> {
-                    // 思考轨迹：💭 思考 · <首行摘要>（点击展开全文）
-                    var open by remember(item.key) { mutableStateOf(false) }
-                    val summary = item.text.trim().lineSequence().firstOrNull { it.isNotBlank() } ?: ""
-                    Row(
-                        Modifier.fillMaxWidth()
-                            .clickable { open = !open }
-                            .padding(vertical = 5.dp),
-                        verticalAlignment = Alignment.Top,
-                    ) {
-                        Icon(
-                            Icons.Filled.Psychology,
-                            contentDescription = "思考",
-                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier.size(16.dp)
-                        )
-                        Spacer(Modifier.width(6.dp))
-                        Text(
-                            buildString {
-                                append("思考")
-                                if (summary.isNotBlank()) append(" · ").append(summary)
-                            },
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            maxLines = if (open) 40 else 2,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
-                }
-                com.dsh.remote.gateway.ChatTranscript.Kind.Tool -> {
-                    // 执行轨迹：>_ <工具中文名> · <摘要>（点击展开参数与结果）
-                    val cardKey = item.key
-                    val expanded = expandedTools[cardKey] ?: false
-                    val statusMark = when (item.toolStatus) {
-                        com.dsh.remote.gateway.ChatTranscript.ToolStatus.SUCCEEDED -> ""
-                        com.dsh.remote.gateway.ChatTranscript.ToolStatus.FAILED -> "  ✗ 失败"
-                        com.dsh.remote.gateway.ChatTranscript.ToolStatus.DENIED -> "  ⊘ 已拒绝"
-                        com.dsh.remote.gateway.ChatTranscript.ToolStatus.CANCELLED -> "  — 已取消"
-                        com.dsh.remote.gateway.ChatTranscript.ToolStatus.AWAITING_APPROVAL -> "  ⏳ 待批准"
-                        com.dsh.remote.gateway.ChatTranscript.ToolStatus.RUNNING -> "  …"
-                        else -> ""
-                    }
-                    Column(Modifier.fillMaxWidth()) {
-                        Row(
-                            Modifier.fillMaxWidth()
-                                .clickable { expandedTools[cardKey] = !expanded }
-                                .padding(vertical = 4.dp),
-                            verticalAlignment = Alignment.Top,
-                        ) {
-                            Text(
-                                ">_", fontSize = 12.sp, fontFamily = FontFamily.Monospace,
-                                color = MaterialTheme.colorScheme.primary,
-                                modifier = Modifier.padding(end = 8.dp)
-                            )
-                            Text(
-                                buildString {
-                                    append(toolDisplayName(item.tool?.name ?: "tool"))
-                                    val sum = toolSummary(item.tool?.name ?: "", item.tool?.arguments ?: "")
-                                    if (sum.isNotBlank()) append(" · ").append(sum)
-                                    append(statusMark)
-                                },
-                                style = MaterialTheme.typography.bodySmall,
-                                color = if (item.toolStatus == com.dsh.remote.gateway.ChatTranscript.ToolStatus.FAILED)
-                                    MaterialTheme.colorScheme.error
-                                else MaterialTheme.colorScheme.onSurfaceVariant,
-                                maxLines = if (expanded) 60 else 2,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                        }
-                        if (expanded) {
-                            Column(
-                                Modifier.fillMaxWidth()
-                                    .background(MaterialTheme.colorScheme.surface, RoundedCornerShape(6.dp))
-                                    .padding(8.dp),
-                            ) {
-                                if (!item.tool?.arguments.isNullOrBlank()) {
-                                    Text(
-                                        prettyArgs(item.tool.arguments),
-                                        style = MaterialTheme.typography.labelSmall.copy(
-                                            fontFamily = FontFamily.Monospace, fontSize = 11.sp),
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    )
-                                }
-                                if (item.toolResult.isNotBlank()) {
-                                    if (!item.tool?.arguments.isNullOrBlank())
-                                        HorizontalDivider(Modifier.padding(vertical = 6.dp))
-                                    Text(
-                                        item.toolResult,
-                                        style = MaterialTheme.typography.bodySmall.copy(
-                                            fontFamily = FontFamily.Monospace, fontSize = 11.sp),
-                                    )
-                                }
-                            }
-                        }
-                    }
-                }
-                com.dsh.remote.gateway.ChatTranscript.Kind.Context -> {
-                    // 上下文注入轨迹：📥 上下文注入 · <类型> · <摘要>
-                    val label = item.contextKind.ifBlank { contextLabel(item.text).first }
-                    val detail = item.contextDetail.ifBlank { contextLabel(item.text).second }
-                    Row(
-                        Modifier.fillMaxWidth().padding(vertical = 3.dp),
-                        verticalAlignment = Alignment.Top,
-                    ) {
-                        Icon(
-                            Icons.Filled.MoveToInbox,
-                            contentDescription = "上下文注入",
-                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier.size(15.dp)
-                        )
-                        Spacer(Modifier.width(6.dp))
-                        Text(
-                            buildString {
-                                append("上下文注入")
-                                if (label.isNotBlank()) append(" · ").append(label)
-                                if (detail.isNotBlank()) append(" · ").append(detail)
-                            },
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            maxLines = 2,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
-                }
-                com.dsh.remote.gateway.ChatTranscript.Kind.Notice -> Text(
-                    item.text,
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.fillMaxWidth().padding(vertical = 2.dp),
-                )
+        if (todos.isNotEmpty()) {
+            item(key = "dsh-todos") {
+                DshTodoList(todos = todos, light = light)
+                Spacer(Modifier.height(6.dp))
             }
-            Spacer(Modifier.height(6.dp))
+        }
+
+        itemsIndexed(
+            items = flowEntries,
+            key = { idx, _ -> entryKeys[idx] },
+            contentType = { _, entry -> entry::class.simpleName ?: "row" },
+        ) { _, entry ->
+            when (entry) {
+                is DshChatModel.FlowEntry.UserRow -> {
+                    UserBubble(
+                        text = entry.item.text,
+                        light = light,
+                        images = entry.item.images,
+                        files = entry.item.files,
+                    )
+                    Spacer(Modifier.height(10.dp))
+                }
+                is DshChatModel.FlowEntry.AssistantRow -> {
+                    AssistantReplyView(
+                        text = entry.item.text,
+                        streaming = entry.item.streaming,
+                        interrupted = entry.item.interrupted,
+                        assistantImages = entry.item.assistantImages,
+                        light = light,
+                    )
+                    Spacer(Modifier.height(10.dp))
+                }
+                is DshChatModel.FlowEntry.ProcessGroup -> {
+                    DshProcessGroupRow(
+                        group = entry,
+                        expanded = expandedGroups[entry.key] ?: false,
+                        onToggle = { expandedGroups[entry.key] = !(expandedGroups[entry.key] ?: false) },
+                        expandedTools = expandedTools,
+                        light = light,
+                    )
+                    Spacer(Modifier.height(4.dp))
+                }
+                is DshChatModel.FlowEntry.RetryRow -> {
+                    DshRetryRow(entry.item, light)
+                    Spacer(Modifier.height(4.dp))
+                }
+                is DshChatModel.FlowEntry.CompactionRow -> {
+                    DshCompactionRow(entry.item, light)
+                    Spacer(Modifier.height(4.dp))
+                }
+                is DshChatModel.FlowEntry.NoticeRow -> {
+                    DshNoticeRow(entry.item, light)
+                    Spacer(Modifier.height(8.dp))
+                }
+            }
+        }
+
+        if (running) {
+            item(key = "dsh-running-status") {
+                DshRunningStatusRow(startTime = turnStartTime, light = light)
+                Spacer(Modifier.height(8.dp))
+            }
+        }
+
+        itemsIndexed(approvals, key = { idx, _ -> approvalKeys[idx] }) { _, approval ->
+            DshApprovalCard(
+                approval = approval,
+                onRespond = { allow -> onApprovalRespond(approval.eventId, allow) },
+                light = light,
+            )
+        }
+
+        itemsIndexed(cards, key = { idx, _ -> cardKeys[idx] }) { _, card ->
+            DshCardView(
+                card = card,
+                onSubmit = { answers -> onCardAnswer(card.callId, answers) },
+                onAct = { verb -> onCardAct(card.callId, verb) },
+                light = light,
+            )
         }
     }
 }
 
-// 浅色页：助手消息的灰色气泡底（#E9EBEE，复刻 AI 气泡的色），里面的 Markdown 在浅色主题下是黑字
-@Composable
-private fun GrayBubble(content: @Composable () -> Unit) {
-    Box(
-        Modifier.fillMaxWidth()
-            .background(BubbleGray, RoundedCornerShape(16.dp))
-            .padding(horizontal = 12.dp, vertical = 10.dp)
-    ) { content() }
+/**
+ * 为 LazyColumn 条目生成保证唯一的 key：首项保留原 key 以稳定展开状态与动画，
+ * 发生重复或空白时自动追加消歧后缀，防止 Compose 抛出 duplicate key 崩溃。
+ */
+internal fun <T> uniqueKeysFor(items: List<T>, baseKey: (T) -> String): List<String> {
+    if (items.isEmpty()) return emptyList()
+    val counts = HashMap<String, Int>(items.size)
+    return items.mapIndexed { idx, item ->
+        val raw = baseKey(item).ifBlank { "blank#$idx" }
+        val n = counts.getOrDefault(raw, 0)
+        counts[raw] = n + 1
+        if (n == 0) raw else "$raw#$n"
+    }
+}
+
+private suspend fun safeScrollTo(listState: LazyListState, index: Int, animate: Boolean) {
+    val target = index.coerceAtLeast(0)
+    try {
+        if (animate) listState.animateScrollToItem(target)
+        else listState.scrollToItem(target)
+    } catch (e: CancellationException) {
+        throw e
+    } catch (_: Throwable) {
+        // 列表尚未完成首次布局或并发缩短时忽略滚动异常
+    }
 }
 
 @Composable
-private fun UserBubble(text: String, light: Boolean = false, images: Int = 0) {
+private fun DshEmptyHero(
+    sessionReady: Boolean,
+    cwd: String,
+    light: Boolean,
+    modifier: Modifier = Modifier,
+) {
+    val titleColor = if (light) Color(0xFF1F2329) else Color(0xFFE8E8F0)
+    val subColor = if (light) Color(0xFF8A8F98) else Color(0xFF9BA0AF)
+    Box(modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+        Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.padding(horizontal = 24.dp)) {
+            Text(
+                if (sessionReady) "探索未至之境" else "正在连接网关…",
+                fontSize = 20.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = titleColor,
+            )
+            Spacer(Modifier.height(8.dp))
+            Text(
+                if (sessionReady) {
+                    if (cwd.isNotBlank()) "工作区：$cwd" else "输入任务或提问开始对话"
+                } else {
+                    "正在建立远程 DSH 会话通道"
+                },
+                fontSize = 13.sp,
+                color = subColor,
+            )
+        }
+    }
+}
+
+@Composable
+private fun AssistantReplyView(
+    text: String,
+    streaming: Boolean,
+    interrupted: Boolean,
+    assistantImages: Int,
+    light: Boolean,
+) {
+    Column(
+        Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 2.dp, vertical = 2.dp),
+    ) {
+        if (text.isNotBlank()) {
+            if (streaming) {
+                StreamingPlainText(text)
+            } else {
+                MarkdownBlock(text, streaming = false)
+            }
+        }
+        if (assistantImages > 0) {
+            Spacer(Modifier.height(6.dp))
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Icon(Icons.Filled.Image, contentDescription = null, modifier = Modifier.size(14.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                Spacer(Modifier.width(4.dp))
+                Text("包含 $assistantImages 张图片", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+        }
+        if (interrupted) {
+            Spacer(Modifier.height(4.dp))
+            Surface(
+                shape = RoundedCornerShape(4.dp),
+                color = if (light) Color(0xFFE6E9EF) else Color(0xFF282B36),
+            ) {
+                Text(
+                    "已停止",
+                    fontSize = 11.sp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun UserBubble(text: String, light: Boolean = false, images: Int = 0, files: Int = 0) {
     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
         Surface(
             color = if (light) BubbleBlue else MaterialTheme.colorScheme.primaryContainer,
-            shape = MaterialTheme.shapes.medium,
+            shape = RoundedCornerShape(topStart = 18.dp, topEnd = 6.dp, bottomStart = 18.dp, bottomEnd = 18.dp),
+            modifier = Modifier.widthIn(max = 310.dp),
         ) {
-            // 浅色页用黑字（复刻用户气泡的浅蓝底 #DCEBFE）；深色页沿用 remote 的默认文字色
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                modifier = Modifier.padding(10.dp)
-            ) {
-                Text(text, color = if (light) Color.Black else Color.Unspecified)
-                if (images > 0) {
-                    Spacer(Modifier.width(6.dp))
-                    Icon(
-                        Icons.Filled.Image,
-                        contentDescription = "图片",
-                        tint = if (light) Color.Black else LocalContentColor.current,
-                        modifier = Modifier.size(15.dp)
+            Column(Modifier.padding(horizontal = 14.dp, vertical = 10.dp)) {
+                if (text.isNotBlank()) {
+                    Text(
+                        text,
+                        color = if (light) Color(0xFF1F2329) else Color.Unspecified,
+                        fontSize = 15.5.sp,
+                        lineHeight = 23.sp,
                     )
-                    Spacer(Modifier.width(2.dp))
-                    Text("$images", color = if (light) Color.Black else Color.Unspecified, fontSize = 13.sp)
+                }
+                if (images > 0 || files > 0) {
+                    if (text.isNotBlank()) Spacer(Modifier.height(4.dp))
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        if (images > 0) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Icon(
+                                    Icons.Filled.Image,
+                                    contentDescription = "图片",
+                                    tint = if (light) Color(0xFF1F2329) else LocalContentColor.current,
+                                    modifier = Modifier.size(14.dp),
+                                )
+                                Spacer(Modifier.width(3.dp))
+                                Text("$images 张图片", color = if (light) Color(0xFF1F2329) else Color.Unspecified, fontSize = 12.sp)
+                            }
+                        }
+                        if (files > 0) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Icon(
+                                    Icons.Filled.AttachFile,
+                                    contentDescription = "文件",
+                                    tint = if (light) Color(0xFF1F2329) else LocalContentColor.current,
+                                    modifier = Modifier.size(14.dp),
+                                )
+                                Spacer(Modifier.width(3.dp))
+                                Text("$files 个文件", color = if (light) Color(0xFF1F2329) else Color.Unspecified, fontSize = 12.sp)
+                            }
+                        }
+                    }
                 }
             }
+        }
+    }
+}
+
+@Composable
+private fun DshRunningStatusRow(startTime: Long?, light: Boolean) {
+    var now by remember(startTime) { mutableLongStateOf(System.currentTimeMillis()) }
+    LaunchedEffect(startTime) {
+        while (true) {
+            now = System.currentTimeMillis()
+            delay(1000)
+        }
+    }
+    val accent = if (light) Color(0xFF0A7CFF) else MaterialTheme.colorScheme.primary
+    val label = if (startTime != null && startTime > 0L) {
+        val elapsed = (now - startTime).coerceAtLeast(1000L)
+        "深度求索中，用时 ${DshChatModel.formatElapsed(elapsed)} ···"
+    } else {
+        "深度求索中 ···"
+    }
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        modifier = Modifier.fillMaxWidth().padding(vertical = 6.dp, horizontal = 2.dp),
+    ) {
+        Box(Modifier.size(8.dp).clip(CircleShape).background(accent))
+        Spacer(Modifier.width(8.dp))
+        Text(label, fontSize = 13.sp, color = accent, fontWeight = FontWeight.Medium)
+    }
+}
+
+@Composable
+private fun DshRetryRow(item: ChatTranscript.ChatItem, light: Boolean) {
+    val info = item.retryInfo ?: return
+    var open by remember(item.key) { mutableStateOf(false) }
+    val muted = if (light) Color(0xFF6B7280) else MaterialTheme.colorScheme.onSurfaceVariant
+    val stateLabel = when (info.state) {
+        "cancelled" -> "模型请求重试已取消"
+        "started" -> "已重试模型请求"
+        else -> "等待重试模型请求"
+    }
+    val maxStr = info.maxRetries?.toString() ?: "∞"
+    val secs = ((info.delayMs + 999L) / 1000L).coerceAtLeast(1L)
+
+    Column(Modifier.fillMaxWidth()) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier.fillMaxWidth().clickable { open = !open }.padding(vertical = 3.dp),
+        ) {
+            Icon(Icons.Filled.Refresh, contentDescription = null, tint = muted, modifier = Modifier.size(14.dp))
+            Spacer(Modifier.width(6.dp))
+            Text(
+                "$stateLabel（${info.retry}/$maxStr） · ${secs}s",
+                fontSize = 13.sp,
+                color = muted,
+                modifier = Modifier.weight(1f),
+            )
+            Icon(
+                if (open) Icons.Filled.KeyboardArrowUp else Icons.Filled.KeyboardArrowDown,
+                contentDescription = null,
+                tint = muted,
+                modifier = Modifier.size(15.dp),
+            )
+        }
+        if (open) {
+            Column(Modifier.padding(start = 20.dp, top = 2.dp, bottom = 4.dp)) {
+                Text("重试延迟：${info.delayMs}毫秒", fontSize = 12.sp, color = muted)
+                if (info.failureMessage.isNotBlank()) {
+                    Text("失败原因：${info.failureMessage}", fontSize = 12.sp, color = muted)
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun DshCompactionRow(item: ChatTranscript.ChatItem, light: Boolean) {
+    val info = item.compactionInfo ?: return
+    var open by remember(item.key) { mutableStateOf(false) }
+    val muted = if (light) Color(0xFF6B7280) else MaterialTheme.colorScheme.onSurfaceVariant
+    val title = if (info.running) "正在压缩…" else buildString {
+        append("上下文已压缩")
+        if (info.itemsCount > 0) append(" · 已压缩 ${info.itemsCount} 条历史记录")
+    }
+    Column(Modifier.fillMaxWidth()) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier
+                .fillMaxWidth()
+                .clickable(enabled = info.summary.isNotBlank()) { open = !open }
+                .padding(vertical = 3.dp),
+        ) {
+            Icon(Icons.Filled.Compress, contentDescription = null, tint = muted, modifier = Modifier.size(14.dp))
+            Spacer(Modifier.width(6.dp))
+            Text(title, fontSize = 13.sp, color = muted, modifier = Modifier.weight(1f))
+        }
+        if (open && info.summary.isNotBlank()) {
+            Box(
+                Modifier
+                    .fillMaxWidth()
+                    .padding(start = 20.dp, top = 3.dp, bottom = 4.dp)
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(if (light) Color.White else Color(0xFF1A1C24))
+                    .padding(8.dp),
+            ) {
+                MarkdownBody(info.summary, streaming = false)
+            }
+        }
+    }
+}
+
+@Composable
+private fun DshNoticeRow(item: ChatTranscript.ChatItem, light: Boolean) {
+    val isErr = item.text.contains("失败") || item.text.contains("错误") || item.sendFailed
+    val dotColor = if (isErr) Color(0xFFDC2626) else Color(0xFF9CA3AF)
+    val textColor = if (isErr) {
+        if (light) Color(0xFFB91C1C) else Color(0xFFEF5350)
+    } else {
+        if (light) Color(0xFF6B7280) else MaterialTheme.colorScheme.onSurfaceVariant
+    }
+    Surface(
+        shape = RoundedCornerShape(10.dp),
+        color = if (isErr) dotColor.copy(alpha = 0.08f) else Color.Transparent,
+        border = if (isErr) BorderStroke(1.dp, dotColor.copy(alpha = 0.25f)) else null,
+        modifier = Modifier.fillMaxWidth().padding(vertical = 2.dp),
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier.padding(horizontal = if (isErr) 10.dp else 2.dp, vertical = 6.dp),
+        ) {
+            Box(Modifier.size(7.dp).clip(CircleShape).background(dotColor))
+            Spacer(Modifier.width(8.dp))
+            Text(item.text, fontSize = 13.sp, lineHeight = 19.sp, color = textColor)
         }
     }
 }
 
 /**
  * 流式中的 assistant 文本：**不做任何 Markdown 解析**。
- *
- * DSH 每字一帧（实测 100~215 fps）× Markdown 全文重解析 = 主线程被正则编译打满（实测 ANR 25s）。
- * 流式期间用纯 Text 渲染，settle 后再交给 MarkdownBody 解析一次。
+ * DSH 每字一帧 × Markdown 全文重解析 = 主线程被正则打满，流式期间用纯 Text 渲染，settle 后再交给 MarkdownBody。
  */
 @Composable
 private fun StreamingPlainText(text: String) {
-    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.Start) {
-        Column(Modifier.fillMaxWidth()) {
-            Text(
-                text,
-                fontSize = 15.5.sp,
-                lineHeight = 26.sp,
-            )
-            Text("▍", color = MaterialTheme.colorScheme.primary, fontSize = 15.sp)
-        }
+    Column(Modifier.fillMaxWidth()) {
+        Text(
+            text = "$text ▍",
+            fontSize = 15.5.sp,
+            lineHeight = 26.sp,
+        )
     }
 }
 
@@ -337,7 +623,7 @@ private fun StreamingPlainText(text: String) {
 private fun MarkdownBlock(text: String, streaming: Boolean) {
     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.Start) {
         Column(Modifier.fillMaxWidth()) {
-            com.dsh.remote.ui.md.MarkdownBody(text, streaming = streaming)
+            MarkdownBody(text, streaming = streaming)
             if (streaming) Text("▍", color = MaterialTheme.colorScheme.primary, fontSize = 15.sp)
         }
     }

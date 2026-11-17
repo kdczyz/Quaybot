@@ -49,9 +49,11 @@ class RemoteDshBootstrap(
         val pid: Int? = null,
         val sameCommand: Boolean = false,
         val launchLine: String? = null,
+        /** 远端存在桌面端 desktop profile 配置但 web profile 为空，需要同步并重启一次。 */
+        val needSync: Boolean = false,
     ) {
         val reusable: Boolean
-            get() = pid != null && sameCommand && RemoteShell.tokenOf(launchLine ?: "") != null
+            get() = pid != null && sameCommand && !needSync && RemoteShell.tokenOf(launchLine ?: "") != null
     }
 
     class BootstrapException(message: String, val detail: String? = null) : Exception(message)
@@ -99,6 +101,11 @@ class RemoteDshBootstrap(
     private fun probeScript(): String = buildString {
         append(prelude())
         appendLine("printf '$TAG home %s\\n' \"\$HOME\"")
+        appendLine("if grep -qE '^[[:space:]]*-[[:space:]]+id:' \"\$HOME/.dsh/profiles/desktop/cordis.patch.yml\" 2>/dev/null; then")
+        appendLine("  if ! grep -qE '^[[:space:]]*-[[:space:]]+id:' \"\$HOME/.dsh/profiles/web/cordis.patch.yml\" 2>/dev/null; then")
+        appendLine("    printf '$TAG needsync\\n'")
+        appendLine("  fi")
+        appendLine("fi")
         appendLine("if [ -f \"\$D/web.pid\" ]; then")
         appendLine("  P=\$(cat \"\$D/web.pid\" 2>/dev/null)")
         appendLine("  if [ -n \"\$P\" ] && ours \"\$P\"; then")
@@ -126,18 +133,8 @@ class RemoteDshBootstrap(
         appendLine("fi")
     }
 
-    /** 与 dsh-Go 的 `_dshSearch` 等价：默认命令才自动找 dsh。 */
-    private val dshSearchScript: String = buildString {
-        appendLine("if ! command -v dsh >/dev/null 2>&1; then")
-        appendLine("  F=\"\"")
-        appendLine("  for c in ${SshSession.DSH_SEARCH_DIRS.joinToString(" ")}; do")
-        appendLine("    if [ -x \"\$c/dsh\" ]; then F=\"\$c\"; fi")
-        appendLine("  done")
-        appendLine("  if [ -n \"\$F\" ]; then PATH=\"\$F:\$PATH\"; export PATH; fi")
-        appendLine("fi")
-        appendLine("if ! command -v dsh >/dev/null 2>&1; then printf '$TAG nodsh\\n'; exit 127; fi")
-        appendLine("printf '$TAG dsh %s\\n' \"\$(command -v dsh)\"")
-    }
+    /** 与 SshSession.buildDshResolveSnippet 保持一致：自动查找 CLI 与桌面客户端内置 dsh。 */
+    private val dshSearchScript: String = SshSession.buildDshResolveSnippet(TAG)
 
     private fun startScript(forceRestart: Boolean): String = buildString {
         val seconds = startTimeoutSec.coerceIn(5, 600)
@@ -153,6 +150,13 @@ class RemoteDshBootstrap(
             appendLine("  if [ -n \"\$P\" ] && ours \"\$P\"; then printf '$TAG shared\\n'; exit 73; fi")
             appendLine("fi")
         }
+        // 若远端安装了 DeepSeek Harness 桌面客户端（配置保存在 desktop profile），且 web profile 为空，自动同步过去
+        appendLine("if grep -qE '^[[:space:]]*-[[:space:]]+id:' \"\$HOME/.dsh/profiles/desktop/cordis.patch.yml\" 2>/dev/null; then")
+        appendLine("  if ! grep -qE '^[[:space:]]*-[[:space:]]+id:' \"\$HOME/.dsh/profiles/web/cordis.patch.yml\" 2>/dev/null; then")
+        appendLine("    mkdir -p \"\$HOME/.dsh/profiles/web\" 2>/dev/null")
+        appendLine("    cp \"\$HOME/.dsh/profiles/desktop/cordis.patch.yml\" \"\$HOME/.dsh/profiles/web/cordis.patch.yml\" 2>/dev/null || true")
+        appendLine("  fi")
+        appendLine("fi")
         if (launchCommand.trim() == DEFAULT_LAUNCH_COMMAND) append(dshSearchScript)
         val cwd = workingDirectory?.trim().orEmpty()
         if (cwd.isNotEmpty()) {
@@ -198,16 +202,18 @@ class RemoteDshBootstrap(
         var pid: Int? = null
         var same = false
         var url: String? = null
+        var needSync = false
         for ((k, v) in tagged(stdout)) {
             when (k) {
                 "home" -> home = v.takeIf { it.isNotEmpty() }
                 "alive" -> pid = v.trim().toIntOrNull()
                 "samecmd" -> same = true
+                "needsync" -> needSync = true
                 // 日志行形如 "dsh web: http://127.0.0.1:3080/?token=…"——先抽出纯 URL 再存
                 "url" -> url = RemoteShell.findLaunchUrl(v)
             }
         }
-        return Probe(home, pid, same, url)
+        return Probe(home, pid, same, url, needSync)
     }
 
     private fun parseStart(result: SshSession.ExecResult): Endpoint {
@@ -265,8 +271,19 @@ class RemoteDshBootstrap(
 
     // ---------------------------------------------------------------- 对外
 
-    /** 复用健康实例，否则启动一个。 */
-    suspend fun ensureRunning(forceRestart: Boolean = false, onDetail: (String) -> Unit = {}): Endpoint {
+    /**
+     * 复用健康实例，否则启动一个。
+     *
+     * @param adopt 接管模式：远端存在**用别的命令启动**的实例时（例如命令行参数变了、
+     *              或早期版本用裸 `dsh web` 起的），不再直接报错，而是接管它：
+     *              从它自己的启动日志里取端口与 token，直接复用，进程不重启 → 会话不中断。
+     *              只有日志里确实没有 token 时，才退化为重启该实例。
+     */
+    suspend fun ensureRunning(
+        forceRestart: Boolean = false,
+        adopt: Boolean = false,
+        onDetail: (String) -> Unit = {},
+    ): Endpoint {
         if (!forceRestart) {
             val p = probe()
             if (p.reusable) {
@@ -277,7 +294,21 @@ class RemoteDshBootstrap(
                 return Endpoint(port, token, p.pid, reused = true, home = p.home)
             }
             if (p.pid != null) {
-                throw BootstrapException("远端存在一个用其他命令启动的实例；如需接管请显式重启。")
+                if (p.needSync) {
+                    onDetail("正在同步桌面客户端配置并重启远端网关 …")
+                    return start(forceRestart = true)
+                }
+                // ~/.dsh-app-remote 是本 App 专属状态目录，ours() 已校验进程归属：
+                // 优先免重启复用（保住远端正在运行的会话），若日志无可用 token 再自动重启。
+                val url = p.launchLine
+                val port = url?.let { RemoteShell.portOf(it) }
+                val token = url?.let { RemoteShell.tokenOf(it) }
+                if (port != null && token != null) {
+                    onDetail(if (adopt) "接管远端已有实例 127.0.0.1:$port" else "复用远端实例 127.0.0.1:$port")
+                    return Endpoint(port, token, p.pid, reused = true, home = p.home)
+                }
+                onDetail("远端实例缺少启动 token，正在重启 …")
+                return start(forceRestart = true)
             }
         }
         onDetail("正在远端启动 dsh web …")

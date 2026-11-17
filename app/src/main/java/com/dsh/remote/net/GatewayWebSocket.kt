@@ -37,21 +37,29 @@ class GatewayWebSocket(
 
     private var socket: WebSocket? = null
 
+    /** 链路是否处于打开态：onClosed/onFailure/close 都会翻成 false。
+     *  DshMux 与前台自愈据此判断是否需要强制重连（不必等 15s ping 探测）。 */
+    @Volatile var isOpen: Boolean = false
+        private set
+
     fun connect(): WebSocket {
         val b = Request.Builder().url(url).get()
         if (!hostHeader.isNullOrBlank()) b.header("Host", hostHeader)
         val request = b.build()
         val ws = client.newWebSocket(request, object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
+                isOpen = true
                 _events.tryEmit(WsEvent.Opened(response))
             }
             override fun onMessage(webSocket: WebSocket, text: String) {
                 _events.tryEmit(WsEvent.Text(text))
             }
             override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+                isOpen = false
                 _events.tryEmit(WsEvent.Closed(code, reason))
             }
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                isOpen = false
                 android.util.Log.e("DshWs", "ws failure: ${t.javaClass.simpleName}: ${t.message} respCode=${response?.code} respMsg=${response?.message}", t)
                 _events.tryEmit(WsEvent.Failed(t))
             }
@@ -63,6 +71,7 @@ class GatewayWebSocket(
     fun send(text: String): Boolean = socket?.send(text) ?: false
 
     fun close() {
+        isOpen = false
         runCatching { socket?.close(1000, "client-close") }
         socket = null
         // 不 shutdown executorService：client 可能被后续请求共享；连接池随空闲自动回收

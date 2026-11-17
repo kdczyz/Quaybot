@@ -330,7 +330,12 @@ object MdBlocks {
 }
 
 /** 行内 Markdown → AnnotatedString。 */
-fun inlineMarkdown(src: String, codeBg: Color, linkColor: Color): AnnotatedString = buildAnnotatedString {
+fun inlineMarkdown(
+    src: String,
+    codeBg: Color,
+    linkColor: Color,
+    codeTextColor: Color = Color.Unspecified,
+): AnnotatedString = buildAnnotatedString {
     val text = src
     var i = 0
     val plain = StringBuilder()
@@ -348,11 +353,11 @@ fun inlineMarkdown(src: String, codeBg: Color, linkColor: Color): AnnotatedStrin
                     SpanStyle(
                         fontFamily = FontFamily.Monospace,
                         background = codeBg,
-                        fontSize = 12.5.sp,
-                        color = linkColor,
+                        fontSize = 13.sp,
+                        color = codeTextColor,
                     )
                 )
-                append(code)
+                append(" $code ")
                 pop()
                 i = end + 1; continue
             }
@@ -364,7 +369,7 @@ fun inlineMarkdown(src: String, codeBg: Color, linkColor: Color): AnnotatedStrin
             if (end > i + 2) {
                 flush()
                 pushStyle(SpanStyle(fontWeight = FontWeight.Bold))
-                append(inlineMarkdown(text.substring(i + 2, end), codeBg, linkColor))
+                append(inlineMarkdown(text.substring(i + 2, end), codeBg, linkColor, codeTextColor))
                 pop()
                 i = end + 2; continue
             }
@@ -397,8 +402,17 @@ fun inlineMarkdown(src: String, codeBg: Color, linkColor: Color): AnnotatedStrin
                 val rp = text.indexOf(')', rb + 2)
                 if (rp > rb) {
                     flush()
+                    val label = text.substring(i + 1, rb)
+                    val url = text.substring(rb + 2, rp)
+                    if (url.startsWith("http://") || url.startsWith("https://")) {
+                        pushLink(androidx.compose.ui.text.LinkAnnotation.Url(url))
+                    }
                     pushStyle(SpanStyle(color = linkColor, textDecoration = TextDecoration.Underline))
-                    append(text.substring(i + 1, rb)); pop()
+                    append(label)
+                    pop()
+                    if (url.startsWith("http://") || url.startsWith("https://")) {
+                        pop()
+                    }
                     i = rp + 1; continue
                 }
             }
@@ -427,8 +441,10 @@ fun MarkdownBody(
     }
     // 超长消息只渲染前 maxBlocks 块（避免单条消息块数过多拖垮测量）
     val blocks = if (allBlocks.size <= maxBlocks) allBlocks else allBlocks.take(maxBlocks)
-    val codeBg = MaterialTheme.colorScheme.surface
-    val linkColor = MaterialTheme.colorScheme.primary
+    val lightBg = isLightBackground(MaterialTheme.colorScheme.onSurface)
+    val codeBg = if (lightBg) Color(0xFFE6E9EF) else MaterialTheme.colorScheme.surface
+    val codeTextColor = MaterialTheme.colorScheme.onSurface
+    val linkColor = if (lightBg) Color(0xFF0A7CFF) else MaterialTheme.colorScheme.primary
     val muted = MaterialTheme.colorScheme.onSurfaceVariant
 
     Column(modifier.fillMaxWidth()) {
@@ -437,7 +453,7 @@ fun MarkdownBody(
                 MdBlocks.Kind.Heading -> {
                     if (idx > 0) Spacer(Modifier.height(10.dp))
                     Text(
-                        text = inlineMarkdown(b.text, codeBg, linkColor),
+                        text = inlineMarkdown(b.text, codeBg, linkColor, codeTextColor),
                         fontWeight = FontWeight.Bold,
                         fontSize = when (b.level) { 1 -> 21.sp; 2 -> 18.sp; 3 -> 16.sp; else -> 15.sp },
                         lineHeight = when (b.level) { 1 -> 28.sp; 2 -> 25.sp; else -> 22.sp },
@@ -446,7 +462,7 @@ fun MarkdownBody(
                 }
                 MdBlocks.Kind.Paragraph -> {
                     Text(
-                        text = inlineMarkdown(b.text, codeBg, linkColor),
+                        text = inlineMarkdown(b.text, codeBg, linkColor, codeTextColor),
                         fontSize = 15.5.sp,
                         lineHeight = 26.sp,
                         modifier = Modifier.padding(vertical = 4.dp),
@@ -460,7 +476,7 @@ fun MarkdownBody(
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 modifier = Modifier.padding(end = 10.dp))
                             Text(
-                                inlineMarkdown(item.trim(), codeBg, linkColor),
+                                inlineMarkdown(item.trim(), codeBg, linkColor, codeTextColor),
                                 fontSize = 15.5.sp,
                                 lineHeight = 26.sp,
                             )
@@ -470,9 +486,9 @@ fun MarkdownBody(
                 MdBlocks.Kind.OrderedList -> Column(Modifier.padding(vertical = 2.dp)) {
                     b.items.forEachIndexed { n, item ->
                         Row(Modifier.padding(bottom = 3.dp)) {
-                            Text("${n + 1}.", fontSize = 15.sp, lineHeight = 23.sp,
+                            Text("${n + 1}.", fontSize = 15.5.sp, lineHeight = 26.sp,
                                 color = muted, modifier = Modifier.padding(end = 8.dp))
-                            Text(inlineMarkdown(item, codeBg, linkColor), fontSize = 15.sp, lineHeight = 23.sp)
+                            Text(inlineMarkdown(item, codeBg, linkColor, codeTextColor), fontSize = 15.5.sp, lineHeight = 26.sp)
                         }
                     }
                 }
@@ -480,14 +496,14 @@ fun MarkdownBody(
                 MdBlocks.Kind.Callout -> CalloutView(b.callout, b.text, codeBg, linkColor)
                 MdBlocks.Kind.Accordion -> AccordionView(b.summary, b.text, b.defaultOpen)
                 MdBlocks.Kind.MathBlock -> MathView(b.text)
-                MdBlocks.Kind.Quote -> Row(Modifier.padding(vertical = 4.dp)) {
+                MdBlocks.Kind.Quote -> Row(Modifier.height(IntrinsicSize.Min).padding(vertical = 4.dp)) {
                     Box(
                         Modifier.width(3.dp).fillMaxHeight()
                             .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.5f), RoundedCornerShape(2.dp))
                     )
                     Spacer(Modifier.width(10.dp))
                     Text(
-                        inlineMarkdown(b.text, codeBg, linkColor),
+                        inlineMarkdown(b.text, codeBg, linkColor, codeTextColor),
                         fontSize = 14.sp, lineHeight = 21.sp, color = muted,
                     )
                 }
@@ -533,12 +549,16 @@ private fun CodeCard(lang: String, code: String) {
     val scheme = MaterialTheme.colorScheme
     // diff 行文字色也按底色亮度分流（浅底用深绿/深红，深底用原来的亮绿/亮红）
     val lightBg = isLightBackground(scheme.onSurface)
+    val cardBg = if (lightBg) Color.White else scheme.surface
+    val clipboard = androidx.compose.ui.platform.LocalClipboardManager.current
+    var copied by remember(code) { mutableStateOf(false) }
     Column(
         Modifier.fillMaxWidth().padding(vertical = 6.dp)
             .clip(RoundedCornerShape(10.dp))
-            .background(scheme.surface)
+            .background(cardBg)
+            .then(if (lightBg) Modifier.border(1.dp, Color(0xFFE2E5EE), RoundedCornerShape(10.dp)) else Modifier)
     ) {
-        // 顶部语言标签 + 行号统计
+        // 顶部语言标签 + 行号统计 + 复制
         Row(
             Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 7.dp),
             verticalAlignment = Alignment.CenterVertically,
@@ -554,6 +574,16 @@ private fun CodeCard(lang: String, code: String) {
                 "${code.lines().size} 行",
                 fontSize = 11.sp,
                 color = scheme.onSurfaceVariant,
+            )
+            Spacer(Modifier.width(10.dp))
+            Text(
+                if (copied) "已复制" else "复制",
+                fontSize = 11.sp,
+                color = if (copied) scheme.primary else scheme.onSurfaceVariant,
+                modifier = Modifier.clickable {
+                    clipboard.setText(AnnotatedString(code))
+                    copied = true
+                },
             )
         }
         HorizontalDivider(color = scheme.outlineVariant.copy(alpha = 0.4f))
@@ -892,7 +922,7 @@ private fun CalloutView(kind: MdBlocks.CalloutKind, body: String, codeBg: Color,
         MdBlocks.CalloutKind.CAUTION -> CalloutStyle("危险", "🛑", scheme.error)
     }
     Row(
-        Modifier.fillMaxWidth().padding(vertical = 6.dp)
+        Modifier.fillMaxWidth().height(IntrinsicSize.Min).padding(vertical = 6.dp)
             .clip(RoundedCornerShape(8.dp))
             .background(style.color.copy(alpha = 0.10f))
     ) {

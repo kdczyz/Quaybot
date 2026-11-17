@@ -1,6 +1,8 @@
 package com.dsh.remote.ssh
 
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 
 /**
@@ -26,6 +28,8 @@ class SshTunnelConnector(
     private val launchCommand: String = RemoteDshBootstrap.DEFAULT_LAUNCH_COMMAND,
     private val workingDirectory: String? = null,
     private val forceRestart: Boolean = false,
+    /** 接管已有实例：远端那个用别的命令启动的实例也照样复用，不报错、尽量不重启。 */
+    private val adopt: Boolean = false,
 ) {
     private var shell: SshSession? = null
     private var forwarder: LocalForwarder? = null
@@ -62,6 +66,23 @@ class SshTunnelConnector(
         }
     }
 
+    /** 是否接管了远端已存在的实例（此时没有 token 来源，只能复用其 cookie/日志）。 */
+    @Volatile var attached: Boolean = false
+        private set
+
+    /**
+     * 组装远端启动命令。
+     *
+     * 关键：只要用默认命令，就**必须**把探测到的绝对路径写进去。
+     * 远端登录 shell 的 PATH 经常没有 dsh——macOS 上 dsh 只存在于 .app 包内，
+     * `~/.local/bin` 等目录里也没有；此时裸 `dsh web` 会 exit 127（nodsh）。
+     * 旧实现只在路径以 `/usr/` 开头时才用绝对路径，导致 macOS 必然失败。
+     */
+    private fun resolveLaunchCommand(resolved: String): String =
+        if (launchCommand.trim() == RemoteDshBootstrap.DEFAULT_LAUNCH_COMMAND) {
+            "${RemoteShell.shQuote(resolved)} web"
+        } else launchCommand
+
     /**
      * 建立连接：解析 dsh → 复用或启动网关 → 绑定本地转发。
      * @return (本地端口, 远端端口)
@@ -79,22 +100,19 @@ class SshTunnelConnector(
         onLog("dsh resolved: $resolved")
 
         val ep = if (remotePortRequested > 0) {
-            // 接管已有实例：端口固定，token 由调用方提供（或从该实例日志取）
+            // 接管已有实例：端口固定。该实例的 token 只存在于它自己的启动日志里，
+            // 我们无法凭空取得 —— 标记 attached，让上层给出可操作的诊断。
+            attached = true
             onLog("attach mode: 127.0.0.1:$remotePortRequested")
             RemoteDshBootstrap.Endpoint(remotePortRequested, token = "")
         } else {
+            attached = false
             try {
-                // 显式 dsh 路径优先：把探测到的路径写进启动命令
-                val cmd = if (launchCommand.trim() == RemoteDshBootstrap.DEFAULT_LAUNCH_COMMAND && !resolved.startsWith("/usr/")) {
-                    launchCommand
-                } else if (launchCommand.trim() == RemoteDshBootstrap.DEFAULT_LAUNCH_COMMAND) {
-                    "${RemoteShell.shQuote(resolved)} web"
-                } else launchCommand
                 RemoteDshBootstrap(
                     shell = s,
-                    launchCommand = cmd,
+                    launchCommand = resolveLaunchCommand(resolved),
                     workingDirectory = workingDirectory,
-                ).ensureRunning(forceRestart) { onLog(it) }
+                ).ensureRunning(forceRestart, adopt) { onLog(it) }
             } catch (e: RemoteDshBootstrap.BootstrapException) {
                 throw SshTunnelException(e.message ?: "远端网关启动失败", e.detail)
             }
@@ -103,31 +121,146 @@ class SshTunnelConnector(
         onLog(if (ep.reused) "reusing existing gateway on :${ep.port}" else "gateway started on :${ep.port}")
         lastFetchDebug = "port=${ep.port} tokenLen=${ep.token.length}"
 
-        // 本地转发：监听器随 connector 存活，opener 每次拿当前 session
-        val fwd = forwarder ?: LocalForwarder.bind { (shell ?: throw IllegalStateException("ssh closed")) to ep.port }
+        // 本地转发：监听器随 connector 存活，opener 每次读取当前 shell + 当前 endpoint
+        // （SSH 重连后 endpoint 会更新，端口跟随新实例，但本地监听端口保持不变）
+        suspectDead = false
+        val fwd = forwarder ?: LocalForwarder.bind(
+            onChannelError = { err ->
+                // direct-tcpip 打开失败（常见于退后台后 SSH 半开/远端网关进程重启），标记会话需探测重建
+                android.util.Log.w("DshSsh", "direct-tcpip channel error: ${err.message}")
+                suspectDead = true
+            }
+        ) {
+            (shell ?: throw IllegalStateException("ssh closed")) to (endpoint?.port ?: ep.port)
+        }
         forwarder = fwd
         onLog("tunnel up: 127.0.0.1:${fwd.port} -> $host:${ep.port} (via ssh)")
         fwd.port to ep.port
     }
 
-    /** 启动行里的 token（进程生命周期有效）。attach 模式下从远端实例日志里找。 */
+    /**
+     * 启动行里的 token（进程生命周期有效）。attach 模式下从远端实例日志里找。
+     *
+     * 修复：原来的 grep 正则 `...[?&]token=` 只匹配到 "token=" 就停，
+     * 输出 `http://...?token=`（无值），导致 tokenOf() 永远拿到空串 → (none)。
+     * 现在直接抓到完整 token 值（base64url 字符），并兼容 & 后续参数。
+     */
     suspend fun fetchLaunchToken(remotePort: Int): String? = withContext(Dispatchers.IO) {
+        // 正常启动路径：endpoint 在 establishTunnel 时已从「dsh web:」启动行解析出完整 token。
         endpoint?.token?.takeIf { it.isNotEmpty() }?.let { return@withContext it }
         val s = shell ?: run {
             lastFetchDebug = "no ssh session"
             return@withContext null
         }
-        val r = s.run(
-            "for f in \"$STATE_DIR_LOG\" ~/logs/dsh-web.log ~/dsh-web.log; do " +
-                "[ -f \"\$f\" ] && grep -oE 'https?://[^ ]*[?&]token=' \"\$f\" 2>/dev/null | tail -1 && break; done",
-            15_000
-        )
+        // attach 模式或 endpoint 无 token：从远端日志里抓完整 URL（含 token 值）。
+        // 优先读我们托管实例的 web.log（每次启动清空，最后一行必属当前进程），再退回用户日志。
+        val script = buildString {
+            append("for f in \"\$HOME/.dsh-app-remote/web.log\" \"\$HOME/logs/dsh-web.log\" \"\$HOME/dsh-web.log\"; do ")
+            append("[ -f \"\$f\" ] || continue; ")
+            // token 为 base64url：[A-Za-z0-9_-]+；抓整段 URL，& 后若有其它参数也一并保留。
+            append("L=\$(grep -oE 'https?://[^ ]*[?&]token=[A-Za-z0-9_-]+' \"\$f\" 2>/dev/null | tail -1); ")
+            append("[ -n \"\$L\" ] && { printf '%s\\n' \"\$L\"; break; }; ")
+            append("done")
+        }
+        val r = s.run(script, 15_000)
         val line = r.stdout.lineSequence().lastOrNull { it.contains("token=") }
-        lastFetchDebug = "scanned logs: ${line?.let { RemoteShell.redactTokens(it) } ?: "(none)"}"
+        lastFetchDebug = when {
+            line != null -> "scanned logs: ${RemoteShell.redactTokens(line)}"
+            attached ->
+                "接管模式端口 $remotePort：该实例不是本 App 启动的，拿不到它的启动 token。" +
+                    "把「远端端口」改成 0，让 App 自己在远端拉起网关"
+            else -> "scanned logs: (none)（$remotePort 上没有找到 dsh web 启动行）"
+        }
         line?.let { RemoteShell.tokenOf(it) }
     }
 
     fun localPort(): Int? = forwarder?.port
+
+    /**
+     * SSH 会话与端点是否都还在：WS 断线时据此判断是否需要重建隧道。
+     * 纯 WebSocket 断开时 SSH 往往仍有效：此时应沿用现有 cookie，
+     * 不要重新兑换 token（会挥霍凭证并可能造成重连死循环）。
+     * 但若 LocalForwarder 已观测到 direct-tcpip 打开失败（suspectDead），则视为失效以触发重连。
+     */
+    fun isAlive(): Boolean = !suspectDead && endpoint != null && shell?.isAlive() == true
+
+    /** 标记当前隧道可疑（例如上层连续收到连接重置或 401/403），下次 ensureAlive 将做真实探活或重连。 */
+    fun markSuspectDead() {
+        suspectDead = true
+    }
+
+    @Volatile private var suspectDead = false
+    private val restoreMutex = Mutex()
+
+    /** 本地转发端口（跨 SSH 重连保持不变）。 */
+    fun boundLocalPort(): Int = forwarder?.port ?: 0
+
+    /**
+     * 链路自愈：SSH 会话在后台被系统回收 / 网络切换后会失效，旧 cookie 也随之作废。
+     * 检测会话存活，失效则重新建隧道并刷新 endpoint（端口/token），forwarder 端口不变。
+     * 使用 Mutex 保证并发重连请求排队等待同一次恢复结果，而非误判已恢复直接放行。
+     * @return true = 链路可用（原本就活着或已恢复）
+     */
+    suspend fun ensureAlive(onLog: (String) -> Unit = {}): Boolean = withContext(Dispatchers.IO) {
+        if (isAlive()) return@withContext true
+        restoreMutex.withLock {
+            if (isAlive()) return@withContext true
+            // 若仅是 suspectDead 但 jsch session 表面还连着，先用快速 probe 验证是否真的活着且远端网关端口还在
+            val existingShell = shell
+            val existingEp = endpoint
+            if (existingShell != null && existingShell.isAlive() && existingEp != null) {
+                val portOk = runCatching { existingShell.probeLocalPort(existingEp.port) }.getOrDefault(false)
+                if (portOk) {
+                    suspectDead = false
+                    return@withContext true
+                }
+            }
+            try {
+                onLog("SSH 会话或远端端口失效，正在重连…")
+                // 先斩断所有挂在死会话上的半开连接，让阻塞中的请求立刻唤醒重来
+                forwarder?.dropConnections()
+                runCatching { shell?.disconnect() }
+                shell = null
+                val s = open()
+                shell = s
+                val (_, host, _) = parse()
+                val ep = if (remotePortRequested > 0) {
+                    attached = true
+                    RemoteDshBootstrap.Endpoint(remotePortRequested, token = "")
+                } else {
+                    attached = false
+                    val resolved = s.resolveDsh(dshPath)
+                        ?: throw SshTunnelException("远端未找到 dsh 可执行文件")
+                    RemoteDshBootstrap(
+                        shell = s,
+                        launchCommand = resolveLaunchCommand(resolved),
+                        workingDirectory = workingDirectory,
+                    ).ensureRunning(false, adopt) { onLog(it) }
+                }
+                endpoint = ep
+                suspectDead = false
+                lastFetchDebug = "restored port=${ep.port} tokenLen=${ep.token.length}"
+                // forwarder 的 opener 闭包会重新读取 shell/endpoint，无需重建监听
+                val fwd = forwarder ?: LocalForwarder.bind(
+                    onChannelError = { err ->
+                        android.util.Log.w("DshSsh", "direct-tcpip channel error: ${err.message}")
+                        suspectDead = true
+                    }
+                ) { (shell ?: throw IllegalStateException("ssh closed")) to endpoint!!.port }
+                forwarder = fwd
+                onLog("SSH 重连完成: 127.0.0.1:${fwd.port} -> $host:${ep.port}")
+                true
+            } catch (e: Exception) {
+                suspectDead = true
+                lastFetchDebug = "ensureAlive failed: ${e.message}"
+                onLog("SSH 重连失败: ${e.message}")
+                false
+            }
+        }
+    }
+
+    /** 取当前网关端口（重连后可能变化）；优先用 endpoint，其次请求端口。 */
+    fun currentRemotePort(): Int = endpoint?.port ?: remotePortRequested
 
     fun close() {
         forwarder?.close()

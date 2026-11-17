@@ -31,6 +31,67 @@ class SshSession private constructor(val session: Session) {
             "\$HOME/.local/share/fnm/node-versions/*/installation/bin",
         )
 
+        /**
+         * DeepSeek Harness 桌面客户端（macOS .app / Linux 安装包）内置的 dsh CLI 候选路径。
+         * 注意包含空格，在 shell 脚本中必须加双引号遍历。
+         */
+        val DSH_DESKTOP_APP_BINARIES = listOf(
+            "/Applications/DeepSeek Harness.app/Contents/Resources/runtime/cli/bin/dsh",
+            "\$HOME/Applications/DeepSeek Harness.app/Contents/Resources/runtime/cli/bin/dsh",
+            "/Applications/DSH.app/Contents/Resources/runtime/cli/bin/dsh",
+            "\$HOME/Applications/DSH.app/Contents/Resources/runtime/cli/bin/dsh",
+            "/opt/DeepSeek Harness/resources/runtime/cli/bin/dsh",
+            "/opt/deepseek-harness/resources/runtime/cli/bin/dsh",
+            "/usr/lib/deepseek-harness/resources/runtime/cli/bin/dsh",
+            "\$HOME/.local/share/deepseek-harness/runtime/cli/bin/dsh",
+            "\$HOME/.dsh/bin/dsh",
+        )
+
+        /** 构建通用的远端 dsh 自动检索 POSIX shell 片段（覆盖 PATH、CLI 包管理器、macOS/Linux 桌面客户端及 Spotlight/进程反推）。 */
+        fun buildDshResolveSnippet(tagPrefix: String): String = buildString {
+            appendLine("_find_dsh() {")
+            // 1. 先加载用户常用 shell profile（macOS 默认 zsh，sh -lc 不会自动读 ~/.zprofile / ~/.zshrc）
+            appendLine("  for pf in \"\$HOME/.profile\" \"\$HOME/.bash_profile\" \"\$HOME/.bashrc\" \"\$HOME/.zprofile\" \"\$HOME/.zshrc\"; do")
+            appendLine("    [ -f \"\$pf\" ] && . \"\$pf\" >/dev/null 2>&1 || true")
+            appendLine("  done")
+            appendLine("  if command -v dsh >/dev/null 2>&1; then")
+            appendLine("    P=\$(command -v dsh)")
+            appendLine("    [ -f \"\$P\" ] && [ -x \"\$P\" ] && { printf '%s\\n' \"\$P\"; return 0; }")
+            appendLine("  fi")
+            // 2. 扫描常见 CLI 包管理器目录
+            appendLine("  for c in ${DSH_SEARCH_DIRS.joinToString(" ")}; do")
+            appendLine("    if [ -f \"\$c/dsh\" ] && [ -x \"\$c/dsh\" ]; then printf '%s\\n' \"\$c/dsh\"; return 0; fi")
+            appendLine("  done")
+            // 3. 扫描 DeepSeek Harness 桌面客户端（macOS .app / Linux）内置的 runtime/cli/bin/dsh
+            val quotedAppBins = DSH_DESKTOP_APP_BINARIES.joinToString(" ") { "\"$it\"" }
+            appendLine("  for b in $quotedAppBins; do")
+            appendLine("    if [ -f \"\$b\" ] && [ -x \"\$b\" ]; then printf '%s\\n' \"\$b\"; return 0; fi")
+            appendLine("  done")
+            // 4. macOS Spotlight (mdfind) 动态检索安装在任意位置的 DeepSeek Harness.app
+            appendLine("  if command -v mdfind >/dev/null 2>&1; then")
+            appendLine("    APP=\$(mdfind \"kMDItemFSName == 'DeepSeek Harness.app'\" 2>/dev/null | head -n 1)")
+            appendLine("    if [ -n \"\$APP\" ] && [ -f \"\$APP/Contents/Resources/runtime/cli/bin/dsh\" ] && [ -x \"\$APP/Contents/Resources/runtime/cli/bin/dsh\" ]; then")
+            appendLine("      printf '%s\\n' \"\$APP/Contents/Resources/runtime/cli/bin/dsh\"; return 0")
+            appendLine("    fi")
+            appendLine("  fi")
+            // 5. 从正在运行的 DeepSeek Harness 桌面客户端进程反推内置 dsh 路径
+            appendLine("  PROC_APP=\$(ps -eo args= 2>/dev/null | sed -n 's|^\\(/.*\\.app\\)/Contents/MacOS/.*|\\1|p' | grep -i -E 'DeepSeek|DSH' | head -n 1)")
+            appendLine("  if [ -n \"\$PROC_APP\" ] && [ -f \"\$PROC_APP/Contents/Resources/runtime/cli/bin/dsh\" ] && [ -x \"\$PROC_APP/Contents/Resources/runtime/cli/bin/dsh\" ]; then")
+            appendLine("    printf '%s\\n' \"\$PROC_APP/Contents/Resources/runtime/cli/bin/dsh\"; return 0")
+            appendLine("  fi")
+            // 6. 从本 App 之前成功启动过的 ~/.dsh-app-remote/web.cmd 中提取
+            appendLine("  if [ -f \"\$HOME/.dsh-app-remote/web.cmd\" ]; then")
+            appendLine("    OLD=\$(sed -n \"s/^'\\([^']*\\)' web$/\\1/p\" \"\$HOME/.dsh-app-remote/web.cmd\" 2>/dev/null | head -n 1)")
+            appendLine("    if [ -n \"\$OLD\" ] && [ -f \"\$OLD\" ] && [ -x \"\$OLD\" ]; then printf '%s\\n' \"\$OLD\"; return 0; fi")
+            appendLine("  fi")
+            appendLine("  return 1")
+            appendLine("}")
+            appendLine("DSH_BIN=\$(_find_dsh)")
+            appendLine("if [ -z \"\$DSH_BIN\" ]; then printf '$tagPrefix nodsh\\n'; exit 127; fi")
+            appendLine("PATH=\"\$(dirname \"\$DSH_BIN\"):\$PATH\"; export PATH")
+            appendLine("printf '$tagPrefix dsh %s\\n' \"\$DSH_BIN\"")
+        }
+
         suspend fun connect(
             user: String,
             host: String,
@@ -57,6 +118,8 @@ class SshSession private constructor(val session: Session) {
                 if (password.isNotBlank()) "publickey,password,keyboard-interactive" else "publickey"
             )
             if (knownHosts.isNullOrBlank()) s.setConfig("StrictHostKeyChecking", "accept-new")
+            // 调大 JSch Channel 输入管道缓冲区（默认仅 32KB，大快照 50KB+ 易造成管道阻塞）
+            s.setConfig("max_input_buffer_size", (1024 * 1024).toString())
             s.serverAliveInterval = 15_000
             s.serverAliveCountMax = 3
             s.timeout = 15_000
@@ -127,27 +190,31 @@ class SshSession private constructor(val session: Session) {
         }
     }
 
-    /** 从解析出的 dsh 路径探测（对齐 dsh-Go `_dshSearch`）。 */
+    /** 从解析出的 dsh 路径探测（支持 CLI 部署路径与 macOS/Linux DeepSeek Harness 客户端路径自动检索）。 */
     suspend fun resolveDsh(configured: String): String? {
-        if (configured.isNotBlank()) {
-            val r = run("[ -x ${RemoteShell.shQuote(configured)} ] && echo OK || echo NO")
-            if (r.stdout.contains("OK")) return configured
+        val trimCfg = configured.trim()
+        if (trimCfg.isNotBlank()) {
+            val q = RemoteShell.shQuote(trimCfg)
+            val checkCfg = buildString {
+                appendLine("C=$q")
+                // 支持用户直接填可执行文件、填 .app 包路径或填所在目录
+                appendLine("for cand in \"\$C\" \"\$C/Contents/Resources/runtime/cli/bin/dsh\" \"\$C/dsh\" \"\$C/bin/dsh\"; do")
+                appendLine("  if [ -f \"\$cand\" ] && [ -x \"\$cand\" ]; then printf 'DSHAPP-dsh %s\\n' \"\$cand\"; exit 0; fi")
+                appendLine("done")
+                appendLine("echo NO")
+            }
+            val r = run(checkCfg, 15_000)
+            r.stdout.lineSequence()
+                .firstOrNull { it.startsWith("DSHAPP-dsh ") }
+                ?.removePrefix("DSHAPP-dsh ")?.trim()
+                ?.takeIf { it.isNotEmpty() }
+                ?.let { return it }
         }
-        val script = buildString {
-            appendLine("if ! command -v dsh >/dev/null 2>&1; then")
-            appendLine("  F=\"\"")
-            appendLine("  for c in ${DSH_SEARCH_DIRS.joinToString(" ")}; do")
-            appendLine("    if [ -x \"\$c/dsh\" ]; then F=\"\$c\"; fi")
-            appendLine("  done")
-            appendLine("  if [ -n \"\$F\" ]; then PATH=\"\$F:\$PATH\"; export PATH; fi")
-            appendLine("fi")
-            appendLine("if ! command -v dsh >/dev/null 2>&1; then echo DSHAPP-nodsh; exit 127; fi")
-            appendLine("echo \"DSHAPP-dsh \$(command -v dsh)\"")
-        }
-        val r = run(script, 20000)
+        val script = buildDshResolveSnippet("DSHAPP")
+        val r = run(script, 20_000)
         return r.stdout.lineSequence()
-            .firstOrNull { it.startsWith("DSHAPP-dsh ") }
-            ?.removePrefix("DSHAPP-dsh ")?.trim()
+            .firstOrNull { it.startsWith("DSHAPP dsh ") }
+            ?.removePrefix("DSHAPP dsh ")?.trim()
             ?.takeIf { it.isNotEmpty() }
     }
 
@@ -164,6 +231,9 @@ class SshSession private constructor(val session: Session) {
             r.stdout.contains("OPEN")
         }.getOrDefault(false)
     }
+
+    /** SSH 会话是否仍可用（jsch Session 未断开）。 */
+    fun isAlive(): Boolean = runCatching { session.isConnected }.getOrDefault(false)
 
     fun disconnect() {
         runCatching { session.disconnect() }

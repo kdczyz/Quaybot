@@ -7,5 +7,8 @@ app/build/
 build/
 *.apk
 *.aab
+.kotlin/
+dist/
+*.pkg
 # OS
 .DS_Store
