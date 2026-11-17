@@ -865,6 +865,7 @@ class LiveSession(
                     val linkOk = refreshLink?.invoke() ?: true
                     linkOk
                 },
+                lanBridgeProvider = { tunnel?.lanBridge },
             )
             rpc = DshRpc(
                 cookieProvider = { cookieJar.loadAllAsHeader() },
@@ -873,6 +874,7 @@ class LiveSession(
                 cookieJar = cookieJar,
                 baseUrl = baseUrl,
                 onRecoverLink = { refreshLink?.invoke() ?: true },
+                lanBridgeProvider = { tunnel?.lanBridge },
             )
         }
         if (!::rpc.isInitialized) {
@@ -883,6 +885,7 @@ class LiveSession(
                 cookieJar = cookieJar,
                 baseUrl = baseUrl,
                 onRecoverLink = { refreshLink?.invoke() ?: true },
+                lanBridgeProvider = { tunnel?.lanBridge },
             )
         }
         val ready = CompletableDeferred<DshMux.Generation>()
@@ -1329,8 +1332,12 @@ class LiveSession(
                     if (!transcript.hasSeed) _status.value = "重连中…(第${attempt}次)"
                     kotlinx.coroutines.delay(retryDelayMs)
                     retryDelayMs *= 2
-                    // 若首轮在当前通道超时，第 2/3 次主动重建底层链路（新 SSH TCP 连接），避免在已卡死的 socket 上空转重试
-                    runCatching { refreshLink?.invoke() }
+                    // 若首轮在当前通道超时，第 2/3 次强制重建 mux 传输实例（新 LanMuxSocket / WebSocket），避免在卡死通道上空转
+                    if (::mux.isInitialized) {
+                        mux.forceReconnect(refreshUnderlyingLink = true)
+                    } else {
+                        runCatching { refreshLink?.invoke() }
+                    }
                 }
                 if (superseded(myGen)) return false
                 if (!awaitReady(12_000)) continue

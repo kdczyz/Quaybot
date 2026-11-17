@@ -1347,6 +1347,16 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
                     prefs.edit().putString("lastSessionId_${live.entryId}", sessionId).apply()
                     refreshPermission()
                 }
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                if (gen == switchGeneration) {
+                    android.util.Log.e("DshVM", "openHistorical failed", e)
+                    if (!hasCached) {
+                        actionMessage = "加载会话失败：${e.message ?: e.javaClass.simpleName}"
+                        actionUndo = null
+                    }
+                }
             } finally {
                 // 只有当前这一代切换才清状态（被取代的旧任务不动，避免抹掉新切换的提示）
                 if (gen == switchGeneration) {
@@ -1363,13 +1373,21 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
         showPicker = false
         viewModelScope.launch(kotlinx.coroutines.Dispatchers.IO) {
             connectingStatus = null
-            val ok = live.openSession(null)
-            if (!ok) {
-                actionMessage = "新建会话失败：${live.status.value}"
+            try {
+                val ok = live.openSession(null)
+                if (!ok) {
+                    actionMessage = "新建会话失败：${live.status.value}"
+                    actionUndo = null
+                } else if (live.sessionId.isNotBlank()) {
+                    prefs.edit().putString("lastSessionId_${live.entryId}", live.sessionId).apply()
+                    refreshPermission()
+                }
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                android.util.Log.e("DshVM", "startNewSession failed", e)
+                actionMessage = "新建会话失败：${e.message ?: e.javaClass.simpleName}"
                 actionUndo = null
-            } else if (live.sessionId.isNotBlank()) {
-                prefs.edit().putString("lastSessionId_${live.entryId}", live.sessionId).apply()
-                refreshPermission()
             }
         }
     }

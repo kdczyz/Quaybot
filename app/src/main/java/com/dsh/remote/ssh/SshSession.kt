@@ -120,10 +120,6 @@ class SshSession private constructor(val session: Session) {
             if (knownHosts.isNullOrBlank()) s.setConfig("StrictHostKeyChecking", "accept-new")
             // 调大 JSch Channel 输入管道缓冲区（默认仅 32KB，大历史快照可达 1~2MB+，设为 16MB 防阻塞）
             s.setConfig("max_input_buffer_size", (16 * 1024 * 1024).toString())
-            // 启用 SSH 流压缩，将动辄数百 KB 的会话 JSON 快照压缩至 ~30KB，避免局域网 Wi-Fi 大突发传输卡死
-            s.setConfig("compression.s2c", "zlib@openssh.com,zlib,none")
-            s.setConfig("compression.c2s", "zlib@openssh.com,zlib,none")
-            s.setConfig("compression_level", "6")
             s.serverAliveInterval = 15_000
             s.serverAliveCountMax = 3
             s.timeout = 15_000

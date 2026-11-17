@@ -43,6 +43,8 @@ class DshRpc(
      * 自动触发底层链路恢复（SSH 重连 + 刷新 Cookie + 更新 Host 头）并透明重试一次。
      */
     private val onRecoverLink: (suspend () -> Boolean)? = null,
+    /** 局域网直连分片桥接（存在且可达时优先替代 SSH 转发执行 RPC）。 */
+    private val lanBridgeProvider: (() -> LanBridgeEndpoint?)? = null,
 ) {
     class RpcError(
         val code: String,
@@ -56,6 +58,12 @@ class DshRpc(
     private val client = OkHttpClient.Builder()
         .connectTimeout(10, TimeUnit.SECONDS)
         .readTimeout(35, TimeUnit.SECONDS)
+        .build()
+    private val lanClient = OkHttpClient.Builder()
+        .connectionPool(okhttp3.ConnectionPool(0, 1, TimeUnit.MILLISECONDS))
+        .connectTimeout(5, TimeUnit.SECONDS)
+        .readTimeout(35, TimeUnit.SECONDS)
+        .retryOnConnectionFailure(false)
         .build()
     private val json = Json { ignoreUnknownKeys = true }
 
@@ -89,6 +97,102 @@ class DshRpc(
         }.toString()
 
         suspend fun attempt(allowRetry: Boolean): JsonElement {
+            val lan = lanBridgeProvider?.invoke()
+            if (lan != null) {
+                val lanBody = buildString {
+                    append("{\"targetPort\":")
+                    append(lan.targetPort)
+                    append(",\"path\":")
+                    append(org.json.JSONObject.quote("/api/$endpoint"))
+                    append(",\"cookie\":")
+                    append(org.json.JSONObject.quote(cookieProvider().orEmpty()))
+                    append(",\"body\":")
+                    append(org.json.JSONObject.quote(bodyStr))
+                    append('}')
+                }
+                val lanReq = Request.Builder()
+                    .url("${lan.baseUrl}/rpc")
+                    .header("Authorization", "Bearer ${lan.token}")
+                    .header("Connection", "close")
+                    .post(lanBody.toRequestBody("application/json; charset=utf-8".toMediaType()))
+                    .build()
+                val lanCallClient = lanClient.newBuilder()
+                    .callTimeout(timeoutMs, TimeUnit.MILLISECONDS)
+                    .build()
+                val (code, text) = try {
+                    lanCallClient.newCall(lanReq).execute().use { r ->
+                        val raw = r.body?.string() ?: ""
+                        if (!r.isSuccessful) {
+                            r.code to raw
+                        } else {
+                            val obj = json.parseToJsonElement(raw).jsonObject
+                            val st = obj["status"]?.jsonPrimitive?.content?.toIntOrNull() ?: 502
+                            val z = obj["z"]?.jsonPrimitive?.content
+                            val decoded = if (z != null) {
+                                val comp = android.util.Base64.decode(z, android.util.Base64.DEFAULT)
+                                val inf = java.util.zip.Inflater()
+                                inf.setInput(comp)
+                                val out = java.io.ByteArrayOutputStream(comp.size * 4)
+                                val buf = ByteArray(4096)
+                                try {
+                                    while (!inf.finished()) {
+                                        val n = inf.inflate(buf)
+                                        if (n == 0 && inf.needsInput()) break
+                                        if (n > 0) out.write(buf, 0, n)
+                                    }
+                                } finally { inf.end() }
+                                out.toString("UTF-8")
+                            } else {
+                                obj["body"]?.jsonPrimitive?.content ?: ""
+                            }
+                            st to decoded
+                        }
+                    }
+                } catch (e: java.io.IOException) {
+                    if (allowRetry && onRecoverLink != null && onRecoverLink.invoke()) {
+                        return attempt(allowRetry = false)
+                    }
+                    throw ProtocolException("RPC /api/$endpoint 连接失败/超时: ${e.message}")
+                }
+                if ((code == 401 || code == 403 || code == 502 || code == 504) &&
+                    allowRetry && onRecoverLink != null && onRecoverLink.invoke()
+                ) {
+                    return attempt(allowRetry = false)
+                }
+                if (code != 200) throw ProtocolException("HTTP $code from /api/$endpoint: ${text.take(200)}")
+                val root = json.parseToJsonElement(text).jsonObject
+                when (val t = root["type"]?.jsonPrimitive?.content) {
+                    // 当前网关（含 LAN Bridge 透传）统一返回 server-response，
+                    // 结构为 {"type":"server-response","rpcId":…,"result":{"ok":…,"value":…}}，
+                    // 与下方直连分支保持一致。
+                    "server-response" -> {
+                        val result = root["result"] as? JsonObject
+                            ?: throw ProtocolException("server-response without result")
+                        val ok = result["ok"]?.jsonPrimitive?.content == "true"
+                        if (ok) {
+                            return result["value"] ?: JsonNull
+                        } else {
+                            val err = result["error"] as? JsonObject
+                            throw RpcError(
+                                err?.get("code")?.jsonPrimitive?.content ?: "unknown",
+                                err?.get("message")?.jsonPrimitive?.content ?: "unknown error",
+                                err?.get("details") as? JsonObject ?: JsonObject(emptyMap()),
+                            )
+                        }
+                    }
+                    // 旧版网关帧格式兼容
+                    "rpc-result" -> return root["payload"]?.jsonObject?.get("result") ?: JsonNull
+                    "rpc-error" -> {
+                        val err = root["payload"]?.jsonObject?.get("error")?.jsonObject
+                        throw RpcError(
+                            err?.get("code")?.jsonPrimitive?.content ?: "RPC_ERROR",
+                            err?.get("message")?.jsonPrimitive?.content ?: "rpc error",
+                            err?.get("details")?.jsonObject ?: JsonObject(emptyMap()),
+                        )
+                    }
+                    else -> throw ProtocolException("unexpected rpc frame type: $t")
+                }
+            }
             val req = Request.Builder()
                 .url(httpUrl("/api/$endpoint"))
                 .auth()
