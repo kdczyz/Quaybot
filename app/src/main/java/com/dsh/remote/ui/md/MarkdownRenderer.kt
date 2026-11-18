@@ -13,6 +13,7 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.selection.DisableSelection
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -602,33 +603,35 @@ private fun CodeCard(lang: String, code: String) {
             .background(cardBg)
             .then(if (lightBg) Modifier.border(1.dp, Color(0xFFE2E5EE), RoundedCornerShape(10.dp)) else Modifier)
     ) {
-        // 顶部语言标签 + 行号统计 + 复制
-        Row(
-            Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 7.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Text(
-                lang.ifBlank { if (isDiff) "diff" else "text" },
-                fontSize = 11.5.sp,
-                fontFamily = FontFamily.Monospace,
-                color = scheme.primary,
-            )
-            Spacer(Modifier.weight(1f))
-            Text(
-                "${lines.size} 行",
-                fontSize = 11.sp,
-                color = scheme.onSurfaceVariant,
-            )
-            Spacer(Modifier.width(10.dp))
-            Text(
-                if (copied) "已复制" else "复制",
-                fontSize = 11.sp,
-                color = if (copied) scheme.primary else scheme.onSurfaceVariant,
-                modifier = Modifier.clickable {
-                    clipboard.setText(AnnotatedString(code))
-                    copied = true
-                },
-            )
+        // 顶部语言标签 + 行号统计 + 复制（不纳入长按选区）
+        DisableSelection {
+            Row(
+                Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 7.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    lang.ifBlank { if (isDiff) "diff" else "text" },
+                    fontSize = 11.5.sp,
+                    fontFamily = FontFamily.Monospace,
+                    color = scheme.primary,
+                )
+                Spacer(Modifier.weight(1f))
+                Text(
+                    "${lines.size} 行",
+                    fontSize = 11.sp,
+                    color = scheme.onSurfaceVariant,
+                )
+                Spacer(Modifier.width(10.dp))
+                Text(
+                    if (copied) "已复制" else "复制",
+                    fontSize = 11.sp,
+                    color = if (copied) scheme.primary else scheme.onSurfaceVariant,
+                    modifier = Modifier.clickable {
+                        clipboard.setText(AnnotatedString(code))
+                        copied = true
+                    },
+                )
+            }
         }
         HorizontalDivider(color = scheme.outlineVariant.copy(alpha = 0.4f))
         Column(
@@ -648,13 +651,15 @@ private fun CodeCard(lang: String, code: String) {
                         Modifier.fillMaxWidth().background(diffColor)
                             .padding(horizontal = 10.dp, vertical = 1.dp),
                     ) {
-                        Text(
-                            "%3d".format(idx + 1),
-                            fontSize = 11.sp,
-                            fontFamily = FontFamily.Monospace,
-                            color = scheme.onSurfaceVariant.copy(alpha = 0.45f),
-                            modifier = Modifier.padding(end = 10.dp),
-                        )
+                        DisableSelection {
+                            Text(
+                                "%3d".format(idx + 1),
+                                fontSize = 11.sp,
+                                fontFamily = FontFamily.Monospace,
+                                color = scheme.onSurfaceVariant.copy(alpha = 0.45f),
+                                modifier = Modifier.padding(end = 10.dp),
+                            )
+                        }
                         Text(
                             line,
                             fontSize = codeSp.sp,
@@ -690,14 +695,16 @@ private fun CodeCard(lang: String, code: String) {
                 }
                 chunks.forEach { (nums, blockText) ->
                     Row(Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 1.dp)) {
-                        Text(
-                            nums,
-                            fontSize = codeSp.sp,
-                            lineHeight = codeLineSp.sp,
-                            fontFamily = FontFamily.Monospace,
-                            color = scheme.onSurfaceVariant.copy(alpha = 0.45f),
-                            modifier = Modifier.padding(end = 10.dp),
-                        )
+                        DisableSelection {
+                            Text(
+                                nums,
+                                fontSize = codeSp.sp,
+                                lineHeight = codeLineSp.sp,
+                                fontFamily = FontFamily.Monospace,
+                                color = scheme.onSurfaceVariant.copy(alpha = 0.45f),
+                                modifier = Modifier.padding(end = 10.dp),
+                            )
+                        }
                         Text(
                             text = blockText,
                             fontSize = codeSp.sp,

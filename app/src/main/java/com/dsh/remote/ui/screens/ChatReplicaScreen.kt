@@ -35,6 +35,8 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -46,9 +48,13 @@ import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
@@ -144,6 +150,7 @@ fun ChatReplicaScreen(
     dataSource: ChatReplicaDataSource,
     onMenuClick: () -> Unit = {},
     onInviteClick: () -> Unit = {},
+    leftSidebarSettingsContent: (@Composable (onClose: () -> Unit) -> Unit)? = null,
     rightSidebarContent: (@Composable () -> Unit)? = null,
     messageContent: @Composable (LazyListState, Dp) -> Unit = { listState, _ ->
         val messages by dataSource.messages.collectAsState()
@@ -170,7 +177,9 @@ fun ChatReplicaScreen(
     // 本次手势出发时的静止位：决定这一下能去哪 —— 从左栏/右栏出发只能回中间页，
     // 不能一次滑到另一侧；想去另一侧必须再滑一次（中间页 → 另一侧）
     var dragStartOffsetPx by remember { mutableFloatStateOf(0f) }
+    var dragExpandHapticFired by remember { mutableStateOf(false) }
     val offsetAnim = remember { Animatable(0f) }
+    val haptic = LocalHapticFeedback.current
     val listState = rememberLazyListState()
     // 键盘跟随（微信式，按用户方案重做）：主页面不再用 imePadding 缩整体——Box 收缩会让
     // 列表底部内容被截，且 imeNestedScroll 在 1.7.2 上推不动。改为：列表底部 padding =
@@ -178,28 +187,55 @@ fun ChatReplicaScreen(
     // 推列表上移；停在历史消息中间也不会跳回底部（只推增量，不 scrollToItem）。
     // 注意：1.7.2 没有 navigationBarsWithImePadding()，底部内边距用 maxOf(ime, navigationBars)。
     val density = LocalDensity.current
+    val focusManager = LocalFocusManager.current
+    val keyboardController = LocalSoftwareKeyboardController.current
     var inputBarHeightPx by remember { mutableIntStateOf(0) }
-    val inputBarHeightDp = with(density) { inputBarHeightPx.toDp() }
     val imeInsets = WindowInsets.ime
     val navInsets = WindowInsets.navigationBars
-    val imeBottomPx = imeInsets.getBottom(density)
-    val navBottomPx = navInsets.getBottom(density)
-    val currentBottomInsetPx = maxOf(imeBottomPx, navBottomPx)
-    val currentBottomInsetDp = with(density) { currentBottomInsetPx.toDp() }
-    // 对列表底边距使用去抖稳态，避免键盘弹起每一动画帧全量重建 LazyColumn 测量；输入栏本身走 layout offset 60/120fps 逐帧跟手
-    var settledBottomInsetDp by remember { mutableStateOf(currentBottomInsetDp) }
-    LaunchedEffect(currentBottomInsetDp) {
-        kotlinx.coroutines.delay(90)
-        settledBottomInsetDp = currentBottomInsetDp
+
+    // 任意一侧侧边栏处于打开或滑动展开中时，主会话页忽略键盘高度变化，避免侧边栏搜素框调起键盘时误抬升主页面与主输入框
+    val sidebarActive by remember {
+        derivedStateOf { showSidebar || showRightSidebar || (offsetAnim.value + dragOffsetPx).absoluteValue > 0.5f }
     }
-    val bottomContentPaddingDp = settledBottomInsetDp + inputBarHeightDp + 16.dp
-    var previousBottomInsetPx by remember { mutableIntStateOf(currentBottomInsetPx) }
-    LaunchedEffect(currentBottomInsetPx) {
-        val delta = currentBottomInsetPx - previousBottomInsetPx
-        if (delta > 0 && listState.layoutInfo.totalItemsCount > 0) {
-            listState.dispatchRawDelta(delta.toFloat())
+
+    // 打开侧边栏时自动收起主会话页键盘
+    LaunchedEffect(showSidebar, showRightSidebar) {
+        if (showSidebar || showRightSidebar) {
+            focusManager.clearFocus(force = true)
+            keyboardController?.hide()
         }
-        previousBottomInsetPx = currentBottomInsetPx
+    }
+
+    var bottomContentPaddingDp by remember {
+        mutableStateOf(with(density) { navInsets.getBottom(density).toDp() } + 84.dp)
+    }
+    // 在 snapshotFlow 中读取 imeInsets，避免键盘动画期间每帧触发整个 ChatReplicaScreen 重组
+    LaunchedEffect(density) {
+        var prevInsetPx = maxOf(
+            if (sidebarActive) 0 else imeInsets.getBottom(density),
+            navInsets.getBottom(density),
+        )
+        var prevBarPx = inputBarHeightPx
+        snapshotFlow {
+            val imePx = if (sidebarActive) 0 else imeInsets.getBottom(density)
+            val navPx = navInsets.getBottom(density)
+            maxOf(imePx, navPx) to inputBarHeightPx
+        }.collect { (insetPx, barPx) ->
+            bottomContentPaddingDp = with(density) { (insetPx + barPx).toDp() } + 16.dp
+            val insetDelta = (insetPx - prevInsetPx).coerceAtLeast(0)
+            val barDelta = if (prevBarPx > 0) (barPx - prevBarPx).coerceAtLeast(0) else 0
+            prevInsetPx = insetPx
+            if (barPx > 0) prevBarPx = barPx
+            val delta = insetDelta + barDelta
+            if (delta > 0 && listState.layoutInfo.totalItemsCount > 0) {
+                val consumed = listState.dispatchRawDelta(delta.toFloat())
+                val remaining = delta.toFloat() - consumed
+                if (remaining > 0.5f) {
+                    withFrameNanos { }
+                    listState.dispatchRawDelta(remaining)
+                }
+            }
+        }
     }
     // 落位动画的唯一入口：先取消上一次，再把静止位 snap 到当前总偏移（手指位置），
     // 然后清手指位、动画到目标。snap 这一步是关键 —— 不先对齐就清手指位，
@@ -263,13 +299,24 @@ fun ChatReplicaScreen(
                         minTotal - offsetAnim.value,
                         maxTotal - offsetAnim.value
                     )
+                    if (dragStartOffsetPx == 0f && !dragExpandHapticFired) {
+                        val totalNow = offsetAnim.value + dragOffsetPx
+                        val threshold = if (totalNow >= 0f) sidebarWidthPx * 0.5f else rightSidebarWidthPx * 0.5f
+                        if (totalNow.absoluteValue >= threshold) {
+                            dragExpandHapticFired = true
+                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        }
+                    }
                 },
                 orientation = Orientation.Horizontal,
                 onDragStarted = {
                     dragStartOffsetPx = offsetAnim.value
+                    dragExpandHapticFired = false
                     // 落位动画中途再上手抓：取消它，直接跟手，不跟动画较劲
                     snapJob?.cancel()
                     isDragging = true
+                    focusManager.clearFocus(force = true)
+                    keyboardController?.hide()
                 },
                 onDragStopped = { velocityPx ->
                     isDragging = false
@@ -305,6 +352,10 @@ fun ChatReplicaScreen(
                         currentPx < -rightSidebarWidthPx * 0.5f -> { showSidebar = false; showRightSidebar = true; -rightSidebarWidthPx }
                         else -> { showSidebar = false; showRightSidebar = false; 0f }
                     }
+                    if (startPx == 0f && targetPx != 0f && !dragExpandHapticFired) {
+                        dragExpandHapticFired = true
+                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                    }
                     animateOffsetTo(targetPx)
                 }
             )
@@ -331,6 +382,11 @@ fun ChatReplicaScreen(
         // derivedStateOf 只在 0.5px 边界变化时重组，拖动/动画中每帧不重组。
         val showLeft by remember {
             derivedStateOf { showSidebar || (offsetAnim.value + dragOffsetPx) > 0.5f }
+        }
+        LaunchedEffect(showLeft) {
+            if (!showLeft && state.leftSidebarSettingsOpen) {
+                actions.onCloseSettings()
+            }
         }
         val showRight by remember {
             derivedStateOf { showRightSidebar || (offsetAnim.value + dragOffsetPx) < -0.5f }
@@ -374,6 +430,9 @@ fun ChatReplicaScreen(
                 onAccountEdit = { actions.onAccountEdit(it) },
                 onAddConnection = { actions.onAddConnection() },
                 onSettingsClick = { actions.onSettingsClick() },
+                settingsOpen = state.leftSidebarSettingsOpen,
+                onCloseSettings = { actions.onCloseSettings() },
+                settingsContent = leftSidebarSettingsContent,
                 onSessionClick = {
                     actions.onSessionClick(it)
                     showSidebar = false
@@ -460,14 +519,28 @@ fun ChatReplicaScreen(
                 isRunning = state.isRunning,
                 modelName = state.currentModelName,
                 permissionLabel = state.permissionLabel,
+                permissionValue = state.permissionValue,
+                permissionOptions = state.permissionOptions,
+                pendingAttachments = state.pendingAttachments,
+                slashCommands = state.slashCommands,
                 onModelClick = { actions.onModelClick() },
                 onPermissionClick = { actions.onPermissionClick() },
+                onSelectPermission = { actions.onSelectPermission(it) },
+                onPickAlbum = { actions.onPickAlbum() },
+                onTakePhoto = { actions.onTakePhoto() },
+                onPickFile = { actions.onPickFile() },
+                onRemoveAttachment = { actions.onRemoveAttachment(it) },
+                onRetryAttachment = { actions.onRetryAttachment(it) },
+                onExecuteSlashCommand = { actions.onExecuteSlashCommand(it) },
+                onOpenFeedback = { actions.onOpenFeedback() },
+                ignoreIme = sidebarActive,
+                onCardHeightChanged = { inputBarHeightPx = it },
                 modifier = Modifier
                     .fillMaxWidth()
                     .align(Alignment.BottomCenter)
-                    .onSizeChanged { inputBarHeightPx = it.height }
                     .offset {
-                        val bottomPx = maxOf(imeInsets.getBottom(this), navInsets.getBottom(this))
+                        val imePx = if (sidebarActive) 0 else imeInsets.getBottom(this)
+                        val bottomPx = maxOf(imePx, navInsets.getBottom(this))
                         IntOffset(0, -bottomPx)
                     }
                     .padding(start = 16.dp, end = 16.dp, bottom = 16.dp)

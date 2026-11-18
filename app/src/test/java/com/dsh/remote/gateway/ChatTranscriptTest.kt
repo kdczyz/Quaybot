@@ -233,4 +233,47 @@ class ChatTranscriptTest {
         reader.join()
         assertTrue("Unexpected concurrent errors: $errors", errors.isEmpty())
     }
+
+    @Test
+    fun `mergeCardsList deduplicates waterfall fallback key and toolCards against projection`() {
+        val q = DshCards.Question(id = "q1", question = "继续执行吗？")
+        val wfCard = DshCards.Card(
+            callId = "waterfall:ev_1",
+            kind = DshCards.Kind.QUESTION,
+            title = "需要你回答",
+            questions = listOf(q),
+            settled = false,
+        )
+        val toolCard = wfCard.copy(callId = "call_real_1")
+        val projCard = wfCard.copy(callId = "call_real_1")
+
+        // waterfall 无 callId 与 toolCards 真实 callId 同题目时不重复
+        val merged1 = DshCards.mergeCardsList(emptyList(), listOf(wfCard), listOf(toolCard))
+        assertEquals(1, merged1.size)
+
+        // projection 与 waterfall / toolCards 并存时不重复
+        val merged2 = DshCards.mergeCardsList(listOf(projCard), listOf(wfCard), listOf(toolCard))
+        assertEquals(1, merged2.size)
+        assertEquals("call_real_1", merged2[0].callId)
+    }
+
+    @Test
+    fun `draft tool and assistant items do not duplicate durable committed rows`() {
+        val t = ChatTranscript()
+        t.applyEvent(ev(1, "turn/start", """{"turn":1}"""))
+        // 先来流式草稿（step 未就绪时 default 0）
+        t.applyStreamStarted("att1", turn = 1, step = 0)
+        t.applyChunk("att1", 0, ChatTranscript.StreamChunk("block-start", blockIndex = 0, blockType = "text"))
+        t.applyChunk("att1", 1, ChatTranscript.StreamChunk("text-delta", blockIndex = 0, text = "已找到问题"))
+        t.applyChunk("att1", 2, ChatTranscript.StreamChunk("block-start", blockIndex = 1, blockType = "tool-call"))
+        t.applyChunk("att1", 3, ChatTranscript.StreamChunk("tool-call-delta", blockIndex = 1, toolId = "", toolName = "bash", argumentsDelta = """{"cmd":"ls"}"""))
+
+        // 随后 durable 提交了 step=1 的工具和回复
+        t.applyEvent(ev(2, "tool/call", """{"turn":1,"step":1,"callId":"c1","name":"bash","arguments":"{\"cmd\":\"ls\"}"}"""))
+        t.applyEvent(ev(3, "assistant/message", """{"turn":1,"step":1,"message":{"content":[{"type":"text","text":"已找到问题"}]}}"""))
+
+        val items = t.items()
+        assertEquals(1, items.count { it.kind == ChatTranscript.Kind.Tool })
+        assertEquals(1, items.count { it.kind == ChatTranscript.Kind.Assistant })
+    }
 }

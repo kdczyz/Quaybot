@@ -36,6 +36,7 @@ import com.dsh.remote.ui.screens.chat.RemoteMessageList
 import com.dsh.remote.ui.screens.chat.LinkBlue
 import com.dsh.remote.ui.screens.chat.ModelSelectorSheet
 import com.dsh.remote.ui.screens.chat.ReplicaRightSidebar
+import com.dsh.remote.ui.screens.chat.SessionFeedbackDialog
 import com.dsh.remote.ui.screens.chat.SettingsScreen
 import com.dsh.remote.ui.screens.chat.SurfaceWhite
 import com.dsh.remote.ui.screens.chat.TextGray
@@ -62,7 +63,39 @@ fun GatewayApp(vm: GatewayViewModel = viewModel()) {
     var showListSettings by remember { mutableStateOf(false) }
     var showModelPicker by remember { mutableStateOf(false) }
     var showPermissionPicker by remember { mutableStateOf(false) }
+    var showFeedbackDialog by remember { mutableStateOf(false) }
     var editingEntry by remember { mutableStateOf<GatewayEntry?>(null) }
+
+    var cameraOutputUri by remember { mutableStateOf<android.net.Uri?>(null) }
+    val pickAlbumLauncher = androidx.activity.compose.rememberLauncherForActivityResult(
+        androidx.activity.result.contract.ActivityResultContracts.PickMultipleVisualMedia(5),
+    ) { uris ->
+        uris.forEach { vm.addImageFromUri(it) }
+    }
+    val pickFilesLauncher = androidx.activity.compose.rememberLauncherForActivityResult(
+        androidx.activity.result.contract.ActivityResultContracts.OpenMultipleDocuments(),
+    ) { uris ->
+        uris.forEach { vm.addFileFromUri(it) }
+    }
+    val takeCameraPhotoLauncher = androidx.activity.compose.rememberLauncherForActivityResult(
+        androidx.activity.result.contract.ActivityResultContracts.TakePicture(),
+    ) { ok ->
+        val u = cameraOutputUri
+        if (ok && u != null) vm.addImageFromUri(u)
+    }
+    val launchAlbum = {
+        pickAlbumLauncher.launch(
+            androidx.activity.result.PickVisualMediaRequest(
+                androidx.activity.result.contract.ActivityResultContracts.PickVisualMedia.ImageOnly,
+            ),
+        )
+    }
+    val launchFiles = { pickFilesLauncher.launch(arrayOf("*/*")) }
+    val launchCamera = {
+        val u = vm.createCameraOutputUri()
+        cameraOutputUri = u
+        takeCameraPhotoLauncher.launch(u)
+    }
 
     // 编辑对话框（预填原值，保存时按 id 更新）
     editingEntry?.let { e ->
@@ -85,6 +118,15 @@ fun GatewayApp(vm: GatewayViewModel = viewModel()) {
         onDismiss = { showAddAuto = false },
     )
     if (showKeyManager) KeyManagerDialog(vm) { showKeyManager = false }
+    if (showFeedbackDialog) {
+        SessionFeedbackDialog(
+            onSubmit = { cat, note ->
+                vm.submitSessionFeedback(cat, note)
+                showFeedbackDialog = false
+            },
+            onDismiss = { showFeedbackDialog = false },
+        )
+    }
 
     val toastContext = androidx.compose.ui.platform.LocalContext.current
     LaunchedEffect(vm.actionMessage) {
@@ -96,9 +138,6 @@ fun GatewayApp(vm: GatewayViewModel = viewModel()) {
 
     val currentLive = vm.activeLive
     if (currentLive != null) {
-        BackHandler(enabled = showSettings) {
-            showSettings = false
-        }
         val live = currentLive
         val scope = rememberCoroutineScope()
         val usage by live.usageFlow.collectAsState()
@@ -109,6 +148,7 @@ fun GatewayApp(vm: GatewayViewModel = viewModel()) {
         val running by live.runningFlow.collectAsState()
         val permission by live.permissionFlow.collectAsState()
         val permissionCatalog by live.permissionCatalogFlow.collectAsState()
+        val slashCommands by live.commandsFlow.collectAsState()
         val liveCatalog by live.modelCatalog.collectAsState()
         val vmCatalog by vm.modelCatalog.collectAsState()
         val modelCatalog = liveCatalog ?: vmCatalog
@@ -263,9 +303,29 @@ fun GatewayApp(vm: GatewayViewModel = viewModel()) {
                 override fun onNameClick() {}
                 override fun onInputChange(text: String) { input = text }
                 override fun onSend(text: String) {
-                    vm.sendPrompt(text)
-                    input = ""
+                    val dispatched = vm.sendComposerInput(
+                        rawText = text,
+                        onPickFile = launchFiles,
+                        onOpenModel = {
+                            vm.loadModelCatalog()
+                            showModelPicker = true
+                        },
+                        onOpenPermission = {
+                            vm.loadModelCatalog()
+                            showPermissionPicker = true
+                        },
+                        onOpenFeedback = { showFeedbackDialog = true },
+                    )
+                    if (dispatched) input = ""
                 }
+                override fun onPickAlbum() { launchAlbum() }
+                override fun onTakePhoto() { launchCamera() }
+                override fun onPickFile() { launchFiles() }
+                override fun onRemoveAttachment(id: String) { vm.removePendingAttachment(id) }
+                override fun onRetryAttachment(id: String) { vm.retryPendingAttachment(id) }
+                override fun onSelectPermission(preset: String) { vm.setPermission(preset) }
+                override fun onExecuteSlashCommand(line: String) { vm.executeSlashCommand(line) }
+                override fun onOpenFeedback() { showFeedbackDialog = true }
                 override fun onCancel() { vm.cancelRun() }
                 override fun onModelClick() {
                     vm.loadModelCatalog()
@@ -281,6 +341,7 @@ fun GatewayApp(vm: GatewayViewModel = viewModel()) {
                 override fun onModeToggle() { selectedMode = selectedMode.toggle() }
                 override fun onNewSession() {
                     accountPanelExpanded = false
+                    showSettings = false
                     vm.startNewSession()
                     reloadSessions()
                 }
@@ -291,6 +352,7 @@ fun GatewayApp(vm: GatewayViewModel = viewModel()) {
                 }
                 override fun onSessionClick(sessionId: String) {
                     accountPanelExpanded = false
+                    showSettings = false
                     vm.openHistorical(sessionId)
                 }
                 override fun onSessionPinToggle(sessionId: String) {
@@ -331,7 +393,10 @@ fun GatewayApp(vm: GatewayViewModel = viewModel()) {
                 }
                 override fun onSettingsClick() {
                     accountPanelExpanded = false
-                    showSettings = true
+                    showSettings = !showSettings
+                }
+                override fun onCloseSettings() {
+                    showSettings = false
                 }
                 override fun onBannerClick() {
                     if (vm.connectionBannerError) vm.retryConnection()
@@ -371,12 +436,39 @@ fun GatewayApp(vm: GatewayViewModel = viewModel()) {
             connectionBannerBusy = vm.connectionBannerBusy,
             connectionBannerSuccess = vm.connectionBannerSuccess,
             connectionBannerError = vm.connectionBannerError,
+            leftSidebarSettingsOpen = showSettings,
+            pendingAttachments = vm.pendingAttachments,
+            slashCommands = slashCommands,
+            permissionOptions = permissionCatalog,
+            permissionValue = permission.orEmpty(),
         )
         // 消息区与轨迹侧栏分别按需订阅 live.itemsFlow：流式吐字期间不再牵动顶栏/输入栏/轨迹全量拷贝与重组
         ChatReplicaScreen(
             state = state,
             actions = actions,
             dataSource = dataSource,
+            leftSidebarSettingsContent = { onClose ->
+                EmbeddedSidebarSettings(
+                    vm = vm,
+                    dsh = dshUi(
+                        vm = vm,
+                        modelCatalog = modelCatalog,
+                        currentModel = currentModel,
+                        defaultModel = defaultModel,
+                        permission = permission,
+                        permissionCatalog = permissionCatalog,
+                        liveStatus = liveStatus,
+                        sessionId = live.sessionId,
+                        sessionCwd = live.sessionCwd,
+                    ),
+                    onClose = onClose,
+                    onDisconnect = { onClose(); vm.disconnectAndReturn() },
+                    onOpenKeyManager = { showKeyManager = true },
+                    onDiscoverModels = { ns, prov, url, api, key ->
+                        vm.discoverProviderModels(ns, prov, url, api, key)
+                    },
+                )
+            },
             rightSidebarContent = {
                 val traceItemsList by live.itemsFlow.collectAsState()
                 val traceEvents = remember(traceItemsList, sessionId) { live.rawEventsSnapshot() }
@@ -396,9 +488,40 @@ fun GatewayApp(vm: GatewayViewModel = viewModel()) {
                     onSelectTab = { vm.updateRightSidebarTab(it) },
                     anchorTurn = chatScrollAnchor?.first,
                     anchorSeq = chatScrollAnchor?.second,
+                    hasSshHost = live.hasSshHost,
+                    onSampleRemoteHostStats = { needInitialDelta ->
+                        live.sampleRemoteHostStatsOutput(needInitialDelta)
+                    },
                 )
             },
         ) { listState, bottomPadding ->
+            val workspaceChoices = remember(workspaceState, summaries, live.sessionCwd) {
+                val out = linkedMapOf<String, String>()
+                for (ws in workspaceState.workspaces) {
+                    val p = ws.path.trim()
+                    if (p.isNotBlank()) {
+                        val name = when {
+                            ws.title == "default-workspace" -> "默认工作区"
+                            ws.title.isNotBlank() -> ws.title
+                            else -> p.substringAfterLast('/').ifBlank { p }
+                        }
+                        out[p.trimEnd('/')] = name
+                    }
+                }
+                for (s in summaries) {
+                    val p = s.cwd.trim()
+                    if (p.isNotBlank() && p.trimEnd('/') !in out) {
+                        out[p.trimEnd('/')] = p.substringAfterLast('/').ifBlank { p }
+                    }
+                }
+                val cur = live.sessionCwd.trim()
+                if (cur.isNotBlank() && cur.trimEnd('/') !in out) {
+                    out[cur.trimEnd('/')] = cur.substringAfterLast('/').ifBlank { cur }
+                }
+                out.entries.map { (p, name) -> name to p }
+            }
+            val selectedPresetId = vm.agentPresets.firstOrNull { it.isDefault }?.id
+                ?: vm.uiPrefs.defaultPreset.ifBlank { "standard" }
             RemoteMessageList(
                 live = live,
                 listState = listState,
@@ -412,16 +535,16 @@ fun GatewayApp(vm: GatewayViewModel = viewModel()) {
                 onCardAct = { callId, verb -> vm.actOnCard(callId, verb) },
                 onApprovalRespond = { eventId, allow -> vm.respondApproval(eventId, allow) },
                 onVisibleAnchorChanged = { turn, seq -> chatScrollAnchor = turn to seq },
+                workspaces = workspaceChoices,
+                agentPresets = vm.agentPresets,
+                selectedPresetId = selectedPresetId,
+                onSelectWorkspace = { cwd -> vm.selectNewSessionWorkspace(cwd) },
+                onSelectPreset = { pid -> vm.selectNewSessionPreset(pid) },
             )
         }
         // 权限选择器：优先使用服务端 permissionPresets/catalog
         if (showPermissionPicker) {
-            val presets = if (permissionCatalog.isNotEmpty()) permissionCatalog else listOf(
-                LiveSession.PermissionOption("read-only", "只读", "只能读文件、不能改、不能执行命令"),
-                LiveSession.PermissionOption("workspace-write", "工作区写入", "可在工作区内读写文件、执行命令"),
-                LiveSession.PermissionOption("danger-full-access", "完全访问", "危险：可读写任意文件、执行任意命令"),
-                LiveSession.PermissionOption("auto", "自动", "实验性：按需自动确认"),
-            )
+            val presets = LiveSession.localizePermissionOptions(permissionCatalog)
             AlertDialog(
                 onDismissRequest = { showPermissionPicker = false },
                 containerColor = SurfaceWhite,
@@ -481,84 +604,10 @@ fun GatewayApp(vm: GatewayViewModel = viewModel()) {
                 onDismiss = { showModelPicker = false },
             )
         }
-        if (showSettings) {
-            LaunchedEffect(Unit) { vm.startSettingsSync() }
-            DisposableEffect(Unit) { onDispose { vm.stopSettingsSync() } }
-            SettingsScreen(
-                dsh = dshUi(
-                    vm = vm,
-                    modelCatalog = modelCatalog,
-                    currentModel = currentModel,
-                    defaultModel = defaultModel,
-                    permission = permission,
-                    permissionCatalog = permissionCatalog,
-                    liveStatus = liveStatus,
-                    sessionId = live.sessionId,
-                    sessionCwd = live.sessionCwd,
-                ),
-                onClose = { showSettings = false },
-                onDisconnect = { showSettings = false; vm.disconnectAndReturn() },
-                onRefresh = { vm.refreshDshSettings(); vm.refreshDshAccount() },
-                onAcknowledgeChange = { vm.clearSettingsChangeNotice() },
-                onOpenDocument = { vm.openDshSettingsDocument() },
-                onMutateSetting = { ns, path, v, unset -> vm.mutateDshSetting(ns, path, v, unset) },
-                onMutateSettingBatch = { ns, ops -> vm.mutateDshSettingsBatch(ns, ops) },
-                onSetPromptMode = { mode -> vm.setPromptMode(mode) },
-                onSelectModel = { p, m, effort -> vm.selectModel(p, m, effort) },
-                onSetPermission = { vm.setPermission(it) },
-                onSaveCredential = { ref, secret -> vm.saveCredential(ref, secret) },
-                onClearCredential = { ref -> vm.clearCredential(ref) },
-                onToggleCache = { vm.updateCacheEnabled(it) },
-                onClearCache = { vm.clearCache() },
-                onUpdateStartupSessionMode = { vm.updateStartupSessionMode(it) },
-                onOpenKeyManager = { showKeyManager = true },
-                onDiscoverModels = { ns, prov, url, api, key ->
-                    vm.discoverProviderModels(ns, prov, url, api, key)
-                },
-            )
-        }
         return
     }
 
-    // 尚未完成建连（冷启动自动重连中 / 重试 / 无设备）：同样直接停留在主聊天界面，不再显示旧网关首页
-    if (showListSettings) {
-        BackHandler { showListSettings = false }
-        val liveRef = vm.activeLive
-        LaunchedEffect(liveRef) { vm.startSettingsSync() }
-        DisposableEffect(Unit) { onDispose { vm.stopSettingsSync() } }
-        val permission by vm.permission.collectAsState()
-        SettingsScreen(
-            dsh = dshUi(
-                vm = vm,
-                modelCatalog = null,
-                currentModel = null,
-                defaultModel = null,
-                permission = permission,
-                permissionCatalog = emptyList(),
-                liveStatus = if (vm.connectionBannerBusy) "连接中" else "未连接",
-                sessionId = "",
-                sessionCwd = "",
-            ),
-            onClose = { showListSettings = false },
-            onDisconnect = { showListSettings = false },
-            onRefresh = { vm.refreshDshSettings(); vm.refreshDshAccount() },
-            onAcknowledgeChange = { vm.clearSettingsChangeNotice() },
-            onOpenDocument = { vm.openDshSettingsDocument() },
-            onMutateSetting = { ns, path, v, unset -> vm.mutateDshSetting(ns, path, v, unset) },
-            onMutateSettingBatch = { ns, ops -> vm.mutateDshSettingsBatch(ns, ops) },
-            onSetPromptMode = { mode -> vm.setPromptMode(mode) },
-            onSelectModel = { p, m, effort -> vm.selectModel(p, m, effort) },
-            onSetPermission = { vm.setPermission(it) },
-            onSaveCredential = { ref, secret -> vm.saveCredential(ref, secret) },
-            onClearCredential = { ref -> vm.clearCredential(ref) },
-            onToggleCache = { vm.updateCacheEnabled(it) },
-            onClearCache = { vm.clearCache() },
-            onUpdateStartupSessionMode = { vm.updateStartupSessionMode(it) },
-            onOpenKeyManager = { showKeyManager = true },
-        )
-        return
-    }
-
+    // 尚未完成建连（冷启动自动重连中 / 重试 / 无设备）：同样直接停留在主聊天界面，设置仍在左侧边栏内原位替换展开
     var offlineInput by remember { mutableStateOf("") }
     var offlineMode by remember { mutableStateOf(ChatMode.BOT) }
     var offlineAccountExpanded by remember { mutableStateOf(false) }
@@ -624,8 +673,16 @@ fun GatewayApp(vm: GatewayViewModel = viewModel()) {
             }
             override fun onSettingsClick() {
                 offlineAccountExpanded = false
-                showListSettings = true
+                showListSettings = !showListSettings
             }
+            override fun onCloseSettings() {
+                showListSettings = false
+            }
+            override fun onPickAlbum() { launchAlbum() }
+            override fun onTakePhoto() { launchCamera() }
+            override fun onPickFile() { launchFiles() }
+            override fun onRemoveAttachment(id: String) { vm.removePendingAttachment(id) }
+            override fun onRetryAttachment(id: String) { vm.retryPendingAttachment(id) }
             override fun onBannerClick() {
                 if (vm.connectionBannerError) vm.retryConnection()
                 else if (vm.registry.entries.isEmpty()) showAddAuto = true
@@ -647,11 +704,33 @@ fun GatewayApp(vm: GatewayViewModel = viewModel()) {
         connectionBannerBusy = vm.connectionBannerBusy,
         connectionBannerSuccess = vm.connectionBannerSuccess,
         connectionBannerError = vm.connectionBannerError,
+        leftSidebarSettingsOpen = showListSettings,
+        pendingAttachments = vm.pendingAttachments,
     )
+    val offlinePermission by vm.permission.collectAsState()
     com.dsh.remote.ui.screens.ChatReplicaScreen(
         state = offlineState,
         actions = offlineActions,
         dataSource = offlineDataSource,
+        leftSidebarSettingsContent = { onClose ->
+            EmbeddedSidebarSettings(
+                vm = vm,
+                dsh = dshUi(
+                    vm = vm,
+                    modelCatalog = null,
+                    currentModel = null,
+                    defaultModel = null,
+                    permission = offlinePermission,
+                    permissionCatalog = emptyList(),
+                    liveStatus = if (vm.connectionBannerBusy) "连接中" else "未连接",
+                    sessionId = "",
+                    sessionCwd = "",
+                ),
+                onClose = onClose,
+                onDisconnect = onClose,
+                onOpenKeyManager = { showKeyManager = true },
+            )
+        },
     ) { _, bottomPadding ->
         Box(
             contentAlignment = Alignment.Center,
@@ -1076,10 +1155,10 @@ private fun KeyManagerDialog(vm: GatewayViewModel, onDismiss: () -> Unit) {
 
 /** DSH permission preset 值 -> 输入栏 chip 显示的中文标签 */
 private fun permissionLabelFor(value: String?): String = when (value) {
-    "read-only" -> "只读"
-    "workspace-write" -> "工作区"
-    "danger-full-access" -> "完全访问"
-    "auto" -> "自动"
+    "read-only" -> "只读访问"
+    "workspace-write" -> "工作区内修改"
+    "danger-full-access" -> "完全权限"
+    "auto" -> "自动审批"
     "custom" -> "自定义"
     else -> "权限"
 }
@@ -1104,7 +1183,14 @@ private fun dshUi(
     credentials = vm.dshCredentials,
     providerDirectory = vm.providerDirectory,
     pluginInventory = vm.pluginInventory,
+    userPlugins = vm.userPlugins,
+    userPluginsBusy = vm.userPluginsBusy,
+    marketPlugins = vm.marketPlugins,
     agentPresets = vm.agentPresets,
+    accountAuthBusy = vm.accountAuthBusy,
+    accountAuthStatus = vm.accountAuthStatus,
+    gatewayRestarting = vm.gatewayRestarting,
+    canRestartGateway = vm.canRestartGateway,
     syncStatus = vm.settingsSyncStatus,
     connected = vm.activeLive != null,
     saving = vm.settingsSaving,
@@ -1124,3 +1210,67 @@ private fun dshUi(
     startupSessionMode = vm.startupSessionMode,
     appVersion = "0.2.2-rc.1",
 )
+
+/**
+ * 左侧边栏内嵌设置视图：挂载时启动 DSH 配置同步，卸载或切回会话列表时停止。
+ */
+@Composable
+private fun EmbeddedSidebarSettings(
+    vm: GatewayViewModel,
+    dsh: DshSettingsUiState,
+    onClose: () -> Unit,
+    onDisconnect: () -> Unit,
+    onOpenKeyManager: () -> Unit,
+    onDiscoverModels: suspend (
+        settingsNs: String,
+        provider: String?,
+        baseUrl: String?,
+        api: String?,
+        apiKey: String?,
+    ) -> Result<List<LiveSession.DiscoveredModel>> = { _, _, _, _, _ ->
+        Result.failure(IllegalStateException("网关未连接"))
+    },
+) {
+    LaunchedEffect(vm.activeLive) { vm.startSettingsSync() }
+    val lifecycleOwner = androidx.lifecycle.compose.LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner) {
+        val obs = androidx.lifecycle.LifecycleEventObserver { _, event ->
+            if (event == androidx.lifecycle.Lifecycle.Event.ON_RESUME && vm.accountAuthBusy) {
+                vm.refreshDshAccount()
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(obs)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(obs) }
+    }
+    DisposableEffect(Unit) { onDispose { vm.stopSettingsSync() } }
+    SettingsScreen(
+        dsh = dsh,
+        embedded = true,
+        onClose = onClose,
+        onDisconnect = onDisconnect,
+        onRefresh = { vm.refreshDshSettings(); vm.refreshDshAccount() },
+        onAcknowledgeChange = { vm.clearSettingsChangeNotice() },
+        onOpenDocument = { vm.openDshSettingsDocument() },
+        onMutateSetting = { ns, path, v, unset -> vm.mutateDshSetting(ns, path, v, unset) },
+        onMutateSettingBatch = { ns, ops -> vm.mutateDshSettingsBatch(ns, ops) },
+        onSetPromptMode = { mode -> vm.setPromptMode(mode) },
+        onSelectModel = { p, m, effort -> vm.selectModel(p, m, effort) },
+        onSetPermission = { vm.setPermission(it) },
+        onSaveCredential = { ref, secret -> vm.saveCredential(ref, secret) },
+        onClearCredential = { ref -> vm.clearCredential(ref) },
+        onToggleCache = { vm.updateCacheEnabled(it) },
+        onClearCache = { vm.clearCache() },
+        onUpdateStartupSessionMode = { vm.updateStartupSessionMode(it) },
+        onOpenKeyManager = onOpenKeyManager,
+        onDiscoverModels = onDiscoverModels,
+        onStartAccountLogin = { onOpenUrl -> vm.startDeepSeekAccountLogin(onOpenUrl) },
+        onCancelAccountLogin = { vm.cancelDeepSeekAccountLogin() },
+        onSignOutAccount = { vm.signOutDeepSeekAccount() },
+        onRestartGateway = { vm.restartGateway() },
+        onToggleUserPlugin = { id, enabled -> vm.toggleUserPlugin(id, enabled) },
+        onToggleInventoryPlugin = { entryId, mod, enabled -> vm.toggleInventoryPlugin(entryId, mod, enabled) },
+        onInstallUserPlugin = { spec -> vm.installUserPlugin(spec) },
+        onUninstallUserPlugin = { id -> vm.uninstallUserPlugin(id) },
+        onSearchMarketPlugins = { q -> vm.searchMarketPlugins(q) },
+    )
+}

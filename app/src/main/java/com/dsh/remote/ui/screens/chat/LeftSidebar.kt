@@ -4,6 +4,7 @@ import androidx.activity.compose.BackHandler
 import androidx.activity.compose.LocalOnBackPressedDispatcherOwner
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.SizeTransform
 import androidx.compose.animation.core.CubicBezierEasing
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.animateFloatAsState
@@ -12,6 +13,8 @@ import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkVertically
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
@@ -355,6 +358,9 @@ internal fun ReplicaLeftSidebar(
     onAccountEdit: (Int) -> Unit = {},
     onAddConnection: () -> Unit,
     onSettingsClick: () -> Unit,
+    settingsOpen: Boolean = false,
+    onCloseSettings: () -> Unit = {},
+    settingsContent: (@Composable (onClose: () -> Unit) -> Unit)? = null,
     onSessionClick: (String) -> Unit,
     onSessionPinToggle: (String) -> Unit,
     onSessionRename: (String, String) -> Unit,
@@ -390,8 +396,9 @@ internal fun ReplicaLeftSidebar(
         label = "liquidCapsuleProgress",
     )
 
-    if (accountPanelExpanded && LocalOnBackPressedDispatcherOwner.current != null) {
-        BackHandler { onAccountCollapse() }
+    val showingSettings = settingsOpen && settingsContent != null
+    if (showingSettings && !accountPanelExpanded && LocalOnBackPressedDispatcherOwner.current != null) {
+        BackHandler { onCloseSettings() }
     }
 
     Box(
@@ -399,12 +406,48 @@ internal fun ReplicaLeftSidebar(
             .fillMaxWidth(0.82f)
             .fillMaxHeight(),
     ) {
-        // 主内容区（会话列表底部预留 62dp 给底部悬浮胶囊行，展开时面板自底部向上悬浮覆盖，列表不抖动）
-        Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(start = 24.dp, end = 16.dp, top = 16.dp, bottom = 24.dp),
-        ) {
+        // 主内容区：在“会话选择列表”与“内嵌设置界面”之间做平滑滑动+淡入淡出过渡动画
+        AnimatedContent(
+            targetState = showingSettings,
+            modifier = Modifier.fillMaxSize(),
+            transitionSpec = {
+                if (targetState) {
+                    (slideInHorizontally(
+                        animationSpec = tween(durationMillis = 260, easing = FastOutSlowInEasing),
+                    ) { fullWidth -> (fullWidth * 0.24f).toInt() } +
+                        fadeIn(tween(durationMillis = 220, easing = FastOutSlowInEasing)))
+                        .togetherWith(
+                            slideOutHorizontally(
+                                animationSpec = tween(durationMillis = 220, easing = FastOutSlowInEasing),
+                            ) { fullWidth -> -(fullWidth * 0.16f).toInt() } +
+                                fadeOut(tween(durationMillis = 180)),
+                        )
+                } else {
+                    (slideInHorizontally(
+                        animationSpec = tween(durationMillis = 260, easing = FastOutSlowInEasing),
+                    ) { fullWidth -> -(fullWidth * 0.24f).toInt() } +
+                        fadeIn(tween(durationMillis = 220, easing = FastOutSlowInEasing)))
+                        .togetherWith(
+                            slideOutHorizontally(
+                                animationSpec = tween(durationMillis = 220, easing = FastOutSlowInEasing),
+                            ) { fullWidth -> (fullWidth * 0.16f).toInt() } +
+                                fadeOut(tween(durationMillis = 180)),
+                        )
+                }.using(SizeTransform(clip = true))
+            },
+            label = "leftSidebarSettingsSwitch",
+        ) { inSettings ->
+            if (inSettings && settingsContent != null) {
+                Box(modifier = Modifier.fillMaxSize()) {
+                    settingsContent(onCloseSettings)
+                }
+            } else {
+                // 会话列表区（底部预留 62dp 给底部悬浮胶囊行，展开时面板自底部向上悬浮覆盖，列表不抖动）
+                Column(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(start = 24.dp, end = 16.dp, top = 16.dp, bottom = 24.dp),
+                ) {
             // 顶部一行：模式切换胶囊 + 新建会话按钮
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Box(
@@ -552,6 +595,12 @@ internal fun ReplicaLeftSidebar(
 
             // 预留给底部 Dock 的安全空间（10dp 间距 + 52dp 默认胶囊高度）
             Spacer(modifier = Modifier.height(62.dp))
+                }
+            }
+        }
+
+        if (accountPanelExpanded && LocalOnBackPressedDispatcherOwner.current != null) {
+            BackHandler { onAccountCollapse() }
         }
 
         // 展开时点侧边栏任意空白/列表区域立即收起主机胶囊（点主页面右侧遮罩与滑动收起由 ChatReplicaScreen 联动收起）
@@ -574,13 +623,19 @@ internal fun ReplicaLeftSidebar(
                 .padding(start = 24.dp, end = 16.dp, bottom = 24.dp),
             progressProvider = { expandProgress },
             accountPanelExpanded = accountPanelExpanded,
-            searchOpen = searchOpen,
+            searchOpen = searchOpen && !showingSettings,
+            settingsOpen = showingSettings,
             chevronRotationProvider = { chevronRotation },
             accounts = accounts,
             selectedAccount = selectedAccount,
             onSearchClick = {
                 if (!accountPanelExpanded && expandProgress < 0.2f) {
-                    searchOpen = !searchOpen
+                    if (showingSettings) {
+                        onCloseSettings()
+                        searchOpen = true
+                    } else {
+                        searchOpen = !searchOpen
+                    }
                 }
             },
             onAccountToggle = onAccountToggle,
@@ -632,6 +687,7 @@ private fun LiquidAccountDock(
     progressProvider: () -> Float,
     accountPanelExpanded: Boolean,
     searchOpen: Boolean,
+    settingsOpen: Boolean = false,
     chevronRotationProvider: () -> Float,
     accounts: List<ReplicaAccount>,
     selectedAccount: Int,
@@ -738,7 +794,7 @@ private fun LiquidAccountDock(
                 )
             }
 
-            // 2. 右侧：设置按钮（展开融合阶段渐隐并缩放滑入水滴内）
+            // 2. 右侧：设置按钮（展开融合阶段渐隐并缩放滑入水滴内；处于设置视图时高亮激活环）
             Box(
                 contentAlignment = Alignment.Center,
                 modifier = Modifier
@@ -746,10 +802,21 @@ private fun LiquidAccountDock(
                     .clip(CircleShape)
                     .clickable(enabled = !accountPanelExpanded) { onSettingsClick() },
             ) {
+                if (settingsOpen) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .graphicsLayer {
+                                alpha = (1f - smoothstep(0.0f, 0.25f, progressProvider())).coerceIn(0f, 1f)
+                            }
+                            .background(LinkBlue.copy(alpha = 0.18f), CircleShape)
+                            .border(1.dp, LinkBlue.copy(alpha = 0.5f), CircleShape),
+                    )
+                }
                 Icon(
                     imageVector = Icons.Filled.Settings,
                     contentDescription = "设置",
-                    tint = TextWhite,
+                    tint = if (settingsOpen) LinkBlue else TextWhite,
                     modifier = Modifier
                         .size(22.dp)
                         .graphicsLayer {

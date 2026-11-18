@@ -19,6 +19,7 @@ import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Description
 import androidx.compose.material.icons.filled.Image
@@ -103,7 +104,9 @@ internal fun ReplicaMessageList(
                                 )
                                 .padding(horizontal = 16.dp, vertical = 12.dp)
                         ) {
-                            Text(msg.text, color = TextWhite, fontSize = 16.sp, lineHeight = 24.sp)
+                            SelectionContainer {
+                                Text(msg.text, color = TextWhite, fontSize = 16.sp, lineHeight = 24.sp)
+                            }
                         }
                         // 互动角标：气泡右下角边缘外侧半重叠的迷你圆形白色徽章，内放点赞 emoji
                         Box(
@@ -136,18 +139,20 @@ internal fun ReplicaMessageList(
                             )
                             .padding(horizontal = 16.dp, vertical = 12.dp)
                     ) {
-                        if (msg.text.contains("203.0.113.20")) {
-                            Text(
-                                text = buildAnnotatedString {
-                                    val parts = msg.text.split("203.0.113.20")
-                                    append(parts[0])
-                                    withStyle(SpanStyle(color = LinkBlue, textDecoration = TextDecoration.Underline)) { append("203.0.113.20") }
-                                    if (parts.size > 1) append(parts[1])
-                                },
-                                color = TextWhite, fontSize = 16.sp, lineHeight = 24.sp
-                            )
-                        } else {
-                            Text(msg.text, color = TextWhite, fontSize = 16.sp, lineHeight = 24.sp)
+                        SelectionContainer {
+                            if (msg.text.contains("203.0.113.20")) {
+                                Text(
+                                    text = buildAnnotatedString {
+                                        val parts = msg.text.split("203.0.113.20")
+                                        append(parts[0])
+                                        withStyle(SpanStyle(color = LinkBlue, textDecoration = TextDecoration.Underline)) { append("203.0.113.20") }
+                                        if (parts.size > 1) append(parts[1])
+                                    },
+                                    color = TextWhite, fontSize = 16.sp, lineHeight = 24.sp
+                                )
+                            } else {
+                                Text(msg.text, color = TextWhite, fontSize = 16.sp, lineHeight = 24.sp)
+                            }
                         }
                     }
                 }

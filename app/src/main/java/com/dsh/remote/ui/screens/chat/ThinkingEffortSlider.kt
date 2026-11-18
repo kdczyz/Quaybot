@@ -26,7 +26,6 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
@@ -320,7 +319,6 @@ internal fun ThinkingEffortPixelSlider(
         val thumbXPx = (currentValue * maxTravelPx).coerceIn(0f, maxTravelPx)
         val stage4Blend = stage4ColorBlend(currentValue, efforts.size)
         val glowColor = activeGlowColor(stage4Blend)
-        val glowAlpha = if (light) (0.34f + currentValue * 0.24f) else (0.48f + currentValue * 0.30f)
 
         Box(
             modifier = Modifier
@@ -533,7 +531,7 @@ internal fun ThinkingEffortPixelSlider(
                 }
             }
 
-            // 2. 顶层：46x46dp 白色超椭圆滑块手柄（亮暗双模式适配立体边线与晕光）
+            // 2. 顶层：46x46dp 白色超椭圆滑块手柄（亮暗双模式适配立体边线）
             val thumbBorderBrush = if (light) {
                 Brush.verticalGradient(
                     0f to Color(0xFFD5DCE8),
@@ -550,20 +548,6 @@ internal fun ThinkingEffortPixelSlider(
                 modifier = Modifier
                     .offset { IntOffset(thumbXPx.roundToInt(), 0) }
                     .size(thumbDp)
-                    .drawBehind {
-                        drawRoundRect(
-                            brush = Brush.horizontalGradient(
-                                0f to glowColor.copy(alpha = 0f),
-                                0.55f to glowColor.copy(alpha = glowAlpha * 0.55f),
-                                1f to glowColor.copy(alpha = glowAlpha * 0.75f),
-                                startX = -16.dp.toPx(),
-                                endX = size.width * 0.4f,
-                            ),
-                            topLeft = Offset(-16.dp.toPx(), 1.dp.toPx()),
-                            size = Size(size.width * 0.65f + 16.dp.toPx(), size.height - 2.dp.toPx()),
-                            cornerRadius = CornerRadius(12.dp.toPx(), 12.dp.toPx()),
-                        )
-                    }
                     .shadow(
                         elevation = if (light) 4.dp else 6.dp,
                         shape = RoundedCornerShape(12.dp),
@@ -571,26 +555,7 @@ internal fun ThinkingEffortPixelSlider(
                         spotColor = Color.Black.copy(alpha = if (light) 0.20f else 0.48f),
                     )
                     .clip(RoundedCornerShape(12.dp))
-                    .background(
-                        Brush.horizontalGradient(
-                            0.00f to Color.White.copy(alpha = if (light) 0.96f else 0.90f),
-                            0.44f to Color.White.copy(alpha = 0.99f),
-                            0.55f to Color.White,
-                            1.00f to Color.White,
-                        ),
-                    )
-                    .drawBehind {
-                        drawRoundRect(
-                            brush = Brush.horizontalGradient(
-                                0f to glowColor.copy(alpha = if (light) 0.16f else 0.24f),
-                                0.35f to glowColor.copy(alpha = 0f),
-                                startX = 0f,
-                                endX = 14.dp.toPx(),
-                            ),
-                            size = size,
-                            cornerRadius = CornerRadius(12.dp.toPx(), 12.dp.toPx()),
-                        )
-                    }
+                    .background(Color.White)
                     .border(
                         width = if (light) 1.dp else 0.8.dp,
                         brush = thumbBorderBrush,

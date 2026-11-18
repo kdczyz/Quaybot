@@ -1,7 +1,12 @@
 package com.dsh.remote.ui.screens.chat
 
+import android.content.Intent
+import android.graphics.BitmapFactory
+import android.net.Uri
+import android.util.LruCache
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -9,6 +14,8 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -36,7 +43,9 @@ import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Computer
 import androidx.compose.material.icons.filled.DarkMode
+import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.Description
+import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Extension
 import androidx.compose.material.icons.filled.Hub
@@ -44,20 +53,25 @@ import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material.icons.filled.Language
 import androidx.compose.material.icons.filled.LightMode
+import androidx.compose.material.icons.filled.Login
+import androidx.compose.material.icons.filled.Logout
 import androidx.compose.material.icons.filled.Palette
 import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.PowerSettingsNew
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Remove
+import androidx.compose.material.icons.filled.RestartAlt
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Shield
 import androidx.compose.material.icons.filled.Speed
 import androidx.compose.material.icons.filled.Storage
 import androidx.compose.material.icons.filled.SwapHoriz
 import androidx.compose.material.icons.filled.Tune
+import androidx.compose.material.icons.filled.Widgets
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -69,6 +83,7 @@ import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
@@ -78,8 +93,12 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
@@ -92,6 +111,8 @@ import com.dsh.remote.gateway.DshSettingsSnapshot.SchemaField
 import com.dsh.remote.gateway.DshSettingsSnapshot.TabSection
 import com.dsh.remote.gateway.DshSettingsSnapshot.UiPreferences
 import com.dsh.remote.gateway.LiveSession
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
@@ -114,7 +135,14 @@ data class DshSettingsUiState(
     val credentials: Map<String, LiveSession.CredentialStatus> = emptyMap(),
     val providerDirectory: List<LiveSession.ProviderDirectoryItem> = emptyList(),
     val pluginInventory: LiveSession.PluginInventoryData? = null,
+    val userPlugins: List<LiveSession.UserPluginItem> = emptyList(),
+    val userPluginsBusy: Boolean = false,
+    val marketPlugins: List<LiveSession.MarketPluginItem> = emptyList(),
     val agentPresets: List<LiveSession.AgentPresetItem> = emptyList(),
+    val accountAuthBusy: Boolean = false,
+    val accountAuthStatus: String? = null,
+    val gatewayRestarting: Boolean = false,
+    val canRestartGateway: Boolean = false,
     val syncStatus: String = "未连接网关",
     val connected: Boolean = false,
     val saving: Boolean = false,
@@ -144,6 +172,7 @@ private enum class SettingsPage(val title: String) {
     PERSONALIZATION("个性化"),
     CHAT_DISPLAY("工作步骤与展示"),
     CONVERSATION("发送行为"),
+    USER_PLUGINS("插件"),
     PLUGINS("内置插件"),
     PRESETS("Agent 预设"),
     SYSTEM("系统与存储"),
@@ -176,9 +205,11 @@ private data class SearchSettingEntry(
  * - 首页：圆形返回键 + 大号「设置」标题 + 「搜索设置」胶囊框 + 账号与引擎卡片 + AI / 能力 / 对话与展示 / 系统 分组卡片
  * - 二级子页：模型（简约：已添加提供商 + 添加模型提供商）、权限、个性化、工作步骤与展示、发送行为、内置插件、Agent 预设、账号、引擎与存储
  */
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun SettingsScreen(
     dsh: DshSettingsUiState,
+    embedded: Boolean = false,
     onClose: () -> Unit,
     onDisconnect: () -> Unit,
     onRefresh: () -> Unit,
@@ -204,13 +235,30 @@ internal fun SettingsScreen(
     ) -> Result<List<LiveSession.DiscoveredModel>> = { _, _, _, _, _ ->
         Result.failure(IllegalStateException("网关未连接"))
     },
+    onStartAccountLogin: (onOpenUrl: (String) -> Unit) -> Unit = {},
+    onCancelAccountLogin: () -> Unit = {},
+    onSignOutAccount: () -> Unit = {},
+    onRestartGateway: () -> Unit = {},
+    onToggleUserPlugin: (pluginId: String, enabled: Boolean) -> Unit = { _, _ -> },
+    onToggleInventoryPlugin: (entryId: String, moduleName: String, enabled: Boolean) -> Unit = { _, _, _ -> },
+    onInstallUserPlugin: (packageSpec: String) -> Unit = {},
+    onUninstallUserPlugin: (pluginId: String) -> Unit = {},
+    onSearchMarketPlugins: (query: String) -> Unit = {},
 ) {
+    val context = LocalContext.current
     var currentPage by remember { mutableStateOf(SettingsPage.HOME) }
     var searchQuery by remember { mutableStateOf("") }
     var pluginSearch by remember { mutableStateOf("") }
+    var userPluginSearch by remember { mutableStateOf("") }
     var selectedPresetFilter by remember { mutableStateOf("default") }
     var showMoreFonts by remember { mutableStateOf(false) }
     var confirmDisconnect by remember { mutableStateOf(false) }
+    var confirmSignOut by remember { mutableStateOf(false) }
+    var showInstallPluginDialog by remember { mutableStateOf(false) }
+    var installPluginInput by remember { mutableStateOf("") }
+    var confirmUninstallPluginId by remember { mutableStateOf<String?>(null) }
+    var showAllExperimental by remember { mutableStateOf(false) }
+    val expandedPluginConfigs = remember { mutableStateMapOf<String, Boolean>() }
 
     var editingTextField by remember { mutableStateOf<Triple<DshSettingsSnapshot.Namespace, SchemaField, String>?>(null) }
     var editingProvider by remember { mutableStateOf<AddedProviderCardModel?>(null) }
@@ -255,6 +303,121 @@ internal fun SettingsScreen(
         )
     }
 
+    if (confirmSignOut) {
+        AlertDialog(
+            onDismissRequest = { confirmSignOut = false },
+            containerColor = SurfaceWhite,
+            titleContentColor = TextWhite,
+            textContentColor = TextWhite,
+            title = { Text("退出 DeepSeek 登录", color = TextWhite) },
+            text = { Text("退出后将无法使用账号登录态模型，正在运行的账号任务会停止，确定退出吗？", color = TextGray, fontSize = 14.sp) },
+            confirmButton = {
+                TextButton(onClick = { confirmSignOut = false; onSignOutAccount() }) {
+                    Text("退出登录", color = Color(0xFFDC2626))
+                }
+            },
+            dismissButton = { TextButton(onClick = { confirmSignOut = false }) { Text("取消", color = LinkBlue) } },
+        )
+    }
+
+    confirmUninstallPluginId?.let { targetPluginId ->
+        AlertDialog(
+            onDismissRequest = { confirmUninstallPluginId = null },
+            containerColor = SurfaceWhite,
+            titleContentColor = TextWhite,
+            textContentColor = TextWhite,
+            title = { Text("删除插件", color = TextWhite) },
+            text = { Text("确定要删除插件「$targetPluginId」吗？删除后相关扩展能力将不可用。", color = TextGray, fontSize = 14.sp) },
+            confirmButton = {
+                TextButton(onClick = {
+                    val id = targetPluginId
+                    confirmUninstallPluginId = null
+                    onUninstallUserPlugin(id)
+                }) {
+                    Text("删除", color = Color(0xFFDC2626))
+                }
+            },
+            dismissButton = { TextButton(onClick = { confirmUninstallPluginId = null }) { Text("取消", color = LinkBlue) } },
+        )
+    }
+
+    if (showInstallPluginDialog) {
+        AlertDialog(
+            onDismissRequest = { if (!dsh.userPluginsBusy) showInstallPluginDialog = false },
+            containerColor = SurfaceWhite,
+            titleContentColor = TextWhite,
+            textContentColor = TextWhite,
+            title = { Text("下载并安装插件", color = TextWhite) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text("输入插件包名或安装标识（如 npm 包名），由网关下载安装。", color = TextGray, fontSize = 13.sp)
+                    OutlinedTextField(
+                        value = installPluginInput,
+                        onValueChange = { installPluginInput = it },
+                        singleLine = true,
+                        placeholder = { Text("例如 @scope/dsh-plugin-xxx", color = TextGray) },
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    if (dsh.marketPlugins.isNotEmpty()) {
+                        Text("可用插件目录", fontSize = 12.5.sp, fontWeight = FontWeight.Medium, color = TextGray)
+                        Column(
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            dsh.marketPlugins.take(5).forEach { mp ->
+                                Surface(
+                                    shape = RoundedCornerShape(10.dp),
+                                    color = ChipBg,
+                                    border = BorderStroke(1.dp, BorderLight),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clip(RoundedCornerShape(10.dp))
+                                        .clickable(enabled = !mp.installed) { installPluginInput = mp.id },
+                                ) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                                    ) {
+                                        Column(Modifier.weight(1f)) {
+                                            Text(mp.name, fontSize = 13.sp, fontWeight = FontWeight.Medium, color = TextWhite)
+                                            if (mp.description.isNotBlank()) {
+                                                Text(mp.description, fontSize = 11.5.sp, color = TextGray, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                            }
+                                        }
+                                        if (mp.installed) {
+                                            Text("已安装", fontSize = 11.5.sp, color = Color(0xFF10B981))
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    enabled = installPluginInput.isNotBlank() && !dsh.userPluginsBusy,
+                    onClick = {
+                        val spec = installPluginInput.trim()
+                        showInstallPluginDialog = false
+                        installPluginInput = ""
+                        onInstallUserPlugin(spec)
+                    },
+                ) {
+                    Text("下载安装", color = LinkBlue)
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    enabled = !dsh.userPluginsBusy,
+                    onClick = { showInstallPluginDialog = false },
+                ) {
+                    Text("取消", color = TextGray)
+                }
+            },
+        )
+    }
+
     editingTextField?.let { (ns, field, initialVal) ->
         FieldEditDialog(
             title = DshSettingsSnapshot.localizedFieldLabel(field.key),
@@ -280,6 +443,7 @@ internal fun SettingsScreen(
         ProviderEditorPage(
             provider = prov,
             dsh = dsh,
+            embedded = embedded,
             onDiscoverModels = onDiscoverModels,
             onSave = { newKey, clearKey, newBaseUrl, customDisplayName, customProto, modelsArray, resetModels, dsThinking, dsEffort ->
                 if (clearKey && prov.credRef.isNotBlank()) {
@@ -342,6 +506,7 @@ internal fun SettingsScreen(
         AddProviderPage(
             catalogOptions = availableCatalog,
             connected = dsh.connected,
+            embedded = embedded,
             onDiscoverModels = onDiscoverModels,
             onAddCatalog = { item, apiKey, baseUrl, modelsArray ->
                 val credRef = derivedCredRef(item.provider)
@@ -412,10 +577,14 @@ internal fun SettingsScreen(
     val langDisplay = if (uiPrefs.language.startsWith("en", true)) "英文" else "简体中文"
 
     Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .background(BgBlack)
-            .statusBarsPadding(),
+        modifier = if (embedded) {
+            Modifier.fillMaxSize()
+        } else {
+            Modifier
+                .fillMaxSize()
+                .background(BgBlack)
+                .statusBarsPadding()
+        },
     ) {
         // 顶部返回圈按钮 + 右侧状态/快捷操作
         Row(
@@ -520,7 +689,7 @@ internal fun SettingsScreen(
 
         LazyColumn(
             modifier = Modifier.fillMaxSize(),
-            contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 28.dp),
+            contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 4.dp, bottom = if (embedded) 94.dp else 28.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp),
         ) {
             when (currentPage) {
@@ -589,6 +758,9 @@ internal fun SettingsScreen(
                             },
                             SearchSettingEntry("繁忙时发送行为", "排队发送或立即插话", Icons.Filled.SwapHoriz, iconBlueBg, iconBlueTint, "发送 排队 插话 繁忙 投递") {
                                 currentPage = SettingsPage.CONVERSATION
+                            },
+                            SearchSettingEntry("插件", "插件启停用开关、下载安装与删除管理", Icons.Filled.Widgets, iconAmberBg, iconAmberTint, "插件 扩展 下载 安装 删除 启停 开关") {
+                                currentPage = SettingsPage.USER_PLUGINS
                             },
                             SearchSettingEntry("内置插件", "查看内置部署插件列表与参数", Icons.Filled.Extension, iconAmberBg, iconAmberTint, "内置插件 扩展 工具 mcp 角色") {
                                 currentPage = SettingsPage.PLUGINS
@@ -659,15 +831,14 @@ internal fun SettingsScreen(
                                         .clickable { currentPage = SettingsPage.ACCOUNT }
                                         .padding(horizontal = 16.dp, vertical = 14.dp),
                                 ) {
-                                    Box(
-                                        contentAlignment = Alignment.Center,
-                                        modifier = Modifier
-                                            .size(44.dp)
-                                            .clip(CircleShape)
-                                            .background(iconBlueBg),
-                                    ) {
-                                        Icon(Icons.Filled.Person, contentDescription = null, tint = iconBlueTint, modifier = Modifier.size(24.dp))
-                                    }
+                                    AccountAvatar(
+                                        avatarUrl = acc?.avatarUrl,
+                                        displayName = acc?.displayName.orEmpty(),
+                                        signedIn = acc?.signedIn == true,
+                                        size = 44.dp,
+                                        fallbackBg = iconBlueBg,
+                                        fallbackTint = iconBlueTint,
+                                    )
                                     Spacer(Modifier.width(14.dp))
                                     Column(Modifier.weight(1f)) {
                                         Text(accTitle, fontSize = 16.5.sp, fontWeight = FontWeight.SemiBold, color = TextWhite)
@@ -753,6 +924,17 @@ internal fun SettingsScreen(
                             SettingsGroupHeader("能力")
                             Spacer(Modifier.height(6.dp))
                             SettingsGroupCard {
+                                val userPluginCount = dsh.userPlugins.size
+                                val enabledUserPlugins = dsh.userPlugins.count { it.enabled }
+                                SettingsNavRow(
+                                    icon = Icons.Filled.Widgets,
+                                    iconBg = iconAmberBg,
+                                    iconTint = iconAmberTint,
+                                    title = "插件",
+                                    trailingText = if (userPluginCount > 0) "$enabledUserPlugins/$userPluginCount 已启用" else "",
+                                    onClick = { currentPage = SettingsPage.USER_PLUGINS },
+                                )
+                                SettingsRowDivider()
                                 val pluginCount = dsh.pluginInventory?.let { inv ->
                                     if (inv.agentPresets.isNotEmpty()) inv.agentPresets.firstOrNull { it.isDefault }?.rows?.size ?: inv.entries.size
                                     else inv.entries.size
@@ -1130,6 +1312,372 @@ internal fun SettingsScreen(
                     }
                 }
 
+                // ==================== 二级页：插件（对齐官方：内置插件配置 / 实验性插件 / 已安装插件） ====================
+                SettingsPage.USER_PLUGINS -> {
+                    item(key = "sub-up-header") {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Surface(
+                                shape = RoundedCornerShape(22.dp),
+                                color = SurfaceWhite,
+                                border = BorderStroke(1.dp, BorderLight),
+                                modifier = Modifier.weight(1f),
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                                ) {
+                                    Icon(Icons.Filled.Search, contentDescription = null, tint = TextGray, modifier = Modifier.size(17.dp))
+                                    Spacer(Modifier.width(8.dp))
+                                    BasicTextField(
+                                        value = userPluginSearch,
+                                        onValueChange = { userPluginSearch = it },
+                                        singleLine = true,
+                                        cursorBrush = SolidColor(LinkBlue),
+                                        textStyle = TextStyle(color = TextWhite, fontSize = 14.sp),
+                                        modifier = Modifier.weight(1f),
+                                        decorationBox = { inner ->
+                                            if (userPluginSearch.isEmpty()) Text("搜索插件", color = TextGray, fontSize = 14.sp)
+                                            inner()
+                                        },
+                                    )
+                                    if (userPluginSearch.isNotEmpty()) {
+                                        Icon(Icons.Filled.Close, contentDescription = "清除", tint = TextGray, modifier = Modifier.size(16.dp).clickable { userPluginSearch = "" })
+                                    }
+                                }
+                            }
+                            Surface(
+                                shape = RoundedCornerShape(22.dp),
+                                color = LinkBlue.copy(alpha = 0.14f),
+                                border = BorderStroke(1.dp, LinkBlue.copy(alpha = 0.4f)),
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(22.dp))
+                                    .clickable(enabled = dsh.connected && !dsh.userPluginsBusy) {
+                                        onSearchMarketPlugins("")
+                                        showInstallPluginDialog = true
+                                    },
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    modifier = Modifier.padding(horizontal = 13.dp, vertical = 10.dp),
+                                ) {
+                                    if (dsh.userPluginsBusy) {
+                                        CircularProgressIndicator(modifier = Modifier.size(15.dp), strokeWidth = 2.dp, color = LinkBlue)
+                                    } else {
+                                        Icon(Icons.Filled.Add, contentDescription = null, tint = LinkBlue, modifier = Modifier.size(17.dp))
+                                    }
+                                    Spacer(Modifier.width(4.dp))
+                                    Text("添加插件", fontSize = 13.sp, fontWeight = FontWeight.Medium, color = LinkBlue)
+                                }
+                            }
+                        }
+                    }
+
+                    // 1) 内置插件配置（子智能体 / 网页搜索与获取 / Agent 循环 / 终端等可配置命名空间）
+                    val allPluginNamespaces = settings?.namespaces.orEmpty()
+                        .filter { it.section == TabSection.PLUGINS }
+                    val configOrder = listOf("subagent", "subagent-model-selection", "web-search", "web-fetch", "agent-loop", "shell")
+                    val builtInConfigNamespaces = allPluginNamespaces
+                        .sortedBy { ns -> configOrder.indexOf(ns.ns).let { if (it >= 0) it else 999 } }
+                        .filter { ns ->
+                            val title = DshSettingsSnapshot.localizedPluginTitle(ns.ns, ns.displayName)
+                            userPluginSearch.isBlank() ||
+                                title.contains(userPluginSearch, true) ||
+                                ns.ns.contains(userPluginSearch, true)
+                        }
+                    if (builtInConfigNamespaces.isNotEmpty()) {
+                        item(key = "sub-up-builtin-cfg-hdr") {
+                            SettingsGroupHeader("内置插件配置")
+                        }
+                        item(key = "sub-up-builtin-cfg-list") {
+                            SettingsGroupCard {
+                                builtInConfigNamespaces.forEachIndexed { idx, ns ->
+                                    if (idx > 0) SettingsRowDivider()
+                                    val expanded = expandedPluginConfigs[ns.ns] ?: false
+                                    val cfgTitle = when (ns.ns) {
+                                        "subagent" -> "子智能体"
+                                        "subagent-model-selection" -> "子智能体可用模型"
+                                        "web-search" -> "网页搜索"
+                                        "web-fetch" -> "网页获取"
+                                        "agent-loop" -> "Agent 循环"
+                                        "shell" -> "终端"
+                                        else -> DshSettingsSnapshot.localizedPluginTitle(ns.ns, ns.displayName)
+                                    }
+                                    val cfgDesc = when (ns.ns) {
+                                        "subagent" -> "设置子智能体的递归层级、数量和模型。"
+                                        "subagent-model-selection" -> "配置子智能体允许调用的模型范围。"
+                                        "web-search" -> "选择网页搜索使用的提供方。"
+                                        "web-fetch" -> "选择网页获取使用的提供方。"
+                                        "agent-loop" -> "控制 Agent 派发工具调用的方式。"
+                                        "shell" -> "限制每条命令最多能跑多久、最多输出多少内容。"
+                                        else -> "点击展开配置参数"
+                                    }
+                                    val (cfgIcon, cfgBg, cfgTint) = when (ns.ns) {
+                                        "subagent", "subagent-model-selection" -> Triple(Icons.Filled.Hub, iconBlueBg, iconBlueTint)
+                                        "web-search", "web-fetch" -> Triple(Icons.Filled.Search, iconBlueBg, iconBlueTint)
+                                        "agent-loop" -> Triple(Icons.Filled.AutoAwesome, iconPurpleBg, iconPurpleTint)
+                                        "shell" -> Triple(Icons.Filled.Storage, iconSlateBg, iconSlateTint)
+                                        else -> Triple(Icons.Filled.Tune, iconAmberBg, iconAmberTint)
+                                    }
+                                    Column(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .clickable { expandedPluginConfigs[ns.ns] = !expanded }
+                                            .padding(horizontal = 14.dp, vertical = 12.dp),
+                                    ) {
+                                        Row(verticalAlignment = Alignment.CenterVertically) {
+                                            IconBadge(cfgIcon, cfgBg, cfgTint)
+                                            Spacer(Modifier.width(12.dp))
+                                            Column(Modifier.weight(1f)) {
+                                                Text(cfgTitle, fontSize = 15.sp, fontWeight = FontWeight.SemiBold, color = TextWhite)
+                                                Spacer(Modifier.height(2.dp))
+                                                Text(cfgDesc, fontSize = 12.5.sp, color = TextGray, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                                            }
+                                            Icon(
+                                                if (expanded) Icons.Filled.KeyboardArrowUp else Icons.Filled.KeyboardArrowDown,
+                                                contentDescription = null,
+                                                tint = TextGray,
+                                                modifier = Modifier.size(18.dp),
+                                            )
+                                        }
+                                        if (expanded) {
+                                            HorizontalDivider(Modifier.padding(vertical = 10.dp), color = BorderLight.copy(alpha = 0.6f))
+                                            SchemaNamespaceFields(
+                                                ns = ns,
+                                                writable = writable,
+                                                onMutate = onMutateSetting,
+                                                onEditText = { f, cur -> editingTextField = Triple(ns, f, cur) },
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // 2) 实验性插件（从 pluginInventory 中提取 experimental 标记条目，带「实验性」标签与滑块开关）
+                    val allInventoryRows = buildList {
+                        val inv = dsh.pluginInventory
+                        if (inv != null) {
+                            addAll(inv.entries)
+                            inv.agentPresets.forEach { addAll(it.rows) }
+                        }
+                    }.distinctBy { it.moduleName }
+                    val experimentalPlugins = allInventoryRows
+                        .filter { it.experimental }
+                        .filter { item ->
+                            val title = DshSettingsSnapshot.localizedPluginTitle(item.moduleName, item.title)
+                            val desc = sanitizeChineseHint(item.description)
+                            userPluginSearch.isBlank() ||
+                                title.contains(userPluginSearch, true) ||
+                                desc.contains(userPluginSearch, true) ||
+                                item.moduleName.contains(userPluginSearch, true)
+                        }
+                    if (experimentalPlugins.isNotEmpty()) {
+                        item(key = "sub-up-exp-hdr") {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier.fillMaxWidth().padding(top = 4.dp),
+                            ) {
+                                Text(
+                                    text = "实验性插件",
+                                    fontSize = 13.5.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    color = TextGray,
+                                    modifier = Modifier.weight(1f).padding(start = 6.dp),
+                                )
+                                if (experimentalPlugins.size > 4) {
+                                    Text(
+                                        text = if (showAllExperimental) "收起" else "更多 >",
+                                        fontSize = 12.5.sp,
+                                        color = TextGray,
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(8.dp))
+                                            .clickable { showAllExperimental = !showAllExperimental }
+                                            .padding(horizontal = 6.dp, vertical = 2.dp),
+                                    )
+                                }
+                            }
+                        }
+                        val visibleExp = if (showAllExperimental || userPluginSearch.isNotBlank()) experimentalPlugins else experimentalPlugins.take(4)
+                        items(visibleExp, key = { "exp-plugin#${it.moduleName}" }) { item ->
+                            val zhTitle = DshSettingsSnapshot.localizedPluginTitle(item.moduleName, item.title)
+                            val zhDesc = localizedPluginDescription(item.moduleName, item.description)
+                            val matchingNs = findMatchingNamespaceForPlugin(item.moduleName, allPluginNamespaces)
+                            val expanded = expandedPlugins[item.moduleName] ?: false
+                            Surface(
+                                shape = RoundedCornerShape(16.dp),
+                                color = SurfaceWhite,
+                                border = BorderStroke(1.dp, BorderLight.copy(alpha = 0.85f)),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(16.dp))
+                                    .clickable(enabled = matchingNs != null) { expandedPlugins[item.moduleName] = !expanded },
+                            ) {
+                                Column(Modifier.padding(horizontal = 14.dp, vertical = 12.dp)) {
+                                    Row(verticalAlignment = Alignment.CenterVertically) {
+                                        IconBadge(Icons.Filled.Extension, iconBlueBg, iconBlueTint)
+                                        Spacer(Modifier.width(12.dp))
+                                        Column(Modifier.weight(1f)) {
+                                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                                Text(zhTitle, fontSize = 15.sp, fontWeight = FontWeight.SemiBold, color = TextWhite, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                                Surface(
+                                                    shape = RoundedCornerShape(6.dp),
+                                                    color = LinkBlue.copy(alpha = 0.14f),
+                                                ) {
+                                                    Text(
+                                                        "实验性",
+                                                        fontSize = 10.5.sp,
+                                                        fontWeight = FontWeight.Medium,
+                                                        color = LinkBlue,
+                                                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                                                    )
+                                                }
+                                            }
+                                            if (zhDesc.isNotBlank()) {
+                                                Spacer(Modifier.height(3.dp))
+                                                Text(zhDesc, fontSize = 12.5.sp, lineHeight = 17.sp, color = TextGray, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                                            }
+                                        }
+                                        Spacer(Modifier.width(8.dp))
+                                        Switch(
+                                            checked = item.enabled,
+                                            enabled = dsh.connected,
+                                            onCheckedChange = { onToggleInventoryPlugin(item.entryId, item.moduleName, it) },
+                                            colors = SwitchDefaults.colors(
+                                                checkedThumbColor = Color.White,
+                                                checkedTrackColor = LinkBlue,
+                                            ),
+                                        )
+                                    }
+                                    if (expanded && matchingNs != null) {
+                                        HorizontalDivider(Modifier.padding(vertical = 10.dp), color = BorderLight.copy(alpha = 0.6f))
+                                        SchemaNamespaceFields(
+                                            ns = matchingNs,
+                                            writable = writable,
+                                            onMutate = onMutateSetting,
+                                            onEditText = { f, cur -> editingTextField = Triple(matchingNs, f, cur) },
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // 3) 已安装插件（非内置插件，合并 dsh.userPlugins 与 pluginInventory 非内置项）
+                    val inventoryInstalled = allInventoryRows
+                        .filter { !it.builtIn && !it.experimental }
+                        .map { item ->
+                            LiveSession.UserPluginItem(
+                                id = item.moduleName,
+                                name = DshSettingsSnapshot.localizedPluginTitle(item.moduleName, item.title),
+                                version = item.version,
+                                description = localizedPluginDescription(item.moduleName, item.description),
+                                enabled = item.enabled,
+                                source = item.origin,
+                            )
+                        }
+                    val mergedInstalled = (dsh.userPlugins + inventoryInstalled)
+                        .distinctBy { it.id }
+                        .filter { item ->
+                            userPluginSearch.isBlank() ||
+                                item.name.contains(userPluginSearch, true) ||
+                                item.id.contains(userPluginSearch, true) ||
+                                item.description.contains(userPluginSearch, true)
+                        }
+
+                    item(key = "sub-up-installed-hdr") {
+                        SettingsGroupHeader("已安装插件")
+                    }
+
+                    if (mergedInstalled.isEmpty()) {
+                        item(key = "sub-up-empty") {
+                            EmptySectionHint(
+                                if (!dsh.connected) "连接网关后可查看与管理已安装插件"
+                                else if (userPluginSearch.isBlank()) "暂无已安装的第三方插件，点击右上角「添加插件」下载安装"
+                                else "未找到匹配的已安装插件",
+                            )
+                        }
+                    } else {
+                        items(mergedInstalled, key = { "user-plugin#${it.id}" }) { plugin ->
+                            Surface(
+                                shape = RoundedCornerShape(16.dp),
+                                color = SurfaceWhite,
+                                border = BorderStroke(1.dp, BorderLight.copy(alpha = 0.85f)),
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+                                ) {
+                                    IconBadge(Icons.Filled.Widgets, iconPurpleBg, iconPurpleTint)
+                                    Spacer(Modifier.width(12.dp))
+                                    Column(Modifier.weight(1f)) {
+                                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                            Text(
+                                                text = plugin.name,
+                                                fontSize = 15.sp,
+                                                fontWeight = FontWeight.SemiBold,
+                                                color = TextWhite,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                            )
+                                            if (plugin.version.isNotBlank()) {
+                                                Text(
+                                                    text = "v${plugin.version}",
+                                                    fontSize = 11.5.sp,
+                                                    color = TextGray,
+                                                )
+                                            }
+                                        }
+                                        if (plugin.description.isNotBlank()) {
+                                            Spacer(Modifier.height(3.dp))
+                                            Text(
+                                                text = plugin.description,
+                                                fontSize = 12.5.sp,
+                                                lineHeight = 17.sp,
+                                                color = TextGray,
+                                                maxLines = 2,
+                                                overflow = TextOverflow.Ellipsis,
+                                            )
+                                        }
+                                        if (plugin.id != plugin.name) {
+                                            Spacer(Modifier.height(2.dp))
+                                            Text(plugin.id, fontSize = 11.sp, color = TextGray.copy(alpha = 0.8f), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                        }
+                                    }
+                                    Spacer(Modifier.width(6.dp))
+                                    IconButton(
+                                        onClick = { confirmUninstallPluginId = plugin.id },
+                                        enabled = dsh.connected && !dsh.userPluginsBusy,
+                                        modifier = Modifier.size(34.dp),
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Filled.DeleteOutline,
+                                            contentDescription = "删除插件",
+                                            tint = Color(0xFFDC2626),
+                                            modifier = Modifier.size(19.dp),
+                                        )
+                                    }
+                                    Spacer(Modifier.width(4.dp))
+                                    Switch(
+                                        checked = plugin.enabled,
+                                        enabled = dsh.connected && !dsh.userPluginsBusy,
+                                        onCheckedChange = { onToggleUserPlugin(plugin.id, it) },
+                                        colors = SwitchDefaults.colors(
+                                            checkedThumbColor = Color.White,
+                                            checkedTrackColor = LinkBlue,
+                                        ),
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+
                 // ==================== 二级页：内置插件 ====================
                 SettingsPage.PLUGINS -> {
                     item(key = "sub-plg-search") {
@@ -1323,26 +1871,123 @@ internal fun SettingsScreen(
                     item(key = "sub-acc") {
                         val acc = dsh.account
                         SettingsCard(title = "DeepSeek 账号与额度") {
-                            if (acc == null) {
+                            if (acc == null && !dsh.connected) {
                                 Text(
-                                    if (dsh.connected) "尚未获取到账号信息，可点击右上角同步刷新" else "连接网关后可查看账号登录态与余额",
+                                    "连接网关后可查看账号登录态与余额",
                                     color = TextGray,
                                     fontSize = 13.5.sp,
                                 )
                             } else {
-                                InfoKVRow("登录状态", if (acc.signedIn) "已登录" else "未登录")
-                                InfoKVRow("账号名称", acc.displayName)
-                                InfoKVRow("联系方式", acc.displayContact)
-                                if (acc.recharge.isEmpty() && acc.bonus.isEmpty()) {
-                                    InfoKVRow("钱包余额", "—")
-                                } else {
-                                    acc.recharge.forEach { w ->
-                                        val sym = if (w.currency.equals("USD", true)) "$" else "¥"
-                                        InfoKVRow("充值钱包", "$sym${w.balance}")
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(bottom = 12.dp),
+                                ) {
+                                    AccountAvatar(
+                                        avatarUrl = acc?.avatarUrl,
+                                        displayName = acc?.displayName.orEmpty(),
+                                        signedIn = acc?.signedIn == true,
+                                        size = 54.dp,
+                                        fallbackBg = iconBlueBg,
+                                        fallbackTint = iconBlueTint,
+                                    )
+                                    Spacer(Modifier.width(14.dp))
+                                    Column(Modifier.weight(1f)) {
+                                        Text(
+                                            text = if (acc?.signedIn == true) acc.displayName else "未登录 DeepSeek 账号",
+                                            fontSize = 16.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = TextWhite,
+                                        )
+                                        Spacer(Modifier.height(2.dp))
+                                        Text(
+                                            text = if (acc?.signedIn == true) acc.displayContact else "点击下方按钮跳转浏览器完成授权登录",
+                                            fontSize = 12.5.sp,
+                                            color = TextGray,
+                                        )
                                     }
-                                    acc.bonus.forEach { w ->
-                                        val sym = if (w.currency.equals("USD", true)) "$" else "¥"
-                                        InfoKVRow("赠送额度", "$sym${w.balance}")
+                                }
+                                if (acc != null) {
+                                    InfoKVRow("登录状态", if (acc.signedIn) "已登录" else "未登录")
+                                    if (acc.signedIn) {
+                                        InfoKVRow("账号名称", acc.displayName)
+                                        InfoKVRow("联系方式", acc.displayContact)
+                                        if (acc.recharge.isEmpty() && acc.bonus.isEmpty()) {
+                                            InfoKVRow("钱包余额", "—")
+                                        } else {
+                                            acc.recharge.forEach { w ->
+                                                val sym = if (w.currency.equals("USD", true)) "$" else "¥"
+                                                InfoKVRow("充值钱包", "$sym${w.balance}")
+                                            }
+                                            acc.bonus.forEach { w ->
+                                                val sym = if (w.currency.equals("USD", true)) "$" else "¥"
+                                                InfoKVRow("赠送额度", "$sym${w.balance}")
+                                            }
+                                        }
+                                    }
+                                }
+                                if (dsh.accountAuthBusy && !dsh.accountAuthStatus.isNullOrBlank()) {
+                                    Spacer(Modifier.height(10.dp))
+                                    Row(verticalAlignment = Alignment.CenterVertically) {
+                                        CircularProgressIndicator(modifier = Modifier.size(14.dp), strokeWidth = 2.dp, color = LinkBlue)
+                                        Spacer(Modifier.width(8.dp))
+                                        Text(dsh.accountAuthStatus.orEmpty(), fontSize = 12.5.sp, color = LinkBlue, modifier = Modifier.weight(1f))
+                                    }
+                                }
+                                if (dsh.connected) {
+                                    Spacer(Modifier.height(14.dp))
+                                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                        if (acc?.signedIn == true) {
+                                            Surface(
+                                                shape = RoundedCornerShape(10.dp),
+                                                color = Color(0xFFDC2626).copy(alpha = 0.1f),
+                                                border = BorderStroke(1.dp, Color(0xFFDC2626).copy(alpha = 0.3f)),
+                                                modifier = Modifier.clip(RoundedCornerShape(10.dp)).clickable { confirmSignOut = true },
+                                            ) {
+                                                Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)) {
+                                                    Icon(Icons.Filled.Logout, contentDescription = null, tint = Color(0xFFDC2626), modifier = Modifier.size(15.dp))
+                                                    Spacer(Modifier.width(5.dp))
+                                                    Text("退出登录", fontSize = 13.sp, color = Color(0xFFDC2626))
+                                                }
+                                            }
+                                        } else if (dsh.accountAuthBusy) {
+                                            Surface(
+                                                shape = RoundedCornerShape(10.dp),
+                                                color = ChipBg,
+                                                border = BorderStroke(1.dp, BorderLight),
+                                                modifier = Modifier.clip(RoundedCornerShape(10.dp)).clickable(onClick = onCancelAccountLogin),
+                                            ) {
+                                                Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)) {
+                                                    Icon(Icons.Filled.Close, contentDescription = null, tint = TextGray, modifier = Modifier.size(15.dp))
+                                                    Spacer(Modifier.width(5.dp))
+                                                    Text("取消授权", fontSize = 13.sp, color = TextGray)
+                                                }
+                                            }
+                                        } else {
+                                            Surface(
+                                                shape = RoundedCornerShape(10.dp),
+                                                color = LinkBlue,
+                                                modifier = Modifier
+                                                    .clip(RoundedCornerShape(10.dp))
+                                                    .clickable {
+                                                        onStartAccountLogin { url ->
+                                                            runCatching {
+                                                                val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url)).apply {
+                                                                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                                                }
+                                                                context.startActivity(intent)
+                                                            }
+                                                        }
+                                                    },
+                                            ) {
+                                                Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(horizontal = 14.dp, vertical = 9.dp)) {
+                                                    Icon(Icons.Filled.Login, contentDescription = null, tint = Color.White, modifier = Modifier.size(15.dp))
+                                                    Spacer(Modifier.width(6.dp))
+                                                    Text("登录 DeepSeek 账号", fontSize = 13.sp, fontWeight = FontWeight.Medium, color = Color.White)
+                                                }
+                                            }
+                                        }
                                     }
                                 }
                             }
@@ -1360,7 +2005,10 @@ internal fun SettingsScreen(
                             InfoKVRow("引擎版本", dsh.appVersion)
                             if (dsh.sessionCwd.isNotBlank()) InfoKVRow("工作目录", dsh.sessionCwd)
                             Spacer(Modifier.height(12.dp))
-                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
                                 if (dsh.connected) {
                                     Surface(
                                         shape = RoundedCornerShape(10.dp),
@@ -1372,6 +2020,30 @@ internal fun SettingsScreen(
                                             Icon(Icons.Filled.Description, contentDescription = null, tint = TextWhite, modifier = Modifier.size(15.dp))
                                             Spacer(Modifier.width(5.dp))
                                             Text("打开配置文件", fontSize = 13.sp, color = TextWhite)
+                                        }
+                                    }
+                                    if (dsh.canRestartGateway) {
+                                        Surface(
+                                            shape = RoundedCornerShape(10.dp),
+                                            color = LinkBlue.copy(alpha = 0.12f),
+                                            border = BorderStroke(1.dp, LinkBlue.copy(alpha = 0.35f)),
+                                            modifier = Modifier
+                                                .clip(RoundedCornerShape(10.dp))
+                                                .clickable(enabled = !dsh.gatewayRestarting, onClick = onRestartGateway),
+                                        ) {
+                                            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)) {
+                                                if (dsh.gatewayRestarting) {
+                                                    CircularProgressIndicator(modifier = Modifier.size(14.dp), strokeWidth = 2.dp, color = LinkBlue)
+                                                } else {
+                                                    Icon(Icons.Filled.RestartAlt, contentDescription = null, tint = LinkBlue, modifier = Modifier.size(15.dp))
+                                                }
+                                                Spacer(Modifier.width(5.dp))
+                                                Text(
+                                                    if (dsh.gatewayRestarting) "正在重启…" else "重启网关",
+                                                    fontSize = 13.sp,
+                                                    color = LinkBlue,
+                                                )
+                                            }
                                         }
                                     }
                                     Surface(
@@ -2061,5 +2733,74 @@ private fun FieldEditDialog(
             TextButton(onClick = onDismiss) { Text("取消", color = TextGray) }
         },
     )
+}
+
+private object AvatarImageCache {
+    private val cache = LruCache<String, ImageBitmap>(16)
+    private val http = okhttp3.OkHttpClient()
+
+    suspend fun load(url: String): ImageBitmap? {
+        cache.get(url)?.let { return it }
+        return withContext(Dispatchers.IO) {
+            runCatching {
+                val req = okhttp3.Request.Builder().url(url).build()
+                http.newCall(req).execute().use { resp ->
+                    if (!resp.isSuccessful) return@use null
+                    val bytes = resp.body?.bytes() ?: return@use null
+                    val bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size) ?: return@use null
+                    bmp.asImageBitmap().also { cache.put(url, it) }
+                }
+            }.getOrNull()
+        }
+    }
+}
+
+@Composable
+private fun AccountAvatar(
+    avatarUrl: String?,
+    displayName: String,
+    signedIn: Boolean,
+    size: androidx.compose.ui.unit.Dp,
+    fallbackBg: Color,
+    fallbackTint: Color,
+) {
+    val cleanUrl = avatarUrl?.trim().takeIf { !it.isNullOrBlank() && (it.startsWith("http://") || it.startsWith("https://")) }
+    var bitmap by remember(cleanUrl) { mutableStateOf<ImageBitmap?>(null) }
+
+    LaunchedEffect(cleanUrl) {
+        bitmap = if (cleanUrl != null) AvatarImageCache.load(cleanUrl) else null
+    }
+
+    Box(
+        contentAlignment = Alignment.Center,
+        modifier = Modifier
+            .size(size)
+            .clip(CircleShape)
+            .background(fallbackBg),
+    ) {
+        val loaded = bitmap
+        if (loaded != null) {
+            Image(
+                bitmap = loaded,
+                contentDescription = displayName.ifBlank { "DeepSeek 账号头像" },
+                contentScale = ContentScale.Crop,
+                modifier = Modifier.fillMaxSize().clip(CircleShape),
+            )
+        } else if (signedIn && displayName.isNotBlank()) {
+            Text(
+                text = displayName.first().uppercase(),
+                fontSize = (size.value * 0.42f).sp,
+                fontWeight = FontWeight.Bold,
+                color = fallbackTint,
+            )
+        } else {
+            Icon(
+                imageVector = Icons.Filled.Person,
+                contentDescription = null,
+                tint = fallbackTint,
+                modifier = Modifier.size(size * 0.55f),
+            )
+        }
+    }
 }
 

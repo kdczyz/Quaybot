@@ -31,6 +31,7 @@ import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.doubleOrNull
 import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.longOrNull
@@ -219,6 +220,7 @@ class LiveSession(
         val localKey: String,
         val text: String,
         val images: Int,
+        val files: Int = 0,
         var failed: String? = null,
     )
     private val optimistic = java.util.concurrent.CopyOnWriteArrayList<Optimistic>()
@@ -239,7 +241,7 @@ class LiveSession(
             } else {
                 ChatTranscript.ChatItem(
                     kind = ChatTranscript.Kind.User, seq = Int.MAX_VALUE,
-                    key = o.localKey, text = o.text, images = o.images,
+                    key = o.localKey, text = o.text, images = o.images, files = o.files,
                     optimistic = true, localKey = o.localKey,
                 )
             }
@@ -263,9 +265,16 @@ class LiveSession(
         return arr.count { b -> (b as? JsonObject)?.str("type") == "image" }
     }
 
+    private fun mdFileCountOf(data: JsonObject): Int {
+        val arr = data["content"] as? JsonArray ?: data["blocks"] as? JsonArray ?: return 0
+        return arr.count { b -> (b as? JsonObject)?.str("type") == "file" }
+    }
+
     /** follow 回灌真实 user/message：配对移除一条同内容的乐观项。 */
-    private fun confirmOptimistic(text: String, images: Int) {
-        val match = optimistic.firstOrNull { it.failed == null && it.text == text && it.images == images }
+    private fun confirmOptimistic(text: String, images: Int, files: Int = 0) {
+        val match = optimistic.firstOrNull {
+            it.failed == null && it.text == text && it.images == images && it.files == files
+        } ?: optimistic.firstOrNull { it.failed == null && it.text == text && it.images == images }
             ?: return
         optimistic.remove(match)
         emitItemsChanged(force = true)
@@ -291,6 +300,31 @@ class LiveSession(
     /** 任务清单（`todos` 投影）：官方对话页在会话顶部展示的计划进度。 */
     private val _todosFlow = MutableStateFlow<List<DshCards.Todo>>(emptyList())
     val todosFlow: StateFlow<List<DshCards.Todo>> = _todosFlow
+
+    /** 服务端官方斜杠命令目录（`commands/list`）。 */
+    data class SlashCommandOption(
+        val name: String,
+        val description: String,
+        val definitionId: String? = null,
+        val inputHint: String? = null,
+        val supportsAttachments: Boolean = false,
+    )
+    private val _commandsFlow = MutableStateFlow<List<SlashCommandOption>>(emptyList())
+    val commandsFlow: StateFlow<List<SlashCommandOption>> = _commandsFlow
+
+    /** 各轮次最终交付产物与改动文件宣告（`deliverables/presented` + `workspace/changes`）。 */
+    private val _deliverablesFlow = MutableStateFlow<Map<Int, DshDeliverables.TurnDeliverables>>(emptyMap())
+    val deliverablesFlow: StateFlow<Map<Int, DshDeliverables.TurnDeliverables>> = _deliverablesFlow
+
+    /** `GET /api/changes.summary` 按事件 seq 缓存的本轮文件改动摘要。 */
+    private val _changesSummaryFlow = MutableStateFlow<Map<Int, DshDeliverables.ChangesSummary>>(emptyMap())
+    val changesSummaryFlow: StateFlow<Map<Int, DshDeliverables.ChangesSummary>> = _changesSummaryFlow
+    private val pendingSummarySeqs = java.util.concurrent.ConcurrentHashMap.newKeySet<Int>()
+
+    /** `GET /api/present.host` 宿主机桌面打开能力信息。 */
+    private val _hostDesktopFlow = MutableStateFlow<DshDeliverables.HostDesktopInfo?>(null)
+    val hostDesktopFlow: StateFlow<DshDeliverables.HostDesktopInfo?> = _hostDesktopFlow
+    @Volatile private var lastDeliverablesVersion = -1
 
     /** 运行中状态与当前 Turn 开始时间戳（实时驱动“深度求索中，用时 Xs”）。 */
     private val _runningFlow = MutableStateFlow(false)
@@ -330,9 +364,13 @@ class LiveSession(
             _approvalsFlow.value = emptyList()
             return
         }
-        _approvalsFlow.value = pendingApprovalsById.values
-            .filter { it.agentId == sid || it.agentId.isBlank() }
-            .toList()
+        val dedup = LinkedHashMap<String, PendingApproval>()
+        for (pa in pendingApprovalsById.values) {
+            if (pa.agentId != sid && pa.agentId.isNotBlank()) continue
+            val key = pa.callId.ifBlank { pa.eventId }
+            dedup[key] = pa
+        }
+        _approvalsFlow.value = dedup.values.toList()
     }
 
     /**
@@ -374,27 +412,17 @@ class LiveSession(
         _cardsFlow.value = mergeCards()
     }
 
-    /** 投影卡片 + waterfall 提问卡 + 工具行卡片合并（同一 callId 以投影已结算/活跃状态优先）。 */
+    /** 投影卡片 + waterfall 提问卡 + 工具行卡片合并（按 callId 与未结算内容签名双重去重）。 */
     private fun mergeCards(): List<DshCards.Card> {
-        val projected = projectedCards
-        val byId = projected.associateBy { it.callId }
-        val out = mutableListOf<DshCards.Card>()
-        out.addAll(projected)
-        val seenIds = HashSet(byId.keys)
         val sid = sessionId
-        for (wf in pendingQuestionWaterfalls.values) {
-            if (sid.isNotBlank() && wf.agentId.isNotBlank() && wf.agentId != sid) continue
-            if (wf.card.callId in seenIds) continue
-            seenIds += wf.card.callId
-            out += wf.card
-        }
-        for ((id, c) in toolCards) {
-            if (id !in seenIds) {
-                seenIds += id
-                out += c
-            }
-        }
-        return out
+        val activeWaterfalls = pendingQuestionWaterfalls.values
+            .filter { wf -> sid.isBlank() || wf.agentId.isBlank() || wf.agentId == sid }
+            .map { it.card }
+        return DshCards.mergeCardsList(
+            projected = projectedCards,
+            waterfalls = activeWaterfalls,
+            toolCards = toolCards.values,
+        )
     }
 
     @Volatile private var projectedCards: List<DshCards.Card> = emptyList()
@@ -636,6 +664,10 @@ class LiveSession(
                 pendingQuestionWaterfalls.remove(matchedWf.eventId)
                 toolCards.remove(callId)
                 toolCards.remove(matchedWf.card.callId)
+                val wfSig = DshCards.activeSignature(matchedWf.card)
+                if (wfSig != null) {
+                    toolCards.entries.removeAll { (_, c) -> DshCards.activeSignature(c) == wfSig }
+                }
                 _cardsFlow.value = mergeCards()
                 refreshCards()
                 return true
@@ -1187,6 +1219,7 @@ class LiveSession(
         sid: String?,
         onLocalReady: (() -> Unit)? = null,
         clearOptimistic: Boolean = true,
+        cwd: String? = null,
     ): Boolean {
         val myGen = ++openGeneration
         sessionOpening = true
@@ -1295,8 +1328,9 @@ class LiveSession(
                 if (!::mux.isInitialized || !_generationReady()) {
                     if (!startReady()) return false
                 }
-                val createdId = createSession()
+                val createdId = createSession(cwd)
                 if (createdId.isBlank() || superseded(myGen)) return false
+                if (!cwd.isNullOrBlank()) sessionCwd = cwd
                 val oldJobs = followJobs.toList()
                 followJobs.clear()
                 oldJobs.forEach { it.cancel() }
@@ -1318,6 +1352,10 @@ class LiveSession(
                 publishApprovals()
                 _cardsFlow.value = mergeCards()
                 _todosFlow.value = emptyList()
+                _deliverablesFlow.value = emptyMap()
+                _changesSummaryFlow.value = emptyMap()
+                pendingSummarySeqs.clear()
+                lastDeliverablesVersion = -1
                 _runningFlow.value = false
                 _turnStartTimeFlow.value = null
                 transcript.reset()
@@ -1361,6 +1399,10 @@ class LiveSession(
             sessionOpened = true
             onLocalReady?.invoke()
             startUsageLoop()
+            scope.launch {
+                fetchSlashCommands()
+                fetchHostDesktopInfo()
+            }
             return true
         } finally {
             if (myGen == openGeneration) {
@@ -1702,7 +1744,7 @@ class LiveSession(
         }
     }
 
-    /** 读取 DSH 服务端权限预设目录（permissionPresets/catalog）。 */
+    /** 读取 DSH 服务端权限预设目录（permissionPresets/catalog），并统一转为中文名称与说明。 */
     suspend fun fetchPermissionCatalog(): List<PermissionOption> {
         if (!::rpc.isInitialized) return _permissionCatalogFlow.value
         return runCatching {
@@ -1710,10 +1752,10 @@ class LiveSession(
             val opts = (v["options"] as? JsonArray).orEmpty().mapNotNull { raw ->
                 val o = raw as? JsonObject ?: return@mapNotNull null
                 val valStr = o.str("value") ?: return@mapNotNull null
-                PermissionOption(
+                localizePermissionOption(
                     value = valStr,
-                    name = o.str("name") ?: valStr,
-                    description = o.str("description") ?: "",
+                    rawName = o.str("name"),
+                    rawDescription = o.str("description"),
                 )
             }
             if (opts.isNotEmpty()) _permissionCatalogFlow.value = opts
@@ -1850,6 +1892,10 @@ class LiveSession(
         val conditional: Boolean = false,
         val fiberPhase: String = "",
         val diagnostic: String = "",
+        val experimental: Boolean = false,
+        val builtIn: Boolean = true,
+        val origin: String = "",
+        val version: String = "",
     )
 
     data class PluginPresetGroup(
@@ -1864,6 +1910,32 @@ class LiveSession(
         val managementAvailable: Boolean = false,
         val entries: List<PluginInventoryItem> = emptyList(),
         val agentPresets: List<PluginPresetGroup> = emptyList(),
+    )
+
+    /** 第三方/用户安装插件条目（非内置插件，来自 `pluginManager/list` 或 `plugin-manager` 配置）。 */
+    data class UserPluginItem(
+        val id: String,
+        val name: String,
+        val version: String = "",
+        val description: String = "",
+        val enabled: Boolean = true,
+        val source: String = "",
+    )
+
+    /** 插件市场/可下载插件条目。 */
+    data class MarketPluginItem(
+        val id: String,
+        val name: String,
+        val version: String = "",
+        val description: String = "",
+        val installed: Boolean = false,
+    )
+
+    /** DeepSeek 账号登录授权尝试状态。 */
+    data class AccountLoginAttempt(
+        val phase: String? = null,
+        val authorizeUrl: String? = null,
+        val error: String? = null,
     )
 
     /** Agent 预设条目（来自 `agentPresetRegistry/list`）。 */
@@ -1974,6 +2046,21 @@ class LiveSession(
                 val title = meta.str("title") ?: ""
                 val desc = meta.str("description") ?: ""
                 val enVal = o.str("enabled")
+                val badges = ((o["badges"] as? JsonArray).orEmpty() + (meta?.get("badges") as? JsonArray).orEmpty())
+                    .mapNotNull { (it as? JsonPrimitive)?.content }
+                val bare = mod.substringAfterLast('/').removePrefix("dsh-")
+                val isExp = o.str("experimental") == "true" ||
+                    meta.str("experimental") == "true" ||
+                    "experimental" in badges ||
+                    bare in setOf(
+                        "voice-input", "sensevoice", "speech-input",
+                        "plugin-index", "custom-plugin-index", "plugin-discovery",
+                        "auto-approval-review", "permission-review", "auto-review",
+                        "pr-worktree", "github-pr", "worktree",
+                    )
+                val origin = o.str("origin") ?: o.str("source") ?: ""
+                val isBuiltIn = o.str("builtIn")?.let { it == "true" }
+                    ?: (origin !in setOf("user", "installed", "npm", "external", "local"))
                 return PluginInventoryItem(
                     entryId = o.str("entryId") ?: mod,
                     moduleName = mod,
@@ -1983,6 +2070,10 @@ class LiveSession(
                     conditional = enVal == "conditional",
                     fiberPhase = o.str("fiberPhase") ?: "",
                     diagnostic = o.str("diagnostic") ?: "",
+                    experimental = isExp,
+                    builtIn = isBuiltIn,
+                    origin = origin,
+                    version = o.str("version") ?: meta.str("version") ?: "",
                 )
             }
             val entries = (v["entries"] as? JsonArray).orEmpty().mapNotNull { (it as? JsonObject)?.let(::parsePluginRow) }
@@ -2036,18 +2127,30 @@ class LiveSession(
         true
     }.getOrDefault(false)
 
+    private fun accountClientMetadata(): JsonObject = buildJsonObject {
+        put("version", "dsh-remote-android/0.1")
+        put("locale", java.util.Locale.getDefault().language.ifBlank { "zh" })
+        put("timezoneOffsetSeconds", java.util.TimeZone.getDefault().rawOffset / 1000)
+    }
+
     /** 读取账号状态（account/getState，无参数）。 */
     suspend fun fetchAccountState(): JsonObject? = runCatching {
         rpc.call("account/getState", buildJsonObject {})
     }.getOrNull()
 
+    /** 解析 `account/getState` 返回中的 `attempt` 字段。 */
+    fun parseAccountAttempt(state: JsonObject?): AccountLoginAttempt? {
+        val att = state?.get("attempt") as? JsonObject ?: return null
+        return AccountLoginAttempt(
+            phase = att.str("phase"),
+            authorizeUrl = att.str("authorizeUrl"),
+            error = att.str("error") ?: att.str("message"),
+        )
+    }
+
     /** 读取账号资料与余额；client 元数据对齐 DSH AccountClientMetadata。 */
     suspend fun fetchAccountDetails(): Pair<JsonObject?, JsonObject?> {
-        val client = buildJsonObject {
-            put("version", "dsh-remote-android/0.1")
-            put("locale", java.util.Locale.getDefault().language.ifBlank { "zh" })
-            put("timezoneOffsetSeconds", java.util.TimeZone.getDefault().rawOffset / 1000)
-        }
+        val client = accountClientMetadata()
         val profile = runCatching {
             rpc.call("account/getProfile", buildJsonObject { put("client", client) })
         }.getOrNull()
@@ -2055,6 +2158,300 @@ class LiveSession(
             rpc.call("account/getBalance", buildJsonObject { put("client", client) })
         }.getOrNull()
         return profile to balance
+    }
+
+    private fun isMethodUnavailableError(t: Throwable): Boolean {
+        val msg = t.message.orEmpty()
+        return msg.contains("not found", ignoreCase = true) ||
+            msg.contains("unknown method", ignoreCase = true) ||
+            msg.contains("METHOD_NOT_FOUND", ignoreCase = true) ||
+            msg.contains("404")
+    }
+
+    /**
+     * 发起 DeepSeek 账号远程登录授权，返回用于手机浏览器跳转的 `authorizeUrl`。
+     */
+    suspend fun startAccountLogin(): Result<String> {
+        if (!::rpc.isInitialized) return Result.failure(IllegalStateException("RPC 尚未就绪"))
+        val origin = baseUrl?.trimEnd('/')?.takeIf { it.isNotBlank() }
+            ?: "http://127.0.0.1:$localPort"
+        val signInArgs = buildJsonObject {
+            put("client", accountClientMetadata())
+            put("callbackOrigin", origin)
+            put("loginSource", "web")
+        }
+        val emptyArgs = buildJsonObject {}
+        val clientArgs = buildJsonObject { put("client", accountClientMetadata()) }
+        val candidates = linkedSetOf(
+            "account/startSignIn",
+            "account/beginSignIn",
+            "account/startLogin",
+            "account/signIn",
+            "account/login",
+            "account/authorize",
+        )
+        var lastErr: Throwable? = null
+
+        suspend fun tryMethods(methods: Iterable<String>): Result<String>? {
+            for (method in methods) {
+                var r = runCatching { rpc.call(method, signInArgs, timeoutMs = 15_000) }
+                if (r.isFailure) {
+                    android.util.Log.w("DshDebug", "try1($method, signInArgs) err=${r.exceptionOrNull()?.message}")
+                }
+                if (r.isFailure && r.exceptionOrNull()?.message?.contains("arguments-invalid", ignoreCase = true) == true) {
+                    val reqArgs = buildJsonObject { put("request", signInArgs) }
+                    r = runCatching { rpc.call(method, reqArgs, timeoutMs = 15_000) }
+                    if (r.isFailure) {
+                        android.util.Log.w("DshDebug", "try2($method, reqArgs) err=${r.exceptionOrNull()?.message}")
+                    }
+                }
+                if (r.isFailure && r.exceptionOrNull()?.message?.contains("arguments-invalid", ignoreCase = true) == true) {
+                    r = runCatching { rpc.call(method, emptyArgs, timeoutMs = 15_000) }
+                }
+                if (r.isSuccess) {
+                    val res = r.getOrThrow()
+                    val attempt = res["attempt"] as? JsonObject
+                    val value = res["value"] as? JsonObject
+                    val url = res.str("authorizeUrl")
+                        ?: attempt?.str("authorizeUrl")
+                        ?: value?.str("authorizeUrl")
+                        ?: parseAccountAttempt(fetchAccountState())?.authorizeUrl
+                    if (!url.isNullOrBlank()) return Result.success(url)
+                    return Result.failure(IllegalStateException("服务端未返回授权登录链接"))
+                }
+                val err = r.exceptionOrNull()!!
+                android.util.Log.w("DshDebug", "startAccountLogin($method) err=${err.message} details=${(err as? DshRpc.RpcError)?.details}")
+                lastErr = err
+                if (!isMethodUnavailableError(err)) return Result.failure(err)
+            }
+            return null
+        }
+
+        tryMethods(candidates)?.let { return it }
+
+        if (tunnel != null) {
+            val discovered = tunnel.discoverAccountEndpoints()
+                .filter { it !in candidates && (it.contains("signIn", true) || it.contains("login", true) || it.contains("auth", true)) }
+            if (discovered.isNotEmpty()) {
+                tryMethods(discovered)?.let { return it }
+            }
+            val cliRes = tunnel.startAccountLoginCli()
+            if (cliRes.isSuccess) return cliRes
+            lastErr = cliRes.exceptionOrNull() ?: lastErr
+        }
+
+        return Result.failure(lastErr ?: IllegalStateException("当前网关不支持远程账号登录"))
+    }
+
+    /** 取消正在进行的 DeepSeek 账号登录授权。 */
+    suspend fun cancelAccountLogin(): Result<Unit> {
+        if (!::rpc.isInitialized) return Result.failure(IllegalStateException("RPC 尚未就绪"))
+        return runCatching {
+            for (method in listOf("account/cancelSignIn", "account/cancelLogin")) {
+                val r = runCatching { rpc.call(method, buildJsonObject {}) }
+                if (r.isSuccess) return@runCatching
+            }
+            Unit
+        }
+    }
+
+    /** 退出 DeepSeek 账号登录。 */
+    suspend fun signOutAccount(): Result<Unit> {
+        if (!::rpc.isInitialized) return Result.failure(IllegalStateException("RPC 尚未就绪"))
+        val candidates = linkedSetOf("account/signOut", "account/logout", "account/clearSession")
+        var lastErr: Throwable? = null
+        for (method in candidates) {
+            val r = runCatching { rpc.call(method, buildJsonObject {}) }
+            if (r.isSuccess) return Result.success(Unit)
+            val err = r.exceptionOrNull()!!
+            lastErr = err
+            if (!isMethodUnavailableError(err)) return Result.failure(err)
+        }
+        if (tunnel != null) {
+            val discovered = tunnel.discoverAccountEndpoints()
+                .filter { it !in candidates && (it.contains("signOut", true) || it.contains("logout", true)) }
+            for (method in discovered) {
+                val r = runCatching { rpc.call(method, buildJsonObject {}) }
+                if (r.isSuccess) return Result.success(Unit)
+            }
+            val cliRes = tunnel.signOutAccountCli()
+            if (cliRes.isSuccess) return cliRes
+        }
+        return Result.failure(lastErr ?: IllegalStateException("当前网关不支持退出登录"))
+    }
+
+    /** 拉取第三方/用户插件列表（优先 RPC，404 时回退到 SSH 宿主机查询）。 */
+    suspend fun fetchUserPlugins(): List<UserPluginItem> {
+        if (::rpc.isInitialized) {
+            for (method in listOf("pluginManager/list", "plugins/list")) {
+                val raw = runCatching { rpc.callRaw(method, buildJsonObject {}) }.getOrNull() ?: continue
+                return parseUserPluginList(raw)
+            }
+        }
+        return tunnel?.listUserPlugins() ?: emptyList()
+    }
+
+    private fun parseUserPluginList(raw: kotlinx.serialization.json.JsonElement): List<UserPluginItem> {
+        fun parseRow(o: JsonObject, fallbackId: String? = null): UserPluginItem? {
+            val id = o.str("id") ?: o.str("name") ?: o.str("packageName") ?: fallbackId ?: return null
+            val name = o.str("displayName") ?: o.str("title") ?: o.str("name") ?: id
+            val enabled = o.str("enabled")?.let { it == "true" } ?: true
+            return UserPluginItem(
+                id = id,
+                name = name,
+                version = o.str("version") ?: "",
+                description = o.str("description") ?: "",
+                enabled = enabled,
+                source = o.str("source") ?: "",
+            )
+        }
+        return when (raw) {
+            is JsonArray -> raw.mapNotNull { (it as? JsonObject)?.let(::parseRow) }
+            is JsonObject -> {
+                val arr = (raw["plugins"] ?: raw["entries"] ?: raw["items"] ?: raw["installed"]) as? JsonArray
+                if (arr != null) {
+                    arr.mapNotNull { (it as? JsonObject)?.let(::parseRow) }
+                } else {
+                    raw.entries.mapNotNull { (k, v) ->
+                        (v as? JsonObject)?.let { parseRow(it, k) }
+                    }
+                }
+            }
+            else -> emptyList()
+        }
+    }
+
+    /** 搜索或拉取可下载插件目录。 */
+    suspend fun fetchAvailablePlugins(query: String = ""): List<MarketPluginItem> {
+        if (!::rpc.isInitialized) return emptyList()
+        val args = buildJsonObject { if (query.isNotBlank()) put("query", query) }
+        for (method in listOf("pluginManager/search", "pluginManager/catalog", "pluginMarket/list")) {
+            val raw = runCatching { rpc.callRaw(method, args) }.getOrNull() ?: continue
+            val arr = when (raw) {
+                is JsonArray -> raw
+                is JsonObject -> (raw["plugins"] ?: raw["items"] ?: raw["entries"] ?: raw["results"]) as? JsonArray
+                else -> null
+            } ?: continue
+            return arr.mapNotNull { el ->
+                val o = el as? JsonObject ?: return@mapNotNull null
+                val id = o.str("id") ?: o.str("name") ?: o.str("packageName") ?: return@mapNotNull null
+                MarketPluginItem(
+                    id = id,
+                    name = o.str("displayName") ?: o.str("title") ?: o.str("name") ?: id,
+                    version = o.str("version") ?: "",
+                    description = o.str("description") ?: "",
+                    installed = o.str("installed") == "true",
+                )
+            }
+        }
+        return emptyList()
+    }
+
+    /** 启用/停用指定插件。 */
+    suspend fun setUserPluginEnabled(pluginId: String, enabled: Boolean): Result<Unit> {
+        if (!::rpc.isInitialized) return Result.failure(IllegalStateException("RPC 尚未就绪"))
+        val args = buildJsonObject {
+            put("id", pluginId)
+            put("name", pluginId)
+            put("enabled", enabled)
+        }
+        var lastErr: Throwable? = null
+        val methods = buildList {
+            add("pluginManager/setEnabled")
+            add(if (enabled) "pluginManager/enable" else "pluginManager/disable")
+            add("plugins/setEnabled")
+        }
+        for (method in methods) {
+            val r = runCatching { rpc.call(method, args) }
+            if (r.isSuccess) return Result.success(Unit)
+            val err = r.exceptionOrNull()!!
+            lastErr = err
+            if (!isMethodUnavailableError(err)) return Result.failure(err)
+        }
+        // 回退到 settings/mutate 写入 plugin-manager 命名空间
+        val fallback = mutateSettings(
+            ns = "plugin-manager",
+            ops = listOf(Triple("set", listOf("plugins", pluginId, "enabled"), JsonPrimitive(enabled))),
+        )
+        if (fallback.isSuccess) return Result.success(Unit)
+        if (tunnel != null) {
+            val sshRes = tunnel.setUserPluginEnabled(pluginId, enabled)
+            if (sshRes.isSuccess) return sshRes
+        }
+        return Result.failure(lastErr ?: fallback.exceptionOrNull() ?: IllegalStateException("切换插件状态失败"))
+    }
+
+    /** 启停用实验性或清单插件（尝试 `pluginInventory/setEnabled`、`plugin-manager` 或插件自身命名空间）。 */
+    suspend fun setInventoryPluginEnabled(entryId: String, moduleName: String, enabled: Boolean): Result<Unit> {
+        if (!::rpc.isInitialized) return Result.failure(IllegalStateException("RPC 尚未就绪"))
+        val args = buildJsonObject {
+            put("entryId", entryId)
+            put("moduleName", moduleName)
+            put("enabled", enabled)
+        }
+        for (method in listOf("pluginInventory/setEnabled", "pluginInventory/toggle", "pluginManager/setEnabled")) {
+            val r = runCatching { rpc.call(method, args) }
+            if (r.isSuccess) return Result.success(Unit)
+            val err = r.exceptionOrNull()!!
+            if (!isMethodUnavailableError(err)) return Result.failure(err)
+        }
+        val bare = moduleName.substringAfterLast('/').removePrefix("dsh-")
+        val nsRes = mutateSettings(
+            ns = bare,
+            ops = listOf(Triple("set", listOf("enabled"), JsonPrimitive(enabled))),
+        )
+        if (nsRes.isSuccess) return Result.success(Unit)
+        return setUserPluginEnabled(moduleName, enabled)
+    }
+
+    /** 下载并安装插件（优先 RPC，不可用时回退到 SSH 宿主机安装）。 */
+    suspend fun installUserPlugin(packageSpec: String): Result<Unit> {
+        if (!::rpc.isInitialized) return Result.failure(IllegalStateException("RPC 尚未就绪"))
+        val spec = packageSpec.replace(Regex("[\\u200B-\\u200D\\uFEFF]"), "").trim()
+        if (spec.isBlank()) return Result.failure(IllegalArgumentException("插件名称不能为空"))
+        val args = buildJsonObject {
+            put("spec", spec)
+            put("name", spec)
+            put("packageName", spec)
+        }
+        var lastErr: Throwable? = null
+        for (method in listOf("pluginManager/install", "plugins/install")) {
+            val r = runCatching { rpc.call(method, args, timeoutMs = 90_000) }
+            if (r.isSuccess) return Result.success(Unit)
+            val err = r.exceptionOrNull()!!
+            lastErr = err
+            if (!isMethodUnavailableError(err)) return Result.failure(err)
+        }
+        if (tunnel != null) {
+            return tunnel.installUserPlugin(spec)
+        }
+        return Result.failure(
+            IllegalStateException("当前直连网关不支持远程安装插件，请使用 SSH 连接或在宿主机安装 (${lastErr?.message.orEmpty()})"),
+        )
+    }
+
+    /** 删除（卸载）已安装的插件（优先 RPC，不可用时回退到 SSH 宿主机卸载）。 */
+    suspend fun uninstallUserPlugin(pluginId: String): Result<Unit> {
+        if (!::rpc.isInitialized) return Result.failure(IllegalStateException("RPC 尚未就绪"))
+        val args = buildJsonObject {
+            put("id", pluginId)
+            put("name", pluginId)
+            put("packageName", pluginId)
+        }
+        var lastErr: Throwable? = null
+        for (method in listOf("pluginManager/uninstall", "pluginManager/remove", "plugins/uninstall")) {
+            val r = runCatching { rpc.call(method, args, timeoutMs = 45_000) }
+            if (r.isSuccess) return Result.success(Unit)
+            val err = r.exceptionOrNull()!!
+            lastErr = err
+            if (!isMethodUnavailableError(err)) return Result.failure(err)
+        }
+        if (tunnel != null) {
+            return tunnel.uninstallUserPlugin(pluginId)
+        }
+        return Result.failure(
+            IllegalStateException("当前直连网关不支持远程删除插件，请使用 SSH 连接或在宿主机卸载 (${lastErr?.message.orEmpty()})"),
+        )
     }
 
     /**
@@ -2106,6 +2503,66 @@ class LiveSession(
 
     /** 一张待发送的图片（base64 内联，DSH 的 image content block）。 */
     data class OutImage(val mediaType: String, val name: String?, val bytes: ByteArray)
+
+    /** 一个已暂存上传的文件回执（`fileUploads/upload` → `{ type: "file", receiptId }`）。 */
+    data class OutFile(val receiptId: String, val name: String, val bytes: Long)
+
+    /** 拉取服务端斜杠命令目录（`commands/list`）。 */
+    suspend fun fetchSlashCommands(): List<SlashCommandOption> {
+        val sid = sessionId
+        if (sid.isBlank() || !::rpc.isInitialized) return emptyList()
+        return runCatching {
+            val raw = rpc.callRaw("commands/list", buildJsonObject { put("agentId", sid) }, timeoutMs = 10_000)
+            val arr = raw as? JsonArray ?: return emptyList()
+            val list = arr.mapNotNull { el ->
+                val o = el as? JsonObject ?: return@mapNotNull null
+                val name = o.str("name") ?: return@mapNotNull null
+                val desc = o.str("description") ?: ""
+                val defId = o.str("definitionId")
+                val inputObj = o["input"] as? JsonObject
+                val hint = inputObj?.str("hint")
+                val supportsAtt = (inputObj?.get("attachments") as? JsonPrimitive)?.booleanOrNull == true
+                SlashCommandOption(
+                    name = name,
+                    description = desc,
+                    definitionId = defId,
+                    inputHint = hint,
+                    supportsAttachments = supportsAtt,
+                )
+            }
+            _commandsFlow.value = list
+            list
+        }.getOrDefault(emptyList())
+    }
+
+    /** 上传任意文件到服务端暂存区并返回回执（`fileUploads/upload`）。 */
+    suspend fun uploadFile(name: String, bytes: ByteArray): Result<OutFile> = withContext(Dispatchers.IO) {
+        runCatching {
+            if (sessionId.isBlank()) {
+                val opened = openSession(null, clearOptimistic = false)
+                if (!opened || sessionId.isBlank()) {
+                    throw IllegalStateException("未打开会话，无法上传文件")
+                }
+            }
+            if (!::rpc.isInitialized) throw IllegalStateException("RPC 通道尚未初始化")
+            val b64 = java.util.Base64.getEncoder().encodeToString(bytes)
+            val v = rpc.call("fileUploads/upload", buildJsonObject {
+                put("agentId", sessionId)
+                put("request", buildJsonObject {
+                    put("data", b64)
+                    if (name.isNotBlank()) put("name", name)
+                })
+            }, timeoutMs = 60_000)
+            val receiptId = v.str("receiptId")
+                ?: throw IllegalStateException("服务端未返回上传回执")
+            val fileObj = v["file"] as? JsonObject
+            OutFile(
+                receiptId = receiptId,
+                name = fileObj?.str("name") ?: name,
+                bytes = fileObj?.long("bytes") ?: bytes.size.toLong(),
+            )
+        }
+    }
 
     // ------------------------------------------------------------- 会话管理 RPC
     // 端点签名与线参数逐条对齐 DSH 0.2.2-rc.2 的 typert.host.js spec：
@@ -2392,10 +2849,14 @@ class LiveSession(
         ActionResult.Ok()
     }
 
-    suspend fun prompt(text: String, images: List<OutImage> = emptyList()): String {
+    suspend fun prompt(
+        text: String,
+        images: List<OutImage> = emptyList(),
+        files: List<OutFile> = emptyList(),
+    ): String {
         // 乐观插入放在最前（0ms 本地视觉立即生效），哪怕当前 sessionId 尚待建立也不阻塞界面气泡显示
         val localKey = "opt-${UUID.randomUUID()}"
-        optimistic.add(Optimistic(localKey, text, images.size))
+        optimistic.add(Optimistic(localKey, text, images.size, files.size))
         emitItemsChanged(force = true)
 
         if (sessionId.isBlank()) {
@@ -2438,6 +2899,12 @@ class LiveSession(
                             img.name?.let { put("name", it) }
                         })
                     }
+                    for (f in files) {
+                        add(buildJsonObject {
+                            put("type", "file")
+                            put("receiptId", f.receiptId)
+                        })
+                    }
                 })
             })
         }
@@ -2446,14 +2913,159 @@ class LiveSession(
     }
 
     /** 发送失败：把乐观项原地转成可见错误提示，用户可重新输入。 */
-    suspend fun notifySendFailed(text: String, images: List<OutImage>, reason: String) {
-        val match = optimistic.lastOrNull { it.failed == null && it.text == text && it.images == images.size }
+    suspend fun notifySendFailed(
+        text: String,
+        images: List<OutImage>,
+        reason: String,
+        files: List<OutFile> = emptyList(),
+    ) {
+        val match = optimistic.lastOrNull {
+            it.failed == null && it.text == text && it.images == images.size && it.files == files.size
+        }
         if (match != null) {
             match.failed = reason
         } else {
-            optimistic.add(Optimistic("opt-fail-${UUID.randomUUID()}", text, images.size, failed = reason))
+            optimistic.add(Optimistic("opt-fail-${UUID.randomUUID()}", text, images.size, files.size, failed = reason))
         }
         emitItemsChanged(force = true)
+    }
+
+    /** 执行 DSH 斜杠指令（`session/command`），并返回服务端结果摘要。 */
+    suspend fun executeCommand(line: String, files: List<OutFile> = emptyList()): Result<String> = withContext(Dispatchers.IO) {
+        runCatching {
+            if (sessionId.isBlank()) {
+                val opened = openSession(null, clearOptimistic = false)
+                if (!opened || sessionId.isBlank()) throw IllegalStateException("未打开会话")
+            }
+            if (!::rpc.isInitialized) throw IllegalStateException("RPC 通道尚未初始化")
+            val v = rpc.call("session/command", buildJsonObject {
+                put("request", buildJsonObject {
+                    put("sessionId", sessionId)
+                    put("line", line)
+                    if (files.isNotEmpty()) {
+                        put("attachments", buildJsonArray {
+                            files.forEach { f ->
+                                add(buildJsonObject {
+                                    put("type", "file")
+                                    put("receiptId", f.receiptId)
+                                })
+                            }
+                        })
+                    }
+                })
+            }, timeoutMs = 45_000)
+            refreshProjections()
+            val resultObj = v["result"] as? JsonObject ?: v
+            val kind = resultObj.str("kind")
+            val text = resultObj.str("text") ?: v.str("message") ?: ""
+            if (kind == "error") {
+                throw IllegalStateException(text.ifBlank { "指令执行失败" })
+            }
+            text.ifBlank { "指令已执行" }
+        }
+    }
+
+    /** 提交当前会话反馈（`sessionFeedback/record`，不支持时降级走 `/feedback`）。 */
+    suspend fun submitFeedback(category: String, note: String): Result<Unit> = withContext(Dispatchers.IO) {
+        runCatching {
+            if (sessionId.isBlank()) {
+                val opened = openSession(null, clearOptimistic = false)
+                if (!opened || sessionId.isBlank()) throw IllegalStateException("未打开会话")
+            }
+            if (!::rpc.isInitialized) throw IllegalStateException("RPC 通道尚未初始化")
+            val rpcOk = runCatching {
+                rpc.call("sessionFeedback/record", buildJsonObject {
+                    put("request", buildJsonObject {
+                        put("sessionId", sessionId)
+                        if (category.isNotBlank()) put("category", category)
+                        if (note.isNotBlank()) put("text", note.trim())
+                    })
+                })
+                true
+            }.getOrDefault(false)
+            if (!rpcOk) {
+                val msg = buildString {
+                    if (category.isNotBlank()) append("[$category] ")
+                    append(note.trim())
+                }.trim()
+                executeCommand("/feedback $msg").getOrThrow()
+            }
+            Unit
+        }
+    }
+
+    // ------------------------------------------------------------- 交付产物与改动摘要（deliverables）
+
+    suspend fun fetchHostDesktopInfo(): DshDeliverables.HostDesktopInfo? {
+        if (!::rpc.isInitialized) return null
+        val body = rpc.httpGet("/api/present.host") ?: return null
+        return DshDeliverables.parsePresentHost(body)?.also { _hostDesktopFlow.value = it }
+    }
+
+    suspend fun fetchChangesSummary(seq: Int): DshDeliverables.ChangesSummary? {
+        val sid = sessionId
+        if (sid.isBlank() || seq < 0 || !::rpc.isInitialized) return null
+        _changesSummaryFlow.value[seq]?.let { return it }
+        if (!pendingSummarySeqs.add(seq)) return _changesSummaryFlow.value[seq]
+        return try {
+            val encSid = java.net.URLEncoder.encode(sid, "UTF-8")
+            val body = rpc.httpGet("/api/changes.summary?sessionId=$encSid&seq=$seq")
+                ?: return null
+            val parsed = DshDeliverables.parseChangesSummary(seq, body) ?: return null
+            _changesSummaryFlow.value = _changesSummaryFlow.value + (seq to parsed)
+            parsed
+        } finally {
+            pendingSummarySeqs.remove(seq)
+        }
+    }
+
+    suspend fun fetchChangesDiff(seq: Int, index: Int): DshDeliverables.ChangesDiff? {
+        val sid = sessionId
+        if (sid.isBlank() || seq < 0 || index < 0 || !::rpc.isInitialized) return null
+        val encSid = java.net.URLEncoder.encode(sid, "UTF-8")
+        val body = rpc.httpGet("/api/changes.diff?sessionId=$encSid&seq=$seq&index=$index")
+            ?: return null
+        return DshDeliverables.parseChangesDiff(body)
+    }
+
+    /** 通过官方 `workspaceFiles/read` RPC 分页读取交付物/工作区文件内容供手机端预览。 */
+    suspend fun readDeliverableText(path: String, offset: Int = 1, limit: Int = 250): Result<String> = withContext(Dispatchers.IO) {
+        runCatching {
+            val sid = sessionId
+            if (sid.isBlank() || !::rpc.isInitialized) throw IllegalStateException("会话未就绪")
+            val res = rpc.call("workspaceFiles/read", buildJsonObject {
+                put("workspaceFileScopeId", sid)
+                put("path", path)
+                put("range", buildJsonObject {
+                    put("offset", offset)
+                    put("limit", limit)
+                })
+            })
+            val text = res.str("text") ?: ""
+            val eof = (res["eof"] as? JsonPrimitive)?.booleanOrNull ?: true
+            if (eof) text else "$text\n\n…（预览仅显示前 $limit 行）"
+        }
+    }
+
+    /** 在宿主机桌面打开交付物（`POST /api/present.open` 或回退 `session/openWorkspacePath`）。 */
+    suspend fun openPresentedFile(seq: Int, index: Int, path: String, action: String = "open"): ActionResult = rpcAction {
+        val sid = sessionId
+        if (sid.isNotBlank() && seq >= 0 && index >= 0) {
+            val encSid = java.net.URLEncoder.encode(sid, "UTF-8")
+            val url = "/api/present.open?sessionId=$encSid&seq=$seq&index=$index&action=$action"
+            val (code, body) = rpc.httpPostJson(url, "{}")
+            if (code in 200..299) return@rpcAction ActionResult.Ok()
+            if (code == 422 || code == 409) {
+                return@rpcAction ActionResult.Fail("present/open", body?.take(120) ?: "宿主机不可用")
+            }
+        }
+        rpc.call("session/openWorkspacePath", buildJsonObject {
+            put("request", buildJsonObject {
+                put("path", path)
+                if (action == "reveal") put("action", "reveal")
+            })
+        })
+        ActionResult.Ok()
     }
 
     /**
@@ -2488,7 +3100,7 @@ class LiveSession(
         val sid = sessionId
         if (sid.isBlank()) return
         val items = mergedItems()
-        val cards = _cardsFlow.value
+        val cards = _cardsFlow.value.filterNot { it.callId.startsWith("waterfall:") }
         val todos = _todosFlow.value
         if (items.isEmpty() && cards.isEmpty()) return
         // 只持久化 durable 行（seq>=0）；流式草稿（seq<0）下次会从 snapshot 重建
@@ -2575,6 +3187,12 @@ class LiveSession(
     }
 
     private val cacheSavePending = AtomicBoolean(false)
+
+    val hasSshHost: Boolean get() = tunnel != null
+
+    /** 采集远端 SSH 主机实时系统状态原始输出（无 SSH 隧道时返回 null）。 */
+    suspend fun sampleRemoteHostStatsOutput(needInitialStatDelta: Boolean = false): String? =
+        tunnel?.sampleRemoteHostStatsOutput(needInitialStatDelta)
 
     fun close() {
         saveCache()
@@ -2668,6 +3286,7 @@ class LiveSession(
                     confirmOptimistic(
                         mdTextOf(e.data),
                         mdImageCountOf(e.data),
+                        mdFileCountOf(e.data),
                     )
                 }
                 // 卡片事件：投影 + 工具行双通道。
@@ -2691,7 +3310,10 @@ class LiveSession(
                 ) {
                     runCatching { refreshCards() }
                 }
-                emitItemsChanged()
+                if (e.type == "agent-preset/selected") {
+                    scope.launch { fetchSlashCommands() }
+                }
+                emitItemsChanged(force = e.type == "deliverables/presented" || e.type == "workspace/changes")
                 // 增量事件到达即落盘：下次打开会话时 cursor 已经追上，可直接跳过同步。
                 // 用节流避免每个 token 都写文件（见 scheduleCacheSave）。
                 scheduleCacheSave()
@@ -2756,6 +3378,21 @@ class LiveSession(
     private val renderPumpStarted = java.util.concurrent.atomic.AtomicBoolean(false)
     private val catalogSignalDirty = java.util.concurrent.atomic.AtomicBoolean(false)
 
+    private fun refreshDeliverablesIfChanged() {
+        val ver = transcript.deliverablesVersion
+        if (ver == lastDeliverablesVersion) return
+        lastDeliverablesVersion = ver
+        val next = DshDeliverables.reduceFromEvents(transcript.rawEventsSnapshot())
+        _deliverablesFlow.value = next
+        val cached = _changesSummaryFlow.value
+        for (td in next.values) {
+            val seq = td.changesSeq ?: continue
+            if (!cached.containsKey(seq) && !pendingSummarySeqs.contains(seq)) {
+                scope.launch { fetchChangesSummary(seq) }
+            }
+        }
+    }
+
     /**
      * 标记 items 已变化（非阻塞：只置位，不做任何计算/发射）。
      * force=true 立即刷新一次（settle / turn-end 等关键节点，保证不延迟）。
@@ -2764,11 +3401,64 @@ class LiveSession(
         if (sessionClosed) return
         _runningFlow.value = transcript.running
         _turnStartTimeFlow.value = transcript.activeTurnStartTime
+        refreshDeliverablesIfChanged()
         itemsDirty.set(true)
         catalogSignalDirty.set(true)
         if (force) {
             itemsDirty.set(false)
             _itemsFlow.value = mergedItems()
         }
+    }
+
+    companion object {
+        /** 工作区三种默认权限预设（简体中文）。 */
+        val defaultPermissionOptions: List<PermissionOption> = listOf(
+            PermissionOption("read-only", "只读访问", "只能读取工作区文件，不能修改文件或执行命令"),
+            PermissionOption("workspace-write", "工作区内修改", "可在工作区内读写文件并执行命令"),
+            PermissionOption("danger-full-access", "完全权限", "允许读写全部文件及执行任意命令"),
+        )
+
+        /** 将服务端返回的权限预设本地化为简体中文名称与描述。 */
+        fun localizePermissionOption(
+            value: String,
+            rawName: String? = null,
+            rawDescription: String? = null,
+        ): PermissionOption = when (value) {
+            "read-only" -> PermissionOption(
+                value = value,
+                name = "只读访问",
+                description = "只能读取工作区文件，不能修改文件或执行命令",
+            )
+            "workspace-write" -> PermissionOption(
+                value = value,
+                name = "工作区内修改",
+                description = "可在工作区内读写文件并执行命令",
+            )
+            "danger-full-access" -> PermissionOption(
+                value = value,
+                name = "完全权限",
+                description = "允许读写全部文件及执行任意命令",
+            )
+            "auto" -> PermissionOption(
+                value = value,
+                name = "自动审批",
+                description = "按风险策略自动审批高风险操作",
+            )
+            "custom" -> PermissionOption(
+                value = value,
+                name = "自定义",
+                description = "使用自定义沙箱与审批策略",
+            )
+            else -> PermissionOption(
+                value = value,
+                name = rawName?.takeIf { it.isNotBlank() } ?: value,
+                description = rawDescription.orEmpty(),
+            )
+        }
+
+        /** 归一化权限列表：若为空则返回工作区三种中文默认模式。 */
+        fun localizePermissionOptions(options: List<PermissionOption>): List<PermissionOption> =
+            if (options.isEmpty()) defaultPermissionOptions
+            else options.map { localizePermissionOption(it.value, it.name, it.description) }
     }
 }

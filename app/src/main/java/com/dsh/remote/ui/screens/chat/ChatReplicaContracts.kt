@@ -80,6 +80,20 @@ data class TraceItem(
     val text: String
 )
 
+// ---- 输入框待发送附件 ----
+enum class AttachmentUploadStatus { UPLOADING, READY, ERROR }
+
+data class PendingComposerAttachment(
+    val id: String,
+    val isImage: Boolean,
+    val name: String,
+    val mediaType: String,
+    val sizeBytes: Long,
+    val previewBytes: ByteArray? = null,
+    val status: AttachmentUploadStatus = AttachmentUploadStatus.READY,
+    val errorMessage: String? = null,
+)
+
 // ---- UI 状态：入口 ChatReplicaScreen 里所有 remember 的状态收拢到这里 ----
 // messages / input 由 dataSource 驱动时，仍以这里为准做本地回显；
 // showLeftSidebar / showRightSidebar 互斥；avatar / name 各自独立展开。
@@ -138,6 +152,11 @@ data class ChatReplicaUiState(
     val connectionBannerBusy: Boolean = false,
     val connectionBannerSuccess: Boolean = false,
     val connectionBannerError: Boolean = false,
+    val leftSidebarSettingsOpen: Boolean = false,
+    val pendingAttachments: List<PendingComposerAttachment> = emptyList(),
+    val slashCommands: List<com.dsh.remote.gateway.LiveSession.SlashCommandOption> = emptyList(),
+    val permissionOptions: List<com.dsh.remote.gateway.LiveSession.PermissionOption> = emptyList(),
+    val permissionValue: String = "",
 )
 
 // ---- UI 动作：各叶子组件的回调收拢到这里 ----
@@ -174,6 +193,15 @@ interface ChatReplicaActions {
     fun onAccountEdit(index: Int) {}
     fun onAddConnection()
     fun onSettingsClick()
+    fun onCloseSettings() {}
+    fun onPickAlbum() {}
+    fun onTakePhoto() {}
+    fun onPickFile() {}
+    fun onRemoveAttachment(id: String) {}
+    fun onRetryAttachment(id: String) {}
+    fun onSelectPermission(preset: String) {}
+    fun onExecuteSlashCommand(line: String) {}
+    fun onOpenFeedback() {}
     fun onBannerClick() {}
     fun onRightSidebarTabSelect(tab: String) {}
 }

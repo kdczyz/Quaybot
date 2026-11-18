@@ -479,12 +479,7 @@ private fun ServerPermissionsPane(
     onBack: () -> Unit,
     onRefresh: () -> Unit,
 ) {
-    val displayOptions = if (options.isNotEmpty()) options else listOf(
-        LiveSession.PermissionOption("read-only", "只读 (read-only)", "只能读取文件，不能修改文件或执行命令"),
-        LiveSession.PermissionOption("workspace-write", "工作区写入 (workspace-write)", "可在工作区内读写文件并执行命令"),
-        LiveSession.PermissionOption("danger-full-access", "完全访问 (danger-full-access)", "允许读写任意路径及执行任意命令"),
-        LiveSession.PermissionOption("auto", "自动审核 (auto)", "由自动审阅策略按需批准高风险操作"),
-    )
+    val displayOptions = LiveSession.localizePermissionOptions(options)
     Column(
         modifier = Modifier
             .fillMaxWidth()

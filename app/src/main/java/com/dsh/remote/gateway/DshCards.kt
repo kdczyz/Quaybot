@@ -256,6 +256,65 @@ object DshCards {
         return out
     }
 
+    /** 为未结算卡片生成内容去重签名，防止 waterfall 兜底键与 tool/call、projection 重复展示。 */
+    fun activeSignature(card: Card): String? {
+        if (card.settled) return null
+        return if (card.questions.isNotEmpty()) {
+            "Q:" + card.kind.name + ":" + card.questions.joinToString("|") { q ->
+                "${q.id.trim()}#${q.question.trim()}"
+            }
+        } else {
+            "A:" + card.kind.name + ":" + card.action.trim() + ":" + card.title.trim() + ":" + card.body.trim()
+        }
+    }
+
+    /**
+     * 合并来自 projection、`$events` waterfall 与 `tool/call` 的卡片并彻底去重：
+     * - 同 `callId` 去重（若 projection 内重复则保留 settled 状态优先）
+     * - 未结算卡片按内容签名二次去重（解决阻塞式 ask_user_question 无 callId 导致的 `waterfall:<eventId>` 双卡重复）
+     */
+    fun mergeCardsList(
+        projected: List<Card>,
+        waterfalls: List<Card>,
+        toolCards: Collection<Card>,
+    ): List<Card> {
+        val out = mutableListOf<Card>()
+        val idxById = HashMap<String, Int>()
+        val seenActiveSigs = HashSet<String>()
+
+        for (c in projected) {
+            val prevIdx = idxById[c.callId]
+            if (prevIdx != null) {
+                if (c.settled && !out[prevIdx].settled) {
+                    out[prevIdx] = c
+                }
+                continue
+            }
+            idxById[c.callId] = out.size
+            out += c
+            activeSignature(c)?.let { seenActiveSigs += it }
+        }
+
+        for (wf in waterfalls) {
+            if (wf.callId in idxById) continue
+            val sig = activeSignature(wf)
+            if (sig != null && sig in seenActiveSigs) continue
+            idxById[wf.callId] = out.size
+            out += wf
+            if (sig != null) seenActiveSigs += sig
+        }
+
+        for (tc in toolCards) {
+            if (tc.callId in idxById) continue
+            val sig = activeSignature(tc)
+            if (sig != null && sig in seenActiveSigs) continue
+            idxById[tc.callId] = out.size
+            out += tc
+            if (sig != null) seenActiveSigs += sig
+        }
+        return out
+    }
+
     /** 把 answers 编码成 wire 的 `{ answers: [...] }`（与原版 AskUserQuestionAnswer 一致）。 */
     fun encodeAnswer(items: List<AnswerItem>): JsonObject = JsonObject(mapOf(
         "answers" to JsonArray(items.map { a ->

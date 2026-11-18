@@ -304,6 +304,378 @@ class SshTunnelConnector(
     /** 取当前网关端口（重连后可能变化）；优先用 endpoint，其次请求端口。 */
     fun currentRemotePort(): Int = endpoint?.port ?: remotePortRequested
 
+    private fun pluginPrelude(dshResolved: String?): String = buildString {
+        append("export PATH=\"")
+        dshResolved?.let { append(it.substringBeforeLast('/', "")).append(':') }
+        append("/opt/homebrew/bin:/usr/local/bin:\$HOME/.local/bin:\$PATH\"\n")
+        append("DSH_BIN=")
+        append(if (dshResolved != null) RemoteShell.shQuote(dshResolved) else "dsh")
+        append('\n')
+        appendLine(
+            """
+            find_profile() {
+              P=${'$'}(ps -eo args= 2>/dev/null | grep -E 'dsh.*web' | grep -v grep | sed -n 's/.*--profile \([^ ]*\).*/\1/p' | head -n 1)
+              if [ -n "${'$'}P" ] && [ "${'$'}P" != "desktop" ]; then
+                printf '%s' "${'$'}P"
+                return 0
+              fi
+              for name in web remote; do
+                if [ -d "${'$'}HOME/.dsh/profiles/${'$'}name" ] || [ -d "${'$'}HOME/dsh-remote-home/profiles/${'$'}name" ]; then
+                  printf '%s' "${'$'}name"
+                  return 0
+                fi
+              done
+              printf '%s' "web"
+            }
+            DSH_PROFILE=${'$'}(find_profile)
+            find_pdir() {
+              for d in "${'$'}HOME/.dsh/profiles/${'$'}DSH_PROFILE" "${'$'}HOME/.dsh/profiles/web" "${'$'}HOME/.dsh/profiles/remote" "${'$'}HOME/dsh-remote-home/profiles/remote" "${'$'}HOME/.dsh/plugins" "${'$'}HOME/.dsh-app-remote/plugins"; do
+                if [ -f "${'$'}d/package.json" ] || [ -f "${'$'}d/cordis.patch.yml" ]; then
+                  printf '%s' "${'$'}d"
+                  return 0
+                fi
+              done
+              printf '%s' "${'$'}HOME/.dsh-app-remote/plugins"
+            }
+            """.trimIndent()
+        )
+    }
+
+    /** 通过 SSH 列出远端已安装的第三方插件（优先 `dsh plugin list`，回退到 profile 目录 `package.json`）。 */
+    suspend fun listUserPlugins(): List<com.dsh.remote.gateway.LiveSession.UserPluginItem> = withContext(Dispatchers.IO) {
+        if (!ensureAlive()) return@withContext emptyList()
+        val s = shell ?: return@withContext emptyList()
+        val dsh = runCatching { s.resolveDsh(dshPath) }.getOrNull()
+        val script = buildString {
+            append(pluginPrelude(dsh))
+            append(
+                """
+                if command -v "${'$'}DSH_BIN" >/dev/null 2>&1; then
+                  OUT=${'$'}("${'$'}DSH_BIN" --profile "${'$'}DSH_PROFILE" plugin list --json 2>/dev/null || true)
+                  case "${'$'}OUT" in
+                    ""|"[]"|"{}") ;;
+                    *) printf '%s\n' "${'$'}OUT"; exit 0 ;;
+                  esac
+                fi
+                PDIR=${'$'}(find_pdir)
+                [ -d "${'$'}PDIR" ] || { printf '[]'; exit 0; }
+                command -v node >/dev/null 2>&1 || { printf '[]'; exit 0; }
+                node -e '
+                  const fs = require("fs");
+                  const path = require("path");
+                  const pdir = process.argv[1];
+                  const pkgFile = path.join(pdir, "package.json");
+                  if (!fs.existsSync(pkgFile)) { console.log("[]"); process.exit(0); }
+                  const pkg = JSON.parse(fs.readFileSync(pkgFile, "utf8"));
+                  const deps = Object.assign({}, pkg.dependencies || {}, pkg.optionalDependencies || {});
+                  const disFile = path.join(pdir, ".dsh-plugins-disabled.json");
+                  let disabled = {};
+                  try { disabled = JSON.parse(fs.readFileSync(disFile, "utf8")); } catch {}
+                  const out = Object.keys(deps).map((name) => {
+                    let ver = String(deps[name] || "");
+                    let desc = "";
+                    try {
+                      const mp = JSON.parse(fs.readFileSync(path.join(pdir, "node_modules", name, "package.json"), "utf8"));
+                      if (mp.version) ver = String(mp.version);
+                      if (mp.description) desc = String(mp.description);
+                    } catch {}
+                    return { id: name, name, version: ver, description: desc, enabled: !disabled[name], source: "ssh" };
+                  });
+                  console.log(JSON.stringify(out));
+                ' "${'$'}PDIR"
+                """.trimIndent()
+            )
+        }
+        val res = runCatching { s.run(script, 20_000) }.getOrNull() ?: return@withContext emptyList()
+        android.util.Log.i("DshDebug", "ssh listUserPlugins rc=${res.exitCode} out=${res.stdout.take(400)} err=${res.stderr.take(200)}")
+        val line = res.stdout.trim().lineSequence().lastOrNull {
+            val t = it.trimStart()
+            t.startsWith("[") || t.startsWith("{")
+        } ?: return@withContext emptyList()
+        runCatching {
+            val parsed = kotlinx.serialization.json.Json.parseToJsonElement(line)
+            val arr = when (parsed) {
+                is kotlinx.serialization.json.JsonArray -> parsed
+                is kotlinx.serialization.json.JsonObject ->
+                    (parsed["plugins"] ?: parsed["entries"] ?: parsed["items"]) as? kotlinx.serialization.json.JsonArray
+                else -> null
+            } ?: return@runCatching emptyList()
+            arr.mapNotNull { el ->
+                val o = el as? kotlinx.serialization.json.JsonObject ?: return@mapNotNull null
+                val id = (o["id"] as? kotlinx.serialization.json.JsonPrimitive)?.content
+                    ?: (o["packageName"] as? kotlinx.serialization.json.JsonPrimitive)?.content
+                    ?: (o["name"] as? kotlinx.serialization.json.JsonPrimitive)?.content
+                    ?: return@mapNotNull null
+                val name = (o["displayName"] as? kotlinx.serialization.json.JsonPrimitive)?.content
+                    ?: (o["title"] as? kotlinx.serialization.json.JsonPrimitive)?.content
+                    ?: (o["name"] as? kotlinx.serialization.json.JsonPrimitive)?.content
+                    ?: id
+                val version = (o["version"] as? kotlinx.serialization.json.JsonPrimitive)?.content ?: ""
+                val desc = (o["description"] as? kotlinx.serialization.json.JsonPrimitive)?.content ?: ""
+                val enabled = (o["enabled"] as? kotlinx.serialization.json.JsonPrimitive)?.content != "false"
+                val source = (o["source"] as? kotlinx.serialization.json.JsonPrimitive)?.content ?: "ssh"
+                com.dsh.remote.gateway.LiveSession.UserPluginItem(id, name, version, desc, enabled, source)
+            }
+        }.getOrDefault(emptyList())
+    }
+
+    /** 通过 SSH 下载并安装第三方插件（优先 `dsh plugin install`，回退到 `npm install --prefix`）。 */
+    suspend fun installUserPlugin(packageSpec: String): Result<Unit> = withContext(Dispatchers.IO) {
+        if (!ensureAlive()) return@withContext Result.failure(IllegalStateException("SSH 连接不可用"))
+        val s = shell ?: return@withContext Result.failure(IllegalStateException("SSH 会话未就绪"))
+        val dsh = runCatching { s.resolveDsh(dshPath) }.getOrNull()
+        val quotedSpec = RemoteShell.shQuote(packageSpec.trim())
+        val script = buildString {
+            append(pluginPrelude(dsh))
+            append(
+                """
+                if command -v "${'$'}DSH_BIN" >/dev/null 2>&1 && "${'$'}DSH_BIN" --profile "${'$'}DSH_PROFILE" plugin list --json >/dev/null 2>&1; then
+                  "${'$'}DSH_BIN" --profile "${'$'}DSH_PROFILE" plugin install $quotedSpec
+                  exit ${'$'}?
+                fi
+                command -v npm >/dev/null 2>&1 || { echo "宿主机未找到 npm 命令" >&2; exit 127; }
+                PDIR=${'$'}(find_pdir)
+                mkdir -p "${'$'}PDIR"
+                if [ ! -f "${'$'}PDIR/package.json" ]; then
+                  printf '{"name":"dsh-user-plugins","private":true,"dependencies":{}}\n' > "${'$'}PDIR/package.json"
+                fi
+                npm install --prefix "${'$'}PDIR" --save --no-audit --no-fund $quotedSpec
+                """.trimIndent()
+            )
+        }
+        val res = runCatching { s.run(script, 120_000) }.getOrElse { return@withContext Result.failure(it) }
+        android.util.Log.i("DshDebug", "ssh installUserPlugin rc=${res.exitCode} out=${res.stdout.take(300)} err=${res.stderr.take(300)}")
+        if (res.exitCode == 0) Result.success(Unit)
+        else {
+            val err = res.stderr.trim().ifBlank { res.stdout.trim() }.ifBlank { "退出码 ${res.exitCode}" }
+            Result.failure(IllegalStateException(err.lines().lastOrNull()?.take(180) ?: err))
+        }
+    }
+
+    /** 通过 SSH 删除（卸载）第三方插件。 */
+    suspend fun uninstallUserPlugin(pluginId: String): Result<Unit> = withContext(Dispatchers.IO) {
+        if (!ensureAlive()) return@withContext Result.failure(IllegalStateException("SSH 连接不可用"))
+        val s = shell ?: return@withContext Result.failure(IllegalStateException("SSH 会话未就绪"))
+        val dsh = runCatching { s.resolveDsh(dshPath) }.getOrNull()
+        val quotedId = RemoteShell.shQuote(pluginId.trim())
+        val script = buildString {
+            append(pluginPrelude(dsh))
+            append(
+                """
+                if command -v "${'$'}DSH_BIN" >/dev/null 2>&1 && "${'$'}DSH_BIN" --profile "${'$'}DSH_PROFILE" plugin list --json >/dev/null 2>&1; then
+                  "${'$'}DSH_BIN" --profile "${'$'}DSH_PROFILE" plugin uninstall $quotedId
+                  exit ${'$'}?
+                fi
+                command -v npm >/dev/null 2>&1 || { echo "宿主机未找到 npm 命令" >&2; exit 127; }
+                PDIR=${'$'}(find_pdir)
+                npm uninstall --prefix "${'$'}PDIR" $quotedId
+                """.trimIndent()
+            )
+        }
+        val res = runCatching { s.run(script, 60_000) }.getOrElse { return@withContext Result.failure(it) }
+        if (res.exitCode == 0) Result.success(Unit)
+        else {
+            val err = res.stderr.trim().ifBlank { res.stdout.trim() }.ifBlank { "退出码 ${res.exitCode}" }
+            Result.failure(IllegalStateException(err.lines().lastOrNull()?.take(180) ?: err))
+        }
+    }
+
+    /** 通过 SSH 启停用第三方插件。 */
+    suspend fun setUserPluginEnabled(pluginId: String, enabled: Boolean): Result<Unit> = withContext(Dispatchers.IO) {
+        if (!ensureAlive()) return@withContext Result.failure(IllegalStateException("SSH 连接不可用"))
+        val s = shell ?: return@withContext Result.failure(IllegalStateException("SSH 会话未就绪"))
+        val dsh = runCatching { s.resolveDsh(dshPath) }.getOrNull()
+        val quotedId = RemoteShell.shQuote(pluginId.trim())
+        val subCmd = if (enabled) "enable" else "disable"
+        val script = buildString {
+            append(pluginPrelude(dsh))
+            append(
+                """
+                if command -v "${'$'}DSH_BIN" >/dev/null 2>&1 && "${'$'}DSH_BIN" --profile "${'$'}DSH_PROFILE" plugin list --json >/dev/null 2>&1; then
+                  "${'$'}DSH_BIN" --profile "${'$'}DSH_PROFILE" plugin $subCmd $quotedId
+                  exit ${'$'}?
+                fi
+                PDIR=${'$'}(find_pdir)
+                command -v node >/dev/null 2>&1 || { echo "宿主机未找到 node" >&2; exit 127; }
+                node -e '
+                  const fs = require("fs");
+                  const path = require("path");
+                  const pdir = process.argv[1];
+                  const id = process.argv[2];
+                  const en = process.argv[3] === "true";
+                  const disFile = path.join(pdir, ".dsh-plugins-disabled.json");
+                  let disabled = {};
+                  try { disabled = JSON.parse(fs.readFileSync(disFile, "utf8")); } catch {}
+                  if (en) delete disabled[id]; else disabled[id] = true;
+                  fs.writeFileSync(disFile, JSON.stringify(disabled, null, 2));
+                ' "${'$'}PDIR" $quotedId ${if (enabled) "true" else "false"}
+                """.trimIndent()
+            )
+        }
+        val res = runCatching { s.run(script, 20_000) }.getOrElse { return@withContext Result.failure(it) }
+        if (res.exitCode == 0) Result.success(Unit)
+        else Result.failure(IllegalStateException(res.stderr.trim().ifBlank { "切换失败" }))
+    }
+
+    /** 探测远端已安装的 `@deepseek-ai/dsh` 暴露的 `account/...` RPC 方法名。 */
+    suspend fun discoverAccountEndpoints(): List<String> = withContext(Dispatchers.IO) {
+        if (!ensureAlive()) return@withContext emptyList()
+        val s = shell ?: return@withContext emptyList()
+        val dsh = runCatching { s.resolveDsh(dshPath) }.getOrNull() ?: return@withContext emptyList()
+        val script = buildString {
+            append(pluginPrelude(dsh))
+            append(
+                """
+                command -v node >/dev/null 2>&1 || exit 0
+                node -e '
+                  const fs = require("fs");
+                  const path = require("path");
+                  let bin = process.argv[1];
+                  try { bin = fs.realpathSync(bin); } catch {}
+                  let dir = path.dirname(bin);
+                  for (let i = 0; i < 6; i++) {
+                    const nm = path.join(dir, "node_modules", "@deepseek-ai");
+                    if (fs.existsSync(nm)) {
+                      const hits = new Set();
+                      const walk = (d, depth) => {
+                        if (depth > 4) return;
+                        for (const ent of fs.readdirSync(d, { withFileTypes: true })) {
+                          const p = path.join(d, ent.name);
+                          if (ent.isDirectory()) walk(p, depth + 1);
+                          else if (ent.name.endsWith(".js")) {
+                            try {
+                              const txt = fs.readFileSync(p, "utf8");
+                              const m = txt.match(/["\x27](account\/[a-zA-Z0-9_-]+)["\x27]/g);
+                              if (m) m.forEach((x) => hits.add(x.slice(1, -1)));
+                            } catch {}
+                          }
+                        }
+                      };
+                      walk(nm, 0);
+                      console.log(JSON.stringify(Array.from(hits)));
+                      process.exit(0);
+                    }
+                    dir = path.dirname(dir);
+                  }
+                  console.log("[]");
+                ' "${'$'}DSH_BIN"
+                """.trimIndent()
+            )
+        }
+        val res = runCatching { s.run(script, 10_000) }.getOrNull() ?: return@withContext emptyList()
+        val line = res.stdout.trim().lineSequence().lastOrNull { it.trimStart().startsWith("[") } ?: return@withContext emptyList()
+        runCatching {
+            val arr = kotlinx.serialization.json.Json.parseToJsonElement(line) as? kotlinx.serialization.json.JsonArray ?: return@runCatching emptyList()
+            arr.mapNotNull { (it as? kotlinx.serialization.json.JsonPrimitive)?.content }
+        }.getOrDefault(emptyList())
+    }
+
+    /** 当 `dsh web` 未暴露登录 RPC 时，通过 SSH 启动远端 `dsh login` 并抓取授权 URL。 */
+    suspend fun startAccountLoginCli(): Result<String> = withContext(Dispatchers.IO) {
+        if (!ensureAlive()) return@withContext Result.failure(IllegalStateException("SSH 连接不可用"))
+        val s = shell ?: return@withContext Result.failure(IllegalStateException("SSH 会话未就绪"))
+        val dsh = runCatching { s.resolveDsh(dshPath) }.getOrNull()
+            ?: return@withContext Result.failure(IllegalStateException("远端未找到 dsh 可执行文件"))
+        val script = buildString {
+            append(pluginPrelude(dsh))
+            append(
+                """
+                LOG="${'$'}HOME/.dsh-app-remote/login.log"
+                mkdir -p "${'$'}HOME/.dsh-app-remote"
+                : > "${'$'}LOG"
+                if "${'$'}DSH_BIN" account --help >/dev/null 2>&1; then
+                  nohup "${'$'}DSH_BIN" account login --no-open >"${'$'}LOG" 2>&1 </dev/null &
+                elif "${'$'}DSH_BIN" login --help >/dev/null 2>&1; then
+                  nohup "${'$'}DSH_BIN" login --no-open >"${'$'}LOG" 2>&1 </dev/null &
+                else
+                  echo "NO_CLI_LOGIN" >&2
+                  exit 2
+                fi
+                i=0
+                while [ "${'$'}i" -lt 30 ]; do
+                  U=${'$'}(grep -oE 'https://[^[:space:]]+' "${'$'}LOG" 2>/dev/null | head -n 1)
+                  if [ -n "${'$'}U" ]; then
+                    printf '%s\n' "${'$'}U"
+                    exit 0
+                  fi
+                  sleep 0.5
+                  i=${'$'}((i + 1))
+                done
+                cat "${'$'}LOG" >&2
+                exit 1
+                """.trimIndent()
+            )
+        }
+        val res = runCatching { s.run(script, 25_000) }.getOrElse { return@withContext Result.failure(it) }
+        val url = res.stdout.lineSequence().map { it.trim() }.firstOrNull { it.startsWith("https://") }
+        if (!url.isNullOrBlank()) Result.success(url)
+        else {
+            val detail = res.stderr.trim().ifBlank { res.stdout.trim() }.ifBlank { "未获取到授权链接" }
+            Result.failure(IllegalStateException(detail.lines().lastOrNull()?.take(180) ?: detail))
+        }
+    }
+
+    /** 通过 SSH 执行远端退出 DeepSeek 登录命令。 */
+    suspend fun signOutAccountCli(): Result<Unit> = withContext(Dispatchers.IO) {
+        if (!ensureAlive()) return@withContext Result.failure(IllegalStateException("SSH 连接不可用"))
+        val s = shell ?: return@withContext Result.failure(IllegalStateException("SSH 会话未就绪"))
+        val dsh = runCatching { s.resolveDsh(dshPath) }.getOrNull()
+            ?: return@withContext Result.failure(IllegalStateException("远端未找到 dsh 可执行文件"))
+        val script = buildString {
+            append(pluginPrelude(dsh))
+            append(
+                """
+                if "${'$'}DSH_BIN" account --help >/dev/null 2>&1; then
+                  "${'$'}DSH_BIN" account logout
+                  exit ${'$'}?
+                elif "${'$'}DSH_BIN" logout --help >/dev/null 2>&1; then
+                  "${'$'}DSH_BIN" logout
+                  exit ${'$'}?
+                fi
+                exit 2
+                """.trimIndent()
+            )
+        }
+        val res = runCatching { s.run(script, 15_000) }.getOrElse { return@withContext Result.failure(it) }
+        if (res.exitCode == 0) Result.success(Unit)
+        else Result.failure(IllegalStateException(res.stderr.trim().ifBlank { "退出登录失败" }))
+    }
+
+    /** 采集远端 SSH 主机的实时系统资源占用输出（兼容 Linux 与 macOS）。 */
+    suspend fun sampleRemoteHostStatsOutput(needInitialStatDelta: Boolean = false): String? = withContext(Dispatchers.IO) {
+        val s = shell ?: return@withContext null
+        if (!s.isAlive()) return@withContext null
+        val sleepStatSnippet = if (needInitialStatDelta) {
+            "echo \"STAT0=$(head -n1 /proc/stat 2>/dev/null)\"; sleep 0.2"
+        } else {
+            ""
+        }
+        val script = """
+            OS=${'$'}(uname -s 2>/dev/null || echo Unknown)
+            echo "OS=${'$'}OS"
+            echo "HOST=${'$'}(hostname 2>/dev/null || echo '')"
+            if [ "${'$'}OS" = "Linux" ]; then
+              CORES=${'$'}(nproc 2>/dev/null || grep -c '^processor' /proc/cpuinfo 2>/dev/null || echo 1)
+              echo "CORES=${'$'}CORES"
+              $sleepStatSnippet
+              echo "STAT=${'$'}(head -n1 /proc/stat 2>/dev/null)"
+              awk '/^MemTotal:|^MemAvailable:|^MemFree:|^Buffers:|^Cached:/ {k=${'$'}1; sub(/:/, "", k); print "MEM_" k "=" ${'$'}2}' /proc/meminfo 2>/dev/null
+              echo "DISK=${'$'}(df -kP / 2>/dev/null | tail -n1)"
+              echo "UPTIME=${'$'}(cut -d' ' -f1 /proc/uptime 2>/dev/null)"
+            elif [ "${'$'}OS" = "Darwin" ]; then
+              echo "CORES=${'$'}(sysctl -n hw.ncpu 2>/dev/null || echo 1)"
+              echo "MEMTOTAL=${'$'}(sysctl -n hw.memsize 2>/dev/null || echo 0)"
+              echo "BOOTTIME=${'$'}(sysctl -n kern.boottime 2>/dev/null)"
+              echo "NOW=${'$'}(date +%s 2>/dev/null)"
+              echo "DISK=${'$'}( (df -kP /System/Volumes/Data 2>/dev/null || df -kP /) | tail -n1 )"
+              echo "MACCPU=${'$'}(top -l 2 -n 0 -s 0 2>/dev/null | grep 'CPU usage:' | tail -n1)"
+              vm_stat 2>/dev/null | awk "/page size of/ { match(\${'$'}0, /[0-9]+/); print \"PAGESIZE=\" substr(\${'$'}0, RSTART, RLENGTH) } /Pages wired down:|Pages active:|Anonymous pages:|Pages occupied by compressor:/ { split(\${'$'}0, a, \":\"); gsub(/[^0-9]/, \"\", a[2]); gsub(/ /, \"_\", a[1]); print \"VM_\" a[1] \"=\" a[2] }"
+            fi
+        """.trimIndent()
+        val res = runCatching { s.run(script, 6_000) }.getOrNull() ?: return@withContext null
+        if (res.exitCode != 0 && res.stdout.isBlank()) null else res.stdout
+    }
+
     fun close() {
         forwarder?.close()
         forwarder = null

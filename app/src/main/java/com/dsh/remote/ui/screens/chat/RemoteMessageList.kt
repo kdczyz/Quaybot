@@ -6,6 +6,8 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -19,21 +21,28 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AttachFile
-import androidx.compose.material.icons.filled.Compress
+import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.FolderOpen
+import androidx.compose.material.icons.filled.Hub
 import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.KeyboardArrowUp
-import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
 import com.dsh.remote.ui.md.LocalDshCodeFontSizeSp
@@ -49,6 +58,7 @@ import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
@@ -58,14 +68,17 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.dsh.remote.gateway.ChatTranscript
 import com.dsh.remote.gateway.DshCards
+import com.dsh.remote.gateway.DshDeliverables
 import com.dsh.remote.gateway.LiveSession
 import com.dsh.remote.ui.md.MarkdownBody
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 
 /**
  * DSH 官方对话页消息渲染（对齐 `dsh-client-ui-chat`）：
@@ -89,6 +102,11 @@ internal fun RemoteMessageList(
     onCardAct: (String, String) -> Unit = { _, _ -> },
     onApprovalRespond: (String, Boolean) -> Unit = { _, _ -> },
     onVisibleAnchorChanged: (turn: Int, seq: Int) -> Unit = { _, _ -> },
+    workspaces: List<Pair<String, String>> = emptyList(),
+    agentPresets: List<LiveSession.AgentPresetItem> = emptyList(),
+    selectedPresetId: String = "standard",
+    onSelectWorkspace: ((String) -> Unit)? = null,
+    onSelectPreset: ((String) -> Unit)? = null,
 ) {
     val uiPrefs = DshTheme.prefs
     val textSp = DshTheme.textFontSizeSp
@@ -158,14 +176,40 @@ private fun RemoteMessageListContent(
     onCardAct: (String, String) -> Unit = { _, _ -> },
     onApprovalRespond: (String, Boolean) -> Unit = { _, _ -> },
     onVisibleAnchorChanged: (turn: Int, seq: Int) -> Unit = { _, _ -> },
+    workspaces: List<Pair<String, String>> = emptyList(),
+    agentPresets: List<LiveSession.AgentPresetItem> = emptyList(),
+    selectedPresetId: String = "standard",
+    onSelectWorkspace: ((String) -> Unit)? = null,
+    onSelectPreset: ((String) -> Unit)? = null,
 ) {
     val items by live.itemsFlow.collectAsState()
     val running by live.runningFlow.collectAsState()
     val turnStartTime by live.turnStartTimeFlow.collectAsState()
     val activeSessionId by live.sessionIdFlow.collectAsState()
+    val deliverablesByTurn by live.deliverablesFlow.collectAsState()
+    val changesSummaries by live.changesSummaryFlow.collectAsState()
+    val hostDesktop by live.hostDesktopFlow.collectAsState()
+    var previewPresented by remember(live, activeSessionId) { mutableStateOf<DshDeliverables.PresentedFile?>(null) }
+    var previewDiffTarget by remember(live, activeSessionId) { mutableStateOf<Triple<Int, Int, DshDeliverables.ChangedFile>?>(null) }
+    val msgScope = rememberCoroutineScope()
 
     val flowEntries = remember(items, running, transcriptView, foldedReplies) {
         DshChatModel.buildFlowEntries(items, running, transcriptView, foldedReplies)
+    }
+    val tailEntryIdxByTurn = remember(flowEntries) {
+        val map = LinkedHashMap<Int, Int>()
+        flowEntries.forEachIndexed { idx, entry ->
+            val turn = when (entry) {
+                is DshChatModel.FlowEntry.UserRow -> entry.item.turn
+                is DshChatModel.FlowEntry.AssistantRow -> entry.item.turn
+                is DshChatModel.FlowEntry.ProcessGroup -> entry.turn
+                is DshChatModel.FlowEntry.RetryRow -> entry.item.turn
+                is DshChatModel.FlowEntry.CompactionRow -> entry.item.turn
+                is DshChatModel.FlowEntry.NoticeRow -> entry.item.turn
+            }
+            if (turn >= 1) map[turn] = idx
+        }
+        map
     }
     val latestTurn = remember(flowEntries) {
         flowEntries.maxOfOrNull {
@@ -295,6 +339,11 @@ private fun RemoteMessageListContent(
             sessionReady = activeSessionId.isNotBlank(),
             cwd = live.sessionCwd,
             light = light,
+            workspaces = workspaces,
+            agentPresets = agentPresets,
+            selectedPresetId = selectedPresetId,
+            onSelectWorkspace = onSelectWorkspace,
+            onSelectPreset = onSelectPreset,
             modifier = modifier.padding(contentPadding),
         )
         return
@@ -316,7 +365,15 @@ private fun RemoteMessageListContent(
             items = flowEntries,
             key = { idx, _ -> entryKeys[idx] },
             contentType = { _, entry -> entry::class.simpleName ?: "row" },
-        ) { _, entry ->
+        ) { idx, entry ->
+            val entryTurn = when (entry) {
+                is DshChatModel.FlowEntry.UserRow -> entry.item.turn
+                is DshChatModel.FlowEntry.AssistantRow -> entry.item.turn
+                is DshChatModel.FlowEntry.ProcessGroup -> entry.turn
+                is DshChatModel.FlowEntry.RetryRow -> entry.item.turn
+                is DshChatModel.FlowEntry.CompactionRow -> entry.item.turn
+                is DshChatModel.FlowEntry.NoticeRow -> entry.item.turn
+            }
             when (entry) {
                 is DshChatModel.FlowEntry.UserRow -> {
                     UserBubble(
@@ -363,6 +420,27 @@ private fun RemoteMessageListContent(
                     Spacer(Modifier.height(8.dp))
                 }
             }
+            val turnDeliv = if (entryTurn >= 1 && tailEntryIdxByTurn[entryTurn] == idx && (!running || entryTurn != latestTurn)) {
+                deliverablesByTurn[entryTurn]
+            } else null
+            if (turnDeliv != null) {
+                TurnDeliverablesTail(
+                    deliverables = turnDeliv,
+                    changesSummary = turnDeliv.changesSeq?.let { changesSummaries[it] },
+                    hostDesktop = hostDesktop,
+                    light = light,
+                    onOpenDiff = { seq, fileIdx, file ->
+                        previewDiffTarget = Triple(seq, fileIdx, file)
+                    },
+                    onPreviewPresented = { file -> previewPresented = file },
+                    onOpenPresentedOnHost = { file ->
+                        msgScope.launch {
+                            live.openPresentedFile(file.seq, file.index, file.path, action = "open")
+                        }
+                    },
+                )
+                Spacer(Modifier.height(8.dp))
+            }
         }
 
         if (running) {
@@ -388,6 +466,28 @@ private fun RemoteMessageListContent(
                 light = light,
             )
         }
+    }
+
+    previewPresented?.let { file ->
+        DeliverablePreviewSheet(
+            file = file,
+            hostAvailable = hostDesktop?.available == true,
+            loadContent = { p -> live.readDeliverableText(p) },
+            onOpenOnHost = {
+                msgScope.launch { live.openPresentedFile(file.seq, file.index, file.path, action = "open") }
+            },
+            onDismiss = { previewPresented = null },
+        )
+    }
+
+    previewDiffTarget?.let { (seq, fileIdx, file) ->
+        ChangesDiffPreviewSheet(
+            file = file,
+            seq = seq,
+            index = fileIdx,
+            loadDiff = { s, i -> live.fetchChangesDiff(s, i) },
+            onDismiss = { previewDiffTarget = null },
+        )
     }
 }
 
@@ -418,15 +518,169 @@ private suspend fun safeScrollTo(listState: LazyListState, index: Int, animate: 
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun DshEmptyHero(
     sessionReady: Boolean,
     cwd: String,
     light: Boolean,
+    workspaces: List<Pair<String, String>> = emptyList(),
+    agentPresets: List<LiveSession.AgentPresetItem> = emptyList(),
+    selectedPresetId: String = "standard",
+    onSelectWorkspace: ((String) -> Unit)? = null,
+    onSelectPreset: ((String) -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
     val titleColor = if (light) Color(0xFF1F2329) else Color(0xFFE8E8F0)
     val subColor = if (light) Color(0xFF8A8F98) else Color(0xFF9BA0AF)
+    val pillBg = if (light) Color(0xFFF3F5F8) else Color(0xFF1E2128)
+    val pillBorder = if (light) Color(0xFFE2E6EE) else Color(0xFF2E3340)
+
+    var showWorkspacePicker by remember { mutableStateOf(false) }
+    var showPresetPicker by remember { mutableStateOf(false) }
+    var customCwdInput by remember(cwd) { mutableStateOf(cwd) }
+
+    val presets = agentPresets.ifEmpty {
+        listOf(
+            LiveSession.AgentPresetItem("standard", "标准模式", "通用工具与平衡策略", selectedPresetId == "standard", true),
+            LiveSession.AgentPresetItem("ptc", "PTC 模式", "适合复杂编程与代码任务", selectedPresetId == "ptc", true),
+            LiveSession.AgentPresetItem("minimal", "极简模式", "精简工具集，响应更快", selectedPresetId == "minimal", true),
+            LiveSession.AgentPresetItem("cordis", "创造模式", "完整扩展与自主探索", selectedPresetId == "cordis", true),
+        )
+    }
+    val activePreset = presets.firstOrNull { it.id == selectedPresetId } ?: presets.firstOrNull()
+    val presetDisplayName = when (activePreset?.id) {
+        "standard" -> "标准模式"
+        "ptc" -> "PTC 模式"
+        "minimal" -> "极简模式"
+        "cordis" -> "创造模式"
+        else -> activePreset?.name?.ifBlank { selectedPresetId } ?: selectedPresetId
+    }
+
+    if (showWorkspacePicker && onSelectWorkspace != null) {
+        AlertDialog(
+            onDismissRequest = { showWorkspacePicker = false },
+            containerColor = SurfaceWhite,
+            titleContentColor = TextWhite,
+            textContentColor = TextWhite,
+            title = { Text("选择工作区", color = TextWhite, fontSize = 16.sp, fontWeight = FontWeight.SemiBold) },
+            text = {
+                Column(
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.fillMaxWidth().verticalScroll(rememberScrollState()),
+                ) {
+                    workspaces.forEach { (wsTitle, wsPath) ->
+                        val isSel = wsPath.trimEnd('/') == cwd.trimEnd('/')
+                        Surface(
+                            shape = RoundedCornerShape(10.dp),
+                            color = if (isSel) LinkBlue.copy(alpha = 0.14f) else ChipBg,
+                            border = BorderStroke(1.dp, if (isSel) LinkBlue else BorderLight),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(10.dp))
+                                .clickable {
+                                    showWorkspacePicker = false
+                                    onSelectWorkspace(wsPath)
+                                },
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                            ) {
+                                Column(Modifier.weight(1f)) {
+                                    Text(wsTitle, fontSize = 13.5.sp, fontWeight = FontWeight.Medium, color = TextWhite)
+                                    Text(wsPath, fontSize = 11.5.sp, color = TextGray, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                }
+                                if (isSel) {
+                                    Icon(Icons.Filled.Check, contentDescription = null, tint = LinkBlue, modifier = Modifier.size(16.dp))
+                                }
+                            }
+                        }
+                    }
+                    Spacer(Modifier.height(4.dp))
+                    Text("或输入自定义目录路径", fontSize = 12.sp, color = TextGray)
+                    OutlinedTextField(
+                        value = customCwdInput,
+                        onValueChange = { customCwdInput = it },
+                        singleLine = true,
+                        placeholder = { Text("/path/to/workspace", color = TextGray) },
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    enabled = customCwdInput.isNotBlank(),
+                    onClick = {
+                        val path = customCwdInput.trim()
+                        showWorkspacePicker = false
+                        onSelectWorkspace(path)
+                    },
+                ) { Text("确定", color = LinkBlue) }
+            },
+            dismissButton = {
+                TextButton(onClick = { showWorkspacePicker = false }) { Text("取消", color = TextGray) }
+            },
+        )
+    }
+
+    if (showPresetPicker && onSelectPreset != null) {
+        AlertDialog(
+            onDismissRequest = { showPresetPicker = false },
+            containerColor = SurfaceWhite,
+            titleContentColor = TextWhite,
+            textContentColor = TextWhite,
+            title = { Text("选择工作模式（Agent 预设）", color = TextWhite, fontSize = 16.sp, fontWeight = FontWeight.SemiBold) },
+            text = {
+                Column(
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.fillMaxWidth().verticalScroll(rememberScrollState()),
+                ) {
+                    presets.forEach { preset ->
+                        val isSel = preset.id == selectedPresetId
+                        val label = when (preset.id) {
+                            "standard" -> "标准模式"
+                            "ptc" -> "PTC 模式"
+                            "minimal" -> "极简模式"
+                            "cordis" -> "创造模式"
+                            else -> preset.name.ifBlank { preset.id }
+                        }
+                        Surface(
+                            shape = RoundedCornerShape(10.dp),
+                            color = if (isSel) LinkBlue.copy(alpha = 0.14f) else ChipBg,
+                            border = BorderStroke(1.dp, if (isSel) LinkBlue else BorderLight),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(10.dp))
+                                .clickable(enabled = preset.broken.isBlank()) {
+                                    showPresetPicker = false
+                                    onSelectPreset(preset.id)
+                                },
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                            ) {
+                                Column(Modifier.weight(1f)) {
+                                    Text(label, fontSize = 13.5.sp, fontWeight = FontWeight.Medium, color = TextWhite)
+                                    if (preset.description.isNotBlank()) {
+                                        Text(preset.description, fontSize = 11.5.sp, color = TextGray, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                                    }
+                                }
+                                if (isSel) {
+                                    Icon(Icons.Filled.Check, contentDescription = null, tint = LinkBlue, modifier = Modifier.size(16.dp))
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { showPresetPicker = false }) { Text("关闭", color = LinkBlue) }
+            },
+        )
+    }
+
     Box(modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
         Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.padding(horizontal = 24.dp)) {
             Text(
@@ -435,16 +689,83 @@ private fun DshEmptyHero(
                 fontWeight = FontWeight.SemiBold,
                 color = titleColor,
             )
-            Spacer(Modifier.height(8.dp))
-            Text(
-                if (sessionReady) {
-                    if (cwd.isNotBlank()) "工作区：$cwd" else "输入任务或提问开始对话"
-                } else {
-                    "正在建立远程 DSH 会话通道"
-                },
-                fontSize = 13.sp,
-                color = subColor,
-            )
+            Spacer(Modifier.height(12.dp))
+            if (!sessionReady) {
+                Text(
+                    "正在建立远程 DSH 会话通道",
+                    fontSize = 13.sp,
+                    color = subColor,
+                )
+            } else if (onSelectWorkspace != null || onSelectPreset != null) {
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    if (onSelectWorkspace != null) {
+                        val wsLabel = workspaces.firstOrNull { it.second.trimEnd('/') == cwd.trimEnd('/') }?.first
+                            ?: cwd.substringAfterLast('/').ifBlank { cwd }.ifBlank { "选择工作区" }
+                        Surface(
+                            shape = RoundedCornerShape(999.dp),
+                            color = pillBg,
+                            border = BorderStroke(1.dp, pillBorder),
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(999.dp))
+                                .clickable { showWorkspacePicker = true },
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
+                            ) {
+                                Icon(Icons.Filled.FolderOpen, contentDescription = null, tint = LinkBlue, modifier = Modifier.size(15.dp))
+                                Spacer(Modifier.width(6.dp))
+                                Text(
+                                    text = "工作区：$wsLabel",
+                                    fontSize = 12.5.sp,
+                                    color = titleColor,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.widthIn(max = 170.dp),
+                                )
+                                Spacer(Modifier.width(4.dp))
+                                Icon(Icons.Filled.KeyboardArrowDown, contentDescription = null, tint = subColor, modifier = Modifier.size(15.dp))
+                            }
+                        }
+                    }
+                    if (onSelectPreset != null) {
+                        Surface(
+                            shape = RoundedCornerShape(999.dp),
+                            color = pillBg,
+                            border = BorderStroke(1.dp, pillBorder),
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(999.dp))
+                                .clickable { showPresetPicker = true },
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
+                            ) {
+                                Icon(Icons.Filled.Hub, contentDescription = null, tint = LinkBlue, modifier = Modifier.size(15.dp))
+                                Spacer(Modifier.width(6.dp))
+                                Text(
+                                    text = "模式：$presetDisplayName",
+                                    fontSize = 12.5.sp,
+                                    color = titleColor,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                Spacer(Modifier.width(4.dp))
+                                Icon(Icons.Filled.KeyboardArrowDown, contentDescription = null, tint = subColor, modifier = Modifier.size(15.dp))
+                            }
+                        }
+                    }
+                }
+            } else {
+                Text(
+                    if (cwd.isNotBlank()) "工作区：$cwd" else "输入任务或提问开始对话",
+                    fontSize = 13.sp,
+                    color = subColor,
+                )
+            }
         }
     }
 }
@@ -466,7 +787,9 @@ private fun AssistantReplyView(
             if (streaming) {
                 StreamingPlainText(text)
             } else {
-                MarkdownBlock(text, streaming = false)
+                SelectionContainer {
+                    MarkdownBlock(text, streaming = false)
+                }
             }
         }
         if (assistantImages > 0) {
@@ -505,13 +828,15 @@ private fun UserBubble(text: String, light: Boolean = false, images: Int = 0, fi
             Column(Modifier.padding(horizontal = 14.dp, vertical = 10.dp)) {
                 if (text.isNotBlank()) {
                     val bodySp = DshTheme.textFontSizeSp
-                    Text(
-                        text,
-                        color = if (light) Color(0xFF1F2329) else Color(0xFFECEEF4),
-                        fontFamily = DshTheme.fontFamily,
-                        fontSize = bodySp.sp,
-                        lineHeight = (bodySp * 1.5f).sp,
-                    )
+                    SelectionContainer {
+                        Text(
+                            text,
+                            color = if (light) Color(0xFF1F2329) else Color(0xFFECEEF4),
+                            fontFamily = DshTheme.fontFamily,
+                            fontSize = bodySp.sp,
+                            lineHeight = (bodySp * 1.5f).sp,
+                        )
+                    }
                 }
                 if (images > 0 || files > 0) {
                     if (text.isNotBlank()) Spacer(Modifier.height(4.dp))
@@ -556,20 +881,50 @@ private fun DshRunningStatusRow(startTime: Long?, light: Boolean) {
             delay(1000)
         }
     }
-    val accent = if (light) Color(0xFF0A7CFF) else MaterialTheme.colorScheme.primary
+    val elapsedSec = if (startTime != null && startTime > 0L) ((now - startTime).coerceAtLeast(1000L) / 1000L) else null
     val label = if (startTime != null && startTime > 0L) {
         val elapsed = (now - startTime).coerceAtLeast(1000L)
-        "深度求索中，用时 ${DshChatModel.formatElapsed(elapsed)} ···"
+        "深度求索中 · ${DshChatModel.formatElapsed(elapsed)}"
     } else {
-        "深度求索中 ···"
+        "深度求索中"
     }
-    Row(
-        verticalAlignment = Alignment.CenterVertically,
-        modifier = Modifier.fillMaxWidth().padding(vertical = 6.dp, horizontal = 2.dp),
+    Surface(
+        shape = RoundedCornerShape(11.dp),
+        color = TraceRunningBlue.copy(alpha = if (light) 0.06f else 0.09f),
+        border = BorderStroke(1.dp, TraceRunningBlue.copy(alpha = 0.30f)),
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(vertical = 4.dp),
     ) {
-        Box(Modifier.size(8.dp).clip(CircleShape).background(accent))
-        Spacer(Modifier.width(8.dp))
-        Text(label, fontSize = 13.sp, color = accent, fontWeight = FontWeight.Medium)
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
+        ) {
+            AgentSvgBadge(
+                glyph = AgentTraceGlyph.THINKING_REASONING,
+                overrideColor = TraceRunningBlue,
+                boxSize = 24.dp,
+                iconSize = 13.dp,
+                cornerRadius = 7.dp,
+                activePulse = true,
+            )
+            Spacer(Modifier.width(9.dp))
+            Text(
+                text = label,
+                fontSize = 13.sp,
+                color = if (light) Color(0xFF1D4ED8) else TraceRunningBlue,
+                fontWeight = FontWeight.Medium,
+                modifier = Modifier.weight(1f),
+            )
+            if (elapsedSec != null) {
+                Text(
+                    text = "${elapsedSec}s",
+                    fontSize = 11.sp,
+                    fontFamily = FontFamily.Monospace,
+                    color = TraceRunningBlue,
+                )
+            }
+        }
     }
 }
 
@@ -578,6 +933,10 @@ private fun DshRetryRow(item: ChatTranscript.ChatItem, light: Boolean) {
     val info = item.retryInfo ?: return
     var open by remember(item.key) { mutableStateOf(false) }
     val muted = if (light) Color(0xFF6B7280) else MaterialTheme.colorScheme.onSurfaceVariant
+    val hasFailure = info.failureMessage.isNotBlank() || info.failureCode.isNotBlank()
+    val isRunning = info.state == "scheduled" || info.state == "started"
+    val stateColor = traceStateColor(isError = hasFailure && info.state != "started", isRunning = isRunning && !hasFailure)
+    val glyph = if (hasFailure) AgentTraceGlyph.ERROR_EXCEPTION else AgentTraceGlyph.RETRY_LOOP
     val stateLabel = when (info.state) {
         "cancelled" -> "模型请求重试已取消"
         "started" -> "已重试模型请求"
@@ -585,32 +944,47 @@ private fun DshRetryRow(item: ChatTranscript.ChatItem, light: Boolean) {
     }
     val maxStr = info.maxRetries?.toString() ?: "∞"
     val secs = ((info.delayMs + 999L) / 1000L).coerceAtLeast(1L)
+    val cardBg = if (hasFailure) stateColor.copy(alpha = if (light) 0.04f else 0.06f) else if (light) Color.White else Color(0xFF171A23)
 
-    Column(Modifier.fillMaxWidth()) {
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            modifier = Modifier.fillMaxWidth().clickable { open = !open }.padding(vertical = 3.dp),
-        ) {
-            Icon(Icons.Filled.Refresh, contentDescription = null, tint = muted, modifier = Modifier.size(14.dp))
-            Spacer(Modifier.width(6.dp))
-            Text(
-                "$stateLabel（${info.retry}/$maxStr） · ${secs}s",
-                fontSize = 13.sp,
-                color = muted,
-                modifier = Modifier.weight(1f),
-            )
-            Icon(
-                if (open) Icons.Filled.KeyboardArrowUp else Icons.Filled.KeyboardArrowDown,
-                contentDescription = null,
-                tint = muted,
-                modifier = Modifier.size(15.dp),
-            )
-        }
-        if (open) {
-            Column(Modifier.padding(start = 20.dp, top = 2.dp, bottom = 4.dp)) {
-                Text("重试延迟：${info.delayMs}毫秒", fontSize = 12.sp, color = muted)
-                if (info.failureMessage.isNotBlank()) {
-                    Text("失败原因：${info.failureMessage}", fontSize = 12.sp, color = muted)
+    Surface(
+        shape = RoundedCornerShape(10.dp),
+        color = cardBg,
+        border = BorderStroke(1.dp, stateColor.copy(alpha = 0.32f)),
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(10.dp))
+            .clickable { open = !open },
+    ) {
+        Column(Modifier.padding(horizontal = 8.dp, vertical = 6.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+                AgentSvgBadge(
+                    glyph = glyph,
+                    overrideColor = stateColor,
+                    boxSize = 24.dp,
+                    iconSize = 13.dp,
+                    cornerRadius = 7.dp,
+                    activePulse = info.state == "started",
+                )
+                Spacer(Modifier.width(8.dp))
+                Text(
+                    "$stateLabel（${info.retry}/$maxStr） · ${secs}s",
+                    fontSize = 12.5.sp,
+                    color = if (hasFailure) stateColor else if (light) Color(0xFF374151) else Color(0xFFE2E4ED),
+                    modifier = Modifier.weight(1f),
+                )
+                Icon(
+                    if (open) Icons.Filled.KeyboardArrowUp else Icons.Filled.KeyboardArrowDown,
+                    contentDescription = null,
+                    tint = muted,
+                    modifier = Modifier.size(15.dp),
+                )
+            }
+            if (open) {
+                Column(Modifier.padding(start = 32.dp, top = 5.dp, bottom = 2.dp)) {
+                    Text("重试延迟：${info.delayMs}毫秒", fontSize = 11.5.sp, fontFamily = FontFamily.Monospace, color = muted)
+                    if (info.failureMessage.isNotBlank()) {
+                        Text("失败原因：${info.failureMessage}", fontSize = 11.5.sp, color = TraceErrorRed)
+                    }
                 }
             }
         }
@@ -622,32 +996,45 @@ private fun DshCompactionRow(item: ChatTranscript.ChatItem, light: Boolean) {
     val info = item.compactionInfo ?: return
     var open by remember(item.key) { mutableStateOf(false) }
     val muted = if (light) Color(0xFF6B7280) else MaterialTheme.colorScheme.onSurfaceVariant
-    val title = if (info.running) "正在压缩…" else buildString {
+    val stateColor = traceStateColor(isError = false, isRunning = info.running)
+    val title = if (info.running) "正在压缩上下文…" else buildString {
         append("上下文已压缩")
-        if (info.itemsCount > 0) append(" · 已压缩 ${info.itemsCount} 条历史记录")
+        if (info.itemsCount > 0) append(" · 已压缩 ${info.itemsCount} 条记录")
     }
-    Column(Modifier.fillMaxWidth()) {
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            modifier = Modifier
-                .fillMaxWidth()
-                .clickable(enabled = info.summary.isNotBlank()) { open = !open }
-                .padding(vertical = 3.dp),
-        ) {
-            Icon(Icons.Filled.Compress, contentDescription = null, tint = muted, modifier = Modifier.size(14.dp))
-            Spacer(Modifier.width(6.dp))
-            Text(title, fontSize = 13.sp, color = muted, modifier = Modifier.weight(1f))
-        }
-        if (open && info.summary.isNotBlank()) {
-            Box(
-                Modifier
-                    .fillMaxWidth()
-                    .padding(start = 20.dp, top = 3.dp, bottom = 4.dp)
-                    .clip(RoundedCornerShape(8.dp))
-                    .background(if (light) Color.White else Color(0xFF1A1C24))
-                    .padding(8.dp),
-            ) {
-                MarkdownBody(info.summary, streaming = false)
+    val cardBg = if (info.running) stateColor.copy(alpha = if (light) 0.04f else 0.06f) else if (light) Color.White else Color(0xFF171A23)
+    Surface(
+        shape = RoundedCornerShape(10.dp),
+        color = cardBg,
+        border = BorderStroke(1.dp, stateColor.copy(alpha = 0.30f)),
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(10.dp))
+            .clickable(enabled = info.summary.isNotBlank()) { open = !open },
+    ) {
+        Column(Modifier.padding(horizontal = 8.dp, vertical = 6.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+                AgentSvgBadge(
+                    glyph = AgentTraceGlyph.CONTEXT_COMPACT,
+                    overrideColor = stateColor,
+                    boxSize = 24.dp,
+                    iconSize = 13.dp,
+                    cornerRadius = 7.dp,
+                    activePulse = info.running,
+                )
+                Spacer(Modifier.width(8.dp))
+                Text(title, fontSize = 12.5.sp, color = if (info.running) stateColor else muted, modifier = Modifier.weight(1f))
+            }
+            if (open && info.summary.isNotBlank()) {
+                Box(
+                    Modifier
+                        .fillMaxWidth()
+                        .padding(start = 32.dp, top = 6.dp, bottom = 2.dp)
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(if (light) Color(0xFFF6F7FA) else Color(0xFF1E222E))
+                        .padding(8.dp),
+                ) {
+                    MarkdownBody(info.summary, streaming = false)
+                }
             }
         }
     }
@@ -656,23 +1043,24 @@ private fun DshCompactionRow(item: ChatTranscript.ChatItem, light: Boolean) {
 @Composable
 private fun DshNoticeRow(item: ChatTranscript.ChatItem, light: Boolean) {
     val isErr = item.text.contains("失败") || item.text.contains("错误") || item.sendFailed
-    val dotColor = if (isErr) Color(0xFFDC2626) else Color(0xFF9CA3AF)
+    val stateColor = traceStateColor(isError = isErr, isRunning = false)
+    val glyph = if (isErr) AgentTraceGlyph.ERROR_EXCEPTION else AgentTraceGlyph.CONTEXT_INJECTION
     val textColor = if (isErr) {
-        if (light) Color(0xFFB91C1C) else Color(0xFFEF5350)
+        if (light) Color(0xFFB91C1C) else TraceErrorRed
     } else {
         if (light) Color(0xFF6B7280) else MaterialTheme.colorScheme.onSurfaceVariant
     }
     Surface(
         shape = RoundedCornerShape(10.dp),
-        color = if (isErr) dotColor.copy(alpha = 0.08f) else Color.Transparent,
-        border = if (isErr) BorderStroke(1.dp, dotColor.copy(alpha = 0.25f)) else null,
+        color = if (isErr) stateColor.copy(alpha = 0.08f) else Color.Transparent,
+        border = if (isErr) BorderStroke(1.dp, stateColor.copy(alpha = 0.30f)) else null,
         modifier = Modifier.fillMaxWidth().padding(vertical = 2.dp),
     ) {
         Row(
             verticalAlignment = Alignment.CenterVertically,
-            modifier = Modifier.padding(horizontal = if (isErr) 10.dp else 2.dp, vertical = 6.dp),
+            modifier = Modifier.padding(horizontal = if (isErr) 8.dp else 2.dp, vertical = 6.dp),
         ) {
-            Box(Modifier.size(7.dp).clip(CircleShape).background(dotColor))
+            AgentSvgBadge(glyph = glyph, overrideColor = stateColor, boxSize = 22.dp, iconSize = 12.dp, cornerRadius = 6.dp)
             Spacer(Modifier.width(8.dp))
             Text(item.text, fontSize = 13.sp, lineHeight = 19.sp, color = textColor)
         }

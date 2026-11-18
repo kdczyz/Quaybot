@@ -1,6 +1,8 @@
 package com.dsh.remote.ui.screens.chat
 
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -14,6 +16,7 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
@@ -33,18 +36,13 @@ import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
-import androidx.compose.material.icons.filled.AutoAwesome
-import androidx.compose.material.icons.filled.Build
 import androidx.compose.material.icons.filled.Close
-import androidx.compose.material.icons.filled.Compress
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.History
-import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.KeyboardArrowDown
-import androidx.compose.material.icons.filled.Person
+import androidx.compose.material.icons.filled.Memory
 import androidx.compose.material.icons.filled.Schedule
 import androidx.compose.material.icons.filled.Search
-import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Speed
 import androidx.compose.material.icons.filled.Storage
 import androidx.compose.material.icons.filled.Timeline
@@ -69,8 +67,10 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
@@ -80,7 +80,11 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.dsh.remote.gateway.ChatTranscript
 import com.dsh.remote.gateway.LiveSession
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.doubleOrNull
@@ -89,12 +93,10 @@ import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.roundToInt
 
-private val TrajGreen = Color(0xFF10B981)
-private val TrajPurple = Color(0xFF8B5CF6)
+private val TrajPurple = Color(0xFFA855F7)
 private val TrajOrange = Color(0xFFF59E0B)
 private val TrajCyan = Color(0xFF06B6D4)
-private val TrajRed = Color(0xFFEF4444)
-private val TrajSlate = Color(0xFF6B7280)
+private val TrajRed = Color(0xFFF43F5E)
 private val CtxMsgBlue = Color(0xFF3B82F6)
 private val CtxSysSlate = Color(0xFF9CA3AF)
 
@@ -377,6 +379,8 @@ internal fun ReplicaRightSidebar(
     onSelectTab: (String) -> Unit = {},
     anchorTurn: Int? = null,
     anchorSeq: Int? = null,
+    hasSshHost: Boolean = false,
+    onSampleRemoteHostStats: (suspend (needInitialStatDelta: Boolean) -> String?)? = null,
 ) {
     val ledger = remember(events, items) { TrajectoryModel.build(events, items) }
     val perf = remember(ledger, events, items, usageStats, turns, steps, speedText, cacheHitText, totalText, activeContextWindow) {
@@ -482,6 +486,8 @@ internal fun ReplicaRightSidebar(
         if (selectedTab == "usage") {
             PerformanceUsageTab(
                 perf = perf,
+                hasSshHost = hasSshHost,
+                onSampleRemoteHostStats = onSampleRemoteHostStats,
                 modifier = Modifier.weight(1f),
             )
         } else {
@@ -509,13 +515,13 @@ internal fun ReplicaRightSidebar(
                     },
                 )
                 ToolbarChip(
-                    icon = Icons.Filled.Build,
+                    icon = AgentTraceGlyph.TOOL_CALLING.imageVector,
                     label = "调用",
                     active = expandToolsInline,
                     onClick = { expandToolsInline = !expandToolsInline },
                 )
                 ToolbarChip(
-                    icon = Icons.AutoMirrored.Filled.KeyboardArrowRight,
+                    icon = AgentTraceGlyph.SUBAGENT_DELEGATION.imageVector,
                     label = "子调用",
                     active = showSubCalls,
                     onClick = { showSubCalls = !showSubCalls },
@@ -566,25 +572,25 @@ internal fun ReplicaRightSidebar(
                     .fillMaxWidth()
                     .horizontalScroll(rememberScrollState()),
             ) {
-                LegendFilterPill("全部", null, activeFilter == TrajectoryModel.RecordFilter.ALL) {
+                LegendFilterPill("全部", null, null, activeFilter == TrajectoryModel.RecordFilter.ALL) {
                     activeFilter = TrajectoryModel.RecordFilter.ALL
                 }
-                LegendFilterPill("输入", TrajGreen, activeFilter == TrajectoryModel.RecordFilter.INPUT) {
+                LegendFilterPill("输入", TraceSuccessGreen, AgentTraceGlyph.CONTEXT_INJECTION, activeFilter == TrajectoryModel.RecordFilter.INPUT) {
                     activeFilter = toggleFilter(activeFilter, TrajectoryModel.RecordFilter.INPUT)
                 }
-                LegendFilterPill("模型", TrajPurple, activeFilter == TrajectoryModel.RecordFilter.MODEL) {
+                LegendFilterPill("模型", TraceRunningBlue, AgentTraceGlyph.THINKING_REASONING, activeFilter == TrajectoryModel.RecordFilter.MODEL) {
                     activeFilter = toggleFilter(activeFilter, TrajectoryModel.RecordFilter.MODEL)
                 }
-                LegendFilterPill("工具", TrajOrange, activeFilter == TrajectoryModel.RecordFilter.TOOL) {
+                LegendFilterPill("工具", TraceSuccessGreen, AgentTraceGlyph.TOOL_CALLING, activeFilter == TrajectoryModel.RecordFilter.TOOL) {
                     activeFilter = toggleFilter(activeFilter, TrajectoryModel.RecordFilter.TOOL)
                 }
                 if (ledger.errorCount > 0) {
-                    LegendFilterPill("错误 (${ledger.errorCount})", TrajRed, activeFilter == TrajectoryModel.RecordFilter.ERROR) {
+                    LegendFilterPill("错误 (${ledger.errorCount})", TraceErrorRed, AgentTraceGlyph.ERROR_EXCEPTION, activeFilter == TrajectoryModel.RecordFilter.ERROR) {
                         activeFilter = toggleFilter(activeFilter, TrajectoryModel.RecordFilter.ERROR)
                     }
                 }
                 if (ledger.records.any { it.isCompactCategory }) {
-                    LegendFilterPill("压缩", TrajCyan, activeFilter == TrajectoryModel.RecordFilter.COMPACT) {
+                    LegendFilterPill("压缩", TrajCyan, AgentTraceGlyph.CONTEXT_COMPACT, activeFilter == TrajectoryModel.RecordFilter.COMPACT) {
                         activeFilter = toggleFilter(activeFilter, TrajectoryModel.RecordFilter.COMPACT)
                     }
                 }
@@ -649,12 +655,19 @@ internal fun ReplicaRightSidebar(
                             }
                         }
                         Spacer(Modifier.height(4.dp))
-                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                            Text(
-                                text = if (actualDuration) "时间线（点击定位）" else "时间线（等宽定位）",
-                                fontSize = 10.5.sp,
-                                color = TextGray,
-                            )
+                        Row(
+                            Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                StateDotLabel(TraceRunningBlue, "运行")
+                                StateDotLabel(TraceSuccessGreen, "完成")
+                                StateDotLabel(TraceErrorRed, "报错")
+                            }
                             Text(
                                 text = "共 ${timelineRecords.size} 项 · ${TrajectoryModel.formatDuration(ledger.totalDurationMs)}",
                                 fontSize = 10.5.sp,
@@ -667,11 +680,11 @@ internal fun ReplicaRightSidebar(
 
             Spacer(Modifier.height(10.dp))
 
-            // 5. 分轮次事件账本（LazyColumn）：点击任意 # 卡片向下展开详单
+            // 5. 分轮次事件账本（LazyColumn）：SVG 节点 + 垂直时间连线，点击任意 # 卡片向下展开详单
             LazyColumn(
                 state = trajListState,
                 modifier = Modifier.weight(1f),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(0.dp),
             ) {
                 if (hasMoreHistory) {
                     item(key = "traj-load-older") {
@@ -681,6 +694,7 @@ internal fun ReplicaRightSidebar(
                             border = BorderStroke(1.dp, BorderLight),
                             modifier = Modifier
                                 .fillMaxWidth()
+                                .padding(bottom = 8.dp)
                                 .clip(RoundedCornerShape(10.dp))
                                 .clickable(onClick = onLoadOlderHistory),
                         ) {
@@ -722,13 +736,15 @@ internal fun ReplicaRightSidebar(
                             group = tg,
                             collapsed = collapsed,
                             onToggle = { turnCollapsedOverrides[turnKey] = !collapsed },
+                            modifier = Modifier.padding(top = if (turnIdx > 0) 6.dp else 0.dp, bottom = 8.dp),
                         )
                     }
                     if (!collapsed) {
-                        itemsIndexed(tg.records, key = { idx, r -> "${r.id}#$idx" }) { _, rec ->
+                        itemsIndexed(tg.records, key = { idx, r -> "${r.id}#$idx" }) { recIdx, rec ->
                             val isExpanded = expandedRecordIds[rec.id] == true
                             TrajectoryRecordRow(
                                 record = rec,
+                                isLastInTurn = recIdx == tg.records.lastIndex,
                                 isExpanded = isExpanded,
                                 isHighlighted = highlightedRecordId == rec.id,
                                 expandToolInline = expandToolsInline,
@@ -831,14 +847,39 @@ private fun SidebarModeTabPill(
 @Composable
 private fun PerformanceUsageTab(
     perf: PerformanceUsageSummary,
+    hasSshHost: Boolean = false,
+    onSampleRemoteHostStats: (suspend (needInitialStatDelta: Boolean) -> String?)? = null,
     modifier: Modifier = Modifier,
 ) {
+    val context = LocalContext.current
+    val localSampler = remember(context) { DeviceSystemStatsSampler(context.applicationContext) }
+    var deviceStats by remember { mutableStateOf<DeviceSystemStats?>(null) }
+
+    LaunchedEffect(hasSshHost, onSampleRemoteHostStats, localSampler) {
+        var prevRemoteProcStat: ProcStatSample? = null
+        while (isActive) {
+            if (hasSshHost && onSampleRemoteHostStats != null) {
+                val raw = onSampleRemoteHostStats(prevRemoteProcStat == null)
+                val parsed = raw?.let { parseRemoteHostStats(it, prevRemoteProcStat) }
+                if (parsed != null) {
+                    prevRemoteProcStat = parsed.nextProcStat
+                    deviceStats = parsed.stats
+                }
+            } else {
+                deviceStats = withContext(Dispatchers.IO) { localSampler.sample() }
+            }
+            delay(1_000L)
+        }
+    }
+
     Column(
         verticalArrangement = Arrangement.spacedBy(10.dp),
         modifier = modifier
             .fillMaxWidth()
             .verticalScroll(rememberScrollState()),
     ) {
+        LocalDeviceInfoCard(stats = deviceStats, isSshMode = hasSshHost)
+
         // 卡片 1：上下文已用（对照 DSH 上下文弹窗）
         Surface(
             shape = RoundedCornerShape(14.dp),
@@ -953,6 +994,182 @@ private fun PerformanceUsageTab(
                 UsageStatRow("输出", "${formatCommaTokens(perf.outputTokens)} tok")
             }
         }
+    }
+}
+
+@Composable
+private fun LocalDeviceInfoCard(
+    stats: DeviceSystemStats?,
+    isSshMode: Boolean = false,
+) {
+    val isRemote = stats?.isRemoteHost == true || isSshMode
+    val cardTitle = if (isRemote) "主机信息" else "本机信息"
+    val hostLabel = stats?.hostLabel?.takeIf { it.isNotBlank() }
+
+    Surface(
+        shape = RoundedCornerShape(14.dp),
+        color = SurfaceWhite,
+        border = BorderStroke(1.dp, BorderLight),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Column(Modifier.padding(14.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+                Icon(Icons.Filled.Memory, contentDescription = null, tint = TextWhite, modifier = Modifier.size(16.dp))
+                Spacer(Modifier.width(6.dp))
+                Text(
+                    cardTitle,
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = TextWhite,
+                )
+                if (hostLabel != null) {
+                    Spacer(Modifier.width(6.dp))
+                    Text(
+                        hostLabel,
+                        fontSize = 11.5.sp,
+                        color = TextGray,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f),
+                    )
+                } else {
+                    Spacer(Modifier.weight(1f))
+                }
+                Spacer(Modifier.width(6.dp))
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(Color(0xFF10B981).copy(alpha = 0.14f))
+                        .padding(horizontal = 7.dp, vertical = 2.dp),
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(6.dp)
+                            .clip(CircleShape)
+                            .background(Color(0xFF10B981)),
+                    )
+                    Spacer(Modifier.width(4.dp))
+                    Text("实时", fontSize = 10.5.sp, fontWeight = FontWeight.Medium, color = Color(0xFF10B981))
+                }
+            }
+
+            HorizontalDivider(Modifier.padding(vertical = 10.dp), color = BorderLight.copy(alpha = 0.7f))
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                UsageRingGauge(
+                    percent = stats?.cpuPercent ?: 0,
+                    label = "CPU",
+                    detail = stats?.let { "${it.cpuCores} 核" } ?: "—",
+                    modifier = Modifier.weight(1f),
+                )
+                UsageRingGauge(
+                    percent = stats?.memoryPercent ?: 0,
+                    label = "内存",
+                    detail = stats?.let {
+                        "${formatBytesCompact(it.memoryUsedBytes)}/${formatBytesCompact(it.memoryTotalBytes)}"
+                    } ?: "—",
+                    modifier = Modifier.weight(1f),
+                )
+                UsageRingGauge(
+                    percent = stats?.diskPercent ?: 0,
+                    label = "磁盘",
+                    detail = stats?.let {
+                        "${formatBytesCompact(it.diskUsedBytes)}/${formatBytesCompact(it.diskTotalBytes)}"
+                    } ?: "—",
+                    modifier = Modifier.weight(1f),
+                )
+            }
+
+            HorizontalDivider(Modifier.padding(vertical = 10.dp), color = BorderLight.copy(alpha = 0.7f))
+            UsageStatRow(
+                label = "开机时长",
+                value = stats?.let { formatUptimeDuration(it.uptimeMs) } ?: "—",
+            )
+        }
+    }
+}
+
+@Composable
+private fun UsageRingGauge(
+    percent: Int,
+    label: String,
+    detail: String,
+    modifier: Modifier = Modifier,
+) {
+    val clamped = percent.coerceIn(0, 100)
+    val animatedFraction by animateFloatAsState(
+        targetValue = clamped / 100f,
+        animationSpec = tween(durationMillis = 450),
+        label = "usageRingFraction",
+    )
+    val arcColor = when {
+        clamped >= 85 -> TrajRed
+        clamped >= 65 -> TrajOrange
+        else -> LinkBlue
+    }
+    val trackColor = BorderLight.copy(alpha = 0.55f)
+
+    Column(
+        horizontalAlignment = Alignment.CenterHorizontally,
+        modifier = modifier,
+    ) {
+        Box(
+            contentAlignment = Alignment.Center,
+            modifier = Modifier.size(58.dp),
+        ) {
+            Canvas(modifier = Modifier.size(58.dp)) {
+                val stroke = 5.5.dp.toPx()
+                val inset = stroke / 2f
+                val arcSize = androidx.compose.ui.geometry.Size(size.width - stroke, size.height - stroke)
+                drawArc(
+                    color = trackColor,
+                    startAngle = 0f,
+                    sweepAngle = 360f,
+                    useCenter = false,
+                    topLeft = androidx.compose.ui.geometry.Offset(inset, inset),
+                    size = arcSize,
+                    style = Stroke(width = stroke, cap = StrokeCap.Round),
+                )
+                if (animatedFraction > 0f) {
+                    drawArc(
+                        color = arcColor,
+                        startAngle = -90f,
+                        sweepAngle = 360f * animatedFraction,
+                        useCenter = false,
+                        topLeft = androidx.compose.ui.geometry.Offset(inset, inset),
+                        size = arcSize,
+                        style = Stroke(width = stroke, cap = StrokeCap.Round),
+                    )
+                }
+            }
+            Text(
+                text = "$clamped%",
+                fontSize = 13.sp,
+                fontWeight = FontWeight.SemiBold,
+                fontFamily = FontFamily.Monospace,
+                color = TextWhite,
+            )
+        }
+        Spacer(Modifier.height(6.dp))
+        Text(
+            text = label,
+            fontSize = 12.sp,
+            fontWeight = FontWeight.Medium,
+            color = TextWhite,
+            maxLines = 1,
+        )
+        Text(
+            text = detail,
+            fontSize = 10.sp,
+            fontFamily = FontFamily.Monospace,
+            color = TextGray,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
     }
 }
 
@@ -1138,13 +1355,18 @@ private fun CircularContextRing(percent: Int) {
 private fun toggleFilter(current: TrajectoryModel.RecordFilter, target: TrajectoryModel.RecordFilter): TrajectoryModel.RecordFilter =
     if (current == target) TrajectoryModel.RecordFilter.ALL else target
 
-private fun recordColor(rec: TrajectoryModel.Record): Color = when {
-    rec.isError -> TrajRed
-    rec.kind == TrajectoryModel.RecordKind.USER || rec.kind == TrajectoryModel.RecordKind.CONTEXT -> TrajGreen
-    rec.kind == TrajectoryModel.RecordKind.MODEL -> TrajPurple
-    rec.kind == TrajectoryModel.RecordKind.TOOL || rec.kind == TrajectoryModel.RecordKind.SUBTOOL -> TrajOrange
-    rec.kind == TrajectoryModel.RecordKind.COMPACTED -> TrajCyan
-    else -> TrajSlate
+private fun recordColor(rec: TrajectoryModel.Record): Color {
+    val isRunning = rec.status == "running" || rec.status == "streaming"
+    return traceStateColor(isError = rec.isError, isRunning = isRunning)
+}
+
+@Composable
+private fun StateDotLabel(color: Color, label: String) {
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Box(Modifier.size(6.dp).clip(CircleShape).background(color))
+        Spacer(Modifier.width(3.dp))
+        Text(label, fontSize = 10.sp, color = TextGray)
+    }
 }
 
 @Composable
@@ -1177,6 +1399,7 @@ private fun ToolbarChip(
 private fun LegendFilterPill(
     label: String,
     dotColor: Color?,
+    glyph: AgentTraceGlyph?,
     selected: Boolean,
     onClick: () -> Unit,
 ) {
@@ -1189,7 +1412,14 @@ private fun LegendFilterPill(
             .clickable(onClick = onClick)
             .padding(horizontal = 8.dp, vertical = 3.dp),
     ) {
-        if (dotColor != null) {
+        if (glyph != null) {
+            AgentSvgIcon(
+                glyph = glyph,
+                tint = dotColor ?: glyph.color,
+                modifier = Modifier.size(12.dp),
+            )
+            Spacer(Modifier.width(4.dp))
+        } else if (dotColor != null) {
             Box(Modifier.size(7.dp).clip(CircleShape).background(dotColor))
             Spacer(Modifier.width(5.dp))
         }
@@ -1207,10 +1437,13 @@ private fun TurnHeaderCard(
     group: TrajectoryModel.TurnGroup,
     collapsed: Boolean,
     onToggle: () -> Unit,
+    modifier: Modifier = Modifier,
 ) {
+    val hasRunning = group.records.any { it.status == "running" || it.status == "streaming" }
+    val stateColor = traceStateColor(isError = group.errorCount > 0, isRunning = hasRunning)
     Row(
         verticalAlignment = Alignment.CenterVertically,
-        modifier = Modifier
+        modifier = modifier
             .fillMaxWidth()
             .clip(RoundedCornerShape(10.dp))
             .background(ChipBg)
@@ -1224,6 +1457,8 @@ private fun TurnHeaderCard(
             modifier = Modifier.size(16.dp),
         )
         Spacer(Modifier.width(4.dp))
+        Box(Modifier.size(7.dp).clip(CircleShape).background(stateColor))
+        Spacer(Modifier.width(6.dp))
         Text(
             text = group.title,
             fontSize = 12.5.sp,
@@ -1232,12 +1467,17 @@ private fun TurnHeaderCard(
             modifier = Modifier.weight(1f),
         )
         val summaryParts = buildList {
+            if (hasRunning) add("运行中")
             if (group.callCount > 0) add("${group.callCount}调用")
             if (group.durationMs > 0) add(TrajectoryModel.formatDuration(group.durationMs))
             if (group.errorCount > 0) add("${group.errorCount}错")
         }.joinToString(" · ")
         if (summaryParts.isNotEmpty()) {
-            Text(summaryParts, fontSize = 11.sp, color = TextGray)
+            Text(
+                text = summaryParts,
+                fontSize = 11.sp,
+                color = if (group.errorCount > 0 || hasRunning) stateColor else TextGray,
+            )
         }
     }
 }
@@ -1245,122 +1485,184 @@ private fun TurnHeaderCard(
 @Composable
 private fun TrajectoryRecordRow(
     record: TrajectoryModel.Record,
+    isLastInTurn: Boolean,
     isExpanded: Boolean,
     isHighlighted: Boolean,
     expandToolInline: Boolean,
     onToggleExpand: () -> Unit,
 ) {
-    val accent = recordColor(record)
-    val icon = when (record.kind) {
-        TrajectoryModel.RecordKind.USER -> Icons.Filled.Person
-        TrajectoryModel.RecordKind.CONTEXT -> Icons.Filled.Info
-        TrajectoryModel.RecordKind.MODEL -> Icons.Filled.AutoAwesome
-        TrajectoryModel.RecordKind.TOOL, TrajectoryModel.RecordKind.SUBTOOL -> Icons.Filled.Build
-        TrajectoryModel.RecordKind.COMPACTED -> Icons.Filled.Compress
-        TrajectoryModel.RecordKind.SYSTEM -> Icons.Filled.Settings
-    }
-    val indent = if (record.kind == TrajectoryModel.RecordKind.SUBTOOL) 14.dp else 0.dp
+    val glyph = glyphForTrajectoryRecord(record)
+    val isRunning = record.status == "running" || record.status == "streaming"
+    val stateColor = traceStateColor(isError = record.isError, isRunning = isRunning)
+    val isSubTool = record.kind == TrajectoryModel.RecordKind.SUBTOOL
+    val indent = if (isSubTool) 12.dp else 0.dp
     val borderColor = when {
-        record.isError -> TrajRed.copy(alpha = 0.5f)
-        isHighlighted || isExpanded -> LinkBlue.copy(alpha = 0.65f)
-        else -> BorderLight.copy(alpha = 0.6f)
+        record.isError -> TraceErrorRed.copy(alpha = 0.45f)
+        isRunning -> TraceRunningBlue.copy(alpha = 0.45f)
+        isHighlighted || isExpanded -> stateColor.copy(alpha = 0.65f)
+        else -> BorderLight.copy(alpha = 0.7f)
     }
+    val cardBg = when {
+        record.isError -> TraceErrorRed.copy(alpha = 0.05f)
+        isRunning -> TraceRunningBlue.copy(alpha = 0.05f)
+        else -> SurfaceWhite
+    }
+    val chevronRot by animateFloatAsState(
+        targetValue = if (isExpanded) 180f else 0f,
+        animationSpec = tween(200),
+        label = "trajCardChevron",
+    )
 
-    Surface(
-        shape = RoundedCornerShape(11.dp),
-        color = SurfaceWhite,
-        border = BorderStroke(if (isHighlighted || isExpanded) 1.3.dp else 1.dp, borderColor),
+    Row(
         modifier = Modifier
             .fillMaxWidth()
             .padding(start = indent)
-            .clip(RoundedCornerShape(11.dp))
-            .clickable(onClick = onToggleExpand),
+            .height(IntrinsicSize.Min),
     ) {
-        Column(Modifier.padding(horizontal = 10.dp, vertical = 8.dp)) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
+        // 左侧 28dp SVG 轨迹节点 + 垂直连接时间线（蓝=运行态 / 绿=完成态 / 红=报错）
+        Column(
+            horizontalAlignment = Alignment.CenterHorizontally,
+            modifier = Modifier
+                .width(28.dp)
+                .fillMaxHeight(),
+        ) {
+            Spacer(Modifier.height(5.dp))
+            AgentSvgBadge(
+                glyph = glyph,
+                overrideColor = stateColor,
+                boxSize = if (isSubTool) 24.dp else 28.dp,
+                iconSize = if (isSubTool) 13.dp else 15.dp,
+                cornerRadius = if (isSubTool) 7.dp else 9.dp,
+                activePulse = isRunning,
+            )
+            if (!isLastInTurn) {
+                Spacer(Modifier.height(3.dp))
                 Box(
-                    contentAlignment = Alignment.Center,
                     modifier = Modifier
-                        .size(22.dp)
-                        .clip(CircleShape)
-                        .background(accent.copy(alpha = 0.14f)),
-                ) {
-                    Icon(icon, contentDescription = null, tint = accent, modifier = Modifier.size(13.dp))
-                }
-                Spacer(Modifier.width(7.dp))
-                Column(Modifier.weight(1f)) {
-                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
-                        Text("#${record.index}", fontSize = 10.5.sp, fontFamily = FontFamily.Monospace, color = TextGray)
-                        Text(
-                            text = record.title,
-                            fontSize = 12.5.sp,
-                            fontWeight = FontWeight.Medium,
-                            color = if (record.isError) TrajRed else TextWhite,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
+                        .width(1.5.dp)
+                        .weight(1f)
+                        .background(BorderLight.copy(alpha = 0.85f), RoundedCornerShape(1.dp)),
+                )
+            }
+        }
+
+        Spacer(Modifier.width(9.dp))
+
+        // 右侧步骤详情卡片
+        Surface(
+            shape = RoundedCornerShape(12.dp),
+            color = cardBg,
+            border = BorderStroke(if (isHighlighted || isExpanded) 1.3.dp else 1.dp, borderColor),
+            modifier = Modifier
+                .weight(1f)
+                .padding(bottom = if (isLastInTurn) 2.dp else 8.dp)
+                .clip(RoundedCornerShape(12.dp))
+                .clickable(onClick = onToggleExpand),
+        ) {
+            Column(Modifier.padding(horizontal = 10.dp, vertical = 8.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f)) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(5.dp),
+                        ) {
+                            Text(
+                                text = "#${record.index}",
+                                fontSize = 10.5.sp,
+                                fontFamily = FontFamily.Monospace,
+                                color = stateColor,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                            Text(
+                                text = record.title,
+                                fontSize = 12.5.sp,
+                                fontWeight = FontWeight.Medium,
+                                color = if (record.isError) TraceErrorRed else if (isRunning) TraceRunningBlue else TextWhite,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f, fill = false),
+                            )
+                            val durText = TrajectoryModel.formatDuration(record.durationMs)
+                            val statusText = when {
+                                isRunning -> "运行中"
+                                record.isError && durText != "—" -> "报错 · $durText"
+                                record.isError -> "报错"
+                                durText != "—" -> durText
+                                else -> "完成"
+                            }
+                            Surface(
+                                shape = RoundedCornerShape(5.dp),
+                                color = stateColor.copy(alpha = 0.12f),
+                                border = BorderStroke(1.dp, stateColor.copy(alpha = 0.30f)),
+                            ) {
+                                Text(
+                                    text = statusText,
+                                    fontSize = 10.sp,
+                                    fontFamily = FontFamily.Monospace,
+                                    color = stateColor,
+                                    modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp),
+                                )
+                            }
+                        }
+                        if (record.summary.isNotBlank()) {
+                            Spacer(Modifier.height(2.dp))
+                            Text(
+                                text = record.summary,
+                                fontSize = 11.5.sp,
+                                fontFamily = FontFamily.Monospace,
+                                color = TextGray,
+                                maxLines = if (isExpanded) 3 else 2,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
+                    Spacer(Modifier.width(6.dp))
+                    Column(horizontalAlignment = Alignment.End) {
+                        val tok = record.outputTokens ?: record.inputTokens
+                        if (tok != null && tok > 0) {
+                            Text(
+                                text = "${TrajectoryModel.formatCompactTokens(tok)}t",
+                                fontSize = 10.sp,
+                                fontFamily = FontFamily.Monospace,
+                                color = TextGray,
+                            )
+                        }
+                        Icon(
+                            imageVector = Icons.Filled.KeyboardArrowDown,
+                            contentDescription = if (isExpanded) "收起详情" else "展开详情",
+                            tint = TextGray,
+                            modifier = Modifier
+                                .size(15.dp)
+                                .graphicsLayer { rotationZ = chevronRot },
                         )
                     }
-                    if (record.summary.isNotBlank()) {
-                        Text(
-                            text = record.summary,
-                            fontSize = 12.sp,
-                            color = TextGray,
-                            maxLines = if (isExpanded) 3 else 2,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
                 }
-                Spacer(Modifier.width(6.dp))
-                Column(horizontalAlignment = Alignment.End) {
+
+                if (expandToolInline && !isExpanded && record.isToolCategory && record.inputDetail.isNotBlank()) {
+                    Spacer(Modifier.height(5.dp))
                     Text(
-                        text = TrajectoryModel.formatDuration(record.durationMs),
+                        text = record.inputDetail.take(180),
                         fontSize = 11.sp,
                         fontFamily = FontFamily.Monospace,
-                        color = if (record.status == "running") LinkBlue else TextGray,
+                        color = TextGray,
+                        maxLines = 3,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(6.dp))
+                            .background(CodeBg)
+                            .padding(horizontal = 7.dp, vertical = 5.dp),
                     )
-                    val tok = record.outputTokens ?: record.inputTokens
-                    if (tok != null && tok > 0) {
-                        Text(
-                            text = "${TrajectoryModel.formatCompactTokens(tok)}t",
-                            fontSize = 10.5.sp,
-                            fontFamily = FontFamily.Monospace,
-                            color = TextGray,
-                        )
-                    }
                 }
-                Spacer(Modifier.width(4.dp))
-                Icon(
-                    imageVector = if (isExpanded) Icons.Filled.KeyboardArrowDown else Icons.AutoMirrored.Filled.KeyboardArrowRight,
-                    contentDescription = if (isExpanded) "收起详情" else "展开详情",
-                    tint = TextGray,
-                    modifier = Modifier.size(15.dp),
-                )
-            }
 
-            if (expandToolInline && !isExpanded && record.isToolCategory && record.inputDetail.isNotBlank()) {
-                Spacer(Modifier.height(5.dp))
-                Text(
-                    text = record.inputDetail.take(180),
-                    fontSize = 11.sp,
-                    fontFamily = FontFamily.Monospace,
-                    color = TextGray,
-                    maxLines = 3,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(6.dp))
-                        .background(CodeBg)
-                        .padding(horizontal = 7.dp, vertical = 5.dp),
-                )
-            }
-
-            // 点击 # 卡片向下展开显示详细内容
-            AnimatedVisibility(
-                visible = isExpanded,
-                enter = expandVertically(expandFrom = Alignment.Top) + fadeIn(),
-                exit = shrinkVertically(shrinkTowards = Alignment.Top) + fadeOut(),
-            ) {
-                InlineTrajectoryDetail(record = record)
+                // 点击 # 卡片向下展开显示详细内容
+                AnimatedVisibility(
+                    visible = isExpanded,
+                    enter = expandVertically(expandFrom = Alignment.Top) + fadeIn(),
+                    exit = shrinkVertically(shrinkTowards = Alignment.Top) + fadeOut(),
+                ) {
+                    InlineTrajectoryDetail(record = record)
+                }
             }
         }
     }

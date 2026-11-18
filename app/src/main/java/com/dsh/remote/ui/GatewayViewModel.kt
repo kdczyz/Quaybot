@@ -1,9 +1,13 @@
 package com.dsh.remote.ui
 
 import android.app.Application
+import android.graphics.BitmapFactory
+import android.net.Uri
+import android.provider.OpenableColumns
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.core.content.FileProvider
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.dsh.remote.SshKeyStore
@@ -20,12 +24,18 @@ import com.dsh.remote.net.GatewayHttpClient
 import com.dsh.remote.net.MemoryCookieJar
 import com.dsh.remote.ssh.SshTunnelConnector
 import com.dsh.remote.store.SecureGatewayStore
+import com.dsh.remote.ui.screens.chat.AttachmentUploadStatus
+import com.dsh.remote.ui.screens.chat.PendingComposerAttachment
+import com.dsh.remote.ui.screens.chat.resolveCanonicalSlashCommand
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -261,7 +271,11 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
      * 连接并进入聊天：SSH → 隧道+token→cookie；Gateway → token→cookie。
      * 全部成功后建 LiveSession（mux ready + follow）。
      */
-    fun connectAndChat(entry: GatewayEntry, freshSession: Boolean = startupSessionMode == "new") {
+    fun connectAndChat(
+        entry: GatewayEntry,
+        freshSession: Boolean = startupSessionMode == "new",
+        forceRestart: Boolean = false,
+    ) {
         // 已连上就不重复连；但只有「已就绪」才算，正在连/连接卡死时允许重入
         if (activeLive != null) return
         connectJob?.cancel()
@@ -286,6 +300,7 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
                             remotePortRequested = entry.remotePort,
                             password = entry.password,
                             keyName = entry.keyName,
+                            forceRestart = forceRestart,
                             adopt = entry.adopt,
                         )
                         tunnel = connector
@@ -480,6 +495,9 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
                         currentModel.value = live.currentModel.value
                     }
                     runCatching { live.fetchPermissionCatalog() }
+                    runCatching { live.fetchAgentPresets() }.getOrNull()?.let {
+                        if (it.isNotEmpty()) agentPresets = it
+                    }
                     live.fetchDshSettings()?.let { raw ->
                         val parsed = DshSettingsSnapshot.parse(raw)
                         dshSettings = parsed
@@ -491,8 +509,32 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
             } catch (e: Exception) {
                 showErrorBanner("连接失败，点击重试")
                 actionMessage = "连接失败：${e.message ?: e.javaClass.simpleName}"
+            } finally {
+                gatewayRestarting = false
             }
         }
+    }
+
+    var gatewayRestarting by mutableStateOf(false)
+        private set
+
+    val canRestartGateway: Boolean get() = _lastEntry?.kind == ConnectionKind.SSH
+
+    /** 重启远端 DSH 网关（仅 SSH 连接支持），完成后自动重连并恢复当前会话。 */
+    fun restartGateway() {
+        val entry = _lastEntry ?: return
+        if (entry.kind != ConnectionKind.SSH) {
+            actionMessage = "仅 SSH 连接支持远程重启 DSH 网关"
+            actionUndo = null
+            return
+        }
+        if (gatewayRestarting) return
+        gatewayRestarting = true
+        connectJob?.cancel()
+        activeLive?.close()
+        activeLive = null
+        showConnectingBanner("正在重启 DSH 网关…")
+        connectAndChat(entry, freshSession = false, forceRestart = true)
     }
 
     @Volatile private var cookieJarHolder: MemoryCookieJar? = null
@@ -660,6 +702,7 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
     fun disconnectAndReturn() {
         showPicker = false
         connectingStatus = null
+        clearPendingAttachments()
         closeActiveOnly()
         bannerDismissJob?.cancel()
         connectionBannerText = "已断开连接 · 左侧可重连"
@@ -942,8 +985,19 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
         private set
     var pluginInventory by mutableStateOf<LiveSession.PluginInventoryData?>(null)
         private set
+    var userPlugins by mutableStateOf<List<LiveSession.UserPluginItem>>(emptyList())
+        private set
+    var userPluginsBusy by mutableStateOf(false)
+        private set
+    var marketPlugins by mutableStateOf<List<LiveSession.MarketPluginItem>>(emptyList())
+        private set
     var agentPresets by mutableStateOf<List<LiveSession.AgentPresetItem>>(emptyList())
         private set
+    var accountAuthBusy by mutableStateOf(false)
+        private set
+    var accountAuthStatus by mutableStateOf<String?>(null)
+        private set
+    private var accountPollJob: Job? = null
 
     var uiPrefs by mutableStateOf(loadSavedUiPrefs())
         private set
@@ -1100,14 +1154,17 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
             coroutineScope {
                 val dirDef = async { withTimeoutOrNull(6_000) { live.fetchProviderDirectory() } ?: emptyList() }
                 val invDef = async { withTimeoutOrNull(6_000) { live.fetchPluginInventory() } }
+                val upDef = async { withTimeoutOrNull(6_000) { live.fetchUserPlugins() } ?: emptyList() }
                 val preDef = async { withTimeoutOrNull(6_000) { live.fetchAgentPresets() } ?: emptyList() }
 
                 val dir = dirDef.await()
                 val inv = invDef.await()
+                val up = upDef.await()
                 val presets = preDef.await()
                 if (gen != settingsFetchGeneration) return@coroutineScope
                 if (dir.isNotEmpty()) providerDirectory = dir
                 if (inv != null) pluginInventory = inv
+                userPlugins = up
                 if (presets.isNotEmpty()) agentPresets = presets
 
                 val extraRefs = buildList {
@@ -1275,7 +1332,182 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch(kotlinx.coroutines.Dispatchers.IO) {
             val state = live.fetchAccountState()
             val (profile, balance) = live.fetchAccountDetails()
-            dshAccount = DshAccountSnapshot.parse(state, profile, balance)
+            val parsed = DshAccountSnapshot.parse(state, profile, balance)
+            dshAccount = parsed
+            if (parsed.signedIn && accountAuthBusy) {
+                accountPollJob?.cancel()
+                accountAuthBusy = false
+                accountAuthStatus = null
+            }
+        }
+    }
+
+    /** 发起远程 DeepSeek 账号登录授权：获取授权链接并回调打开手机浏览器，同时轮询授权状态。 */
+    fun startDeepSeekAccountLogin(onOpenUrl: (String) -> Unit) {
+        val live = activeLive ?: return
+        if (accountAuthBusy) return
+        accountAuthBusy = true
+        accountAuthStatus = "正在获取授权链接…"
+        accountPollJob?.cancel()
+        accountPollJob = viewModelScope.launch(kotlinx.coroutines.Dispatchers.IO) {
+            live.startAccountLogin().onSuccess { authorizeUrl ->
+                kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {
+                    onOpenUrl(authorizeUrl)
+                }
+                accountAuthStatus = "请在浏览器中完成 DeepSeek 授权登录…"
+                repeat(120) {
+                    kotlinx.coroutines.delay(1_500)
+                    val st = live.fetchAccountState()
+                    val status = st?.get("status")?.let { runCatching { (it as kotlinx.serialization.json.JsonPrimitive).content }.getOrNull() }
+                    if (status == "credential-stored") {
+                        val (profile, balance) = live.fetchAccountDetails()
+                        dshAccount = DshAccountSnapshot.parse(st, profile, balance)
+                        accountAuthBusy = false
+                        accountAuthStatus = null
+                        actionMessage = "DeepSeek 账号已登录"
+                        actionUndo = null
+                        return@launch
+                    }
+                    val attempt = live.parseAccountAttempt(st)
+                    val phase = attempt?.phase.orEmpty()
+                    if (phase in setOf("failed", "error", "cancelled", "expired")) {
+                        accountAuthBusy = false
+                        accountAuthStatus = null
+                        actionMessage = attempt?.error?.takeIf { it.isNotBlank() } ?: "授权登录未完成"
+                        actionUndo = null
+                        return@launch
+                    }
+                }
+                accountAuthBusy = false
+                accountAuthStatus = null
+                actionMessage = "授权等待超时，请重试"
+                actionUndo = null
+            }.onFailure { e ->
+                accountAuthBusy = false
+                accountAuthStatus = null
+                actionMessage = "发起登录失败：${e.message ?: "未知错误"}"
+                actionUndo = null
+            }
+        }
+    }
+
+    /** 取消正在进行的 DeepSeek 账号登录授权轮询。 */
+    fun cancelDeepSeekAccountLogin() {
+        accountPollJob?.cancel()
+        accountPollJob = null
+        accountAuthBusy = false
+        accountAuthStatus = null
+        val live = activeLive ?: return
+        viewModelScope.launch(kotlinx.coroutines.Dispatchers.IO) {
+            live.cancelAccountLogin()
+        }
+    }
+
+    /** 退出当前 DeepSeek 账号登录。 */
+    fun signOutDeepSeekAccount() {
+        val live = activeLive ?: return
+        viewModelScope.launch(kotlinx.coroutines.Dispatchers.IO) {
+            live.signOutAccount().onSuccess {
+                val st = live.fetchAccountState()
+                val (profile, balance) = live.fetchAccountDetails()
+                dshAccount = DshAccountSnapshot.parse(st, profile, balance)
+                actionMessage = "已退出 DeepSeek 账号"
+                actionUndo = null
+            }.onFailure { e ->
+                actionMessage = "退出登录失败：${e.message ?: "未知错误"}"
+                actionUndo = null
+            }
+        }
+    }
+
+    /** 启停用实验性或清单插件。 */
+    fun toggleInventoryPlugin(entryId: String, moduleName: String, enabled: Boolean) {
+        val live = activeLive ?: return
+        val prev = pluginInventory
+        if (prev != null) {
+            pluginInventory = prev.copy(
+                entries = prev.entries.map { if (it.entryId == entryId || it.moduleName == moduleName) it.copy(enabled = enabled) else it },
+                agentPresets = prev.agentPresets.map { grp ->
+                    grp.copy(rows = grp.rows.map { if (it.entryId == entryId || it.moduleName == moduleName) it.copy(enabled = enabled) else it })
+                },
+            )
+        }
+        viewModelScope.launch(kotlinx.coroutines.Dispatchers.IO) {
+            live.setInventoryPluginEnabled(entryId, moduleName, enabled).onSuccess {
+                refreshDshSettings(announceChange = false)
+                actionMessage = if (enabled) "已启用插件" else "已停用插件"
+                actionUndo = null
+            }.onFailure { e ->
+                pluginInventory = prev
+                actionMessage = "切换插件状态失败：${e.message ?: "未知错误"}"
+                actionUndo = null
+            }
+        }
+    }
+
+    /** 启停用第三方插件。 */
+    fun toggleUserPlugin(pluginId: String, enabled: Boolean) {
+        val live = activeLive ?: return
+        val prev = userPlugins
+        userPlugins = prev.map { if (it.id == pluginId) it.copy(enabled = enabled) else it }
+        viewModelScope.launch(kotlinx.coroutines.Dispatchers.IO) {
+            live.setUserPluginEnabled(pluginId, enabled).onSuccess {
+                val refreshed = live.fetchUserPlugins()
+                if (refreshed.isNotEmpty()) userPlugins = refreshed
+                actionMessage = if (enabled) "已启用插件 $pluginId" else "已停用插件 $pluginId"
+                actionUndo = null
+            }.onFailure { e ->
+                userPlugins = prev
+                actionMessage = "切换插件状态失败：${e.message ?: "未知错误"}"
+                actionUndo = null
+            }
+        }
+    }
+
+    /** 下载并安装第三方插件。 */
+    fun installUserPlugin(packageSpec: String) {
+        val live = activeLive ?: return
+        val spec = packageSpec.trim()
+        if (spec.isBlank() || userPluginsBusy) return
+        userPluginsBusy = true
+        viewModelScope.launch(kotlinx.coroutines.Dispatchers.IO) {
+            live.installUserPlugin(spec).onSuccess {
+                userPlugins = live.fetchUserPlugins()
+                refreshDshSettings(announceChange = false)
+                actionMessage = "插件 $spec 已下载并安装"
+                actionUndo = null
+            }.onFailure { e ->
+                actionMessage = "下载安装插件失败：${e.message ?: "未知错误"}"
+                actionUndo = null
+            }
+            userPluginsBusy = false
+        }
+    }
+
+    /** 删除（卸载）已安装的第三方插件。 */
+    fun uninstallUserPlugin(pluginId: String) {
+        val live = activeLive ?: return
+        if (userPluginsBusy) return
+        userPluginsBusy = true
+        viewModelScope.launch(kotlinx.coroutines.Dispatchers.IO) {
+            live.uninstallUserPlugin(pluginId).onSuccess {
+                userPlugins = live.fetchUserPlugins()
+                refreshDshSettings(announceChange = false)
+                actionMessage = "插件 $pluginId 已删除"
+                actionUndo = null
+            }.onFailure { e ->
+                actionMessage = "删除插件失败：${e.message ?: "未知错误"}"
+                actionUndo = null
+            }
+            userPluginsBusy = false
+        }
+    }
+
+    /** 搜索或拉取可下载的插件市场列表。 */
+    fun searchMarketPlugins(query: String = "") {
+        val live = activeLive ?: return
+        viewModelScope.launch(kotlinx.coroutines.Dispatchers.IO) {
+            marketPlugins = live.fetchAvailablePlugins(query)
         }
     }
 
@@ -1318,6 +1550,7 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
             return
         }
         val hasCached = live.hasCachedSession(sessionId)
+        clearPendingAttachments()
         if (!hasCached) {
             switchingSessionId = sessionId
         }
@@ -1367,10 +1600,51 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    /** 在新建/空白会话页切换工作区目录：以新 cwd 重建空白会话并保存。 */
+    fun selectNewSessionWorkspace(cwd: String) {
+        val live = activeLive ?: return
+        val target = cwd.trim()
+        if (target.isBlank()) return
+        viewModelScope.launch(kotlinx.coroutines.Dispatchers.IO) {
+            try {
+                val ok = live.openSession(null, cwd = target)
+                if (ok && live.sessionId.isNotBlank()) {
+                    prefs.edit().putString("lastSessionId_${live.entryId}", live.sessionId).apply()
+                    refreshPermission()
+                } else if (!ok) {
+                    actionMessage = "切换工作区失败：${live.status.value}"
+                    actionUndo = null
+                }
+            } catch (e: Exception) {
+                actionMessage = "切换工作区失败：${e.message ?: e.javaClass.simpleName}"
+                actionUndo = null
+            }
+        }
+    }
+
+    /** 在新建/空白会话页切换工作模式（Agent 预设）：更新默认预设并重建空白会话使之立即生效。 */
+    fun selectNewSessionPreset(presetId: String) {
+        val live = activeLive ?: return
+        viewModelScope.launch(kotlinx.coroutines.Dispatchers.IO) {
+            mutateDshSetting("agent-preset-registry", listOf("selectedDefault"), kotlinx.serialization.json.JsonPrimitive(presetId))
+            val curCwd = live.sessionCwd.takeIf { it.isNotBlank() }
+            if (live.itemsFlow.value.isEmpty()) {
+                val ok = live.openSession(null, cwd = curCwd)
+                if (ok && live.sessionId.isNotBlank()) {
+                    prefs.edit().putString("lastSessionId_${live.entryId}", live.sessionId).apply()
+                    refreshPermission()
+                }
+            }
+            actionMessage = "已切换工作模式"
+            actionUndo = null
+        }
+    }
+
     /** 新建会话并进入聊天 */
     fun startNewSession() {
         val live = activeLive ?: return
         showPicker = false
+        clearPendingAttachments()
         viewModelScope.launch(kotlinx.coroutines.Dispatchers.IO) {
             connectingStatus = null
             try {
@@ -1390,6 +1664,299 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
                 actionUndo = null
             }
         }
+    }
+
+    // ---- 输入栏附件暂存与斜杠命令调度 ----
+
+    private data class StagedAttachment(
+        val ui: PendingComposerAttachment,
+        val image: LiveSession.OutImage? = null,
+        val file: LiveSession.OutFile? = null,
+        val rawBytes: ByteArray? = null,
+    )
+
+    private val stagedAttachments = mutableListOf<StagedAttachment>()
+    var pendingAttachments by mutableStateOf<List<PendingComposerAttachment>>(emptyList())
+        private set
+
+    private fun publishAttachments() {
+        pendingAttachments = stagedAttachments.map { it.ui }
+    }
+
+    fun clearPendingAttachments() {
+        stagedAttachments.clear()
+        publishAttachments()
+    }
+
+    fun createCameraOutputUri(): Uri {
+        val ctx = getApplication<Application>()
+        val dir = File(ctx.cacheDir, "camera").apply { mkdirs() }
+        val file = File(dir, "shot_${System.currentTimeMillis()}.jpg")
+        return FileProvider.getUriForFile(ctx, "${ctx.packageName}.fileprovider", file)
+    }
+
+    fun addImageFromUri(uri: Uri) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val loaded = readCompressedImage(uri) ?: return@launch
+            withContext(Dispatchers.Main) {
+                val id = "img-${UUID.randomUUID()}"
+                val ui = PendingComposerAttachment(
+                    id = id,
+                    isImage = true,
+                    name = loaded.name ?: "图片.jpg",
+                    mediaType = loaded.mediaType,
+                    sizeBytes = loaded.bytes.size.toLong(),
+                    previewBytes = loaded.bytes,
+                    status = AttachmentUploadStatus.READY,
+                )
+                stagedAttachments.add(StagedAttachment(ui = ui, image = loaded))
+                publishAttachments()
+            }
+        }
+    }
+
+    fun addFileFromUri(uri: Uri) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val ctx = getApplication<Application>()
+            val mime = ctx.contentResolver.getType(uri) ?: "application/octet-stream"
+            if (mime.startsWith("image/")) {
+                val loaded = readCompressedImage(uri) ?: return@launch
+                withContext(Dispatchers.Main) {
+                    val id = "img-${UUID.randomUUID()}"
+                    val ui = PendingComposerAttachment(
+                        id = id,
+                        isImage = true,
+                        name = loaded.name ?: "图片.jpg",
+                        mediaType = loaded.mediaType,
+                        sizeBytes = loaded.bytes.size.toLong(),
+                        previewBytes = loaded.bytes,
+                        status = AttachmentUploadStatus.READY,
+                    )
+                    stagedAttachments.add(StagedAttachment(ui = ui, image = loaded))
+                    publishAttachments()
+                }
+                return@launch
+            }
+            val raw = runCatching {
+                ctx.contentResolver.openInputStream(uri)?.use { it.readBytes() }
+            }.getOrNull()
+            if (raw == null || raw.isEmpty()) {
+                withContext(Dispatchers.Main) {
+                    actionMessage = "读取文件失败或文件为空"
+                    actionUndo = null
+                }
+                return@launch
+            }
+            val displayName = resolveDisplayName(uri) ?: "file_${System.currentTimeMillis()}"
+            val id = "file-${UUID.randomUUID()}"
+            withContext(Dispatchers.Main) {
+                stagedAttachments.add(
+                    StagedAttachment(
+                        ui = PendingComposerAttachment(
+                            id = id,
+                            isImage = false,
+                            name = displayName,
+                            mediaType = mime,
+                            sizeBytes = raw.size.toLong(),
+                            status = AttachmentUploadStatus.UPLOADING,
+                        ),
+                        rawBytes = raw,
+                    ),
+                )
+                publishAttachments()
+            }
+            uploadStagedFile(id, displayName, raw)
+        }
+    }
+
+    fun retryPendingAttachment(id: String) {
+        val entry = stagedAttachments.firstOrNull { it.ui.id == id } ?: return
+        val raw = entry.rawBytes ?: return
+        val idx = stagedAttachments.indexOfFirst { it.ui.id == id }
+        if (idx < 0) return
+        stagedAttachments[idx] = entry.copy(
+            ui = entry.ui.copy(status = AttachmentUploadStatus.UPLOADING, errorMessage = null),
+        )
+        publishAttachments()
+        viewModelScope.launch(Dispatchers.IO) {
+            uploadStagedFile(id, entry.ui.name, raw)
+        }
+    }
+
+    fun removePendingAttachment(id: String) {
+        if (stagedAttachments.removeAll { it.ui.id == id }) {
+            publishAttachments()
+        }
+    }
+
+    private suspend fun uploadStagedFile(id: String, name: String, raw: ByteArray) {
+        val live = activeLive
+        if (live == null) {
+            withContext(Dispatchers.Main) {
+                val idx = stagedAttachments.indexOfFirst { it.ui.id == id }
+                if (idx >= 0) {
+                    val cur = stagedAttachments[idx]
+                    stagedAttachments[idx] = cur.copy(
+                        ui = cur.ui.copy(status = AttachmentUploadStatus.ERROR, errorMessage = "网关未连接"),
+                    )
+                    publishAttachments()
+                }
+            }
+            return
+        }
+        val res = live.uploadFile(name, raw)
+        withContext(Dispatchers.Main) {
+            val idx = stagedAttachments.indexOfFirst { it.ui.id == id }
+            if (idx < 0) return@withContext
+            val cur = stagedAttachments[idx]
+            res.onSuccess { out ->
+                stagedAttachments[idx] = cur.copy(
+                    ui = cur.ui.copy(status = AttachmentUploadStatus.READY, errorMessage = null),
+                    file = out,
+                )
+            }.onFailure { err ->
+                stagedAttachments[idx] = cur.copy(
+                    ui = cur.ui.copy(status = AttachmentUploadStatus.ERROR, errorMessage = err.message ?: "上传失败"),
+                )
+            }
+            publishAttachments()
+        }
+    }
+
+    private fun resolveDisplayName(uri: Uri): String? {
+        val ctx = getApplication<Application>()
+        runCatching {
+            ctx.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+                if (c.moveToFirst()) {
+                    val idx = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                    if (idx >= 0) return c.getString(idx)?.takeIf { it.isNotBlank() }
+                }
+            }
+        }
+        return uri.lastPathSegment?.substringAfterLast('/')?.takeIf { it.isNotBlank() }
+    }
+
+    private fun readCompressedImage(uri: Uri): LiveSession.OutImage? {
+        val ctx = getApplication<Application>()
+        return runCatching {
+            val mime = ctx.contentResolver.getType(uri) ?: "image/jpeg"
+            val raw = ctx.contentResolver.openInputStream(uri)?.use { it.readBytes() } ?: ByteArray(0)
+            if (raw.isEmpty()) return null
+            val name = resolveDisplayName(uri)
+            val compressed = runCatching {
+                val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                BitmapFactory.decodeByteArray(raw, 0, raw.size, opts)
+                var sample = 1
+                val maxSide = maxOf(opts.outWidth, opts.outHeight)
+                while (maxSide / sample > 1568) sample *= 2
+                val decodeOpts = BitmapFactory.Options().apply { inSampleSize = sample }
+                val bmp = BitmapFactory.decodeByteArray(raw, 0, raw.size, decodeOpts)
+                if (bmp == null) raw else {
+                    val out = java.io.ByteArrayOutputStream()
+                    bmp.compress(android.graphics.Bitmap.CompressFormat.JPEG, 82, out)
+                    bmp.recycle()
+                    out.toByteArray()
+                }
+            }.getOrDefault(raw)
+            val finalMime = if (compressed === raw) {
+                when (mime.lowercase()) {
+                    "image/png", "image/jpeg", "image/webp", "image/gif" -> mime.lowercase()
+                    else -> "image/jpeg"
+                }
+            } else "image/jpeg"
+            LiveSession.OutImage(finalMime, name, compressed)
+        }.getOrNull()
+    }
+
+    fun executeSlashCommand(line: String) {
+        val live = activeLive ?: return
+        val canonical = resolveCanonicalSlashCommand(line, live.commandsFlow.value)
+        viewModelScope.launch(Dispatchers.IO) {
+            live.executeCommand(canonical)
+                .onSuccess { msg ->
+                    actionMessage = msg
+                    actionUndo = null
+                }
+                .onFailure { err ->
+                    actionMessage = "指令失败：${err.message ?: "未知错误"}"
+                    actionUndo = null
+                }
+        }
+    }
+
+    fun submitSessionFeedback(category: String, note: String) {
+        val live = activeLive ?: return
+        viewModelScope.launch(Dispatchers.IO) {
+            live.submitFeedback(category, note)
+                .onSuccess {
+                    actionMessage = "反馈已记录"
+                    actionUndo = null
+                }
+                .onFailure { err ->
+                    actionMessage = "反馈提交失败：${err.message ?: "未知错误"}"
+                    actionUndo = null
+                }
+        }
+    }
+
+    /** 发送复刻输入栏消息或斜杠指令（支持图片/文件附件与 `/` 命令分派）。 */
+    fun sendComposerInput(
+        rawText: String,
+        onPickFile: () -> Unit,
+        onOpenModel: () -> Unit,
+        onOpenPermission: () -> Unit,
+        onOpenFeedback: () -> Unit,
+    ): Boolean {
+        val live = activeLive ?: return false
+        val trimmed = rawText.trim()
+        val images = stagedAttachments.mapNotNull { it.image }
+        val files = stagedAttachments.mapNotNull { it.file }
+
+        if (trimmed.startsWith("/")) {
+            val canonical = resolveCanonicalSlashCommand(trimmed, live.commandsFlow.value)
+            val ws = canonical.indexOfFirst { it.isWhitespace() }
+            val cmdName = if (ws < 0) canonical.substring(1) else canonical.substring(1, ws)
+            val hasArgs = ws >= 0 && canonical.substring(ws).isNotBlank()
+            when {
+                cmdName == "file" && !hasArgs -> { onPickFile(); return true }
+                cmdName == "model" && !hasArgs -> { onOpenModel(); return true }
+                cmdName == "permission" && !hasArgs -> { onOpenPermission(); return true }
+                cmdName == "feedback" && !hasArgs -> { onOpenFeedback(); return true }
+            }
+            val acceptsAttachments = cmdName == "goal" || cmdName == "plan" ||
+                live.commandsFlow.value.firstOrNull { it.name == cmdName }?.supportsAttachments == true
+            if ((images.isNotEmpty() || files.isNotEmpty()) && (!acceptsAttachments || images.isNotEmpty())) {
+                actionMessage = "/$cmdName 不支持当前附件，请先移除附件"
+                actionUndo = null
+                return false
+            }
+            clearPendingAttachments()
+            viewModelScope.launch(Dispatchers.IO) {
+                live.executeCommand(canonical, files)
+                    .onSuccess { msg ->
+                        if (msg.isNotBlank()) {
+                            actionMessage = msg
+                            actionUndo = null
+                        }
+                    }
+                    .onFailure { err ->
+                        actionMessage = "指令失败：${err.message ?: "未知错误"}"
+                        actionUndo = null
+                    }
+            }
+            return true
+        }
+
+        if (trimmed.isEmpty() && images.isEmpty() && files.isEmpty()) return false
+        clearPendingAttachments()
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching { live.prompt(trimmed, images, files) }
+                .onFailure { e ->
+                    android.util.Log.e("DshPrompt", "prompt failed", e)
+                    live.notifySendFailed(trimmed, images, e.message ?: e.javaClass.simpleName, files)
+                }
+        }
+        return true
     }
 
     fun sendPrompt(text: String, images: List<LiveSession.OutImage> = emptyList()) {

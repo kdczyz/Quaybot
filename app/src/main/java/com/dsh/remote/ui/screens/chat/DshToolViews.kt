@@ -1,5 +1,13 @@
 package com.dsh.remote.ui.screens.chat
 
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -20,20 +28,9 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.HelpOutline
 import androidx.compose.material.icons.automirrored.filled.OpenInNew
-import androidx.compose.material.icons.filled.AutoAwesome
-import androidx.compose.material.icons.filled.Checklist
-import androidx.compose.material.icons.filled.Code
-import androidx.compose.material.icons.filled.Description
-import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.KeyboardArrowUp
-import androidx.compose.material.icons.filled.MoveToInbox
-import androidx.compose.material.icons.filled.Psychology
-import androidx.compose.material.icons.filled.Public
-import androidx.compose.material.icons.filled.Search
-import androidx.compose.material.icons.filled.SmartToy
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -48,6 +45,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -57,12 +55,11 @@ import androidx.compose.ui.unit.sp
 import com.dsh.remote.gateway.ChatTranscript.ChatItem
 import com.dsh.remote.gateway.ChatTranscript.ToolStatus
 import com.dsh.remote.ui.md.MarkdownBody
-import com.dsh.remote.ui.screens.chat.DshChatModel.ActivityKind
 import com.dsh.remote.ui.screens.chat.DshChatModel.GroupMember
 import com.dsh.remote.ui.screens.prettyArgs
 import java.net.URI
 
-/** DSH 过程组：标题栏（图标 + 类别摘要/实时任务）+ 可折叠内部成员列表。 */
+/** DSH 过程组：参考 agent_svg.html 的 SVG 节点 + 垂直连线轨迹卡片，采用蓝（运行态）/ 绿（完成态）/ 红（报错）三色语义。 */
 @Composable
 internal fun DshProcessGroupRow(
     group: DshChatModel.FlowEntry.ProcessGroup,
@@ -72,71 +69,197 @@ internal fun DshProcessGroupRow(
     light: Boolean,
 ) {
     val mutedColor = if (light) Color(0xFF6B7280) else MaterialTheme.colorScheme.onSurfaceVariant
-    val activeColor = if (light) Color(0xFF0A7CFF) else MaterialTheme.colorScheme.primary
-    val titleColor = if (!group.closed) activeColor else mutedColor
-    val guideColor = if (light) Color(0xFFD8DCE6) else Color(0xFF2E3240)
+    val hasError = remember(group.members) {
+        group.members.any { m ->
+            if (m !is GroupMember.Tool) false
+            else {
+                val st = m.item.toolStatus
+                val term = DshChatModel.terminalCard(m.item)
+                val fetch = DshChatModel.webFetchCard(m.item)
+                st == ToolStatus.FAILED ||
+                    st == ToolStatus.DENIED ||
+                    (term != null && ((term.exitCode != null && term.exitCode != 0) || term.signal != null)) ||
+                    (fetch?.statusCode != null && fetch.statusCode >= 400)
+            }
+        }
+    }
+    val isRunning = !group.closed
+    val stateColor = traceStateColor(isError = hasError, isRunning = isRunning)
+    val stateLabel = when {
+        hasError -> "报错"
+        isRunning -> "运行中"
+        else -> "已完成"
+    }
+    val leadGlyph = glyphForActivity(group.leadActivity, isError = hasError)
+    val guideColor = if (light) Color(0xFFE2E6F0) else Color(0xFF282C3A)
+    val headerBg = if (expanded || isRunning || hasError) {
+        if (hasError) TraceErrorRed.copy(alpha = if (light) 0.04f else 0.06f)
+        else if (isRunning) TraceRunningBlue.copy(alpha = if (light) 0.04f else 0.06f)
+        else if (light) Color(0xFFFAFBFD) else Color(0xFF151821)
+    } else Color.Transparent
+    val headerBorder = when {
+        hasError -> TraceErrorRed.copy(alpha = 0.35f)
+        isRunning -> TraceRunningBlue.copy(alpha = 0.35f)
+        expanded -> if (light) Color(0xFFE5E7EB) else Color(0xFF272B38)
+        else -> Color.Transparent
+    }
+    val arrowRot by animateFloatAsState(
+        targetValue = if (expanded) 180f else 0f,
+        animationSpec = tween(220, easing = FastOutSlowInEasing),
+        label = "processGroupChevron",
+    )
 
     Column(Modifier.fillMaxWidth()) {
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
+        Surface(
+            shape = RoundedCornerShape(12.dp),
+            color = headerBg,
+            border = if (headerBorder != Color.Transparent) BorderStroke(1.dp, headerBorder) else null,
             modifier = Modifier
                 .fillMaxWidth()
-                .clip(RoundedCornerShape(8.dp))
-                .clickable { onToggle() }
-                .padding(vertical = 5.dp, horizontal = 2.dp),
+                .clip(RoundedCornerShape(12.dp))
+                .clickable { onToggle() },
         ) {
-            ActivityIcon(group.leadActivity, tint = titleColor)
-            Spacer(Modifier.width(7.dp))
-            Text(
-                text = buildString {
-                    append(group.title)
-                    if (!group.closed && group.detail.isNotBlank()) {
-                        append(" · ").append(group.detail)
-                    }
-                },
-                fontSize = 13.5.sp,
-                lineHeight = 20.sp,
-                color = titleColor,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.weight(1f, fill = false),
-            )
-            Spacer(Modifier.width(4.dp))
-            Icon(
-                imageVector = if (expanded) Icons.Filled.KeyboardArrowUp else Icons.Filled.KeyboardArrowDown,
-                contentDescription = if (expanded) "收起" else "展开",
-                tint = mutedColor,
-                modifier = Modifier.size(16.dp),
-            )
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.padding(horizontal = 6.dp, vertical = 5.dp),
+            ) {
+                AgentSvgBadge(
+                    glyph = leadGlyph,
+                    overrideColor = stateColor,
+                    boxSize = 26.dp,
+                    iconSize = 14.dp,
+                    cornerRadius = 8.dp,
+                    activePulse = isRunning,
+                )
+                Spacer(Modifier.width(9.dp))
+                Text(
+                    text = buildString {
+                        append(group.title)
+                        if (isRunning && group.detail.isNotBlank()) {
+                            append(" · ").append(group.detail)
+                        }
+                    },
+                    fontSize = 13.5.sp,
+                    lineHeight = 20.sp,
+                    fontWeight = if (isRunning || hasError) FontWeight.SemiBold else FontWeight.Medium,
+                    color = if (isRunning || hasError) stateColor else if (light) Color(0xFF374151) else Color(0xFFD5D8E2),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                )
+                Spacer(Modifier.width(6.dp))
+                Surface(
+                    shape = RoundedCornerShape(6.dp),
+                    color = stateColor.copy(alpha = 0.12f),
+                    border = BorderStroke(1.dp, stateColor.copy(alpha = 0.28f)),
+                ) {
+                    Text(
+                        text = if (group.members.size > 1) "$stateLabel · ${group.members.size} 步" else stateLabel,
+                        fontSize = 10.5.sp,
+                        fontFamily = FontFamily.Monospace,
+                        color = stateColor,
+                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp),
+                    )
+                }
+                Spacer(Modifier.width(6.dp))
+                Icon(
+                    imageVector = Icons.Filled.KeyboardArrowDown,
+                    contentDescription = if (expanded) "收起" else "展开",
+                    tint = mutedColor,
+                    modifier = Modifier
+                        .size(16.dp)
+                        .graphicsLayer { rotationZ = arrowRot },
+                )
+            }
         }
 
-        if (expanded) {
-            Row(
+        AnimatedVisibility(
+            visible = expanded,
+            enter = expandVertically(expandFrom = Alignment.Top, animationSpec = tween(220, easing = FastOutSlowInEasing)) + fadeIn(tween(180)),
+            exit = shrinkVertically(shrinkTowards = Alignment.Top, animationSpec = tween(180, easing = FastOutSlowInEasing)) + fadeOut(tween(130)),
+        ) {
+            Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(IntrinsicSize.Min)
-                    .padding(start = 7.dp, top = 2.dp, bottom = 4.dp),
+                    .padding(start = 6.dp, top = 6.dp, bottom = 4.dp),
             ) {
-                Box(
-                    Modifier
-                        .width(1.5.dp)
-                        .fillMaxHeight()
-                        .background(guideColor, RoundedCornerShape(1.dp))
-                )
-                Spacer(Modifier.width(10.dp))
-                Column(
-                    modifier = Modifier.weight(1f),
-                    verticalArrangement = Arrangement.spacedBy(4.dp),
-                ) {
-                    group.members.forEach { member ->
-                        when (member) {
-                            is GroupMember.Thinking -> DshThinkingRow(member, light)
-                            is GroupMember.Tool -> DshToolRow(
-                                item = member.item,
-                                expandedTools = expandedTools,
-                                light = light,
+                group.members.forEachIndexed { idx, member ->
+                    val isLast = idx == group.members.lastIndex
+                    val (nodeGlyph, isNodeError, isNodeRunning) = when (member) {
+                        is GroupMember.Thinking -> Triple(
+                            AgentTraceGlyph.THINKING_REASONING,
+                            false,
+                            member.item.streaming,
+                        )
+                        is GroupMember.Context -> Triple(
+                            AgentTraceGlyph.CONTEXT_INJECTION,
+                            false,
+                            false,
+                        )
+                        is GroupMember.Tool -> {
+                            val st = member.item.toolStatus
+                            val term = DshChatModel.terminalCard(member.item)
+                            val fetch = DshChatModel.webFetchCard(member.item)
+                            val err = st == ToolStatus.FAILED ||
+                                st == ToolStatus.DENIED ||
+                                (term != null && ((term.exitCode != null && term.exitCode != 0) || term.signal != null)) ||
+                                (fetch?.statusCode != null && fetch.statusCode >= 400)
+                            val run = st == ToolStatus.RUNNING || st == ToolStatus.STREAMING
+                            Triple(
+                                glyphForActivity(DshChatModel.classifyActivity(member.item.tool?.name.orEmpty()), isError = err),
+                                err,
+                                run,
                             )
-                            is GroupMember.Context -> DshContextRow(member.item, light)
+                        }
+                    }
+                    val nodeStateColor = traceStateColor(isError = isNodeError, isRunning = isNodeRunning)
+
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(IntrinsicSize.Min),
+                    ) {
+                        // 左侧 SVG 轨迹节点 + 垂直连接时间线
+                        Column(
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            modifier = Modifier
+                                .width(26.dp)
+                                .fillMaxHeight(),
+                        ) {
+                            Spacer(Modifier.height(4.dp))
+                            AgentSvgBadge(
+                                glyph = nodeGlyph,
+                                overrideColor = nodeStateColor,
+                                boxSize = 24.dp,
+                                iconSize = 13.dp,
+                                cornerRadius = 7.dp,
+                                activePulse = isNodeRunning,
+                            )
+                            if (!isLast) {
+                                Spacer(Modifier.height(3.dp))
+                                Box(
+                                    modifier = Modifier
+                                        .width(1.5.dp)
+                                        .weight(1f)
+                                        .background(guideColor, RoundedCornerShape(1.dp)),
+                                )
+                            }
+                        }
+                        Spacer(Modifier.width(9.dp))
+                        Box(
+                            modifier = Modifier
+                                .weight(1f)
+                                .padding(bottom = if (isLast) 2.dp else 7.dp),
+                        ) {
+                            when (member) {
+                                is GroupMember.Thinking -> DshThinkingRow(member, light)
+                                is GroupMember.Tool -> DshToolRow(
+                                    item = member.item,
+                                    expandedTools = expandedTools,
+                                    light = light,
+                                )
+                                is GroupMember.Context -> DshContextRow(member.item, light)
+                            }
                         }
                     }
                 }
@@ -146,80 +269,73 @@ internal fun DshProcessGroupRow(
 }
 
 @Composable
-private fun ActivityIcon(kind: ActivityKind, tint: Color) {
-    if (kind == ActivityKind.COMMANDS) {
-        Text(
-            text = ">_",
-            fontSize = 12.sp,
-            fontFamily = FontFamily.Monospace,
-            fontWeight = FontWeight.SemiBold,
-            color = tint,
-        )
-        return
-    }
-    val vec = when (kind) {
-        ActivityKind.THINKING -> Icons.Filled.Psychology
-        ActivityKind.READ, ActivityKind.READ_IMAGE -> Icons.Filled.Description
-        ActivityKind.SEARCH -> Icons.Filled.Search
-        ActivityKind.WRITE, ActivityKind.EDIT -> Icons.Filled.Edit
-        ActivityKind.CODE -> Icons.Filled.Code
-        ActivityKind.WEB_SEARCH, ActivityKind.WEB_FETCH -> Icons.Filled.Public
-        ActivityKind.SUBAGENTS -> Icons.Filled.SmartToy
-        ActivityKind.PLAN -> Icons.Filled.Checklist
-        ActivityKind.QUESTIONS -> Icons.AutoMirrored.Filled.HelpOutline
-        ActivityKind.CONTEXT -> Icons.Filled.MoveToInbox
-        ActivityKind.TOOLS, ActivityKind.COMMANDS -> Icons.Filled.AutoAwesome
-    }
-    Icon(vec, contentDescription = null, tint = tint, modifier = Modifier.size(15.dp))
-}
-
-@Composable
 internal fun DshThinkingRow(member: GroupMember.Thinking, light: Boolean) {
     var open by remember(member.item.key) { mutableStateOf(false) }
     val muted = if (light) Color(0xFF6B7280) else MaterialTheme.colorScheme.onSurfaceVariant
-    val bodyBg = if (light) Color.White else Color(0xFF1A1C24)
-    val border = if (light) Color(0xFFE5E7EB) else Color(0xFF2D3140)
+    val isRunning = member.item.streaming
+    val stateColor = traceStateColor(isError = false, isRunning = isRunning)
+    val bodyBg = if (isRunning) {
+        stateColor.copy(alpha = if (light) 0.04f else 0.06f)
+    } else if (light) Color.White else Color(0xFF171A23)
+    val border = if (isRunning) stateColor.copy(alpha = 0.35f) else if (light) Color(0xFFE5E7EB) else Color(0xFF2B2F3D)
+    val chevronRot by animateFloatAsState(
+        targetValue = if (open) 180f else 0f,
+        animationSpec = tween(200),
+        label = "thinkChevron",
+    )
 
-    Column(Modifier.fillMaxWidth()) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .clickable { open = !open }
-                .padding(vertical = 3.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Icon(Icons.Filled.Psychology, contentDescription = "思考", tint = muted, modifier = Modifier.size(14.dp))
-            Spacer(Modifier.width(6.dp))
-            Text(
-                text = buildString {
-                    append("思考")
-                    if (member.summary.isNotBlank()) append(" · ").append(member.summary)
-                },
-                fontSize = 13.sp,
-                lineHeight = 19.sp,
-                color = muted,
-                maxLines = if (open) 2 else 1,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.weight(1f),
-            )
-            Icon(
-                if (open) Icons.Filled.KeyboardArrowUp else Icons.Filled.KeyboardArrowDown,
-                contentDescription = null,
-                tint = muted,
-                modifier = Modifier.size(15.dp),
-            )
-        }
-        if (open) {
-            Box(
-                Modifier
-                    .fillMaxWidth()
-                    .padding(top = 3.dp, bottom = 4.dp)
-                    .clip(RoundedCornerShape(10.dp))
-                    .background(bodyBg)
-                    .border(1.dp, border, RoundedCornerShape(10.dp))
-                    .padding(horizontal = 10.dp, vertical = 8.dp),
-            ) {
-                MarkdownBody(member.cleanText, streaming = false)
+    Surface(
+        shape = RoundedCornerShape(10.dp),
+        color = bodyBg,
+        border = BorderStroke(1.dp, border),
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(10.dp))
+            .clickable { open = !open },
+    ) {
+        Column(Modifier.padding(horizontal = 10.dp, vertical = 7.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+                Text(
+                    text = buildString {
+                        append("思考推理")
+                        if (member.summary.isNotBlank()) append(" · ").append(member.summary)
+                    },
+                    fontSize = 12.5.sp,
+                    lineHeight = 18.sp,
+                    color = if (light) Color(0xFF374151) else Color(0xFFE2E4ED),
+                    maxLines = if (open) 2 else 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                )
+                Spacer(Modifier.width(6.dp))
+                Surface(
+                    shape = RoundedCornerShape(5.dp),
+                    color = stateColor.copy(alpha = 0.12f),
+                    border = BorderStroke(1.dp, stateColor.copy(alpha = 0.25f)),
+                ) {
+                    Text(
+                        text = if (isRunning) "思考中" else "已完成",
+                        fontSize = 10.sp,
+                        fontFamily = FontFamily.Monospace,
+                        color = stateColor,
+                        modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp),
+                    )
+                }
+                Spacer(Modifier.width(4.dp))
+                Icon(
+                    imageVector = Icons.Filled.KeyboardArrowDown,
+                    contentDescription = null,
+                    tint = muted,
+                    modifier = Modifier
+                        .size(15.dp)
+                        .graphicsLayer { rotationZ = chevronRot },
+                )
+            }
+            AnimatedVisibility(visible = open) {
+                Column {
+                    HorizontalDivider(Modifier.padding(vertical = 7.dp), color = border.copy(alpha = 0.7f))
+                    MarkdownBody(member.cleanText, streaming = false)
+                }
             }
         }
     }
@@ -231,50 +347,59 @@ internal fun DshContextRow(item: ChatItem, light: Boolean) {
     val muted = if (light) Color(0xFF6B7280) else MaterialTheme.colorScheme.onSurfaceVariant
     val title = if (item.contextKind == "session-reference") "跨会话召回" else "上下文注入"
     val label = item.producerLabel.ifBlank { item.contextKind }
-    val cardBg = if (light) Color.White else Color(0xFF1A1C24)
-    val border = if (light) Color(0xFFE5E7EB) else Color(0xFF2D3140)
+    val cardBg = if (light) Color.White else Color(0xFF171A23)
+    val border = if (light) Color(0xFFE5E7EB) else Color(0xFF2B2F3D)
 
-    Column(Modifier.fillMaxWidth()) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .clickable { open = !open }
-                .padding(vertical = 3.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Icon(Icons.Filled.MoveToInbox, contentDescription = title, tint = muted, modifier = Modifier.size(14.dp))
-            Spacer(Modifier.width(6.dp))
-            Text(
-                text = buildString {
-                    append(title)
-                    if (label.isNotBlank()) append(" · ").append(label)
-                    if (item.contextDetail.isNotBlank()) append(" · ").append(item.contextDetail)
-                },
-                fontSize = 13.sp,
-                lineHeight = 19.sp,
-                color = muted,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.weight(1f),
-            )
-        }
-        if (open && item.text.isNotBlank()) {
-            Box(
-                Modifier
-                    .fillMaxWidth()
-                    .padding(top = 3.dp, bottom = 4.dp)
-                    .clip(RoundedCornerShape(8.dp))
-                    .background(cardBg)
-                    .border(1.dp, border, RoundedCornerShape(8.dp))
-                    .padding(8.dp),
-            ) {
+    Surface(
+        shape = RoundedCornerShape(10.dp),
+        color = cardBg,
+        border = BorderStroke(1.dp, border),
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(10.dp))
+            .clickable(enabled = item.text.isNotBlank()) { open = !open },
+    ) {
+        Column(Modifier.padding(horizontal = 10.dp, vertical = 7.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
                 Text(
-                    item.text,
-                    fontSize = 12.sp,
+                    text = buildString {
+                        append(title)
+                        if (label.isNotBlank()) append(" · ").append(label)
+                        if (item.contextDetail.isNotBlank()) append(" · ").append(item.contextDetail)
+                    },
+                    fontSize = 12.5.sp,
                     lineHeight = 18.sp,
-                    fontFamily = FontFamily.Monospace,
                     color = muted,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
                 )
+                Spacer(Modifier.width(6.dp))
+                Surface(
+                    shape = RoundedCornerShape(5.dp),
+                    color = TraceSuccessGreen.copy(alpha = 0.12f),
+                    border = BorderStroke(1.dp, TraceSuccessGreen.copy(alpha = 0.25f)),
+                ) {
+                    Text(
+                        text = "已注入",
+                        fontSize = 10.sp,
+                        fontFamily = FontFamily.Monospace,
+                        color = TraceSuccessGreen,
+                        modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp),
+                    )
+                }
+            }
+            AnimatedVisibility(visible = open && item.text.isNotBlank()) {
+                Column {
+                    HorizontalDivider(Modifier.padding(vertical = 7.dp), color = border.copy(alpha = 0.7f))
+                    Text(
+                        item.text,
+                        fontSize = 11.5.sp,
+                        lineHeight = 17.sp,
+                        fontFamily = FontFamily.Monospace,
+                        color = muted,
+                    )
+                }
             }
         }
     }
@@ -301,30 +426,37 @@ internal fun DshToolRow(
     val read = remember(item) { DshChatModel.readCard(item) }
     val diffs = remember(item) { DshChatModel.diffHunks(item) }
 
+    val isErrorState = item.toolStatus == ToolStatus.FAILED ||
+        item.toolStatus == ToolStatus.DENIED ||
+        (terminal != null && terminal.exitCode != null && terminal.exitCode != 0) ||
+        (terminal != null && terminal.signal != null) ||
+        (webFetch?.statusCode != null && webFetch.statusCode >= 400)
+    val isRunningState = item.toolStatus == ToolStatus.RUNNING || item.toolStatus == ToolStatus.STREAMING
+    val stateColor = traceStateColor(isError = isErrorState, isRunning = isRunningState)
+    val glyph = glyphForActivity(activity, isError = isErrorState)
+
     val muted = if (light) Color(0xFF6B7280) else MaterialTheme.colorScheme.onSurfaceVariant
-    val primary = if (light) Color(0xFF0A7CFF) else MaterialTheme.colorScheme.primary
-    val errorColor = if (light) Color(0xFFDC2626) else MaterialTheme.colorScheme.error
-    val titleColor = when (item.toolStatus) {
-        ToolStatus.FAILED, ToolStatus.DENIED -> errorColor
-        ToolStatus.RUNNING, ToolStatus.STREAMING -> primary
-        else -> if (light) Color(0xFF374151) else MaterialTheme.colorScheme.onSurfaceVariant
+    val titleColor = when {
+        isErrorState -> TraceErrorRed
+        isRunningState -> TraceRunningBlue
+        else -> if (light) Color(0xFF1F2329) else Color(0xFFE8EAF2)
     }
 
-    val statusBadge: Pair<String, Color>? = when {
-        item.toolStatus == ToolStatus.STREAMING -> "准备中" to primary
-        item.toolStatus == ToolStatus.RUNNING -> "运行中" to primary
-        item.toolStatus == ToolStatus.DENIED -> "已拒绝" to errorColor
-        item.toolStatus == ToolStatus.CANCELLED -> "已停止" to muted
-        item.toolStatus == ToolStatus.FAILED -> "失败" to errorColor
+    val statusBadge: Pair<String, Color> = when {
+        item.toolStatus == ToolStatus.STREAMING -> "准备中" to TraceRunningBlue
+        item.toolStatus == ToolStatus.RUNNING -> "运行中" to TraceRunningBlue
+        item.toolStatus == ToolStatus.DENIED -> "已拒绝" to TraceErrorRed
+        item.toolStatus == ToolStatus.CANCELLED -> "已停止" to TraceErrorRed
+        item.toolStatus == ToolStatus.FAILED -> "失败" to TraceErrorRed
         terminal != null && terminal.exitCode != null && terminal.exitCode != 0 ->
-            "退出码 ${terminal.exitCode}" to errorColor
+            "退出码 ${terminal.exitCode}" to TraceErrorRed
         terminal != null && terminal.signal != null ->
-            "信号 ${terminal.signal}" to errorColor
+            "信号 ${terminal.signal}" to TraceErrorRed
         webFetch?.statusCode != null && webFetch.statusCode >= 400 ->
-            "HTTP ${webFetch.statusCode}" to errorColor
+            "HTTP ${webFetch.statusCode}" to TraceErrorRed
         webFetch?.statusCode != null ->
-            "HTTP ${webFetch.statusCode}" to muted
-        else -> null
+            "HTTP ${webFetch.statusCode}" to TraceSuccessGreen
+        else -> "已完成" to TraceSuccessGreen
     }
 
     val summarySuffix: String? = when {
@@ -337,69 +469,109 @@ internal fun DshToolRow(
         else -> null
     }
 
-    Column(
-        Modifier
-            .fillMaxWidth()
-            .padding(start = (depth * 14).dp),
-    ) {
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            modifier = Modifier
-                .fillMaxWidth()
-                .clip(RoundedCornerShape(6.dp))
-                .clickable { expandedTools[cardKey] = !expanded }
-                .padding(vertical = 3.dp, horizontal = 2.dp),
-        ) {
-            ActivityIcon(activity, tint = titleColor)
-            Spacer(Modifier.width(7.dp))
-            Text(
-                text = buildString {
-                    append(title)
-                    if (detail.isNotBlank()) append(" · ").append(detail)
-                    if (summarySuffix != null) append(" · ").append(summarySuffix)
-                },
-                fontSize = 13.sp,
-                lineHeight = 19.sp,
-                color = titleColor,
-                maxLines = if (expanded) 3 else 1,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.weight(1f),
-            )
-            if (statusBadge != null) {
-                Spacer(Modifier.width(6.dp))
-                Surface(
-                    shape = RoundedCornerShape(6.dp),
-                    color = statusBadge.second.copy(alpha = 0.12f),
-                ) {
-                    Text(
-                        statusBadge.first,
-                        fontSize = 11.sp,
-                        color = statusBadge.second,
-                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp),
-                    )
-                }
-            }
-            Spacer(Modifier.width(4.dp))
-            Icon(
-                if (expanded) Icons.Filled.KeyboardArrowUp else Icons.Filled.KeyboardArrowDown,
-                contentDescription = null,
-                tint = muted,
-                modifier = Modifier.size(15.dp),
-            )
-        }
+    val cardBg = when {
+        isErrorState -> TraceErrorRed.copy(alpha = if (light) 0.04f else 0.06f)
+        isRunningState -> TraceRunningBlue.copy(alpha = if (light) 0.04f else 0.06f)
+        light -> Color.White
+        else -> Color(0xFF171A23)
+    }
+    val border = when {
+        isErrorState -> TraceErrorRed.copy(alpha = 0.36f)
+        isRunningState -> TraceRunningBlue.copy(alpha = 0.36f)
+        light -> Color(0xFFE2E5EE)
+        else -> Color(0xFF2B2F3D)
+    }
+    val chevronRot by animateFloatAsState(
+        targetValue = if (expanded) 180f else 0f,
+        animationSpec = tween(200),
+        label = "toolChevron",
+    )
 
-        if (expanded) {
-            val cardBg = if (light) Color.White else Color(0xFF1A1C24)
-            val border = if (light) Color(0xFFE2E5EE) else Color(0xFF2D3140)
-            Surface(
-                shape = RoundedCornerShape(10.dp),
-                color = cardBg,
-                border = BorderStroke(1.dp, border),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(top = 3.dp, bottom = 5.dp),
+    Surface(
+        shape = RoundedCornerShape(10.dp),
+        color = cardBg,
+        border = BorderStroke(1.dp, border),
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(start = (depth * 10).dp)
+            .clip(RoundedCornerShape(10.dp))
+            .clickable { expandedTools[cardKey] = !expanded },
+    ) {
+        Column(Modifier.padding(horizontal = 10.dp, vertical = 7.dp)) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.fillMaxWidth(),
             ) {
-                Column(Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                if (depth > 0) {
+                    AgentSvgBadge(
+                        glyph = glyph,
+                        overrideColor = stateColor,
+                        boxSize = 20.dp,
+                        iconSize = 11.dp,
+                        cornerRadius = 6.dp,
+                        activePulse = isRunningState,
+                    )
+                    Spacer(Modifier.width(7.dp))
+                }
+                Column(Modifier.weight(1f)) {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text(
+                            text = title,
+                            fontSize = 12.5.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = titleColor,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f, fill = false),
+                        )
+                    if (statusBadge.first.isNotBlank()) {
+                        Surface(
+                            shape = RoundedCornerShape(5.dp),
+                            color = statusBadge.second.copy(alpha = 0.12f),
+                            border = BorderStroke(1.dp, statusBadge.second.copy(alpha = 0.25f)),
+                        ) {
+                            Text(
+                                statusBadge.first,
+                                fontSize = 10.sp,
+                                fontFamily = FontFamily.Monospace,
+                                color = statusBadge.second,
+                                modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp),
+                            )
+                        }
+                    }
+                    }
+                    val subLine = buildString {
+                        if (detail.isNotBlank()) append(detail)
+                        if (summarySuffix != null) {
+                            if (isNotEmpty()) append(" · ")
+                            append(summarySuffix)
+                        }
+                    }
+                    if (subLine.isNotBlank()) {
+                        Text(
+                            text = subLine,
+                            fontSize = 11.5.sp,
+                            fontFamily = FontFamily.Monospace,
+                            color = muted,
+                            maxLines = if (expanded) 3 else 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
+                Spacer(Modifier.width(6.dp))
+                Icon(
+                    imageVector = Icons.Filled.KeyboardArrowDown,
+                    contentDescription = null,
+                    tint = muted,
+                    modifier = Modifier
+                        .size(15.dp)
+                        .graphicsLayer { rotationZ = chevronRot },
+                )
+            }
+
+            AnimatedVisibility(visible = expanded) {
+                Column(Modifier.padding(top = 8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    HorizontalDivider(color = border)
                     when {
                         webSearch != null -> WebSearchBody(webSearch, item.toolResult, light)
                         webFetch != null -> WebFetchBody(webFetch, item.toolResult, light)

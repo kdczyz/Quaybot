@@ -318,6 +318,7 @@ private val REASONING_LEVEL_OPTIONS = listOf(
 internal fun ProviderEditorPage(
     provider: AddedProviderCardModel,
     dsh: DshSettingsUiState,
+    embedded: Boolean = false,
     onDiscoverModels: suspend (settingsNs: String, provider: String?, baseUrl: String?, api: String?, apiKey: String?) -> Result<List<LiveSession.DiscoveredModel>>,
     onSave: (
         apiKey: String,
@@ -444,12 +445,18 @@ internal fun ProviderEditorPage(
     }
 
     Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .background(BgBlack)
-            .statusBarsPadding()
-            .navigationBarsPadding()
-            .imePadding(),
+        modifier = if (embedded) {
+            Modifier
+                .fillMaxSize()
+                .imePadding()
+        } else {
+            Modifier
+                .fillMaxSize()
+                .background(BgBlack)
+                .statusBarsPadding()
+                .navigationBarsPadding()
+                .imePadding()
+        },
     ) {
         // 顶栏
         Row(
@@ -698,7 +705,7 @@ internal fun ProviderEditorPage(
                     }
                 }
             }
-            Spacer(Modifier.height(24.dp))
+            Spacer(Modifier.height(if (embedded) 94.dp else 24.dp))
         }
     }
 }
@@ -707,6 +714,7 @@ internal fun ProviderEditorPage(
 internal fun AddProviderPage(
     catalogOptions: List<LiveSession.ProviderDirectoryItem>,
     connected: Boolean,
+    embedded: Boolean = false,
     onDiscoverModels: suspend (settingsNs: String, provider: String?, baseUrl: String?, api: String?, apiKey: String?) -> Result<List<LiveSession.DiscoveredModel>>,
     onAddCatalog: (
         item: LiveSession.ProviderDirectoryItem,
@@ -804,12 +812,18 @@ internal fun AddProviderPage(
     }
 
     Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .background(BgBlack)
-            .statusBarsPadding()
-            .navigationBarsPadding()
-            .imePadding(),
+        modifier = if (embedded) {
+            Modifier
+                .fillMaxSize()
+                .imePadding()
+        } else {
+            Modifier
+                .fillMaxSize()
+                .background(BgBlack)
+                .statusBarsPadding()
+                .navigationBarsPadding()
+                .imePadding()
+        },
     ) {
         // 顶栏
         Row(
@@ -1067,7 +1081,7 @@ internal fun AddProviderPage(
                     onChanged = {},
                 )
             }
-            Spacer(Modifier.height(24.dp))
+            Spacer(Modifier.height(if (embedded) 94.dp else 24.dp))
         }
     }
 }

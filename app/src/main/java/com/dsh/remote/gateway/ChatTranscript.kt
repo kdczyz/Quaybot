@@ -179,6 +179,7 @@ class ChatTranscript(private val showSynthetic: Boolean = false) {
     @Volatile var hasMoreHistory = false; private set
     @Volatile var headerCwd: String = ""; private set
     @Volatile var title: String = ""; private set
+    @Volatile var deliverablesVersion: Int = 0; private set
 
     private var seedItems: List<ChatItem> = emptyList()
     val hasSeed: Boolean get() = synchronized(stateLock) { seedItems.isNotEmpty() }
@@ -245,6 +246,7 @@ class ChatTranscript(private val showSynthetic: Boolean = false) {
         runningOverride = null
         for (e in events) log[e.seq] = e
         recomputeTitle()
+        deliverablesVersion++
         if (activeAttemptId != null) {
             val d = Draft(activeAttemptId, activeTurn, activeStep)
             for ((idx, ch) in activeChunks) {
@@ -265,7 +267,10 @@ class ChatTranscript(private val showSynthetic: Boolean = false) {
             "assistant/message", "assistant/attempt" -> {
                 val turn = e.data.int("turn") ?: -1
                 val step = e.data.int("step") ?: -1
-                drafts.entries.removeAll { it.value.turn == turn && it.value.step == step }
+                drafts.entries.removeAll { (_, d) ->
+                    (d.turn == turn || d.turn == 0 || turn <= 0) &&
+                        (d.step == step || d.step == 0 || step <= 0)
+                }
                 invalidate()
             }
             "turn/start" -> {
@@ -281,6 +286,9 @@ class ChatTranscript(private val showSynthetic: Boolean = false) {
             else -> {
                 if (_folds(e)) invalidate()
             }
+        }
+        if (e.type == "deliverables/presented" || e.type == "workspace/changes" || e.type == "tool/result") {
+            deliverablesVersion++
         }
     }
 
@@ -356,12 +364,14 @@ class ChatTranscript(private val showSynthetic: Boolean = false) {
         hasMoreHistory = false
         headerCwd = ""
         title = ""
+        deliverablesVersion++
     }
 
     fun prependHistory(events: List<Event>, hasMore: Boolean) = synchronized(stateLock) {
         for (e in events) log[e.seq] = e
         hasMoreHistory = hasMore
         recomputeTitle()
+        deliverablesVersion++
         invalidate()
     }
 
@@ -404,12 +414,33 @@ class ChatTranscript(private val showSynthetic: Boolean = false) {
         }
         val out = mutableListOf<ChatItem>()
         out.addAll(merged)
-        // 若 durable 里已经有同 callId 的 tool/call，草稿里的 preparing 工具不再重复展示
+        // 若 durable 里已经有同 callId / 同轮步的已提交项，草稿里的同项不再重复展示
         val durableCallIds = merged.mapNotNullTo(HashSet()) { it.tool?.callId?.takeIf(String::isNotBlank) }
+        val durableToolSigs = merged.mapNotNullTo(HashSet()) { it.tool?.let { t -> "${it.turn}:${t.name}:${t.arguments}" } }
+        val durableTurnSteps = merged
+            .filter { it.kind == Kind.Assistant || it.kind == Kind.Thinking }
+            .mapTo(HashSet()) { "${it.kind.name}:${it.turn}:${it.step}" }
         for (d in drafts.values) {
             for (item in d.items()) {
-                val cid = item.tool?.callId
-                if (cid != null && cid in durableCallIds) continue
+                when (item.kind) {
+                    Kind.Tool -> {
+                        val t = item.tool
+                        val cid = t?.callId
+                        if (cid != null && cid in durableCallIds) continue
+                        if (t != null && "${item.turn}:${t.name}:${t.arguments}" in durableToolSigs) continue
+                    }
+                    Kind.Assistant, Kind.Thinking -> {
+                        if (d.turn > 0 && "${item.kind.name}:${d.turn}:${d.step}" in durableTurnSteps) continue
+                        val trimmed = item.text.trim()
+                        if (trimmed.isNotEmpty() && merged.any {
+                                it.kind == item.kind &&
+                                    (it.turn == item.turn || item.turn == 0) &&
+                                    it.text.trim() == trimmed
+                            }
+                        ) continue
+                    }
+                    else -> Unit
+                }
                 out.add(item)
             }
         }
