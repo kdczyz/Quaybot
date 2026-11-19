@@ -96,8 +96,12 @@ class GatewayHttpClient(
                 android.util.Log.i("DshHttp", "exchange: code=${resp.code} reqUrl=${resp.request.url} reqHost=${resp.request.headers("Host")} setCookie=${resp.headers.values("Set-Cookie").size}")
                 val setCookie = resp.headers.values("Set-Cookie")
                 val mintedNames = setCookie.filter { it.startsWith("dsh-auth-") }
-                if (mintedNames.isEmpty()) return@use false
-                // CookieJar 已按请求 URL 存了一份；隧道场景权威键是远端 authority，补存一份
+                if (mintedNames.isEmpty()) {
+                    // DSH BrowserAuth.authorizeIndex：若请求携带的既有 dsh-auth-* cookie 已通过鉴权，
+                    // 即使进程重启导致旧 launchToken 不匹配，也会返回 303 Location: ./（未鉴权一律 401）。
+                    return@use resp.code == 303 && cookieJar.hasCookieFor(authority)
+                }
+                // CookieJar 已按请求 URL 存了一份；隧道/直连场景权威键是 authority（含非默认端口），补存一份
                 val parsed = mintedNames.mapNotNull { raw ->
                     okhttp3.Cookie.parse(resp.request.url, raw)
                 }

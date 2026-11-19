@@ -110,10 +110,14 @@ class ConnectionTester {
     suspend fun testGateway(entry: GatewayEntry): TestReport = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
         val legs = mutableListOf<Leg>()
         val cookieJar = MemoryCookieJar()
-        val host = runCatching { java.net.URI(entry.url).host }.getOrDefault("")
-        val http = GatewayHttpClient(cookieJar, allowInsecureTls = false)
+        val (cleanUrl, effectiveToken) = normalizeGatewayUrlAndToken(entry.url, entry.launchToken)
+        val authority = gatewayAuthority(cleanUrl)
+        if (entry.authCookieJson.isNotBlank()) {
+            cookieJar.importJson(entry.authCookieJson, authority)
+        }
+        val http = GatewayHttpClient(cookieJar, allowInsecureTls = false, hostHeader = authority)
 
-        val httpLeg = http.probeRoot(entry.url, null, host)
+        val httpLeg = http.probeRoot(cleanUrl, null, authority)
         legs += Leg.Step("HTTP 腿", httpLeg != GatewayHttpClient.HttpLegResult.UNREACHABLE,
             when (httpLeg) {
                 GatewayHttpClient.HttpLegResult.OK_WITH_COOKIE -> "已持有效 cookie"
@@ -124,16 +128,18 @@ class ConnectionTester {
         if (httpLeg == GatewayHttpClient.HttpLegResult.UNREACHABLE)
             return@withContext TestReport(legs, false).also { _lastReport.value = it }
 
-        val exchanged = entry.launchToken.isNotBlank() && http.exchangeTokenForCookie(entry.url, entry.launchToken, host)
+        val exchanged = (effectiveToken.isNotBlank() && http.exchangeTokenForCookie(cleanUrl, effectiveToken, authority)) ||
+            httpLeg == GatewayHttpClient.HttpLegResult.OK_WITH_COOKIE ||
+            (cookieJar.hasCookieFor(authority) && http.checkHealth(cleanUrl, authority))
         legs += Leg.Step("launch token → cookie", exchanged,
             when {
-                exchanged -> "已兑换 dsh-auth cookie"
-                entry.launchToken.isBlank() -> "未提供 token（输入一次性启动 token 以完成配对）"
+                exchanged -> "已持有或成功兑换 dsh-auth cookie"
+                effectiveToken.isBlank() -> "未提供 token（输入启动 token 或完整启动 URL）"
                 else -> "token 被拒（过期 = 网关重启过，重新获取启动 URL）"
             })
 
-        val wsUrl = entry.url.trimEnd('/').replaceFirst("https://", "wss://").replaceFirst("http://", "ws://") + "/api/remote.mux"
-        val wsOk = exchanged && probeWs(http, cookieJar, wsUrl, host)
+        val wsUrl = cleanUrl.trimEnd('/').replaceFirst("https://", "wss://").replaceFirst("http://", "ws://") + "/api/remote.mux"
+        val wsOk = exchanged && probeWs(http, cookieJar, wsUrl, authority)
         legs += Leg.Step("WebSocket 腿", wsOk, when {
             !exchanged -> "跳过（未完成 cookie 兑换）"
             wsOk -> "/api/remote.mux 升级成功"

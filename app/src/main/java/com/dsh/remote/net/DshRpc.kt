@@ -74,19 +74,27 @@ class DshRpc(
 
     /** DSH 的 Host fence 要求 Host 头与签发 cookie 的 authority 一致。 */
     private fun Request.Builder.auth(): Request.Builder = this
-        .header("Host", hostHeaderProvider())
+        .apply {
+            val h = hostHeaderProvider()
+            if (h.isNotBlank()) header("Host", h)
+        }
         .apply { cookieProvider()?.let { header("Cookie", it) } }
 
     /** 原样返回 result.value，供返回 boolean / array 的端点使用。
-     *  timeoutMs 通过 OkHttp callTimeout 生效：退后台后网关半开连接不再长时间挂起。
-     *  遇到隧道闪断或 401/403 时，自动调用 [onRecoverLink] 无感恢复并透明重试一次。 */
+     *  timeoutMs 同时作用于 OkHttp callTimeout、readTimeout 与 writeTimeout，
+     *  避免插件安装等长耗时 RPC 被默认 35s readTimeout 提前掐断。
+     *  遇到隧道闪断或 401/403 时，若 [retryOnTransportError] 为 true 则自动调用 [onRecoverLink] 无感恢复并重试一次。 */
     suspend fun callRaw(
         endpoint: String,
         args: JsonObject,
         timeoutMs: Long = 30_000,
+        retryOnTransportError: Boolean = true,
     ): JsonElement = withContext(Dispatchers.IO) {
+        val effectiveTimeout = timeoutMs.coerceAtLeast(1_000L)
         val callClient = client.newBuilder()
-            .callTimeout(timeoutMs, TimeUnit.MILLISECONDS)
+            .callTimeout(effectiveTimeout, TimeUnit.MILLISECONDS)
+            .readTimeout(effectiveTimeout, TimeUnit.MILLISECONDS)
+            .writeTimeout(effectiveTimeout, TimeUnit.MILLISECONDS)
             .build()
         val rpcId = UUID.randomUUID().toString()
         val bodyStr = buildJsonObject {
@@ -117,7 +125,9 @@ class DshRpc(
                     .post(lanBody.toRequestBody("application/json; charset=utf-8".toMediaType()))
                     .build()
                 val lanCallClient = lanClient.newBuilder()
-                    .callTimeout(timeoutMs, TimeUnit.MILLISECONDS)
+                    .callTimeout(effectiveTimeout, TimeUnit.MILLISECONDS)
+                    .readTimeout(effectiveTimeout, TimeUnit.MILLISECONDS)
+                    .writeTimeout(effectiveTimeout, TimeUnit.MILLISECONDS)
                     .build()
                 val (code, text) = try {
                     lanCallClient.newCall(lanReq).execute().use { r ->
@@ -149,12 +159,14 @@ class DshRpc(
                         }
                     }
                 } catch (e: java.io.IOException) {
-                    if (allowRetry && onRecoverLink != null && onRecoverLink.invoke()) {
+                    if (allowRetry && retryOnTransportError && onRecoverLink != null && onRecoverLink.invoke()) {
                         return attempt(allowRetry = false)
                     }
                     throw ProtocolException("RPC /api/$endpoint 连接失败/超时: ${e.message}")
                 }
-                if ((code == 401 || code == 403 || code == 502 || code == 504) &&
+                val isAuthErr = code == 401 || code == 403
+                val isGatewayErr = code == 502 || code == 504
+                if ((isAuthErr || (isGatewayErr && retryOnTransportError)) &&
                     allowRetry && onRecoverLink != null && onRecoverLink.invoke()
                 ) {
                     return attempt(allowRetry = false)
@@ -201,14 +213,16 @@ class DshRpc(
             val resp = try {
                 callClient.newCall(req).execute()
             } catch (e: java.io.IOException) {
-                if (allowRetry && onRecoverLink != null && onRecoverLink.invoke()) {
+                if (allowRetry && retryOnTransportError && onRecoverLink != null && onRecoverLink.invoke()) {
                     return attempt(allowRetry = false)
                 }
                 throw ProtocolException("RPC /api/$endpoint 连接失败/超时: ${e.message}")
             }
             return resp.use { r ->
                 val text = r.body?.string() ?: ""
-                if ((r.code == 401 || r.code == 403 || r.code == 502 || r.code == 504) &&
+                val isAuthErr = r.code == 401 || r.code == 403
+                val isGatewayErr = r.code == 502 || r.code == 504
+                if ((isAuthErr || (isGatewayErr && retryOnTransportError)) &&
                     allowRetry && onRecoverLink != null
                 ) {
                     r.close()
@@ -241,8 +255,12 @@ class DshRpc(
     }
 
     /** 兼容既有调用：端点返回对象时取 value，其余返回空对象。 */
-    suspend fun call(endpoint: String, args: JsonObject, timeoutMs: Long = 30_000): JsonObject =
-        callRaw(endpoint, args, timeoutMs) as? JsonObject ?: JsonObject(emptyMap())
+    suspend fun call(
+        endpoint: String,
+        args: JsonObject,
+        timeoutMs: Long = 30_000,
+        retryOnTransportError: Boolean = true,
+    ): JsonObject = callRaw(endpoint, args, timeoutMs, retryOnTransportError) as? JsonObject ?: JsonObject(emptyMap())
 
     /** webServer 普通路由 GET：成功返回 body，其它情况返回 null。 */
     suspend fun httpGet(path: String, accept: String = "application/json"): String? = withContext(Dispatchers.IO) {

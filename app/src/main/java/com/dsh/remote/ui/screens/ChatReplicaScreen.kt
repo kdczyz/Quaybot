@@ -197,6 +197,10 @@ fun ChatReplicaScreen(
     val sidebarActive by remember {
         derivedStateOf { showSidebar || showRightSidebar || (offsetAnim.value + dragOffsetPx).absoluteValue > 0.5f }
     }
+    // 侧边栏处于手指跟手拖动或松手落位动画的短暂区间（~260ms）：冻结主聊天区与右侧轨迹面板的流式后台重组，保证 60/120fps 满帧跟手
+    val sidebarMoving by remember {
+        derivedStateOf { isDragging || offsetAnim.isRunning }
+    }
 
     // 打开侧边栏时自动收起主会话页键盘
     LaunchedEffect(showSidebar, showRightSidebar) {
@@ -447,27 +451,29 @@ fun ChatReplicaScreen(
 
         // ---- 右侧边栏（在主页面下层）：只在右开或向左拖时渲染 ----
         if (showRight) {
-            if (rightSidebarContent != null) {
-                Box(modifier = Modifier.align(Alignment.CenterEnd).statusBarsPadding()) {
-                    rightSidebarContent()
+            androidx.compose.runtime.CompositionLocalProvider(LocalSidebarMoving provides sidebarMoving) {
+                if (rightSidebarContent != null) {
+                    Box(modifier = Modifier.align(Alignment.CenterEnd).statusBarsPadding()) {
+                        rightSidebarContent()
+                    }
+                } else {
+                    ReplicaRightSidebar(
+                        modifier = Modifier.align(Alignment.CenterEnd).statusBarsPadding(),
+                        events = state.traceEvents,
+                        items = state.traceChatItems,
+                        hasMoreHistory = state.traceHasMoreHistory,
+                        onLoadOlderHistory = { actions.onLoadOlderHistory() },
+                        turns = state.traceTurns,
+                        steps = state.traceSteps,
+                        speedText = state.statSpeed,
+                        cacheHitText = state.statCacheHit,
+                        totalText = state.statTotal,
+                        usageStats = state.usageStats,
+                        activeContextWindow = state.activeContextWindow,
+                        selectedTab = state.rightSidebarTab,
+                        onSelectTab = { actions.onRightSidebarTabSelect(it) },
+                    )
                 }
-            } else {
-                ReplicaRightSidebar(
-                    modifier = Modifier.align(Alignment.CenterEnd).statusBarsPadding(),
-                    events = state.traceEvents,
-                    items = state.traceChatItems,
-                    hasMoreHistory = state.traceHasMoreHistory,
-                    onLoadOlderHistory = { actions.onLoadOlderHistory() },
-                    turns = state.traceTurns,
-                    steps = state.traceSteps,
-                    speedText = state.statSpeed,
-                    cacheHitText = state.statCacheHit,
-                    totalText = state.statTotal,
-                    usageStats = state.usageStats,
-                    activeContextWindow = state.activeContextWindow,
-                    selectedTab = state.rightSidebarTab,
-                    onSelectTab = { actions.onRightSidebarTabSelect(it) },
-                )
             }
         }
 
@@ -482,7 +488,7 @@ fun ChatReplicaScreen(
                     if (f > 0.001f && size.height > 1f) {
                         val sy = ((size.height - verticalShrinkPx * f) / size.height).coerceIn(0.8f, 1f)
                         scaleY = sy
-                        shape = RoundedCornerShape(rounded28Px * f)
+                        shape = maxCornerShape
                         clip = true
                     } else {
                         scaleY = 1f
@@ -508,15 +514,25 @@ fun ChatReplicaScreen(
                 }
         ) {
             // 消息区：默认是 dataSource 的复刻气泡列表；接 remote 时由调用方传 RemoteMessageList
-            messageContent(listState, bottomContentPaddingDp)
+            androidx.compose.runtime.CompositionLocalProvider(LocalSidebarMoving provides sidebarMoving) {
+                messageContent(listState, bottomContentPaddingDp)
+            }
 
             // 悬浮底部输入栏（在 layout 阶段跟随键盘高度变化，顺滑零重组）
             ReplicaInputBar(
                 input = state.input,
                 onInputChange = { actions.onInputChange(it) },
                 onSend = { actions.onSend(it) },
+                onSendWithMode = { text, modeOverride -> actions.onSendWithMode(text, modeOverride) },
                 onCancel = { actions.onCancel() },
                 isRunning = state.isRunning,
+                promptMode = state.promptMode,
+                onPromptModeToggle = { actions.onPromptModeToggle() },
+                queuedItems = state.queuedItems,
+                onSteerQueuedItem = { actions.onSteerQueuedItem(it) },
+                onEditQueuedItem = { id, txt -> actions.onEditQueuedItem(id, txt) },
+                onRemoveQueuedItem = { actions.onRemoveQueuedItem(it) },
+                onSteerAllQueued = { actions.onSteerAllQueued() },
                 modelName = state.currentModelName,
                 permissionLabel = state.permissionLabel,
                 permissionValue = state.permissionValue,
@@ -716,6 +732,8 @@ fun ChatReplicaScreen(
 
 // 独立运行的内存数据源：send 只追加用户消息，没有后端，不编造 AI 回复。
 // 接 remote 时换成 GatewayChatReplicaDataSource（见 INTERFACE.md 第 5 节）。
+internal val LocalSidebarMoving = androidx.compose.runtime.compositionLocalOf { false }
+
 internal class LocalChatReplicaDataSource(
     initial: List<ReplicaMessage> = initialMessages()
 ) : ChatReplicaDataSource {

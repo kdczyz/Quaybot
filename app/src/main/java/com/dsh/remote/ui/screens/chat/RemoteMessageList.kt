@@ -107,6 +107,7 @@ internal fun RemoteMessageList(
     selectedPresetId: String = "standard",
     onSelectWorkspace: ((String) -> Unit)? = null,
     onSelectPreset: ((String) -> Unit)? = null,
+    sidebarMoving: Boolean = com.dsh.remote.ui.screens.LocalSidebarMoving.current,
 ) {
     val uiPrefs = DshTheme.prefs
     val textSp = DshTheme.textFontSizeSp
@@ -154,6 +155,12 @@ internal fun RemoteMessageList(
                 onCardAct = onCardAct,
                 onApprovalRespond = onApprovalRespond,
                 onVisibleAnchorChanged = onVisibleAnchorChanged,
+                workspaces = workspaces,
+                agentPresets = agentPresets,
+                selectedPresetId = selectedPresetId,
+                onSelectWorkspace = onSelectWorkspace,
+                onSelectPreset = onSelectPreset,
+                sidebarMoving = sidebarMoving,
             )
         }
     }
@@ -181,8 +188,14 @@ private fun RemoteMessageListContent(
     selectedPresetId: String = "standard",
     onSelectWorkspace: ((String) -> Unit)? = null,
     onSelectPreset: ((String) -> Unit)? = null,
+    sidebarMoving: Boolean = com.dsh.remote.ui.screens.LocalSidebarMoving.current,
 ) {
-    val items by live.itemsFlow.collectAsState()
+    val rawItems by live.itemsFlow.collectAsState()
+    var frozenItems by remember(live) { mutableStateOf(rawItems) }
+    if (!sidebarMoving) {
+        frozenItems = rawItems
+    }
+    val items = if (sidebarMoving) frozenItems else rawItems
     val running by live.runningFlow.collectAsState()
     val turnStartTime by live.turnStartTimeFlow.collectAsState()
     val activeSessionId by live.sessionIdFlow.collectAsState()
@@ -229,14 +242,23 @@ private fun RemoteMessageListContent(
     val expandedTools = remember(live, activeSessionId) { mutableStateMapOf<String, Boolean>() }
     var autoFollow by remember(live) { mutableStateOf(true) }
     var rememberedCount by remember(live) { mutableIntStateOf(0) }
+    val density = androidx.compose.ui.platform.LocalDensity.current
+    val bottomThresholdPx = remember(density) { with(density) { 56.dp.roundToPx() } }
 
-    LaunchedEffect(listState) {
+    // 仅在用户主动触摸/惯性滑动期间检测视口是否偏离底边，避免流式单帧暴涨导致误关 autoFollow，
+    // 同时用户一旦上滑离开底边即刻关闭 autoFollow，绝不在滑动中和用户手势抢夺控制权。
+    LaunchedEffect(listState, bottomThresholdPx) {
         snapshotFlow {
-            val info = listState.layoutInfo
-            val last = info.visibleItemsInfo.lastOrNull()?.index ?: 0
-            val total = info.totalItemsCount
-            total == 0 || last >= total - 2
-        }.collect { atBottom -> autoFollow = atBottom }
+            val scrolling = listState.isScrollInProgress
+            val nearBottom = isLazyListNearBottom(listState.layoutInfo, bottomThresholdPx)
+            scrolling to nearBottom
+        }.collect { (scrolling, nearBottom) ->
+            if (scrolling) {
+                autoFollow = nearBottom
+            } else if (nearBottom && !autoFollow) {
+                autoFollow = true
+            }
+        }
     }
 
     // 用户上滑到列表顶部且远端仍有更早历史时，静默向前分页补齐（session/page）
@@ -284,36 +306,38 @@ private fun RemoteMessageListContent(
         approvals.size
     val tailTextLen = items.lastOrNull()?.text?.length ?: 0
 
-    LaunchedEffect(totalRenderCount, tailTextLen, autoFollow) {
-        if (!autoFollow || totalRenderCount <= 0) return@LaunchedEffect
+    LaunchedEffect(totalRenderCount, tailTextLen, autoFollow, sidebarMoving) {
+        if (!autoFollow || totalRenderCount <= 0 || sidebarMoving || listState.isScrollInProgress) return@LaunchedEffect
         val last = totalRenderCount - 1
         val isNewRow = totalRenderCount > rememberedCount
         rememberedCount = totalRenderCount
-        // 新增一条独立消息时柔和滚动；流式逐字变长时直接无动画跟底，避免每 50ms 重建协程打断帧率
+        // 新增一条独立消息时柔和滚动；流式逐字变长时用 dispatchRawDelta 仅推进换行溢出像素，零打断手势
         safeScrollTo(listState, last, animate = isNewRow && rememberedCount > 1 && !running)
     }
 
-    // 追踪主聊天视口当前停留的消息轮次与 seq，供右侧轨迹侧边栏打开时自动定位
+    // 追踪主聊天视口当前停留的消息轮次与 seq，供右侧轨迹侧边栏打开时自动定位（不以 flowEntries 为 key，避免流式每 50ms 重启协程）
     val todosOffset = if (todos.isNotEmpty()) 1 else 0
     val anchorCallback by rememberUpdatedState(onVisibleAnchorChanged)
-    LaunchedEffect(listState, flowEntries, todosOffset, autoFollow) {
+    val latestFlowEntries by rememberUpdatedState(flowEntries)
+    LaunchedEffect(listState, todosOffset, autoFollow) {
         snapshotFlow {
-            if (flowEntries.isEmpty()) return@snapshotFlow null
+            val entries = latestFlowEntries
+            if (entries.isEmpty()) return@snapshotFlow null
             val entry = if (autoFollow) {
-                flowEntries.last()
+                entries.last()
             } else {
                 val info = listState.layoutInfo
                 val visible = info.visibleItemsInfo
                 if (visible.isEmpty()) {
-                    flowEntries.last()
+                    entries.last()
                 } else {
                     val midY = (info.viewportStartOffset + info.viewportEndOffset) / 2
                     val picked = visible.minByOrNull { item ->
                         val center = item.offset + item.size / 2
                         kotlin.math.abs(center - midY)
                     } ?: visible.first()
-                    val flowIdx = (picked.index - todosOffset).coerceIn(0, flowEntries.lastIndex)
-                    flowEntries[flowIdx]
+                    val flowIdx = (picked.index - todosOffset).coerceIn(0, entries.lastIndex)
+                    entries[flowIdx]
                 }
             }
             when (entry) {
@@ -506,11 +530,52 @@ internal fun <T> uniqueKeysFor(items: List<T>, baseKey: (T) -> String): List<Str
     }
 }
 
+/**
+ * 按最后一项底边与视口底边的实际像素距离判定是否贴底（纯函数，便于单测）。
+ * 修复原先 `last >= total - 2` 在长文本流式回复（AssistantRow 高达上千像素）时，
+ * 用户向上滑动整屏仍被误判为贴底、每 50ms 被强制拉回底部的卡顿问题。
+ */
+internal fun isLazyListNearBottom(
+    info: androidx.compose.foundation.lazy.LazyListLayoutInfo,
+    thresholdPx: Int,
+): Boolean {
+    val total = info.totalItemsCount
+    if (total <= 0) return true
+    val lastVisible = info.visibleItemsInfo.lastOrNull() ?: return true
+    if (lastVisible.index < total - 1) return false
+    val itemBottom = lastVisible.offset + lastVisible.size
+    val distanceToBottom = itemBottom - info.viewportEndOffset
+    return distanceToBottom <= thresholdPx
+}
+
 private suspend fun safeScrollTo(listState: LazyListState, index: Int, animate: Boolean) {
+    if (listState.isScrollInProgress) return
     val target = index.coerceAtLeast(0)
     try {
-        if (animate) listState.animateScrollToItem(target)
-        else listState.scrollToItem(target)
+        val info = listState.layoutInfo
+        val lastVis = info.visibleItemsInfo.lastOrNull()
+        // 流式吐字期间若最后一项已在视口内，仅在换行产生底部溢出时用 dispatchRawDelta 推进像素，
+        // 不占用 scroll MutatorMutex（绝不打断用户刚发起的触摸手势，且同行吐字 0 滚动开销）
+        if (!animate && lastVis != null && lastVis.index == target) {
+            val overflow = (lastVis.offset + lastVis.size) - info.viewportEndOffset
+            if (overflow > 0) {
+                listState.dispatchRawDelta(overflow.toFloat())
+            }
+            return
+        }
+        if (animate) {
+            listState.animateScrollToItem(target)
+        } else {
+            listState.scrollToItem(target)
+            val afterInfo = listState.layoutInfo
+            val afterLast = afterInfo.visibleItemsInfo.lastOrNull()
+            if (afterLast != null && afterLast.index == target) {
+                val overflow = (afterLast.offset + afterLast.size) - afterInfo.viewportEndOffset
+                if (overflow > 0) {
+                    listState.dispatchRawDelta(overflow.toFloat())
+                }
+            }
+        }
     } catch (e: CancellationException) {
         throw e
     } catch (_: Throwable) {

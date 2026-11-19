@@ -150,4 +150,36 @@ class DshChatModelTest {
         assertEquals(1, kept.size)
         assertEquals("a2", kept.single().item.key)
     }
+
+    @Test
+    fun `buildFlowEntries reuses cached historical prefix while streaming active turn`() {
+        val turn1User = ChatItem(Kind.User, seq = 1, key = "u1", text = "第一轮问题", turn = 1)
+        val turn1Tool = ChatItem(
+            Kind.Tool, seq = 2, key = "t1", turn = 1,
+            tool = ToolInfo("c1", "bash", """{"command":"pwd"}"""),
+            toolStatus = ToolStatus.SUCCEEDED,
+        )
+        val turn1Reply = ChatItem(Kind.Assistant, seq = 3, key = "a1", text = "第一轮回答", turn = 1)
+        val turn2User = ChatItem(Kind.User, seq = 4, key = "u2", text = "第二轮流式问题", turn = 2)
+
+        val frame1 = listOf(
+            turn1User, turn1Tool, turn1Reply, turn2User,
+            ChatItem(Kind.Assistant, seq = -1, key = "d:att1", text = "正在", streaming = true, turn = 2),
+        )
+        val frame2 = listOf(
+            turn1User, turn1Tool, turn1Reply, turn2User,
+            ChatItem(Kind.Assistant, seq = -1, key = "d:att1", text = "正在流式回复中…", streaming = true, turn = 2),
+        )
+
+        val entries1 = DshChatModel.buildFlowEntries(frame1, sessionRunning = true)
+        val entries2 = DshChatModel.buildFlowEntries(frame2, sessionRunning = true)
+
+        assertEquals(5, entries1.size)
+        assertEquals(5, entries2.size)
+        // 第一轮的历史条目引用在流式逐帧更新期间应当直接命中缓存复用
+        assertTrue(entries1[0] === entries2[0])
+        assertTrue(entries1[1] === entries2[1])
+        assertTrue(entries1[2] === entries2[2])
+        assertEquals("正在流式回复中…", (entries2[4] as DshChatModel.FlowEntry.AssistantRow).item.text)
+    }
 }

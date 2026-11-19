@@ -3,8 +3,10 @@ package com.dsh.remote.ui.screens.chat
 import com.dsh.remote.gateway.ChatTranscript
 import com.dsh.remote.gateway.LiveSession
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
@@ -29,12 +31,14 @@ class GatewayChatReplicaDataSource(
     override val messages: StateFlow<List<ReplicaMessage>> =
         live.itemsFlow
             .map { items -> items.mapNotNull { it.toReplicaMessage() } }
-            .stateIn(scope, SharingStarted.Eagerly, emptyList())
+            .flowOn(Dispatchers.Default)
+            .stateIn(scope, SharingStarted.WhileSubscribed(5_000), emptyList())
 
     override val streaming: StateFlow<Boolean> =
         live.itemsFlow
             .map { items -> items.any { it.streaming } }
-            .stateIn(scope, SharingStarted.Eagerly, false)
+            .flowOn(Dispatchers.Default)
+            .stateIn(scope, SharingStarted.WhileSubscribed(5_000), false)
 
     override suspend fun send(text: String) {
         live.prompt(text)

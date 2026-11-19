@@ -83,11 +83,18 @@ class GatewaySession(
                     wsHostHeader = hostHeader
                 }
                 ConnectionKind.GATEWAY -> {
-                    http = GatewayHttpClient(cookieJar)
-                    val host = java.net.URI(entry.url).host ?: ""
-                    http.exchangeTokenForCookie(entry.url, entry.launchToken, host)
-                    wsUrl = entry.url.trimEnd('/').replaceFirst("https://", "wss://").replaceFirst("http://", "ws://") + "/api/remote.mux"
-                    wsHostHeader = null
+                    val (cleanUrl, effectiveToken) = normalizeGatewayUrlAndToken(entry.url, entry.launchToken)
+                    val authority = gatewayAuthority(cleanUrl)
+                    lastHostHeader = authority
+                    if (entry.authCookieJson.isNotBlank()) {
+                        cookieJar.importJson(entry.authCookieJson, authority)
+                    }
+                    http = GatewayHttpClient(cookieJar, hostHeader = authority)
+                    if (effectiveToken.isNotBlank()) {
+                        http.exchangeTokenForCookie(cleanUrl, effectiveToken, authority)
+                    }
+                    wsUrl = cleanUrl.trimEnd('/').replaceFirst("https://", "wss://").replaceFirst("http://", "ws://") + "/api/remote.mux"
+                    wsHostHeader = authority
                 }
             }
             openWs(http, wsUrl)

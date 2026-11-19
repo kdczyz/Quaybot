@@ -157,6 +157,8 @@ data class ChatReplicaUiState(
     val slashCommands: List<com.dsh.remote.gateway.LiveSession.SlashCommandOption> = emptyList(),
     val permissionOptions: List<com.dsh.remote.gateway.LiveSession.PermissionOption> = emptyList(),
     val permissionValue: String = "",
+    val promptMode: String = "queue",
+    val queuedItems: List<com.dsh.remote.gateway.LiveSession.QueuedMessageItem> = emptyList(),
 )
 
 // ---- UI 动作：各叶子组件的回调收拢到这里 ----
@@ -174,6 +176,12 @@ interface ChatReplicaActions {
     fun onNameClick()
     fun onInputChange(text: String)
     fun onSend(text: String)
+    fun onSendWithMode(text: String, modeOverride: String?) { onSend(text) }
+    fun onPromptModeToggle() {}
+    fun onSteerQueuedItem(itemId: String) {}
+    fun onEditQueuedItem(itemId: String, text: String) {}
+    fun onRemoveQueuedItem(itemId: String) {}
+    fun onSteerAllQueued() {}
     fun onCancel() {}
     fun onModelClick() {}
     fun onPermissionClick() {}

@@ -36,22 +36,35 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.ArrowUpward
 import androidx.compose.material.icons.filled.AutoAwesome
+import androidx.compose.material.icons.filled.Bolt
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material.icons.filled.Mic
+import androidx.compose.material.icons.filled.Queue
 import androidx.compose.material.icons.filled.Stop
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
@@ -80,6 +93,7 @@ import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntOffset
@@ -108,8 +122,16 @@ internal fun ReplicaInputBar(
     input: String,
     onInputChange: (String) -> Unit,
     onSend: (String) -> Unit,
+    onSendWithMode: (text: String, modeOverride: String?) -> Unit = { txt, _ -> onSend(txt) },
     onCancel: () -> Unit = {},
     isRunning: Boolean = false,
+    promptMode: String = "queue",
+    onPromptModeToggle: () -> Unit = {},
+    queuedItems: List<LiveSession.QueuedMessageItem> = emptyList(),
+    onSteerQueuedItem: (String) -> Unit = {},
+    onEditQueuedItem: (String, String) -> Unit = { _, _ -> },
+    onRemoveQueuedItem: (String) -> Unit = {},
+    onSteerAllQueued: () -> Unit = {},
     modelName: String = "选择模型",
     permissionLabel: String = "权限",
     permissionValue: String = "",
@@ -132,6 +154,8 @@ internal fun ReplicaInputBar(
 ) {
     var isFocused by remember { mutableStateOf(false) }
     var addMenuExpanded by remember { mutableStateOf(false) }
+    var editingQueueItem by remember { mutableStateOf<LiveSession.QueuedMessageItem?>(null) }
+    var editingQueueText by remember { mutableStateOf("") }
     var tfv by remember { mutableStateOf(TextFieldValue(input, TextRange(input.length))) }
     if (tfv.text != input) {
         tfv = TextFieldValue(input, TextRange(input.length))
@@ -245,6 +269,44 @@ internal fun ReplicaInputBar(
     val pillTextColor = if (isLight) Color(0xFF374151) else TextWhite
     val pillIconTint = if (isLight) Color(0xFF2563EB) else LinkBlue
 
+    editingQueueItem?.let { target ->
+        AlertDialog(
+            onDismissRequest = { editingQueueItem = null },
+            containerColor = SurfaceWhite,
+            titleContentColor = TextWhite,
+            textContentColor = TextWhite,
+            title = { Text("编辑排队消息", color = TextWhite, fontSize = 17.sp, fontWeight = FontWeight.SemiBold) },
+            text = {
+                OutlinedTextField(
+                    value = editingQueueText,
+                    onValueChange = { editingQueueText = it },
+                    minLines = 2,
+                    maxLines = 5,
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedTextColor = TextWhite,
+                        unfocusedTextColor = TextWhite,
+                        focusedBorderColor = LinkBlue,
+                        unfocusedBorderColor = BorderLight,
+                        cursorColor = LinkBlue,
+                    ),
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    enabled = editingQueueText.trim().isNotEmpty(),
+                    onClick = {
+                        onEditQueuedItem(target.id, editingQueueText.trim())
+                        editingQueueItem = null
+                    },
+                ) { Text("保存", color = LinkBlue, fontWeight = FontWeight.SemiBold) }
+            },
+            dismissButton = {
+                TextButton(onClick = { editingQueueItem = null }) { Text("取消", color = TextGray) }
+            },
+        )
+    }
+
     Column(
         modifier = modifier,
         verticalArrangement = Arrangement.spacedBy(8.dp),
@@ -294,11 +356,36 @@ internal fun ReplicaInputBar(
             },
         )
 
-        // 主输入卡片（测量高度仅含此卡片，保证斜杠弹层出现时不抖动消息列表底边距）
+        // 队列卡片 + 主输入卡片联合测量高度（斜杠菜单仍在外部，不计入底边距），
+        // 确保待发送/堆叠/展开队列卡片出现时，聊天消息最大上滑距离同步抬升，绝不遮挡正文。
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .onSizeChanged { onCardHeightChanged(it.height) }
+                .onSizeChanged { onCardHeightChanged(it.height) },
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            AnimatedVisibility(
+                visible = queuedItems.isNotEmpty() && slashTrigger == null,
+                enter = expandVertically(tween(200, easing = SpringEase)) + fadeIn(tween(180)),
+                exit = shrinkVertically(tween(180, easing = SpringEase)) + fadeOut(tween(140)),
+            ) {
+                PendingQueueDock(
+                    items = queuedItems,
+                    isRunning = isRunning,
+                    isLight = isLight,
+                    onSteerItem = onSteerQueuedItem,
+                    onEditItem = { item ->
+                        editingQueueItem = item
+                        editingQueueText = item.text
+                    },
+                    onRemoveItem = onRemoveQueuedItem,
+                    onSteerAll = onSteerAllQueued,
+                )
+            }
+
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
                 .shadow(
                     elevation = if (isLight) 4.dp else 0.dp,
                     shape = cardShape,
@@ -359,6 +446,16 @@ internal fun ReplicaInputBar(
                             .padding(vertical = 5.dp),
                         singleLine = !expanded,
                         maxLines = if (expanded) 5 else 1,
+                        keyboardOptions = KeyboardOptions(
+                            imeAction = if (canSend) ImeAction.Send else ImeAction.Default,
+                        ),
+                        keyboardActions = KeyboardActions(
+                            onSend = {
+                                if (canSend) {
+                                    onSendWithMode(input.trim(), if (isRunning) promptMode else null)
+                                }
+                            },
+                        ),
                         textStyle = TextStyle(
                             color = TextWhite,
                             fontSize = 15.5.sp,
@@ -371,7 +468,14 @@ internal fun ReplicaInputBar(
                             ) {
                                 if (tfv.text.isEmpty()) {
                                     Text(
-                                        text = if (hasAttachments) "补充说明，或直接发送…" else "发消息…（输入 / 使用指令）",
+                                        text = when {
+                                            isRunning && hasAttachments ->
+                                                if (promptMode == "steer") "补充说明，将立即插话…" else "补充说明，将加入排队…"
+                                            isRunning ->
+                                                if (promptMode == "steer") "AI 回复中，输入将立即插话…" else "AI 回复中，输入将加入排队…"
+                                            hasAttachments -> "补充说明，或直接发送…"
+                                            else -> "发消息…（输入 / 使用指令）"
+                                        },
                                         color = placeholderColor,
                                         fontSize = 15.5.sp,
                                         lineHeight = 22.sp,
@@ -385,13 +489,14 @@ internal fun ReplicaInputBar(
                     )
                 }
 
-                // 2. 左下角锚点：+ 按钮 + 模型选择胶囊
+                // 2. 左下角锚点：+ 按钮 + 模型选择胶囊 + （无输入内容时的）排队/插话默认模式切换胶囊
+                val rightReserveDp = if (isRunning && canSend && expanded) 172.dp else 104.dp
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
                     modifier = Modifier
                         .align(Alignment.BottomStart)
-                        .padding(start = 8.dp, bottom = 8.dp, end = 104.dp)
+                        .padding(start = 8.dp, bottom = 8.dp, end = rightReserveDp)
                         .graphicsLayer {
                             translationX = 4.dp.toPx() * expandProgress
                             translationY = (-2).dp.toPx() * expandProgress
@@ -417,6 +522,7 @@ internal fun ReplicaInputBar(
                         color = pillBg,
                         border = BorderStroke(1.dp, pillBorder),
                         modifier = Modifier
+                            .weight(1f, fill = false)
                             .height(34.dp)
                             .graphicsLayer {
                                 val p = expandProgress
@@ -432,29 +538,99 @@ internal fun ReplicaInputBar(
                     ) {
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(6.dp),
-                            modifier = Modifier.padding(start = 9.dp, end = 11.dp),
+                            horizontalArrangement = Arrangement.spacedBy(5.dp),
+                            modifier = Modifier.padding(start = 9.dp, end = 10.dp),
                         ) {
                             Icon(
                                 imageVector = Icons.Filled.AutoAwesome,
                                 contentDescription = null,
                                 tint = pillIconTint,
-                                modifier = Modifier.size(15.dp),
+                                modifier = Modifier.size(14.dp),
                             )
                             Text(
                                 text = modelName,
                                 color = pillTextColor,
-                                fontSize = 13.sp,
+                                fontSize = 12.5.sp,
                                 fontWeight = FontWeight.Medium,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
                             )
                         }
                     }
+
+                    // 无可发送草稿时展示默认繁忙模式切换胶囊；有草稿时右下角已有独立的「插话」「排队」双按钮
+                    if (expanded && isRunning && !canSend) {
+                        val isSteer = promptMode == "steer"
+                        Surface(
+                            shape = RoundedCornerShape(17.dp),
+                            color = if (isSteer) LinkBlue.copy(alpha = 0.14f) else pillBg,
+                            border = BorderStroke(
+                                1.dp,
+                                if (isSteer) LinkBlue.copy(alpha = 0.45f) else pillBorder,
+                            ),
+                            modifier = Modifier
+                                .height(34.dp)
+                                .clip(RoundedCornerShape(17.dp))
+                                .clickable(onClick = onPromptModeToggle),
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                modifier = Modifier.padding(horizontal = 9.dp),
+                            ) {
+                                Icon(
+                                    imageVector = if (isSteer) Icons.Filled.Bolt else Icons.Filled.Queue,
+                                    contentDescription = "切换繁忙发送模式",
+                                    tint = if (isSteer) LinkBlue else TextGray,
+                                    modifier = Modifier.size(14.dp),
+                                )
+                                Text(
+                                    text = if (isSteer) "插话" else "排队",
+                                    color = if (isSteer) LinkBlue else pillTextColor,
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    maxLines = 1,
+                                )
+                            }
+                        }
+                    }
                 }
 
-                // 3. 右下角锚点 A：麦克风按钮
-                if (expanded || !isRunning) {
+                // 3. 右下角锚点 A：麦克风按钮（非运行中有文字时保留麦克风；运行中有输入内容时切换为双通道发送「次选动作」）
+                if (isRunning && expanded && canSend) {
+                    val altMode = if (promptMode == "steer") "queue" else "steer"
+                    val altIsSteer = altMode == "steer"
+                    Surface(
+                        shape = RoundedCornerShape(18.dp),
+                        color = if (altIsSteer) LinkBlue.copy(alpha = 0.14f) else pillBg,
+                        border = BorderStroke(1.dp, if (altIsSteer) LinkBlue.copy(alpha = 0.45f) else pillBorder),
+                        modifier = Modifier
+                            .align(Alignment.BottomEnd)
+                            .padding(end = 92.dp, bottom = 11.dp)
+                            .height(34.dp)
+                            .clip(RoundedCornerShape(18.dp))
+                            .clickable { onSendWithMode(input.trim(), altMode) },
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(3.dp),
+                            modifier = Modifier.padding(horizontal = 10.dp),
+                        ) {
+                            Icon(
+                                imageVector = if (altIsSteer) Icons.Filled.Bolt else Icons.Filled.Queue,
+                                contentDescription = null,
+                                tint = if (altIsSteer) LinkBlue else TextGray,
+                                modifier = Modifier.size(13.dp),
+                            )
+                            Text(
+                                text = if (altIsSteer) "插话" else "排队",
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Medium,
+                                color = if (altIsSteer) LinkBlue else pillTextColor,
+                            )
+                        }
+                    }
+                } else if (expanded || !isRunning) {
                     IconButton(
                         onClick = {},
                         modifier = Modifier
@@ -477,7 +653,7 @@ internal fun ReplicaInputBar(
                     }
                 }
 
-                // 4. 右下角锚点 B：发送 ↑ / 停止按钮
+                // 4. 右下角锚点 B：发送 ↑ / 运行中主发送按钮（排队 / 插话）/ 停止按钮
                 if (!expanded && isRunning) {
                     StopButton(
                         onCancel = onCancel,
@@ -494,9 +670,40 @@ internal fun ReplicaInputBar(
                             .align(Alignment.BottomEnd)
                             .padding(end = 12.dp, bottom = 10.dp),
                     )
+                } else if (isRunning && canSend && expanded) {
+                    val primarySteer = promptMode == "steer"
+                    Surface(
+                        shape = RoundedCornerShape(18.dp),
+                        color = if (primarySteer) LinkBlue else sendBgColorState.value,
+                        modifier = Modifier
+                            .align(Alignment.BottomEnd)
+                            .padding(end = 12.dp, bottom = 10.dp)
+                            .height(36.dp)
+                            .clip(RoundedCornerShape(18.dp))
+                            .clickable { onSendWithMode(input.trim(), promptMode) },
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(3.dp),
+                            modifier = Modifier.padding(horizontal = 12.dp),
+                        ) {
+                            Text(
+                                text = if (primarySteer) "插话" else "排队",
+                                fontSize = 12.5.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = if (primarySteer) Color.White else sendIconColor,
+                            )
+                            Icon(
+                                imageVector = if (primarySteer) Icons.Filled.Bolt else Icons.Filled.ArrowUpward,
+                                contentDescription = if (primarySteer) "立即插话" else "加入排队",
+                                tint = if (primarySteer) Color.White else sendIconColor,
+                                modifier = Modifier.size(15.dp),
+                            )
+                        }
+                    }
                 } else {
                     IconButton(
-                        onClick = { if (canSend && expanded) onSend(input.trim()) },
+                        onClick = { if (canSend && expanded) onSendWithMode(input.trim(), null) },
                         enabled = canSend && expanded,
                         modifier = Modifier
                             .align(Alignment.BottomEnd)
@@ -521,6 +728,7 @@ internal fun ReplicaInputBar(
                     }
                 }
             }
+        }
         }
     }
 }
@@ -970,5 +1178,286 @@ private fun AddMenuQuickTile(
             fontWeight = FontWeight.Medium,
             maxLines = 1,
         )
+    }
+}
+
+private fun formatQueuedItemSummary(item: LiveSession.QueuedMessageItem): String = buildString {
+    if (item.text.isNotBlank()) append(item.text)
+    if (item.imageCount > 0) {
+        if (isNotEmpty()) append(" ")
+        append("[图片×${item.imageCount}]")
+    }
+    if (item.fileCount > 0) {
+        if (isNotEmpty()) append(" ")
+        append("[文件×${item.fileCount}]")
+    }
+    if (isBlank()) append("（空白续写）")
+}
+
+private fun queueBadgeMeta(placement: String): Pair<String, Color> = when (placement) {
+    "steering" -> "插话中" to LinkBlue
+    "sending" -> "发送中" to TextGray
+    else -> "排队中" to Color(0xFFF59E0B)
+}
+
+/**
+ * 待发送消息队列条（对齐 DSH `QueueDock`）：
+ * 默认以紧凑堆叠卡片展示（多条时呈多层卡片叠放效果），点击即可展开逐条编辑、立即插话或移除。
+ */
+@Composable
+private fun PendingQueueDock(
+    items: List<LiveSession.QueuedMessageItem>,
+    isRunning: Boolean,
+    isLight: Boolean,
+    onSteerItem: (String) -> Unit,
+    onEditItem: (LiveSession.QueuedMessageItem) -> Unit,
+    onRemoveItem: (String) -> Unit,
+    onSteerAll: () -> Unit,
+) {
+    var expanded by remember { mutableStateOf(false) }
+    LaunchedEffect(items.isEmpty()) {
+        if (items.isEmpty()) expanded = false
+    }
+    val cardBorder = if (isLight) Color.Black.copy(alpha = 0.08f) else BorderLight
+    val rowBg = if (isLight) Color(0xFFF5F7FA) else ChipBg
+    val backLayerBg1 = if (isLight) Color(0xFFF0F3F9) else SurfaceWhite.copy(alpha = 0.86f)
+    val backLayerBg2 = if (isLight) Color(0xFFE7ECF5) else SurfaceWhite.copy(alpha = 0.72f)
+    val queuedCount = items.count { it.placement == "queued" }
+    val frontItem = items.firstOrNull() ?: return
+
+    Column(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalAlignment = Alignment.CenterHorizontally,
+    ) {
+        if (!expanded) {
+            if (items.size >= 3) {
+                Surface(
+                    shape = RoundedCornerShape(topStart = 14.dp, topEnd = 14.dp),
+                    color = backLayerBg2,
+                    border = BorderStroke(1.dp, cardBorder.copy(alpha = 0.7f)),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 18.dp)
+                        .height(6.dp),
+                ) {}
+            }
+            if (items.size >= 2) {
+                Surface(
+                    shape = RoundedCornerShape(topStart = 15.dp, topEnd = 15.dp),
+                    color = backLayerBg1,
+                    border = BorderStroke(1.dp, cardBorder.copy(alpha = 0.85f)),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 9.dp)
+                        .height(6.dp),
+                ) {}
+            }
+            val (badgeLabel, badgeColor) = queueBadgeMeta(frontItem.placement)
+            Surface(
+                shape = RoundedCornerShape(16.dp),
+                color = SurfaceWhite,
+                border = BorderStroke(1.dp, cardBorder),
+                shadowElevation = if (isLight) 2.dp else 0.dp,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(16.dp))
+                    .clickable { expanded = true },
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                ) {
+                    Surface(
+                        shape = RoundedCornerShape(6.dp),
+                        color = badgeColor.copy(alpha = 0.16f),
+                    ) {
+                        Text(
+                            text = badgeLabel,
+                            fontSize = 10.5.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = badgeColor,
+                            maxLines = 1,
+                            softWrap = false,
+                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                        )
+                    }
+                    Spacer(Modifier.width(8.dp))
+                    Text(
+                        text = formatQueuedItemSummary(frontItem),
+                        fontSize = 13.sp,
+                        color = TextWhite,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f),
+                    )
+                    Spacer(Modifier.width(8.dp))
+                    if (items.size > 1) {
+                        Surface(
+                            shape = RoundedCornerShape(10.dp),
+                            color = LinkBlue.copy(alpha = 0.14f),
+                        ) {
+                            Text(
+                                text = "共 ${items.size} 条",
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = LinkBlue,
+                                maxLines = 1,
+                                softWrap = false,
+                                modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
+                            )
+                        }
+                        Spacer(Modifier.width(4.dp))
+                    }
+                    Icon(
+                        imageVector = Icons.Filled.KeyboardArrowUp,
+                        contentDescription = "展开队列",
+                        tint = TextGray,
+                        modifier = Modifier.size(18.dp),
+                    )
+                }
+            }
+        } else {
+            Surface(
+                shape = RoundedCornerShape(18.dp),
+                color = SurfaceWhite,
+                border = BorderStroke(1.dp, cardBorder),
+                shadowElevation = if (isLight) 2.dp else 0.dp,
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 12.dp, vertical = 9.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(8.dp))
+                            .clickable { expanded = false }
+                            .padding(vertical = 2.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.Queue,
+                            contentDescription = null,
+                            tint = LinkBlue,
+                            modifier = Modifier.size(15.dp),
+                        )
+                        Spacer(Modifier.width(6.dp))
+                        Text(
+                            text = "待发送队列 · ${items.size} 条",
+                            fontSize = 12.5.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = TextWhite,
+                            modifier = Modifier.weight(1f),
+                        )
+                        if (isRunning && queuedCount > 0) {
+                            Surface(
+                                shape = RoundedCornerShape(8.dp),
+                                color = LinkBlue.copy(alpha = 0.14f),
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .clickable(onClick = onSteerAll),
+                            ) {
+                                Text(
+                                    text = "全部插话",
+                                    fontSize = 11.5.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    color = LinkBlue,
+                                    maxLines = 1,
+                                    softWrap = false,
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+                                )
+                            }
+                            Spacer(Modifier.width(6.dp))
+                        }
+                        Icon(
+                            imageVector = Icons.Filled.KeyboardArrowDown,
+                            contentDescription = "收起队列",
+                            tint = TextGray,
+                            modifier = Modifier.size(18.dp),
+                        )
+                    }
+
+                    items.forEach { item ->
+                        val (badgeLabel, badgeColor) = queueBadgeMeta(item.placement)
+                        Surface(
+                            shape = RoundedCornerShape(12.dp),
+                            color = rowBg,
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier.padding(start = 9.dp, end = 6.dp, top = 7.dp, bottom = 7.dp),
+                            ) {
+                                Surface(
+                                    shape = RoundedCornerShape(6.dp),
+                                    color = badgeColor.copy(alpha = 0.16f),
+                                ) {
+                                    Text(
+                                        text = badgeLabel,
+                                        fontSize = 10.5.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = badgeColor,
+                                        maxLines = 1,
+                                        softWrap = false,
+                                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                                    )
+                                }
+                                Spacer(Modifier.width(7.dp))
+                                Text(
+                                    text = formatQueuedItemSummary(item),
+                                    fontSize = 12.5.sp,
+                                    color = TextWhite,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f),
+                                )
+                                if (item.placement == "queued") {
+                                    if (item.editable) {
+                                        IconButton(
+                                            onClick = { onEditItem(item) },
+                                            modifier = Modifier.size(28.dp),
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Filled.Edit,
+                                                contentDescription = "编辑",
+                                                tint = TextGray,
+                                                modifier = Modifier.size(14.dp),
+                                            )
+                                        }
+                                    }
+                                    if (isRunning) {
+                                        IconButton(
+                                            onClick = { onSteerItem(item.id) },
+                                            modifier = Modifier.size(28.dp),
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.AutoMirrored.Filled.Send,
+                                                contentDescription = "立即插话",
+                                                tint = LinkBlue,
+                                                modifier = Modifier.size(14.dp),
+                                            )
+                                        }
+                                    }
+                                    IconButton(
+                                        onClick = { onRemoveItem(item.id) },
+                                        modifier = Modifier.size(28.dp),
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Filled.Close,
+                                            contentDescription = "移除",
+                                            tint = Color(0xFFEF4444),
+                                            modifier = Modifier.size(14.dp),
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 }

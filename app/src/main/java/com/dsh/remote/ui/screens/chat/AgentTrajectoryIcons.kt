@@ -378,9 +378,9 @@ internal fun AgentSvgBadge(
     activePulse: Boolean = false,
 ) {
     val accent = overrideColor ?: glyph.color
-    val pulseScale = if (activePulse) {
+    val pulseScaleState = if (activePulse) {
         val transition = rememberInfiniteTransition(label = "agentSvgPulse")
-        val anim by transition.animateFloat(
+        transition.animateFloat(
             initialValue = 1f,
             targetValue = 1.12f,
             animationSpec = infiniteRepeatable(
@@ -389,8 +389,7 @@ internal fun AgentSvgBadge(
             ),
             label = "pulseScale",
         )
-        anim
-    } else 1f
+    } else null
 
     val bg = if (tintedBadge) accent.copy(alpha = 0.14f) else SurfaceWhite
     val border = if (tintedBadge) accent.copy(alpha = 0.30f) else BorderLight
@@ -410,10 +409,9 @@ internal fun AgentSvgBadge(
             modifier = Modifier
                 .size(iconSize)
                 .graphicsLayer {
-                    if (activePulse) {
-                        scaleX = pulseScale
-                        scaleY = pulseScale
-                    }
+                    val s = pulseScaleState?.value ?: 1f
+                    scaleX = s
+                    scaleY = s
                 },
         )
     }

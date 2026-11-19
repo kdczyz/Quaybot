@@ -341,7 +341,7 @@ class SshTunnelConnector(
         )
     }
 
-    /** 通过 SSH 列出远端已安装的第三方插件（优先 `dsh plugin list`，回退到 profile 目录 `package.json`）。 */
+    /** 通过 SSH 列出远端已安装的第三方插件（直接解析 profile 目录 `package.json`，避免启动 Node CLI 耗时）。 */
     suspend fun listUserPlugins(): List<com.dsh.remote.gateway.LiveSession.UserPluginItem> = withContext(Dispatchers.IO) {
         if (!ensureAlive()) return@withContext emptyList()
         val s = shell ?: return@withContext emptyList()
@@ -350,13 +350,6 @@ class SshTunnelConnector(
             append(pluginPrelude(dsh))
             append(
                 """
-                if command -v "${'$'}DSH_BIN" >/dev/null 2>&1; then
-                  OUT=${'$'}("${'$'}DSH_BIN" --profile "${'$'}DSH_PROFILE" plugin list --json 2>/dev/null || true)
-                  case "${'$'}OUT" in
-                    ""|"[]"|"{}") ;;
-                    *) printf '%s\n' "${'$'}OUT"; exit 0 ;;
-                  esac
-                fi
                 PDIR=${'$'}(find_pdir)
                 [ -d "${'$'}PDIR" ] || { printf '[]'; exit 0; }
                 command -v node >/dev/null 2>&1 || { printf '[]'; exit 0; }
@@ -368,25 +361,45 @@ class SshTunnelConnector(
                   if (!fs.existsSync(pkgFile)) { console.log("[]"); process.exit(0); }
                   const pkg = JSON.parse(fs.readFileSync(pkgFile, "utf8"));
                   const deps = Object.assign({}, pkg.dependencies || {}, pkg.optionalDependencies || {});
+                  const profileBundles = (pkg.dsh && pkg.dsh.profile && pkg.dsh.profile.bundles) || {};
                   const disFile = path.join(pdir, ".dsh-plugins-disabled.json");
                   let disabled = {};
                   try { disabled = JSON.parse(fs.readFileSync(disFile, "utf8")); } catch {}
-                  const out = Object.keys(deps).map((name) => {
+                  const names = Array.from(new Set([...Object.keys(deps), ...Object.keys(profileBundles)]));
+                  const pickZh = (v) => {
+                    if (!v) return "";
+                    if (typeof v === "string") return v;
+                    if (typeof v === "object") return v["zh-CN"] || v["zh"] || v["en"] || Object.values(v)[0] || "";
+                    return "";
+                  };
+                  const out = names.filter((name) => !name.startsWith("@deepseek-ai/")).map((name) => {
                     let ver = String(deps[name] || "");
                     let desc = "";
+                    let title = name;
                     try {
                       const mp = JSON.parse(fs.readFileSync(path.join(pdir, "node_modules", name, "package.json"), "utf8"));
                       if (mp.version) ver = String(mp.version);
                       if (mp.description) desc = String(mp.description);
+                      const meta = mp.dsh && mp.dsh.bundle && mp.dsh.bundle.meta;
+                      if (meta) {
+                        const t = pickZh(meta.title);
+                        const d = pickZh(meta.description);
+                        if (t) title = String(t);
+                        if (d) desc = String(d);
+                      }
                     } catch {}
-                    return { id: name, name, version: ver, description: desc, enabled: !disabled[name], source: "ssh" };
+                    const pb = profileBundles[name];
+                    const enabled = (pb && typeof pb === "object" && typeof pb.enabled === "boolean")
+                      ? pb.enabled
+                      : !disabled[name];
+                    return { id: name, name: title, version: ver, description: desc, enabled, source: "ssh" };
                   });
                   console.log(JSON.stringify(out));
                 ' "${'$'}PDIR"
                 """.trimIndent()
             )
         }
-        val res = runCatching { s.run(script, 20_000) }.getOrNull() ?: return@withContext emptyList()
+        val res = runCatching { s.run(script, 10_000) }.getOrNull() ?: return@withContext emptyList()
         android.util.Log.i("DshDebug", "ssh listUserPlugins rc=${res.exitCode} out=${res.stdout.take(400)} err=${res.stderr.take(200)}")
         val line = res.stdout.trim().lineSequence().lastOrNull {
             val t = it.trimStart()
@@ -419,7 +432,7 @@ class SshTunnelConnector(
         }.getOrDefault(emptyList())
     }
 
-    /** 通过 SSH 下载并安装第三方插件（优先 `dsh plugin install`，回退到 `npm install --prefix`）。 */
+    /** 通过 SSH 下载并安装第三方插件（优先 `dsh plugin add`，回退到 `npm install --prefix`）。 */
     suspend fun installUserPlugin(packageSpec: String): Result<Unit> = withContext(Dispatchers.IO) {
         if (!ensureAlive()) return@withContext Result.failure(IllegalStateException("SSH 连接不可用"))
         val s = shell ?: return@withContext Result.failure(IllegalStateException("SSH 会话未就绪"))
@@ -429,9 +442,10 @@ class SshTunnelConnector(
             append(pluginPrelude(dsh))
             append(
                 """
-                if command -v "${'$'}DSH_BIN" >/dev/null 2>&1 && "${'$'}DSH_BIN" --profile "${'$'}DSH_PROFILE" plugin list --json >/dev/null 2>&1; then
-                  "${'$'}DSH_BIN" --profile "${'$'}DSH_PROFILE" plugin install $quotedSpec
-                  exit ${'$'}?
+                if command -v "${'$'}DSH_BIN" >/dev/null 2>&1; then
+                  if "${'$'}DSH_BIN" --profile "${'$'}DSH_PROFILE" plugin add $quotedSpec; then
+                    exit 0
+                  fi
                 fi
                 command -v npm >/dev/null 2>&1 || { echo "宿主机未找到 npm 命令" >&2; exit 127; }
                 PDIR=${'$'}(find_pdir)
@@ -452,7 +466,7 @@ class SshTunnelConnector(
         }
     }
 
-    /** 通过 SSH 删除（卸载）第三方插件。 */
+    /** 通过 SSH 删除（卸载）第三方插件（优先 `dsh plugin remove`，回退到 `npm uninstall --prefix`）。 */
     suspend fun uninstallUserPlugin(pluginId: String): Result<Unit> = withContext(Dispatchers.IO) {
         if (!ensureAlive()) return@withContext Result.failure(IllegalStateException("SSH 连接不可用"))
         val s = shell ?: return@withContext Result.failure(IllegalStateException("SSH 会话未就绪"))
@@ -462,9 +476,10 @@ class SshTunnelConnector(
             append(pluginPrelude(dsh))
             append(
                 """
-                if command -v "${'$'}DSH_BIN" >/dev/null 2>&1 && "${'$'}DSH_BIN" --profile "${'$'}DSH_PROFILE" plugin list --json >/dev/null 2>&1; then
-                  "${'$'}DSH_BIN" --profile "${'$'}DSH_PROFILE" plugin uninstall $quotedId
-                  exit ${'$'}?
+                if command -v "${'$'}DSH_BIN" >/dev/null 2>&1; then
+                  if "${'$'}DSH_BIN" --profile "${'$'}DSH_PROFILE" plugin remove $quotedId; then
+                    exit 0
+                  fi
                 fi
                 command -v npm >/dev/null 2>&1 || { echo "宿主机未找到 npm 命令" >&2; exit 127; }
                 PDIR=${'$'}(find_pdir)
@@ -480,21 +495,16 @@ class SshTunnelConnector(
         }
     }
 
-    /** 通过 SSH 启停用第三方插件。 */
+    /** 通过 SSH 启停用第三方插件（直接更新 profile `package.json` 的 `dsh.profile.bundles[id].enabled`）。 */
     suspend fun setUserPluginEnabled(pluginId: String, enabled: Boolean): Result<Unit> = withContext(Dispatchers.IO) {
         if (!ensureAlive()) return@withContext Result.failure(IllegalStateException("SSH 连接不可用"))
         val s = shell ?: return@withContext Result.failure(IllegalStateException("SSH 会话未就绪"))
         val dsh = runCatching { s.resolveDsh(dshPath) }.getOrNull()
         val quotedId = RemoteShell.shQuote(pluginId.trim())
-        val subCmd = if (enabled) "enable" else "disable"
         val script = buildString {
             append(pluginPrelude(dsh))
             append(
                 """
-                if command -v "${'$'}DSH_BIN" >/dev/null 2>&1 && "${'$'}DSH_BIN" --profile "${'$'}DSH_PROFILE" plugin list --json >/dev/null 2>&1; then
-                  "${'$'}DSH_BIN" --profile "${'$'}DSH_PROFILE" plugin $subCmd $quotedId
-                  exit ${'$'}?
-                fi
                 PDIR=${'$'}(find_pdir)
                 command -v node >/dev/null 2>&1 || { echo "宿主机未找到 node" >&2; exit 127; }
                 node -e '
@@ -503,6 +513,15 @@ class SshTunnelConnector(
                   const pdir = process.argv[1];
                   const id = process.argv[2];
                   const en = process.argv[3] === "true";
+                  const pkgFile = path.join(pdir, "package.json");
+                  if (fs.existsSync(pkgFile)) {
+                    const pkg = JSON.parse(fs.readFileSync(pkgFile, "utf8"));
+                    pkg.dsh = pkg.dsh || {};
+                    pkg.dsh.profile = pkg.dsh.profile || {};
+                    pkg.dsh.profile.bundles = pkg.dsh.profile.bundles || {};
+                    pkg.dsh.profile.bundles[id] = Object.assign({}, pkg.dsh.profile.bundles[id] || {}, { enabled: en });
+                    fs.writeFileSync(pkgFile, JSON.stringify(pkg, null, 2) + "\n");
+                  }
                   const disFile = path.join(pdir, ".dsh-plugins-disabled.json");
                   let disabled = {};
                   try { disabled = JSON.parse(fs.readFileSync(disFile, "utf8")); } catch {}
@@ -512,7 +531,7 @@ class SshTunnelConnector(
                 """.trimIndent()
             )
         }
-        val res = runCatching { s.run(script, 20_000) }.getOrElse { return@withContext Result.failure(it) }
+        val res = runCatching { s.run(script, 15_000) }.getOrElse { return@withContext Result.failure(it) }
         if (res.exitCode == 0) Result.success(Unit)
         else Result.failure(IllegalStateException(res.stderr.trim().ifBlank { "切换失败" }))
     }

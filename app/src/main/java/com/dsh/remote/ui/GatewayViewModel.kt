@@ -20,6 +20,8 @@ import com.dsh.remote.gateway.GatewayEntry
 import com.dsh.remote.gateway.GatewayRegistry
 import com.dsh.remote.gateway.GatewaySession
 import com.dsh.remote.gateway.LiveSession
+import com.dsh.remote.gateway.gatewayAuthority
+import com.dsh.remote.gateway.normalizeGatewayUrlAndToken
 import com.dsh.remote.net.GatewayHttpClient
 import com.dsh.remote.net.MemoryCookieJar
 import com.dsh.remote.ssh.SshTunnelConnector
@@ -163,11 +165,11 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
         password: String = "",
         keyName: String = "",
         adopt: Boolean = false,
-    ) {
+    ): GatewayEntry {
         val entry = GatewayEntry(
             id = UUID.randomUUID().toString(),
             kind = ConnectionKind.SSH,
-            name = name.trim(),
+            name = name.trim().ifBlank { sshHost.trim() },
             sshHost = sshHost.trim(),
             dshPath = dshPath.trim(),
             remotePort = remotePort,
@@ -178,18 +180,21 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
         )
         upsert(entry)
         if (activeLive == null) connectAndChat(entry, freshSession = startupSessionMode == "new")
+        return entry
     }
 
-    fun addGateway(name: String, url: String, launchToken: String) {
+    fun addGateway(name: String, url: String, launchToken: String): GatewayEntry {
+        val (cleanUrl, cleanToken) = normalizeGatewayUrlAndToken(url, launchToken)
         val entry = GatewayEntry(
             id = UUID.randomUUID().toString(),
             kind = ConnectionKind.GATEWAY,
-            name = name.trim(),
-            url = url.trim(),
-            launchToken = launchToken.trim(),
+            name = name.trim().ifBlank { cleanUrl },
+            url = cleanUrl,
+            launchToken = cleanToken,
         )
         upsert(entry)
         if (activeLive == null) connectAndChat(entry, freshSession = startupSessionMode == "new")
+        return entry
     }
 
     /**
@@ -204,13 +209,13 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
         val kind = detectConnectionKind(raw)
         val entry = when (kind) {
             ConnectionKind.GATEWAY -> {
-                val url = if (raw.startsWith("http://", true) || raw.startsWith("https://", true)) raw else "http://$raw"
+                val (cleanUrl, cleanToken) = normalizeGatewayUrlAndToken(raw, launchToken)
                 GatewayEntry(
                     id = UUID.randomUUID().toString(),
                     kind = ConnectionKind.GATEWAY,
-                    name = name.trim().ifBlank { url },
-                    url = url,
-                    launchToken = launchToken.trim(),
+                    name = name.trim().ifBlank { cleanUrl },
+                    url = cleanUrl,
+                    launchToken = cleanToken,
                 )
             }
             ConnectionKind.SSH -> {
@@ -326,19 +331,41 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
                         }
                     }
                     ConnectionKind.GATEWAY -> {
-                        val host = java.net.URI(entry.url).host ?: ""
-                        hostHeader = host
-                        baseUrl = entry.url.trim().trimEnd('/')
-                        val http = GatewayHttpClient(cookieJar)
+                        val currentEntry = registry.find(entry.id) ?: entry
+                        val (cleanUrl, effectiveToken) = normalizeGatewayUrlAndToken(currentEntry.url, currentEntry.launchToken)
+                        val authority = gatewayAuthority(cleanUrl)
+                        hostHeader = authority
+                        baseUrl = cleanUrl
+                        if (currentEntry.authCookieJson.isNotBlank()) {
+                            cookieJar.importJson(currentEntry.authCookieJson, authority)
+                        }
+                        val http = GatewayHttpClient(cookieJar, hostHeader = authority)
                         showConnectingBanner("正在连接中…")
-                        if (entry.launchToken.isBlank() ||
-                            !http.exchangeTokenForCookie(entry.url, entry.launchToken, host)) {
+                        var authed = false
+                        // 1) 若已持久化 30 天有效期的 dsh-auth-* cookie，先校验是否仍被网关接受（切网关/重启 App/网关重启后均直接复用）
+                        if (cookieJar.hasCookieFor(authority) && http.checkHealth(cleanUrl, authority)) {
+                            authed = true
+                        }
+                        // 2) 若尚无 cookie 或旧 cookie 校验未通过，使用保存的 launchToken 兑换新 cookie
+                        if (!authed && effectiveToken.isNotBlank()) {
+                            cookieJar.clear()
+                            authed = http.exchangeTokenForCookie(cleanUrl, effectiveToken, authority)
+                        }
+                        if (!authed) {
                             showErrorBanner("连接失败，点击重试")
                             actionMessage = "凭证兑换失败（过期请更新启动 token）"
                             return@launch
                         }
-                        update(entry.copy(launchToken = ""))   // 落盘 token 即刻清空
-                        runtimeLaunchToken = entry.launchToken  // 仅内存保留，供本次会话内自动重连重兑；不落盘
+                        val exportedCookies = cookieJar.exportJson()
+                        val updatedEntry = currentEntry.copy(
+                            url = cleanUrl,
+                            launchToken = effectiveToken,
+                            authCookieJson = exportedCookies.ifBlank { currentEntry.authCookieJson },
+                        )
+                        if (updatedEntry != currentEntry) {
+                            update(updatedEntry)
+                        }
+                        runtimeLaunchToken = effectiveToken
                     }
                 }
                 showConnectingBanner("正在连接中…")
@@ -387,21 +414,33 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
                                 true
                             }
                             ConnectionKind.GATEWAY -> {
-                                val host = java.net.URI(entry.url).host ?: ""
-                                val http = GatewayHttpClient(cookieJar)
-                                // launchToken 用完即清（不落盘），这里用内存副本尝试重兑；
-                                // 网关重启导致 token 失效时，提示用户重新获取（无持久化 token 可用）
-                                val token = runtimeLaunchToken
-                                if (token.isNullOrBlank()) return@refreshLink true // 沿用未过期 cookie
-                                val ok = http.exchangeTokenForCookie(entry.url, token, host)
-                                if (!ok) {
-                                    connectingStatus = "会话凭证已失效，请重新获取 token"
+                                val latest = registry.find(entry.id) ?: entry
+                                val (u, tok) = normalizeGatewayUrlAndToken(latest.url, runtimeLaunchToken ?: latest.launchToken)
+                                val auth = gatewayAuthority(u)
+                                if (live.hostHeader != auth) {
+                                    live.hostHeader = auth
                                 }
-                                ok
+                                val http = GatewayHttpClient(cookieJar, hostHeader = auth)
+                                if (cookieJar.hasCookieFor(auth) && http.checkHealth(u, auth)) {
+                                    return@refreshLink true
+                                }
+                                if (tok.isNotBlank()) {
+                                    cookieJar.clear()
+                                    if (http.exchangeTokenForCookie(u, tok, auth)) {
+                                        val exported = cookieJar.exportJson()
+                                        if (exported.isNotBlank()) {
+                                            update(latest.copy(url = u, launchToken = tok, authCookieJson = exported))
+                                        }
+                                        return@refreshLink true
+                                    }
+                                }
+                                connectingStatus = "会话凭证已失效，请重新获取 token"
+                                false
                             }
                         }
                     },
                 )
+                live.promptMode = promptMode
                 // 由 LiveSession.startReady 统一按 baseUrl 构造 rpc（GATEWAY 直连需保留挂载前缀）
                 // 仅建 ready 代际（不打开具体会话）：mux.start + ready 等待
                 // startReady 失败自动重试一次（mux 刚起时偶发未就绪），再失败才退出
@@ -661,6 +700,12 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
 
     private fun closeActiveOnly() {
         connectJob?.cancel()
+        accountPollJob?.cancel()
+        accountPollJob = null
+        accountSignOutJob?.cancel()
+        accountSignOutJob = null
+        accountAuthBusy = false
+        accountAuthStatus = null
         val prev = activeLive
         activeLive = null
         prev?.close()
@@ -691,10 +736,25 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
 
     /** 更新条目并无缝重连（供编辑主机弹窗调用）。 */
     fun updateLive(entry: GatewayEntry) {
-        update(entry)
-        if (activeLive?.entryId == entry.id || activeLive == null) {
+        val normalized = if (entry.kind == ConnectionKind.GATEWAY) {
+            val prev = registry.find(entry.id)
+            val (cleanUrl, extractedToken) = normalizeGatewayUrlAndToken(entry.url, entry.launchToken)
+            val resolvedToken = extractedToken.ifBlank { prev?.launchToken.orEmpty() }
+            val clearOldCookie = prev == null ||
+                prev.url != cleanUrl ||
+                (extractedToken.isNotBlank() && extractedToken != prev.launchToken)
+            entry.copy(
+                url = cleanUrl,
+                launchToken = resolvedToken,
+                authCookieJson = if (clearOldCookie) "" else prev?.authCookieJson.orEmpty(),
+            )
+        } else {
+            entry
+        }
+        update(normalized)
+        if (activeLive?.entryId == normalized.id || activeLive == null) {
             closeActiveOnly()
-            connectAndChat(entry, freshSession = false)
+            connectAndChat(normalized, freshSession = false)
         }
     }
 
@@ -759,7 +819,7 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
     )
         private set
     /** 会话模式：queue 排队 / steer 打断（prompt 投递方式） */
-    var promptMode by mutableStateOf("queue")
+    var promptMode by mutableStateOf(prefs.getString("ui_busy_enter", "queue") ?: "queue")
         private set
 
     fun toggleFavouriteModel(provider: String, modelId: String) {
@@ -863,6 +923,7 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
         val prev = promptMode
         promptMode = normalized
         live.promptMode = normalized
+        prefs.edit().putString("ui_busy_enter", normalized).apply()
         viewModelScope.launch(kotlinx.coroutines.Dispatchers.IO) {
             val rev = dshSettings?.find("ui-conversation")?.revision
             val ok = live.setBusyEnterMode(normalized, rev)
@@ -985,11 +1046,15 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
         private set
     var pluginInventory by mutableStateOf<LiveSession.PluginInventoryData?>(null)
         private set
+    var officialBundles by mutableStateOf<List<LiveSession.UserPluginItem>>(emptyList())
+        private set
     var userPlugins by mutableStateOf<List<LiveSession.UserPluginItem>>(emptyList())
         private set
     var userPluginsBusy by mutableStateOf(false)
         private set
     var marketPlugins by mutableStateOf<List<LiveSession.MarketPluginItem>>(emptyList())
+        private set
+    var marketPluginsLoading by mutableStateOf(false)
         private set
     var agentPresets by mutableStateOf<List<LiveSession.AgentPresetItem>>(emptyList())
         private set
@@ -998,6 +1063,7 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
     var accountAuthStatus by mutableStateOf<String?>(null)
         private set
     private var accountPollJob: Job? = null
+    private var accountSignOutJob: Job? = null
 
     var uiPrefs by mutableStateOf(loadSavedUiPrefs())
         private set
@@ -1150,21 +1216,26 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
                 if (announceChange) settingsChangedElsewhere = false
             }
 
-            // 并行拉取提供商目录、内置插件清单、Agent 预设与凭据状态，互不阻塞主同步状态
+            // 并行拉取提供商目录、内置插件清单、插件包（官方实验扩展 + 已安装第三方插件）、Agent 预设与凭据状态
             coroutineScope {
                 val dirDef = async { withTimeoutOrNull(6_000) { live.fetchProviderDirectory() } ?: emptyList() }
                 val invDef = async { withTimeoutOrNull(6_000) { live.fetchPluginInventory() } }
-                val upDef = async { withTimeoutOrNull(6_000) { live.fetchUserPlugins() } ?: emptyList() }
+                val bundlesDef = async { withTimeoutOrNull(10_000) { live.fetchPluginBundles() } }
                 val preDef = async { withTimeoutOrNull(6_000) { live.fetchAgentPresets() } ?: emptyList() }
 
                 val dir = dirDef.await()
                 val inv = invDef.await()
-                val up = upDef.await()
+                val bundles = bundlesDef.await()
                 val presets = preDef.await()
                 if (gen != settingsFetchGeneration) return@coroutineScope
                 if (dir.isNotEmpty()) providerDirectory = dir
                 if (inv != null) pluginInventory = inv
-                userPlugins = up
+                if (bundles != null) {
+                    if (bundles.officialBundles.isNotEmpty() || officialBundles.isEmpty()) {
+                        officialBundles = bundles.officialBundles
+                    }
+                    userPlugins = bundles.userPlugins
+                }
                 if (presets.isNotEmpty()) agentPresets = presets
 
                 val extraRefs = buildList {
@@ -1350,6 +1421,8 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
         accountAuthStatus = "正在获取授权链接…"
         accountPollJob?.cancel()
         accountPollJob = viewModelScope.launch(kotlinx.coroutines.Dispatchers.IO) {
+            // 若刚刚执行退出登录且尚未完全落盘，等待退出完成再发起新登录，避免服务端串行锁/状态竞争
+            runCatching { accountSignOutJob?.join() }
             live.startAccountLogin().onSuccess { authorizeUrl ->
                 kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {
                     onOpenUrl(authorizeUrl)
@@ -1383,10 +1456,20 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
                 actionMessage = "授权等待超时，请重试"
                 actionUndo = null
             }.onFailure { e ->
-                accountAuthBusy = false
-                accountAuthStatus = null
-                actionMessage = "发起登录失败：${e.message ?: "未知错误"}"
-                actionUndo = null
+                if (e.message == "ACCOUNT_ALREADY_SIGNED_IN") {
+                    val st = live.fetchAccountState()
+                    val (profile, balance) = live.fetchAccountDetails()
+                    dshAccount = DshAccountSnapshot.parse(st, profile, balance)
+                    accountAuthBusy = false
+                    accountAuthStatus = null
+                    actionMessage = "DeepSeek 账号已登录"
+                    actionUndo = null
+                } else {
+                    accountAuthBusy = false
+                    accountAuthStatus = null
+                    actionMessage = "发起登录失败：${e.message ?: "未知错误"}"
+                    actionUndo = null
+                }
             }
         }
     }
@@ -1406,11 +1489,20 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
     /** 退出当前 DeepSeek 账号登录。 */
     fun signOutDeepSeekAccount() {
         val live = activeLive ?: return
-        viewModelScope.launch(kotlinx.coroutines.Dispatchers.IO) {
+        accountPollJob?.cancel()
+        accountPollJob = null
+        accountAuthBusy = false
+        accountAuthStatus = null
+        live.clearSignInAttemptCache()
+        accountSignOutJob?.cancel()
+        accountSignOutJob = viewModelScope.launch(kotlinx.coroutines.Dispatchers.IO) {
             live.signOutAccount().onSuccess {
+                live.clearSignInAttemptCache()
                 val st = live.fetchAccountState()
                 val (profile, balance) = live.fetchAccountDetails()
                 dshAccount = DshAccountSnapshot.parse(st, profile, balance)
+                refreshDshSettings(announceChange = false)
+                loadModelCatalog()
                 actionMessage = "已退出 DeepSeek 账号"
                 actionUndo = null
             }.onFailure { e ->
@@ -1418,6 +1510,12 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
                 actionUndo = null
             }
         }
+    }
+
+    /** 读取插件介绍文档（`pluginManager/readBundleDetail`）。 */
+    suspend fun loadPluginBundleDetail(bundleName: String, fromNpm: Boolean = false): Result<LiveSession.PluginBundleDetail> {
+        val live = activeLive ?: return Result.failure(IllegalStateException("网关未连接"))
+        return live.fetchPluginBundleDetail(bundleName, fromNpm)
     }
 
     /** 启停用实验性或清单插件。 */
@@ -1445,34 +1543,60 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    /** 启停用第三方插件。 */
+    /** 启停用插件包（官方实验扩展包或用户已安装第三方插件包）。 */
     fun toggleUserPlugin(pluginId: String, enabled: Boolean) {
         val live = activeLive ?: return
-        val prev = userPlugins
-        userPlugins = prev.map { if (it.id == pluginId) it.copy(enabled = enabled) else it }
+        val prevUser = userPlugins
+        val prevOfficial = officialBundles
+        val target = prevOfficial.firstOrNull { it.id == pluginId }
+            ?: prevUser.firstOrNull { it.id == pluginId }
+        val displayTitle = target?.name?.ifBlank { pluginId } ?: pluginId
+        userPlugins = prevUser.map { if (it.id == pluginId) it.copy(enabled = enabled) else it }
+        officialBundles = prevOfficial.map { if (it.id == pluginId) it.copy(enabled = enabled) else it }
         viewModelScope.launch(kotlinx.coroutines.Dispatchers.IO) {
-            live.setUserPluginEnabled(pluginId, enabled).onSuccess {
-                val refreshed = live.fetchUserPlugins()
-                if (refreshed.isNotEmpty()) userPlugins = refreshed
-                actionMessage = if (enabled) "已启用插件 $pluginId" else "已停用插件 $pluginId"
+            live.setUserPluginEnabled(
+                pluginId = pluginId,
+                enabled = enabled,
+                availability = target?.availability ?: "profile",
+                installTargetSpec = target?.installTargetSpec,
+            ).onSuccess {
+                val refreshed = live.fetchPluginBundles()
+                if (refreshed != null) {
+                    if (refreshed.officialBundles.isNotEmpty() || officialBundles.isEmpty()) {
+                        officialBundles = refreshed.officialBundles
+                    }
+                    userPlugins = refreshed.userPlugins
+                }
+                refreshDshSettings(announceChange = false)
+                actionMessage = if (enabled) "已启用插件 $displayTitle" else "已停用插件 $displayTitle"
                 actionUndo = null
             }.onFailure { e ->
-                userPlugins = prev
+                userPlugins = prevUser
+                officialBundles = prevOfficial
                 actionMessage = "切换插件状态失败：${e.message ?: "未知错误"}"
                 actionUndo = null
             }
         }
     }
 
-    /** 下载并安装第三方插件。 */
-    fun installUserPlugin(packageSpec: String) {
+    /** 下载并安装第三方插件（支持可选的指定源仓库，兼容 SSH 与 Gateway 直连）。 */
+    fun installUserPlugin(packageSpec: String, preferredRegistry: String? = null) {
         val live = activeLive ?: return
         val spec = packageSpec.trim()
         if (spec.isBlank() || userPluginsBusy) return
         userPluginsBusy = true
         viewModelScope.launch(kotlinx.coroutines.Dispatchers.IO) {
-            live.installUserPlugin(spec).onSuccess {
-                userPlugins = live.fetchUserPlugins()
+            live.installUserPlugin(spec, preferredRegistry = preferredRegistry).onSuccess {
+                val refreshed = live.fetchPluginBundles()
+                if (refreshed != null) {
+                    if (refreshed.officialBundles.isNotEmpty() || officialBundles.isEmpty()) {
+                        officialBundles = refreshed.officialBundles
+                    }
+                    userPlugins = refreshed.userPlugins
+                }
+                if (marketPlugins.isNotEmpty()) {
+                    marketPlugins = live.fetchAvailablePlugins("")
+                }
                 refreshDshSettings(announceChange = false)
                 actionMessage = "插件 $spec 已下载并安装"
                 actionUndo = null
@@ -1491,7 +1615,16 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
         userPluginsBusy = true
         viewModelScope.launch(kotlinx.coroutines.Dispatchers.IO) {
             live.uninstallUserPlugin(pluginId).onSuccess {
-                userPlugins = live.fetchUserPlugins()
+                val refreshed = live.fetchPluginBundles()
+                if (refreshed != null) {
+                    if (refreshed.officialBundles.isNotEmpty() || officialBundles.isEmpty()) {
+                        officialBundles = refreshed.officialBundles
+                    }
+                    userPlugins = refreshed.userPlugins
+                }
+                if (marketPlugins.isNotEmpty()) {
+                    marketPlugins = live.fetchAvailablePlugins("")
+                }
                 refreshDshSettings(announceChange = false)
                 actionMessage = "插件 $pluginId 已删除"
                 actionUndo = null
@@ -1506,8 +1639,13 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
     /** 搜索或拉取可下载的插件市场列表。 */
     fun searchMarketPlugins(query: String = "") {
         val live = activeLive ?: return
+        marketPluginsLoading = true
         viewModelScope.launch(kotlinx.coroutines.Dispatchers.IO) {
-            marketPlugins = live.fetchAvailablePlugins(query)
+            try {
+                marketPlugins = live.fetchAvailablePlugins(query)
+            } finally {
+                marketPluginsLoading = false
+            }
         }
     }
 
@@ -1899,13 +2037,14 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    /** 发送复刻输入栏消息或斜杠指令（支持图片/文件附件与 `/` 命令分派）。 */
+    /** 发送复刻输入栏消息或斜杠指令（支持图片/文件附件、`/` 命令分派与本次排队/插话模式覆写）。 */
     fun sendComposerInput(
         rawText: String,
         onPickFile: () -> Unit,
         onOpenModel: () -> Unit,
         onOpenPermission: () -> Unit,
         onOpenFeedback: () -> Unit,
+        modeOverride: String? = null,
     ): Boolean {
         val live = activeLive ?: return false
         val trimmed = rawText.trim()
@@ -1950,13 +2089,57 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
         if (trimmed.isEmpty() && images.isEmpty() && files.isEmpty()) return false
         clearPendingAttachments()
         viewModelScope.launch(Dispatchers.IO) {
-            runCatching { live.prompt(trimmed, images, files) }
+            runCatching { live.prompt(trimmed, images, files, modeOverride = modeOverride) }
                 .onFailure { e ->
                     android.util.Log.e("DshPrompt", "prompt failed", e)
                     live.notifySendFailed(trimmed, images, e.message ?: e.javaClass.simpleName, files)
                 }
         }
         return true
+    }
+
+    fun editQueuedMessage(itemId: String, newText: String) {
+        val live = activeLive ?: return
+        viewModelScope.launch(Dispatchers.IO) {
+            live.updateQueueItem(itemId, "edit", newText)
+                .onFailure { e ->
+                    actionMessage = "修改排队消息失败：${e.message ?: "未知错误"}"
+                    actionUndo = null
+                }
+        }
+    }
+
+    fun removeQueuedMessage(itemId: String) {
+        val live = activeLive ?: return
+        viewModelScope.launch(Dispatchers.IO) {
+            live.updateQueueItem(itemId, "remove")
+                .onFailure { e ->
+                    actionMessage = "移除排队消息失败：${e.message ?: "未知错误"}"
+                    actionUndo = null
+                }
+        }
+    }
+
+    fun steerQueuedMessage(itemId: String) {
+        val live = activeLive ?: return
+        viewModelScope.launch(Dispatchers.IO) {
+            live.updateQueueItem(itemId, "steer")
+                .onFailure { e ->
+                    actionMessage = "立即插话失败：${e.message ?: "未知错误"}"
+                    actionUndo = null
+                }
+        }
+    }
+
+    fun steerAllQueuedMessages() {
+        val live = activeLive ?: return
+        viewModelScope.launch(Dispatchers.IO) {
+            live.steerAllQueued()
+                .onFailure { e ->
+                    actionMessage = "全部插话失败：${e.message ?: "未知错误"}"
+                    actionUndo = null
+                }
+        }
     }
 
     fun sendPrompt(text: String, images: List<LiveSession.OutImage> = emptyList()) {

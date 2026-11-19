@@ -85,10 +85,12 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import com.dsh.remote.ui.md.MarkdownBody
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -135,9 +137,11 @@ data class DshSettingsUiState(
     val credentials: Map<String, LiveSession.CredentialStatus> = emptyMap(),
     val providerDirectory: List<LiveSession.ProviderDirectoryItem> = emptyList(),
     val pluginInventory: LiveSession.PluginInventoryData? = null,
+    val officialBundles: List<LiveSession.UserPluginItem> = emptyList(),
     val userPlugins: List<LiveSession.UserPluginItem> = emptyList(),
     val userPluginsBusy: Boolean = false,
     val marketPlugins: List<LiveSession.MarketPluginItem> = emptyList(),
+    val marketPluginsLoading: Boolean = false,
     val agentPresets: List<LiveSession.AgentPresetItem> = emptyList(),
     val accountAuthBusy: Boolean = false,
     val accountAuthStatus: String? = null,
@@ -241,9 +245,12 @@ internal fun SettingsScreen(
     onRestartGateway: () -> Unit = {},
     onToggleUserPlugin: (pluginId: String, enabled: Boolean) -> Unit = { _, _ -> },
     onToggleInventoryPlugin: (entryId: String, moduleName: String, enabled: Boolean) -> Unit = { _, _, _ -> },
-    onInstallUserPlugin: (packageSpec: String) -> Unit = {},
+    onInstallUserPlugin: (packageSpec: String, preferredRegistry: String?) -> Unit = { _, _ -> },
     onUninstallUserPlugin: (pluginId: String) -> Unit = {},
     onSearchMarketPlugins: (query: String) -> Unit = {},
+    onLoadPluginDetail: suspend (bundleName: String, fromNpm: Boolean) -> Result<LiveSession.PluginBundleDetail> = { _, _ ->
+        Result.failure(IllegalStateException("网关未连接"))
+    },
 ) {
     val context = LocalContext.current
     var currentPage by remember { mutableStateOf(SettingsPage.HOME) }
@@ -256,6 +263,7 @@ internal fun SettingsScreen(
     var confirmSignOut by remember { mutableStateOf(false) }
     var showInstallPluginDialog by remember { mutableStateOf(false) }
     var installPluginInput by remember { mutableStateOf("") }
+    var selectedMarketRegistry by remember { mutableStateOf<String?>(null) }
     var confirmUninstallPluginId by remember { mutableStateOf<String?>(null) }
     var showAllExperimental by remember { mutableStateOf(false) }
     val expandedPluginConfigs = remember { mutableStateMapOf<String, Boolean>() }
@@ -264,10 +272,17 @@ internal fun SettingsScreen(
     var editingProvider by remember { mutableStateOf<AddedProviderCardModel?>(null) }
     var showAddProviderDialog by remember { mutableStateOf(false) }
     var viewingPresetGuide by remember { mutableStateOf<LiveSession.AgentPresetItem?>(null) }
+    var viewingPluginDetail by remember { mutableStateOf<PluginDetailTarget?>(null) }
     val expandedPlugins = remember { mutableStateMapOf<String, Boolean>() }
 
     BackHandler(enabled = currentPage != SettingsPage.HOME) {
         currentPage = SettingsPage.HOME
+    }
+
+    LaunchedEffect(currentPage, dsh.connected) {
+        if (currentPage == SettingsPage.USER_PLUGINS && dsh.connected) {
+            onRefresh()
+        }
     }
 
     val settings = dsh.settings
@@ -332,6 +347,7 @@ internal fun SettingsScreen(
                 TextButton(onClick = {
                     val id = targetPluginId
                     confirmUninstallPluginId = null
+                    if (viewingPluginDetail?.id == id) viewingPluginDetail = null
                     onUninstallUserPlugin(id)
                 }) {
                     Text("删除", color = Color(0xFFDC2626))
@@ -353,18 +369,26 @@ internal fun SettingsScreen(
                     Text("输入插件包名或安装标识（如 npm 包名），由网关下载安装。", color = TextGray, fontSize = 13.sp)
                     OutlinedTextField(
                         value = installPluginInput,
-                        onValueChange = { installPluginInput = it },
+                        onValueChange = {
+                            installPluginInput = it
+                            selectedMarketRegistry = null
+                        },
                         singleLine = true,
                         placeholder = { Text("例如 @scope/dsh-plugin-xxx", color = TextGray) },
                         modifier = Modifier.fillMaxWidth(),
                     )
-                    if (dsh.marketPlugins.isNotEmpty()) {
+                    if (dsh.marketPluginsLoading) {
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            CircularProgressIndicator(modifier = Modifier.size(14.dp), strokeWidth = 2.dp, color = LinkBlue)
+                            Text("正在加载插件市场目录…", fontSize = 12.sp, color = TextGray)
+                        }
+                    } else if (dsh.marketPlugins.isNotEmpty()) {
                         Text("可用插件目录", fontSize = 12.5.sp, fontWeight = FontWeight.Medium, color = TextGray)
                         Column(
                             verticalArrangement = Arrangement.spacedBy(6.dp),
                             modifier = Modifier.fillMaxWidth(),
                         ) {
-                            dsh.marketPlugins.take(5).forEach { mp ->
+                            dsh.marketPlugins.take(6).forEach { mp ->
                                 Surface(
                                     shape = RoundedCornerShape(10.dp),
                                     color = ChipBg,
@@ -372,14 +396,22 @@ internal fun SettingsScreen(
                                     modifier = Modifier
                                         .fillMaxWidth()
                                         .clip(RoundedCornerShape(10.dp))
-                                        .clickable(enabled = !mp.installed) { installPluginInput = mp.id },
+                                        .clickable(enabled = !mp.installed) {
+                                            installPluginInput = mp.installSpec.ifBlank { mp.id }
+                                            selectedMarketRegistry = mp.registry
+                                        },
                                 ) {
                                     Row(
                                         verticalAlignment = Alignment.CenterVertically,
                                         modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
                                     ) {
                                         Column(Modifier.weight(1f)) {
-                                            Text(mp.name, fontSize = 13.sp, fontWeight = FontWeight.Medium, color = TextWhite)
+                                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                                Text(mp.name, fontSize = 13.sp, fontWeight = FontWeight.Medium, color = TextWhite, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                                if (mp.version.isNotBlank()) {
+                                                    Text("v${mp.version}", fontSize = 11.sp, color = TextGray)
+                                                }
+                                            }
                                             if (mp.description.isNotBlank()) {
                                                 Text(mp.description, fontSize = 11.5.sp, color = TextGray, maxLines = 1, overflow = TextOverflow.Ellipsis)
                                             }
@@ -399,9 +431,11 @@ internal fun SettingsScreen(
                     enabled = installPluginInput.isNotBlank() && !dsh.userPluginsBusy,
                     onClick = {
                         val spec = installPluginInput.trim()
+                        val reg = selectedMarketRegistry
                         showInstallPluginDialog = false
                         installPluginInput = ""
-                        onInstallUserPlugin(spec)
+                        selectedMarketRegistry = null
+                        onInstallUserPlugin(spec, reg)
                     },
                 ) {
                     Text("下载安装", color = LinkBlue)
@@ -539,6 +573,49 @@ internal fun SettingsScreen(
                 showAddProviderDialog = false
             },
             onBack = { showAddProviderDialog = false },
+        )
+        return
+    }
+
+    viewingPluginDetail?.let { target ->
+        BackHandler { viewingPluginDetail = null }
+        val allPluginNs = remember(settings) {
+            settings?.namespaces.orEmpty().filter { it.section == TabSection.PLUGINS }
+        }
+        val matchedNs = remember(target, allPluginNs) {
+            (listOf(target.id) + target.moduleNames).firstNotNullOfOrNull { mod ->
+                findMatchingNamespaceForPlugin(mod, allPluginNs)
+            }
+        }
+        val liveItem = remember(target, dsh.officialBundles, dsh.userPlugins) {
+            (dsh.officialBundles + dsh.userPlugins).firstOrNull { it.id == target.id }
+        }
+        val liveEnabled = liveItem?.enabled ?: target.enabled
+        PluginDetailSubpage(
+            target = target.copy(
+                enabled = liveEnabled,
+                errorDiagnostic = liveItem?.errorDiagnostic ?: target.errorDiagnostic,
+            ),
+            connected = dsh.connected,
+            busy = dsh.userPluginsBusy,
+            embedded = embedded,
+            matchingNs = matchedNs,
+            writable = writable,
+            onMutateSetting = onMutateSetting,
+            onEditText = { ns, f, cur -> editingTextField = Triple(ns, f, cur) },
+            onToggleEnabled = { nextEnabled ->
+                if (target.source.startsWith("inventory-fallback:")) {
+                    val entryId = target.source.removePrefix("inventory-fallback:")
+                    onToggleInventoryPlugin(entryId, target.id, nextEnabled)
+                } else {
+                    onToggleUserPlugin(target.id, nextEnabled)
+                }
+            },
+            onRequestUninstall = {
+                confirmUninstallPluginId = target.id
+            },
+            onLoadDetail = onLoadPluginDetail,
+            onBack = { viewingPluginDetail = null },
         )
         return
     }
@@ -1370,71 +1447,115 @@ internal fun SettingsScreen(
                                         Icon(Icons.Filled.Add, contentDescription = null, tint = LinkBlue, modifier = Modifier.size(17.dp))
                                     }
                                     Spacer(Modifier.width(4.dp))
-                                    Text("添加插件", fontSize = 13.sp, fontWeight = FontWeight.Medium, color = LinkBlue)
+                                    Text(if (dsh.userPluginsBusy) "安装中" else "添加插件", fontSize = 13.sp, fontWeight = FontWeight.Medium, color = LinkBlue)
+                                }
+                            }
+                        }
+                        if (dsh.userPluginsBusy) {
+                            Spacer(Modifier.height(8.dp))
+                            Surface(
+                                shape = RoundedCornerShape(12.dp),
+                                color = LinkBlue.copy(alpha = 0.10f),
+                                border = BorderStroke(1.dp, LinkBlue.copy(alpha = 0.30f)),
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp),
+                                ) {
+                                    CircularProgressIndicator(modifier = Modifier.size(14.dp), strokeWidth = 2.dp, color = LinkBlue)
+                                    Spacer(Modifier.width(8.dp))
+                                    Text("正在从网关下载并安装插件，请稍候…", fontSize = 12.5.sp, color = LinkBlue)
                                 }
                             }
                         }
                     }
 
-                    // 1) 内置插件配置（子智能体 / 网页搜索与获取 / Agent 循环 / 终端等可配置命名空间）
+                    // 1) 内置插件配置（1:1 对齐 DSH `plugins.item` 四张官方配置卡：子智能体 / 网页搜索与获取 / Agent 循环 / 终端）
                     val allPluginNamespaces = settings?.namespaces.orEmpty()
                         .filter { it.section == TabSection.PLUGINS }
-                    val configOrder = listOf("subagent", "subagent-model-selection", "web-search", "web-fetch", "agent-loop", "shell")
-                    val builtInConfigNamespaces = allPluginNamespaces
-                        .sortedBy { ns -> configOrder.indexOf(ns.ns).let { if (it >= 0) it else 999 } }
-                        .filter { ns ->
-                            val title = DshSettingsSnapshot.localizedPluginTitle(ns.ns, ns.displayName)
+                    data class BuiltInConfigGroup(
+                        val id: String,
+                        val title: String,
+                        val description: String,
+                        val icon: ImageVector,
+                        val iconBg: Color,
+                        val iconTint: Color,
+                        val namespaces: List<DshSettingsSnapshot.Namespace>,
+                    )
+                    val nsById = allPluginNamespaces.associateBy { it.ns }
+                    val officialGroups = listOf(
+                        BuiltInConfigGroup(
+                            id = "subagent",
+                            title = "子智能体",
+                            description = "设置子智能体的递归层级、数量和模型。",
+                            icon = Icons.Filled.Hub,
+                            iconBg = iconBlueBg,
+                            iconTint = iconBlueTint,
+                            namespaces = listOfNotNull(nsById["subagent"], nsById["subagent-model-selection"]),
+                        ),
+                        BuiltInConfigGroup(
+                            id = "web-search",
+                            title = "网页搜索与获取",
+                            description = "选择网页搜索与网页获取使用的提供方。",
+                            icon = Icons.Filled.Search,
+                            iconBg = iconBlueBg,
+                            iconTint = iconBlueTint,
+                            namespaces = listOfNotNull(
+                                nsById["web"],
+                                nsById["web-deepseek-api"],
+                                nsById["web-search-deepseek"],
+                                nsById["web-search"],
+                                nsById["web-fetch"],
+                            ),
+                        ),
+                        BuiltInConfigGroup(
+                            id = "agent-loop",
+                            title = "Agent 循环",
+                            description = "控制 Agent 派发工具调用的方式。",
+                            icon = Icons.Filled.AutoAwesome,
+                            iconBg = iconPurpleBg,
+                            iconTint = iconPurpleTint,
+                            namespaces = listOfNotNull(nsById["agent-loop"]),
+                        ),
+                        BuiltInConfigGroup(
+                            id = "shell",
+                            title = "终端",
+                            description = "限制每条命令最多能跑多久、最多输出多少内容。",
+                            icon = Icons.Filled.Storage,
+                            iconBg = iconSlateBg,
+                            iconTint = iconSlateTint,
+                            namespaces = listOfNotNull(nsById["bash"], nsById["pwsh"], nsById["shell"]),
+                        ),
+                    ).filter { it.namespaces.isNotEmpty() }
+                        .filter { grp ->
                             userPluginSearch.isBlank() ||
-                                title.contains(userPluginSearch, true) ||
-                                ns.ns.contains(userPluginSearch, true)
+                                grp.title.contains(userPluginSearch, true) ||
+                                grp.description.contains(userPluginSearch, true) ||
+                                grp.id.contains(userPluginSearch, true)
                         }
-                    if (builtInConfigNamespaces.isNotEmpty()) {
+                    if (officialGroups.isNotEmpty()) {
                         item(key = "sub-up-builtin-cfg-hdr") {
                             SettingsGroupHeader("内置插件配置")
                         }
                         item(key = "sub-up-builtin-cfg-list") {
                             SettingsGroupCard {
-                                builtInConfigNamespaces.forEachIndexed { idx, ns ->
+                                officialGroups.forEachIndexed { idx, grp ->
                                     if (idx > 0) SettingsRowDivider()
-                                    val expanded = expandedPluginConfigs[ns.ns] ?: false
-                                    val cfgTitle = when (ns.ns) {
-                                        "subagent" -> "子智能体"
-                                        "subagent-model-selection" -> "子智能体可用模型"
-                                        "web-search" -> "网页搜索"
-                                        "web-fetch" -> "网页获取"
-                                        "agent-loop" -> "Agent 循环"
-                                        "shell" -> "终端"
-                                        else -> DshSettingsSnapshot.localizedPluginTitle(ns.ns, ns.displayName)
-                                    }
-                                    val cfgDesc = when (ns.ns) {
-                                        "subagent" -> "设置子智能体的递归层级、数量和模型。"
-                                        "subagent-model-selection" -> "配置子智能体允许调用的模型范围。"
-                                        "web-search" -> "选择网页搜索使用的提供方。"
-                                        "web-fetch" -> "选择网页获取使用的提供方。"
-                                        "agent-loop" -> "控制 Agent 派发工具调用的方式。"
-                                        "shell" -> "限制每条命令最多能跑多久、最多输出多少内容。"
-                                        else -> "点击展开配置参数"
-                                    }
-                                    val (cfgIcon, cfgBg, cfgTint) = when (ns.ns) {
-                                        "subagent", "subagent-model-selection" -> Triple(Icons.Filled.Hub, iconBlueBg, iconBlueTint)
-                                        "web-search", "web-fetch" -> Triple(Icons.Filled.Search, iconBlueBg, iconBlueTint)
-                                        "agent-loop" -> Triple(Icons.Filled.AutoAwesome, iconPurpleBg, iconPurpleTint)
-                                        "shell" -> Triple(Icons.Filled.Storage, iconSlateBg, iconSlateTint)
-                                        else -> Triple(Icons.Filled.Tune, iconAmberBg, iconAmberTint)
-                                    }
+                                    val expanded = expandedPluginConfigs[grp.id] ?: false
                                     Column(
                                         modifier = Modifier
                                             .fillMaxWidth()
-                                            .clickable { expandedPluginConfigs[ns.ns] = !expanded }
+                                            .clickable { expandedPluginConfigs[grp.id] = !expanded }
                                             .padding(horizontal = 14.dp, vertical = 12.dp),
                                     ) {
                                         Row(verticalAlignment = Alignment.CenterVertically) {
-                                            IconBadge(cfgIcon, cfgBg, cfgTint)
+                                            IconBadge(grp.icon, grp.iconBg, grp.iconTint)
                                             Spacer(Modifier.width(12.dp))
                                             Column(Modifier.weight(1f)) {
-                                                Text(cfgTitle, fontSize = 15.sp, fontWeight = FontWeight.SemiBold, color = TextWhite)
+                                                Text(grp.title, fontSize = 15.sp, fontWeight = FontWeight.SemiBold, color = TextWhite)
                                                 Spacer(Modifier.height(2.dp))
-                                                Text(cfgDesc, fontSize = 12.5.sp, color = TextGray, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                                                Text(grp.description, fontSize = 12.5.sp, color = TextGray, maxLines = 2, overflow = TextOverflow.Ellipsis)
                                             }
                                             Icon(
                                                 if (expanded) Icons.Filled.KeyboardArrowUp else Icons.Filled.KeyboardArrowDown,
@@ -1444,13 +1565,32 @@ internal fun SettingsScreen(
                                             )
                                         }
                                         if (expanded) {
-                                            HorizontalDivider(Modifier.padding(vertical = 10.dp), color = BorderLight.copy(alpha = 0.6f))
-                                            SchemaNamespaceFields(
-                                                ns = ns,
-                                                writable = writable,
-                                                onMutate = onMutateSetting,
-                                                onEditText = { f, cur -> editingTextField = Triple(ns, f, cur) },
-                                            )
+                                            grp.namespaces.forEachIndexed { nsIdx, ns ->
+                                                HorizontalDivider(Modifier.padding(vertical = 10.dp), color = BorderLight.copy(alpha = 0.6f))
+                                                if (grp.namespaces.size > 1) {
+                                                    val subTitle = when (ns.ns) {
+                                                        "subagent" -> "运行限制"
+                                                        "subagent-model-selection" -> "可用模型范围"
+                                                        "web" -> "默认提供方"
+                                                        "web-deepseek-api" -> "DeepSeek Search API"
+                                                        "web-search-deepseek" -> "DeepSeek（旧版）"
+                                                        else -> DshSettingsSnapshot.localizedPluginTitle(ns.ns, ns.displayName)
+                                                    }
+                                                    Text(
+                                                        text = subTitle,
+                                                        fontSize = 12.5.sp,
+                                                        fontWeight = FontWeight.SemiBold,
+                                                        color = LinkBlue,
+                                                        modifier = Modifier.padding(bottom = 6.dp),
+                                                    )
+                                                }
+                                                SchemaNamespaceFields(
+                                                    ns = ns,
+                                                    writable = writable,
+                                                    onMutate = onMutateSetting,
+                                                    onEditText = { f, cur -> editingTextField = Triple(ns, f, cur) },
+                                                )
+                                            }
                                         }
                                     }
                                 }
@@ -1458,7 +1598,7 @@ internal fun SettingsScreen(
                         }
                     }
 
-                    // 2) 实验性插件（从 pluginInventory 中提取 experimental 标记条目，带「实验性」标签与滑块开关）
+                    // 2) 实验性插件（对齐 DSH PluginManagerPage.tsx：优先使用 pluginManager/listBundles 的 officialBundles，缺失时回退到 pluginInventory）
                     val allInventoryRows = buildList {
                         val inv = dsh.pluginInventory
                         if (inv != null) {
@@ -1466,16 +1606,40 @@ internal fun SettingsScreen(
                             inv.agentPresets.forEach { addAll(it.rows) }
                         }
                     }.distinctBy { it.moduleName }
-                    val experimentalPlugins = allInventoryRows
-                        .filter { it.experimental }
-                        .filter { item ->
-                            val title = DshSettingsSnapshot.localizedPluginTitle(item.moduleName, item.title)
-                            val desc = sanitizeChineseHint(item.description)
-                            userPluginSearch.isBlank() ||
-                                title.contains(userPluginSearch, true) ||
-                                desc.contains(userPluginSearch, true) ||
-                                item.moduleName.contains(userPluginSearch, true)
-                        }
+                    val rawOfficialBundles: List<LiveSession.UserPluginItem> = if (dsh.officialBundles.isNotEmpty()) {
+                        dsh.officialBundles
+                    } else {
+                        allInventoryRows
+                            .filter { it.experimental }
+                            .map { item ->
+                                LiveSession.UserPluginItem(
+                                    id = item.moduleName,
+                                    name = DshSettingsSnapshot.localizedPluginTitle(item.moduleName, item.title),
+                                    version = item.version,
+                                    description = localizedPluginDescription(item.moduleName, item.description),
+                                    enabled = item.enabled,
+                                    source = "inventory-fallback:${item.entryId}",
+                                    official = true,
+                                    installed = true,
+                                    removable = false,
+                                    listedByDefault = true,
+                                    errorDiagnostic = item.diagnostic,
+                                    moduleNames = listOf(item.moduleName),
+                                )
+                            }
+                    }
+                    val experimentalPlugins = rawOfficialBundles.filter { bundle ->
+                        val title = DshSettingsSnapshot.localizedPluginTitle(bundle.id, bundle.name)
+                        val desc = localizedPluginDescription(bundle.id, bundle.description)
+                        userPluginSearch.isBlank() ||
+                            title.contains(userPluginSearch, true) ||
+                            desc.contains(userPluginSearch, true) ||
+                            bundle.id.contains(userPluginSearch, true)
+                    }
+                    val defaultVisibleExp = experimentalPlugins
+                        .filter { it.listedByDefault || it.enabled }
+                        .ifEmpty { experimentalPlugins.take(3) }
+                    val hasMoreExperimental = experimentalPlugins.size > defaultVisibleExp.size
                     if (experimentalPlugins.isNotEmpty()) {
                         item(key = "sub-up-exp-hdr") {
                             Row(
@@ -1489,7 +1653,7 @@ internal fun SettingsScreen(
                                     color = TextGray,
                                     modifier = Modifier.weight(1f).padding(start = 6.dp),
                                 )
-                                if (experimentalPlugins.size > 4) {
+                                if (hasMoreExperimental) {
                                     Text(
                                         text = if (showAllExperimental) "收起" else "更多 >",
                                         fontSize = 12.5.sp,
@@ -1502,12 +1666,18 @@ internal fun SettingsScreen(
                                 }
                             }
                         }
-                        val visibleExp = if (showAllExperimental || userPluginSearch.isNotBlank()) experimentalPlugins else experimentalPlugins.take(4)
-                        items(visibleExp, key = { "exp-plugin#${it.moduleName}" }) { item ->
-                            val zhTitle = DshSettingsSnapshot.localizedPluginTitle(item.moduleName, item.title)
-                            val zhDesc = localizedPluginDescription(item.moduleName, item.description)
-                            val matchingNs = findMatchingNamespaceForPlugin(item.moduleName, allPluginNamespaces)
-                            val expanded = expandedPlugins[item.moduleName] ?: false
+                        val visibleExp = if (showAllExperimental || userPluginSearch.isNotBlank()) {
+                            experimentalPlugins
+                        } else {
+                            defaultVisibleExp
+                        }
+                        items(visibleExp, key = { "exp-plugin#${it.id}" }) { item ->
+                            val zhTitle = DshSettingsSnapshot.localizedPluginTitle(item.id, item.name)
+                            val zhDesc = localizedPluginDescription(item.id, item.description)
+                            val matchingNs = (listOf(item.id) + item.moduleNames).firstNotNullOfOrNull { mod ->
+                                findMatchingNamespaceForPlugin(mod, allPluginNamespaces)
+                            }
+                            val expanded = expandedPlugins[item.id] ?: false
                             Surface(
                                 shape = RoundedCornerShape(16.dp),
                                 color = SurfaceWhite,
@@ -1515,46 +1685,134 @@ internal fun SettingsScreen(
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .clip(RoundedCornerShape(16.dp))
-                                    .clickable(enabled = matchingNs != null) { expandedPlugins[item.moduleName] = !expanded },
+                                    .clickable {
+                                        viewingPluginDetail = PluginDetailTarget(
+                                            id = item.id,
+                                            title = zhTitle,
+                                            version = item.version,
+                                            description = zhDesc,
+                                            enabled = item.enabled,
+                                            experimental = true,
+                                            removable = false,
+                                            installed = item.installed,
+                                            source = item.source,
+                                            errorDiagnostic = item.errorDiagnostic,
+                                            moduleNames = item.moduleNames,
+                                        )
+                                    },
                             ) {
-                                Column(Modifier.padding(horizontal = 14.dp, vertical = 12.dp)) {
+                                Column(
+                                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+                                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                                ) {
                                     Row(verticalAlignment = Alignment.CenterVertically) {
                                         IconBadge(Icons.Filled.Extension, iconBlueBg, iconBlueTint)
-                                        Spacer(Modifier.width(12.dp))
-                                        Column(Modifier.weight(1f)) {
-                                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                                Text(zhTitle, fontSize = 15.sp, fontWeight = FontWeight.SemiBold, color = TextWhite, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                                Surface(
-                                                    shape = RoundedCornerShape(6.dp),
-                                                    color = LinkBlue.copy(alpha = 0.14f),
-                                                ) {
-                                                    Text(
-                                                        "实验性",
-                                                        fontSize = 10.5.sp,
-                                                        fontWeight = FontWeight.Medium,
-                                                        color = LinkBlue,
-                                                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
-                                                    )
-                                                }
-                                            }
-                                            if (zhDesc.isNotBlank()) {
-                                                Spacer(Modifier.height(3.dp))
-                                                Text(zhDesc, fontSize = 12.5.sp, lineHeight = 17.sp, color = TextGray, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                                        Spacer(Modifier.width(10.dp))
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                            modifier = Modifier.weight(1f),
+                                        ) {
+                                            Text(
+                                                text = zhTitle,
+                                                fontSize = 15.sp,
+                                                fontWeight = FontWeight.SemiBold,
+                                                color = TextWhite,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                                modifier = Modifier.weight(1f, fill = false),
+                                            )
+                                            Surface(
+                                                shape = RoundedCornerShape(6.dp),
+                                                color = LinkBlue.copy(alpha = 0.14f),
+                                            ) {
+                                                Text(
+                                                    text = "实验性",
+                                                    fontSize = 10.5.sp,
+                                                    fontWeight = FontWeight.Medium,
+                                                    color = LinkBlue,
+                                                    maxLines = 1,
+                                                    softWrap = false,
+                                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                                                )
                                             }
                                         }
                                         Spacer(Modifier.width(8.dp))
                                         Switch(
                                             checked = item.enabled,
-                                            enabled = dsh.connected,
-                                            onCheckedChange = { onToggleInventoryPlugin(item.entryId, item.moduleName, it) },
+                                            enabled = dsh.connected && !dsh.userPluginsBusy,
+                                            onCheckedChange = { nextEnabled ->
+                                                if (item.source.startsWith("inventory-fallback:")) {
+                                                    val entryId = item.source.removePrefix("inventory-fallback:")
+                                                    onToggleInventoryPlugin(entryId, item.id, nextEnabled)
+                                                } else {
+                                                    onToggleUserPlugin(item.id, nextEnabled)
+                                                }
+                                            },
                                             colors = SwitchDefaults.colors(
                                                 checkedThumbColor = Color.White,
                                                 checkedTrackColor = LinkBlue,
                                             ),
                                         )
                                     }
+                                    if (zhDesc.isNotBlank()) {
+                                        Text(
+                                            text = zhDesc,
+                                            fontSize = 12.5.sp,
+                                            lineHeight = 18.sp,
+                                            color = TextGray,
+                                            maxLines = 2,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                    }
+                                    if (item.errorDiagnostic.isNotBlank()) {
+                                        Text(
+                                            text = item.errorDiagnostic,
+                                            fontSize = 11.5.sp,
+                                            color = Color(0xFFDC2626),
+                                            maxLines = 2,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                    }
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        modifier = Modifier.fillMaxWidth(),
+                                    ) {
+                                        Text(
+                                            text = "点击查看插件介绍",
+                                            fontSize = 11.5.sp,
+                                            color = LinkBlue,
+                                            maxLines = 1,
+                                            softWrap = false,
+                                        )
+                                        Icon(
+                                            imageVector = Icons.AutoMirrored.Filled.KeyboardArrowRight,
+                                            contentDescription = null,
+                                            tint = LinkBlue,
+                                            modifier = Modifier.size(15.dp),
+                                        )
+                                        Spacer(Modifier.weight(1f))
+                                        if (matchingNs != null) {
+                                            Surface(
+                                                shape = RoundedCornerShape(8.dp),
+                                                color = ChipBg,
+                                                modifier = Modifier
+                                                    .clip(RoundedCornerShape(8.dp))
+                                                    .clickable { expandedPlugins[item.id] = !expanded },
+                                            ) {
+                                                Text(
+                                                    text = if (expanded) "收起配置" else "配置",
+                                                    fontSize = 11.5.sp,
+                                                    color = TextGray,
+                                                    maxLines = 1,
+                                                    softWrap = false,
+                                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+                                                )
+                                            }
+                                        }
+                                    }
                                     if (expanded && matchingNs != null) {
-                                        HorizontalDivider(Modifier.padding(vertical = 10.dp), color = BorderLight.copy(alpha = 0.6f))
+                                        HorizontalDivider(Modifier.padding(vertical = 4.dp), color = BorderLight.copy(alpha = 0.6f))
                                         SchemaNamespaceFields(
                                             ns = matchingNs,
                                             writable = writable,
@@ -1567,9 +1825,12 @@ internal fun SettingsScreen(
                         }
                     }
 
-                    // 3) 已安装插件（非内置插件，合并 dsh.userPlugins 与 pluginInventory 非内置项）
+                    // 3) 已安装插件（对齐 DSH PluginManagerPage.tsx 的 mine 分组：来自 pluginManager/listBundles 的非官方已安装插件包）
+                    val coveredUserModules = dsh.userPlugins
+                        .flatMap { listOf(it.id) + it.moduleNames }
+                        .toHashSet()
                     val inventoryInstalled = allInventoryRows
-                        .filter { !it.builtIn && !it.experimental }
+                        .filter { !it.builtIn && !it.experimental && it.moduleName !in coveredUserModules }
                         .map { item ->
                             LiveSession.UserPluginItem(
                                 id = item.moduleName,
@@ -1578,6 +1839,8 @@ internal fun SettingsScreen(
                                 description = localizedPluginDescription(item.moduleName, item.description),
                                 enabled = item.enabled,
                                 source = item.origin,
+                                errorDiagnostic = item.diagnostic,
+                                moduleNames = listOf(item.moduleName),
                             )
                         }
                     val mergedInstalled = (dsh.userPlugins + inventoryInstalled)
@@ -1603,75 +1866,189 @@ internal fun SettingsScreen(
                         }
                     } else {
                         items(mergedInstalled, key = { "user-plugin#${it.id}" }) { plugin ->
+                            val matchingNs = (listOf(plugin.id) + plugin.moduleNames).firstNotNullOfOrNull { mod ->
+                                findMatchingNamespaceForPlugin(mod, allPluginNamespaces)
+                            }
+                            val expanded = expandedPlugins[plugin.id] ?: false
                             Surface(
                                 shape = RoundedCornerShape(16.dp),
                                 color = SurfaceWhite,
                                 border = BorderStroke(1.dp, BorderLight.copy(alpha = 0.85f)),
-                                modifier = Modifier.fillMaxWidth(),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(16.dp))
+                                    .clickable {
+                                        viewingPluginDetail = PluginDetailTarget(
+                                            id = plugin.id,
+                                            title = plugin.name,
+                                            version = plugin.version,
+                                            description = plugin.description,
+                                            enabled = plugin.enabled,
+                                            experimental = false,
+                                            removable = plugin.removable,
+                                            installed = plugin.installed,
+                                            source = plugin.source,
+                                            errorDiagnostic = plugin.errorDiagnostic,
+                                            moduleNames = plugin.moduleNames,
+                                        )
+                                    },
                             ) {
-                                Row(
-                                    verticalAlignment = Alignment.CenterVertically,
+                                Column(
                                     modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+                                    verticalArrangement = Arrangement.spacedBy(8.dp),
                                 ) {
-                                    IconBadge(Icons.Filled.Widgets, iconPurpleBg, iconPurpleTint)
-                                    Spacer(Modifier.width(12.dp))
-                                    Column(Modifier.weight(1f)) {
-                                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                            Text(
-                                                text = plugin.name,
-                                                fontSize = 15.sp,
-                                                fontWeight = FontWeight.SemiBold,
-                                                color = TextWhite,
-                                                maxLines = 1,
-                                                overflow = TextOverflow.Ellipsis,
-                                            )
-                                            if (plugin.version.isNotBlank()) {
+                                    Row(verticalAlignment = Alignment.CenterVertically) {
+                                        IconBadge(Icons.Filled.Widgets, iconPurpleBg, iconPurpleTint)
+                                        Spacer(Modifier.width(10.dp))
+                                        Column(Modifier.weight(1f)) {
+                                            Row(
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                            ) {
                                                 Text(
-                                                    text = "v${plugin.version}",
-                                                    fontSize = 11.5.sp,
-                                                    color = TextGray,
+                                                    text = plugin.name,
+                                                    fontSize = 15.sp,
+                                                    fontWeight = FontWeight.SemiBold,
+                                                    color = TextWhite,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis,
+                                                    modifier = Modifier.weight(1f, fill = false),
+                                                )
+                                                if (plugin.version.isNotBlank()) {
+                                                    Surface(
+                                                        shape = RoundedCornerShape(6.dp),
+                                                        color = ChipBg,
+                                                    ) {
+                                                        Text(
+                                                            text = "v${plugin.version}",
+                                                            fontSize = 10.5.sp,
+                                                            color = TextGray,
+                                                            maxLines = 1,
+                                                            softWrap = false,
+                                                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                                                        )
+                                                    }
+                                                }
+                                            }
+                                            if (plugin.id != plugin.name) {
+                                                Spacer(Modifier.height(2.dp))
+                                                Text(
+                                                    text = plugin.id,
+                                                    fontSize = 11.sp,
+                                                    color = TextGray.copy(alpha = 0.85f),
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis,
                                                 )
                                             }
                                         }
-                                        if (plugin.description.isNotBlank()) {
-                                            Spacer(Modifier.height(3.dp))
-                                            Text(
-                                                text = plugin.description,
-                                                fontSize = 12.5.sp,
-                                                lineHeight = 17.sp,
-                                                color = TextGray,
-                                                maxLines = 2,
-                                                overflow = TextOverflow.Ellipsis,
-                                            )
-                                        }
-                                        if (plugin.id != plugin.name) {
-                                            Spacer(Modifier.height(2.dp))
-                                            Text(plugin.id, fontSize = 11.sp, color = TextGray.copy(alpha = 0.8f), maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                        }
-                                    }
-                                    Spacer(Modifier.width(6.dp))
-                                    IconButton(
-                                        onClick = { confirmUninstallPluginId = plugin.id },
-                                        enabled = dsh.connected && !dsh.userPluginsBusy,
-                                        modifier = Modifier.size(34.dp),
-                                    ) {
-                                        Icon(
-                                            imageVector = Icons.Filled.DeleteOutline,
-                                            contentDescription = "删除插件",
-                                            tint = Color(0xFFDC2626),
-                                            modifier = Modifier.size(19.dp),
+                                        Spacer(Modifier.width(8.dp))
+                                        Switch(
+                                            checked = plugin.enabled,
+                                            enabled = dsh.connected && !dsh.userPluginsBusy,
+                                            onCheckedChange = { onToggleUserPlugin(plugin.id, it) },
+                                            colors = SwitchDefaults.colors(
+                                                checkedThumbColor = Color.White,
+                                                checkedTrackColor = LinkBlue,
+                                            ),
                                         )
                                     }
-                                    Spacer(Modifier.width(4.dp))
-                                    Switch(
-                                        checked = plugin.enabled,
-                                        enabled = dsh.connected && !dsh.userPluginsBusy,
-                                        onCheckedChange = { onToggleUserPlugin(plugin.id, it) },
-                                        colors = SwitchDefaults.colors(
-                                            checkedThumbColor = Color.White,
-                                            checkedTrackColor = LinkBlue,
-                                        ),
-                                    )
+                                    if (plugin.description.isNotBlank()) {
+                                        Text(
+                                            text = plugin.description,
+                                            fontSize = 12.5.sp,
+                                            lineHeight = 18.sp,
+                                            color = TextGray,
+                                            maxLines = 2,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                    }
+                                    if (plugin.errorDiagnostic.isNotBlank()) {
+                                        Text(
+                                            text = plugin.errorDiagnostic,
+                                            fontSize = 11.5.sp,
+                                            color = Color(0xFFDC2626),
+                                            maxLines = 2,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                    }
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                        modifier = Modifier.fillMaxWidth(),
+                                    ) {
+                                        Text(
+                                            text = "查看介绍",
+                                            fontSize = 11.5.sp,
+                                            color = LinkBlue,
+                                            maxLines = 1,
+                                            softWrap = false,
+                                        )
+                                        Icon(
+                                            imageVector = Icons.AutoMirrored.Filled.KeyboardArrowRight,
+                                            contentDescription = null,
+                                            tint = LinkBlue,
+                                            modifier = Modifier.size(15.dp),
+                                        )
+                                        Spacer(Modifier.weight(1f))
+                                        if (matchingNs != null) {
+                                            Surface(
+                                                shape = RoundedCornerShape(8.dp),
+                                                color = ChipBg,
+                                                modifier = Modifier
+                                                    .clip(RoundedCornerShape(8.dp))
+                                                    .clickable { expandedPlugins[plugin.id] = !expanded },
+                                            ) {
+                                                Text(
+                                                    text = if (expanded) "收起配置" else "配置",
+                                                    fontSize = 11.5.sp,
+                                                    color = TextGray,
+                                                    maxLines = 1,
+                                                    softWrap = false,
+                                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+                                                )
+                                            }
+                                        }
+                                        if (plugin.removable) {
+                                            Surface(
+                                                shape = RoundedCornerShape(8.dp),
+                                                color = Color(0xFFDC2626).copy(alpha = 0.1f),
+                                                modifier = Modifier
+                                                    .clip(RoundedCornerShape(8.dp))
+                                                    .clickable(enabled = dsh.connected && !dsh.userPluginsBusy) {
+                                                        confirmUninstallPluginId = plugin.id
+                                                    },
+                                            ) {
+                                                Row(
+                                                    verticalAlignment = Alignment.CenterVertically,
+                                                    horizontalArrangement = Arrangement.spacedBy(3.dp),
+                                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+                                                ) {
+                                                    Icon(
+                                                        imageVector = Icons.Filled.DeleteOutline,
+                                                        contentDescription = "删除插件",
+                                                        tint = Color(0xFFDC2626),
+                                                        modifier = Modifier.size(13.dp),
+                                                    )
+                                                    Text(
+                                                        text = "删除",
+                                                        fontSize = 11.5.sp,
+                                                        color = Color(0xFFDC2626),
+                                                        maxLines = 1,
+                                                        softWrap = false,
+                                                    )
+                                                }
+                                            }
+                                        }
+                                    }
+                                    if (expanded && matchingNs != null) {
+                                        HorizontalDivider(Modifier.padding(vertical = 4.dp), color = BorderLight.copy(alpha = 0.6f))
+                                        SchemaNamespaceFields(
+                                            ns = matchingNs,
+                                            writable = writable,
+                                            onMutate = onMutateSetting,
+                                            onEditText = { f, cur -> editingTextField = Triple(matchingNs, f, cur) },
+                                        )
+                                    }
                                 }
                             }
                         }
@@ -2800,6 +3177,339 @@ private fun AccountAvatar(
                 tint = fallbackTint,
                 modifier = Modifier.size(size * 0.55f),
             )
+        }
+    }
+}
+
+private data class PluginDetailTarget(
+    val id: String,
+    val title: String,
+    val version: String,
+    val description: String,
+    val enabled: Boolean,
+    val experimental: Boolean,
+    val removable: Boolean,
+    val installed: Boolean,
+    val source: String,
+    val errorDiagnostic: String,
+    val moduleNames: List<String>,
+)
+
+@Composable
+private fun PluginDetailSubpage(
+    target: PluginDetailTarget,
+    connected: Boolean,
+    busy: Boolean,
+    embedded: Boolean,
+    matchingNs: DshSettingsSnapshot.Namespace?,
+    writable: Boolean,
+    onMutateSetting: (String, List<String>, JsonElement?, Boolean) -> Unit,
+    onEditText: (DshSettingsSnapshot.Namespace, SchemaField, String) -> Unit,
+    onToggleEnabled: (Boolean) -> Unit,
+    onRequestUninstall: () -> Unit,
+    onLoadDetail: suspend (bundleName: String, fromNpm: Boolean) -> Result<LiveSession.PluginBundleDetail>,
+    onBack: () -> Unit,
+) {
+    var loading by remember(target.id) { mutableStateOf(true) }
+    var detail by remember(target.id) { mutableStateOf<LiveSession.PluginBundleDetail?>(null) }
+    var loadError by remember(target.id) { mutableStateOf<String?>(null) }
+    var reloadKey by remember(target.id) { mutableIntStateOf(0) }
+
+    LaunchedEffect(target.id, connected, reloadKey) {
+        if (!connected) {
+            loading = false
+            loadError = "连接网关后可读取完整插件介绍"
+            return@LaunchedEffect
+        }
+        loading = true
+        loadError = null
+        onLoadDetail(target.id, !target.installed)
+            .onSuccess {
+                detail = it
+                loading = false
+            }
+            .onFailure { err ->
+                loadError = err.message ?: "读取插件介绍失败"
+                loading = false
+            }
+    }
+
+    val iconBg = if (target.experimental) Color(0xFFEAF2FF) else Color(0xFFF3ECFF)
+    val iconTint = if (target.experimental) LinkBlue else Color(0xFF7C3AED)
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(BgBlack)
+            .then(if (embedded) Modifier else Modifier.statusBarsPadding()),
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp, vertical = 10.dp),
+        ) {
+            IconButton(onClick = onBack, modifier = Modifier.size(40.dp)) {
+                Icon(
+                    imageVector = Icons.AutoMirrored.Filled.ArrowBack,
+                    contentDescription = "返回",
+                    tint = TextWhite,
+                )
+            }
+            Spacer(Modifier.width(4.dp))
+            Text(
+                text = target.title,
+                fontSize = 18.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = TextWhite,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f),
+            )
+            Spacer(Modifier.width(8.dp))
+            Surface(
+                shape = RoundedCornerShape(10.dp),
+                color = if (target.enabled) LinkBlue.copy(alpha = 0.14f) else ChipBg,
+            ) {
+                Text(
+                    text = if (target.enabled) "已启用" else "未启用",
+                    fontSize = 11.5.sp,
+                    fontWeight = FontWeight.Medium,
+                    color = if (target.enabled) LinkBlue else TextGray,
+                    maxLines = 1,
+                    softWrap = false,
+                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                )
+            }
+        }
+
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .verticalScroll(rememberScrollState())
+                .padding(start = 16.dp, end = 16.dp, top = 4.dp, bottom = if (embedded) 96.dp else 28.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Surface(
+                shape = RoundedCornerShape(16.dp),
+                color = SurfaceWhite,
+                border = BorderStroke(1.dp, BorderLight.copy(alpha = 0.85f)),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Column(
+                    modifier = Modifier.padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        IconBadge(
+                            icon = if (target.experimental) Icons.Filled.Extension else Icons.Filled.Widgets,
+                            bg = iconBg,
+                            tint = iconTint,
+                        )
+                        Spacer(Modifier.width(12.dp))
+                        Column(Modifier.weight(1f)) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                Text(
+                                    text = target.title,
+                                    fontSize = 16.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = TextWhite,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f, fill = false),
+                                )
+                                if (target.experimental) {
+                                    Surface(
+                                        shape = RoundedCornerShape(6.dp),
+                                        color = LinkBlue.copy(alpha = 0.14f),
+                                    ) {
+                                        Text(
+                                            text = "实验性",
+                                            fontSize = 10.5.sp,
+                                            fontWeight = FontWeight.Medium,
+                                            color = LinkBlue,
+                                            maxLines = 1,
+                                            softWrap = false,
+                                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                                        )
+                                    }
+                                } else if (target.version.isNotBlank()) {
+                                    Surface(shape = RoundedCornerShape(6.dp), color = ChipBg) {
+                                        Text(
+                                            text = "v${target.version}",
+                                            fontSize = 10.5.sp,
+                                            color = TextGray,
+                                            maxLines = 1,
+                                            softWrap = false,
+                                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                                        )
+                                    }
+                                }
+                            }
+                            if (target.id.isNotBlank()) {
+                                Spacer(Modifier.height(2.dp))
+                                Text(
+                                    text = target.id,
+                                    fontSize = 11.5.sp,
+                                    color = TextGray,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                        }
+                        Spacer(Modifier.width(8.dp))
+                        Switch(
+                            checked = target.enabled,
+                            enabled = connected && !busy,
+                            onCheckedChange = onToggleEnabled,
+                            colors = SwitchDefaults.colors(
+                                checkedThumbColor = Color.White,
+                                checkedTrackColor = LinkBlue,
+                            ),
+                        )
+                    }
+                    if (target.description.isNotBlank()) {
+                        Text(
+                            text = target.description,
+                            fontSize = 13.sp,
+                            lineHeight = 19.sp,
+                            color = TextGray,
+                        )
+                    }
+                    if (target.errorDiagnostic.isNotBlank()) {
+                        Surface(
+                            shape = RoundedCornerShape(10.dp),
+                            color = Color(0xFFDC2626).copy(alpha = 0.1f),
+                        ) {
+                            Text(
+                                text = target.errorDiagnostic,
+                                fontSize = 12.sp,
+                                color = Color(0xFFDC2626),
+                                modifier = Modifier.padding(10.dp),
+                            )
+                        }
+                    }
+                    if (target.removable) {
+                        Row(
+                            horizontalArrangement = Arrangement.End,
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Surface(
+                                shape = RoundedCornerShape(10.dp),
+                                color = Color(0xFFDC2626).copy(alpha = 0.1f),
+                                border = BorderStroke(1.dp, Color(0xFFDC2626).copy(alpha = 0.3f)),
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .clickable(enabled = connected && !busy, onClick = onRequestUninstall),
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Filled.DeleteOutline,
+                                        contentDescription = null,
+                                        tint = Color(0xFFDC2626),
+                                        modifier = Modifier.size(15.dp),
+                                    )
+                                    Text("删除插件", fontSize = 12.5.sp, color = Color(0xFFDC2626), fontWeight = FontWeight.Medium)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (matchingNs != null) {
+                Surface(
+                    shape = RoundedCornerShape(16.dp),
+                    color = SurfaceWhite,
+                    border = BorderStroke(1.dp, BorderLight.copy(alpha = 0.85f)),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Column(
+                        modifier = Modifier.padding(14.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Text("插件配置", fontSize = 14.5.sp, fontWeight = FontWeight.SemiBold, color = TextWhite)
+                        SchemaNamespaceFields(
+                            ns = matchingNs,
+                            writable = writable,
+                            onMutate = onMutateSetting,
+                            onEditText = { f, cur -> onEditText(matchingNs, f, cur) },
+                        )
+                    }
+                }
+            }
+
+            Surface(
+                shape = RoundedCornerShape(16.dp),
+                color = SurfaceWhite,
+                border = BorderStroke(1.dp, BorderLight.copy(alpha = 0.85f)),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Column(
+                    modifier = Modifier.padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Icon(Icons.Filled.Description, contentDescription = null, tint = LinkBlue, modifier = Modifier.size(17.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("插件介绍", fontSize = 14.5.sp, fontWeight = FontWeight.SemiBold, color = TextWhite, modifier = Modifier.weight(1f))
+                        if (!loading && detail?.path?.isNotBlank() == true) {
+                            Text(
+                                text = detail?.path.orEmpty(),
+                                fontSize = 11.sp,
+                                color = TextGray,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
+                    HorizontalDivider(color = BorderLight.copy(alpha = 0.55f))
+                    when {
+                        loading -> {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                modifier = Modifier.padding(vertical = 8.dp),
+                            ) {
+                                CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp, color = LinkBlue)
+                                Text("正在加载插件介绍…", fontSize = 13.sp, color = TextGray)
+                            }
+                        }
+                        loadError != null -> {
+                            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Text(loadError.orEmpty(), fontSize = 12.5.sp, color = TextGray)
+                                if (target.description.isNotBlank()) {
+                                    Text(target.description, fontSize = 13.5.sp, lineHeight = 20.sp, color = TextWhite)
+                                }
+                                TextButton(onClick = { reloadKey += 1 }, contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)) {
+                                    Text("重新加载", color = LinkBlue, fontSize = 12.5.sp)
+                                }
+                            }
+                        }
+                        detail?.found == true && detail?.markdown?.isNotBlank() == true -> {
+                            MarkdownBody(
+                                md = detail!!.markdown,
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+                        }
+                        else -> {
+                            Text(
+                                text = target.description.ifBlank { "该插件暂未提供额外说明文档。" },
+                                fontSize = 13.5.sp,
+                                lineHeight = 20.sp,
+                                color = TextGray,
+                            )
+                        }
+                    }
+                }
+            }
         }
     }
 }

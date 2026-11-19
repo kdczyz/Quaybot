@@ -61,12 +61,121 @@ data class GatewayEntry(
     // --- Remote Gateway 连接字段 ---
     /** 对外通告根 URL，可含挂载前缀，如 https://dsh.example.com/dsh/ */
     val url: String = "",
-    /** launch token 只在配对瞬间出现；换 cookie 后立即清空，绝不持久化落盘 */
+    /** 网关进程启动 token（随加密注册表持久化，供切换网关或重启 App 后复连/重兑） */
     val launchToken: String = "",
+    /** 已兑换成功的 dsh-auth-* 会话 Cookie 序列化快照（30 天有效期，随加密注册表持久化） */
+    val authCookieJson: String = "",
     val createdAt: Long = System.currentTimeMillis(),
     val lastTestedAt: Long = 0,
     val lastTestSummary: String = "",
 )
+
+private val TOKEN_PARAM_REGEX = Regex("""(?:[?&]|^)token=([^&#\s]+)""")
+
+/**
+ * 规范化 Gateway 直连地址与启动 token：
+ * - 支持直接把 `dsh web` 输出的完整带参 URL（如 `http://192.168.1.173:58967/?token=abc`）填入 URL 栏或 token 栏；
+ * - 自动剥离 URL 中的 `?token=...` 查询参数与末尾 `/`，避免拼接 `/api/remote.mux` 或 `/?token=` 时产生非法路径；
+ * - 若显式填了新 token 则优先使用，否则自动回填从 URL 中提取的 token。
+ */
+fun normalizeGatewayUrlAndToken(rawUrl: String, rawToken: String = ""): Pair<String, String> {
+    val trimmedTokenInput = rawToken.trim()
+    val explicitToken = if (trimmedTokenInput.contains("token=")) {
+        TOKEN_PARAM_REGEX.find(trimmedTokenInput)?.groupValues?.getOrNull(1)?.trim().orEmpty()
+    } else {
+        trimmedTokenInput
+    }
+
+    var u = rawUrl.trim()
+    if (u.isBlank()) return "" to explicitToken
+    if (!u.startsWith("http://", ignoreCase = true) && !u.startsWith("https://", ignoreCase = true)) {
+        u = "http://$u"
+    }
+    val urlToken = TOKEN_PARAM_REGEX.find(u)?.groupValues?.getOrNull(1)?.trim().orEmpty()
+    val beforeHash = u.substringBefore('#')
+    val basePart = beforeHash.substringBefore('?').trimEnd('/')
+    val queryPart = beforeHash.substringAfter('?', "")
+    val remainingQuery = if (queryPart.isBlank()) {
+        ""
+    } else {
+        queryPart.split('&')
+            .filter { it.isNotBlank() && !it.startsWith("token=") }
+            .joinToString("&")
+    }
+    val cleanUrl = if (remainingQuery.isBlank()) basePart else "$basePart?$remainingQuery"
+    val finalToken = explicitToken.ifBlank { urlToken }
+    return cleanUrl to finalToken
+}
+
+/**
+ * 计算 Gateway URL 对应的 HTTP Host / Cookie authority（含非默认端口，如 `192.168.1.173:58967`）。
+ * DSH BrowserAuth 的 `requestAudience` 与 `hostFence` 均校验完整 `host:port`，
+ * 若丢掉非默认端口会导致 WebSocket `/api/remote.mux` 与 RPC `/api/...` 被 401/403 拒绝。
+ */
+fun gatewayAuthority(rawUrl: String): String {
+    val (cleanUrl, _) = normalizeGatewayUrlAndToken(rawUrl)
+    if (cleanUrl.isBlank()) return ""
+    return runCatching {
+        val uri = java.net.URI(cleanUrl)
+        val scheme = (uri.scheme ?: "http").lowercase()
+        val host = uri.host ?: return@runCatching (uri.authority ?: "")
+        val port = uri.port
+        val isDefaultPort = port <= 0 ||
+            ((scheme == "http" || scheme == "ws") && port == 80) ||
+            ((scheme == "https" || scheme == "wss") && port == 443)
+        if (isDefaultPort) host else "$host:$port"
+    }.getOrDefault("")
+}
+
+/**
+ * 将「用户名 + 主机地址 + 可选端口」组合为标准 `user@host[:port]` SSH 连接串。
+ * 容错：若用户在主机栏或用户名栏中直接粘贴了 `ssh://`、`user@host:port` 等完整串，自动拆解合并。
+ */
+fun buildSshHost(username: String, host: String, port: String = ""): String {
+    val cleanInputHost = host.trim().removePrefix("ssh://").substringBefore('/').trim()
+    val cleanUser = username.trim().removePrefix("ssh://")
+    val explicitPort = port.trim().filter { it.isDigit() }
+
+    val extractedUser = when {
+        cleanUser.isNotBlank() && cleanUser.contains('@') -> cleanUser.substringBefore('@').trim()
+        cleanUser.isNotBlank() -> cleanUser
+        cleanInputHost.contains('@') -> cleanInputHost.substringBefore('@').trim()
+        else -> ""
+    }
+    val hostPortPart = when {
+        cleanInputHost.contains('@') -> cleanInputHost.substringAfter('@').trim()
+        cleanUser.contains('@') && cleanInputHost.isBlank() -> cleanUser.substringAfter('@').trim()
+        else -> cleanInputHost
+    }
+    if (hostPortPart.isBlank()) return ""
+
+    // 若未指定非空 port，但 hostPortPart 本身已经携带 :port 则保留
+    val (bareHost, hostPort) = if (hostPortPart.contains(':') && !hostPortPart.startsWith('[')) {
+        hostPortPart.substringBeforeLast(':').trim() to hostPortPart.substringAfterLast(':').trim()
+    } else if (hostPortPart.startsWith('[') && hostPortPart.contains("]:")) {
+        hostPortPart.substringBefore("]:").trim() + "]" to hostPortPart.substringAfter("]:").trim()
+    } else {
+        hostPortPart to ""
+    }
+    val finalPort = explicitPort.ifBlank { hostPort }.takeIf { it.isNotBlank() && it != "22" }.orEmpty()
+    val hostWithPort = if (finalPort.isNotBlank()) "$bareHost:$finalPort" else if (hostPort == "22") "$bareHost:22" else bareHost
+    return if (extractedUser.isNotBlank()) "$extractedUser@$hostWithPort" else hostWithPort
+}
+
+/** 拆解 `user@host:port` 为 `(username, host, port)`，供编辑 SSH 设备表单预填。 */
+fun parseSshHostParts(sshHost: String): Triple<String, String, String> {
+    val s = sshHost.trim().removePrefix("ssh://").trim()
+    val user = if (s.contains('@')) s.substringBefore('@').trim() else ""
+    val hostPort = if (s.contains('@')) s.substringAfter('@').trim() else s
+    val (host, port) = when {
+        hostPort.startsWith('[') && hostPort.contains("]:") ->
+            hostPort.substringBefore("]:").trim() + "]" to hostPort.substringAfter("]:").trim()
+        hostPort.contains(':') && hostPort.count { it == ':' } == 1 ->
+            hostPort.substringBefore(':').trim() to hostPort.substringAfter(':').trim()
+        else -> hostPort to ""
+    }
+    return Triple(user, host, port)
+}
 
 /** 客户端网关注册表。 */
 @Serializable
@@ -79,8 +188,5 @@ data class GatewayRegistry(val entries: List<GatewayEntry> = emptyList()) {
             .getOrDefault(GatewayRegistry())
     }
 
-    fun encode(): String = Json {
-        ignoreUnknownKeys = true
-        encodeDefaults = true
-    }.encodeToString(this)
+    fun encode(): String = json.encodeToString(this)
 }

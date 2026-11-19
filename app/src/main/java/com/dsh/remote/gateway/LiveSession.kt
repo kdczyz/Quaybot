@@ -301,6 +301,27 @@ class LiveSession(
     private val _todosFlow = MutableStateFlow<List<DshCards.Todo>>(emptyList())
     val todosFlow: StateFlow<List<DshCards.Todo>> = _todosFlow
 
+    /** 排队 / 插话收件箱条目（来自 `inbox` 投影的 `next-turn` / `next-step` 与本地发送中占位）。 */
+    data class QueuedMessageItem(
+        val id: String,
+        val text: String,
+        val imageCount: Int = 0,
+        val fileCount: Int = 0,
+        val editable: Boolean = true,
+        val placement: String = "queued", // queued | steering | sending
+        val requestId: String? = null,
+    )
+    private val _queueFlow = MutableStateFlow<List<QueuedMessageItem>>(emptyList())
+    val queueFlow: StateFlow<List<QueuedMessageItem>> = _queueFlow
+    @Volatile private var projectedInboxItems: List<QueuedMessageItem> = emptyList()
+    private val pendingQueueSubmissions = java.util.concurrent.CopyOnWriteArrayList<QueuedMessageItem>()
+
+    private fun publishQueue() {
+        val admittedReqIds = projectedInboxItems.mapNotNullTo(HashSet()) { it.requestId }
+        val pending = pendingQueueSubmissions.filter { it.requestId !in admittedReqIds }
+        _queueFlow.value = projectedInboxItems + pending
+    }
+
     /** 服务端官方斜杠命令目录（`commands/list`）。 */
     data class SlashCommandOption(
         val name: String,
@@ -444,6 +465,16 @@ class LiveSession(
         }
         if (!partial || values.containsKey("todos")) {
             _todosFlow.value = DshCards.parseTodos(values["todos"])
+        }
+        if (!partial || values.containsKey("inbox")) {
+            val inboxObj = values["inbox"] as? JsonObject
+            val parsed = parseInboxProjection(inboxObj)
+            projectedInboxItems = parsed
+            val admittedIds = parsed.mapNotNullTo(HashSet()) { it.requestId }
+            if (admittedIds.isNotEmpty()) {
+                pendingQueueSubmissions.removeAll { it.requestId in admittedIds }
+            }
+            publishQueue()
         }
         (values["permissions"] as? JsonObject)?.get("currentValue")
             ?.let { runCatching { it.jsonPrimitive.content }.getOrNull() }
@@ -1241,7 +1272,12 @@ class LiveSession(
                 oldJobs.forEach { it.cancel() }
                 activeFollowMuxGen = -1
                 activeFollowSessionId = ""
-                if (clearOptimistic) optimistic.clear()
+                if (clearOptimistic) {
+                    optimistic.clear()
+                    pendingQueueSubmissions.clear()
+                }
+                projectedInboxItems = emptyList()
+                publishQueue()
 
                 sessionId = sid
                 _sessionIdFlow.value = sid
@@ -1336,7 +1372,12 @@ class LiveSession(
                 oldJobs.forEach { it.cancel() }
                 activeFollowMuxGen = -1
                 activeFollowSessionId = ""
-                if (clearOptimistic) optimistic.clear()
+                if (clearOptimistic) {
+                    optimistic.clear()
+                    pendingQueueSubmissions.clear()
+                }
+                projectedInboxItems = emptyList()
+                publishQueue()
                 sessionId = createdId
                 _sessionIdFlow.value = createdId
                 _usageFlow.value = null
@@ -1912,7 +1953,7 @@ class LiveSession(
         val agentPresets: List<PluginPresetGroup> = emptyList(),
     )
 
-    /** 第三方/用户安装插件条目（非内置插件，来自 `pluginManager/list` 或 `plugin-manager` 配置）。 */
+    /** 插件包条目（对齐 DSH `pluginManager/listBundles` 返回的 `BundleInfo`）。 */
     data class UserPluginItem(
         val id: String,
         val name: String,
@@ -1920,23 +1961,56 @@ class LiveSession(
         val description: String = "",
         val enabled: Boolean = true,
         val source: String = "",
+        val official: Boolean = false,
+        val installed: Boolean = true,
+        val availability: String = "profile",
+        val installTargetSpec: String? = null,
+        val removable: Boolean = true,
+        val listedByDefault: Boolean = true,
+        val errorDiagnostic: String = "",
+        val moduleNames: List<String> = emptyList(),
     )
 
-    /** 插件市场/可下载插件条目。 */
+    /** `pluginManager/listBundles` 分组结果：官方可选扩展包 vs 用户已安装插件包。 */
+    data class PluginBundlesResult(
+        val officialBundles: List<UserPluginItem> = emptyList(),
+        val userPlugins: List<UserPluginItem> = emptyList(),
+    )
+
+    /** 插件介绍文档（对齐 DSH `pluginManager/readBundleDetail`）。 */
+    data class PluginBundleDetail(
+        val found: Boolean,
+        val origin: String = "",
+        val path: String = "",
+        val markdown: String = "",
+    )
+
+    /** 插件市场/可下载插件条目（对齐 DSH `pluginMarket/search` 返回结构）。 */
     data class MarketPluginItem(
         val id: String,
         val name: String,
         val version: String = "",
         val description: String = "",
         val installed: Boolean = false,
+        val installSpec: String = id,
+        val registry: String? = null,
     )
 
     /** DeepSeek 账号登录授权尝试状态。 */
     data class AccountLoginAttempt(
+        val id: String? = null,
         val phase: String? = null,
         val authorizeUrl: String? = null,
         val error: String? = null,
+        val errorCode: String? = null,
     )
+
+    @Volatile private var lastSignInAttemptId: String? = null
+    @Volatile private var activeTurnEpoch: Int = 0
+
+    fun clearSignInAttemptCache() {
+        lastSignInAttemptId = null
+    }
 
     /** Agent 预设条目（来自 `agentPresetRegistry/list`）。 */
     data class AgentPresetItem(
@@ -2043,8 +2117,8 @@ class LiveSession(
             fun parsePluginRow(o: JsonObject): PluginInventoryItem? {
                 val mod = o.str("moduleName") ?: return null
                 val meta = o["meta"] as? JsonObject
-                val title = meta.str("title") ?: ""
-                val desc = meta.str("description") ?: ""
+                val title = resolveLocalizedText(meta?.get("title")).ifBlank { meta.str("title") ?: "" }
+                val desc = resolveLocalizedText(meta?.get("description")).ifBlank { meta.str("description") ?: "" }
                 val enVal = o.str("enabled")
                 val badges = ((o["badges"] as? JsonArray).orEmpty() + (meta?.get("badges") as? JsonArray).orEmpty())
                     .mapNotNull { (it as? JsonPrimitive)?.content }
@@ -2141,10 +2215,23 @@ class LiveSession(
     /** 解析 `account/getState` 返回中的 `attempt` 字段。 */
     fun parseAccountAttempt(state: JsonObject?): AccountLoginAttempt? {
         val att = state?.get("attempt") as? JsonObject ?: return null
+        val id = att.str("id")
+        if (!id.isNullOrBlank()) lastSignInAttemptId = id
+        val errCode = att.str("errorCode")
+        val errMsg = att.str("error") ?: att.str("message") ?: when (errCode) {
+            "expired" -> "登录授权已过期，请重试"
+            "network" -> "网关请求 DeepSeek 授权服务超时或网络异常"
+            "no-response" -> "DeepSeek 授权服务无响应"
+            "protocol" -> "回调地址或协议不受当前网关支持"
+            "storage" -> "宿主机凭据存储写入失败"
+            else -> null
+        }
         return AccountLoginAttempt(
+            id = id,
             phase = att.str("phase"),
             authorizeUrl = att.str("authorizeUrl"),
-            error = att.str("error") ?: att.str("message"),
+            error = errMsg,
+            errorCode = errCode,
         )
     }
 
@@ -2170,18 +2257,27 @@ class LiveSession(
 
     /**
      * 发起 DeepSeek 账号远程登录授权，返回用于手机浏览器跳转的 `authorizeUrl`。
+     *
+     * 对齐 `@deepseek-ai/dsh-deepseek-account`：
+     * `account/startSignIn` 首次调用会同步返回 `attempt.phase == "initializing"`（`authorizeUrl` 尚未生成，
+     * 需等服务端异步完成 `auth_init` 后再切到 `"waiting-browser"` 并填充 `authorizeUrl`）。
+     * 旧实现只立刻读了一次 `account/getState` 就报错返回，导致必须点两次才能跳转；
+     * 这里在 `initializing` 阶段轮询等待 `authorizeUrl` 就绪，一次点击即可直接跳转。
      */
     suspend fun startAccountLogin(): Result<String> {
         if (!::rpc.isInitialized) return Result.failure(IllegalStateException("RPC 尚未就绪"))
-        val origin = baseUrl?.trimEnd('/')?.takeIf { it.isNotBlank() }
-            ?: "http://127.0.0.1:$localPort"
+        val origin = baseUrl?.trimEnd('/')?.takeIf { it.isNotBlank() }?.let { raw ->
+            runCatching {
+                val u = java.net.URI(raw)
+                if (!u.scheme.isNullOrBlank() && !u.authority.isNullOrBlank()) "${u.scheme}://${u.authority}" else raw
+            }.getOrDefault(raw)
+        } ?: "http://127.0.0.1:$localPort"
         val signInArgs = buildJsonObject {
             put("client", accountClientMetadata())
             put("callbackOrigin", origin)
             put("loginSource", "web")
         }
         val emptyArgs = buildJsonObject {}
-        val clientArgs = buildJsonObject { put("client", accountClientMetadata()) }
         val candidates = linkedSetOf(
             "account/startSignIn",
             "account/beginSignIn",
@@ -2191,6 +2287,46 @@ class LiveSession(
             "account/authorize",
         )
         var lastErr: Throwable? = null
+
+        suspend fun awaitAuthorizeUrl(initialRes: JsonObject): Result<String> {
+            val attempt = initialRes["attempt"] as? JsonObject
+            val value = initialRes["value"] as? JsonObject
+            val attId = attempt?.str("id") ?: value?.str("id") ?: initialRes.str("attemptId")
+            if (!attId.isNullOrBlank()) lastSignInAttemptId = attId
+
+            val immediateUrl = initialRes.str("authorizeUrl")
+                ?: attempt?.str("authorizeUrl")
+                ?: value?.str("authorizeUrl")
+            if (!immediateUrl.isNullOrBlank()) return Result.success(immediateUrl)
+
+            var latestPhase = attempt?.str("phase") ?: value?.str("phase")
+            var latestErr = parseAccountAttempt(initialRes)?.error
+            val terminalFail = setOf("failed", "error", "cancelled", "expired")
+            if (latestPhase in terminalFail) {
+                return Result.failure(IllegalStateException(latestErr ?: "授权初始化失败 ($latestPhase)"))
+            }
+
+            // 最多等待 12 秒（48 * 250ms），等待服务端 auth_init 异步返回 authorizeUrl
+            repeat(48) { idx ->
+                if (idx > 0) delay(250)
+                val st = fetchAccountState()
+                if (st?.str("status") == "credential-stored") {
+                    return Result.failure(IllegalStateException("ACCOUNT_ALREADY_SIGNED_IN"))
+                }
+                val polled = parseAccountAttempt(st)
+                if (polled != null) {
+                    if (!polled.authorizeUrl.isNullOrBlank()) {
+                        return Result.success(polled.authorizeUrl)
+                    }
+                    latestPhase = polled.phase ?: latestPhase
+                    latestErr = polled.error ?: latestErr
+                    if (polled.phase in terminalFail) {
+                        return Result.failure(IllegalStateException(polled.error ?: "授权初始化失败 (${polled.phase})"))
+                    }
+                }
+            }
+            return Result.failure(IllegalStateException(latestErr ?: "获取授权链接超时，请重试"))
+        }
 
         suspend fun tryMethods(methods: Iterable<String>): Result<String>? {
             for (method in methods) {
@@ -2209,18 +2345,31 @@ class LiveSession(
                     r = runCatching { rpc.call(method, emptyArgs, timeoutMs = 15_000) }
                 }
                 if (r.isSuccess) {
-                    val res = r.getOrThrow()
-                    val attempt = res["attempt"] as? JsonObject
-                    val value = res["value"] as? JsonObject
-                    val url = res.str("authorizeUrl")
-                        ?: attempt?.str("authorizeUrl")
-                        ?: value?.str("authorizeUrl")
-                        ?: parseAccountAttempt(fetchAccountState())?.authorizeUrl
-                    if (!url.isNullOrBlank()) return Result.success(url)
-                    return Result.failure(IllegalStateException("服务端未返回授权登录链接"))
+                    val awaited = awaitAuthorizeUrl(r.getOrThrow())
+                    if (awaited.isSuccess || awaited.exceptionOrNull()?.message == "ACCOUNT_ALREADY_SIGNED_IN") {
+                        return awaited
+                    }
+                    // 若刚刚退出登录或残留旧 attempt 处于 cancelled/failed/expired/超时，清理后重开一轮
+                    android.util.Log.w("DshDebug", "startAccountLogin($method) awaitAuthorizeUrl failed: ${awaited.exceptionOrNull()?.message}; retrying fresh attempt")
+                    runCatching { cancelAccountLogin() }
+                    lastSignInAttemptId = null
+                    delay(250)
+                    val retryRes = runCatching { rpc.call(method, signInArgs, timeoutMs = 15_000) }
+                    if (retryRes.isSuccess) return awaitAuthorizeUrl(retryRes.getOrThrow())
+                    return awaited
                 }
                 val err = r.exceptionOrNull()!!
                 android.util.Log.w("DshDebug", "startAccountLogin($method) err=${err.message} details=${(err as? DshRpc.RpcError)?.details}")
+                val errMsg = err.message.orEmpty()
+                if (method == "account/startSignIn" &&
+                    (errMsg.contains("ALREADY_IN_FLIGHT", ignoreCase = true) || errMsg.contains("already running", ignoreCase = true))
+                ) {
+                    runCatching { cancelAccountLogin() }
+                    lastSignInAttemptId = null
+                    delay(300)
+                    val retryRes = runCatching { rpc.call(method, signInArgs, timeoutMs = 15_000) }
+                    if (retryRes.isSuccess) return awaitAuthorizeUrl(retryRes.getOrThrow())
+                }
                 lastErr = err
                 if (!isMethodUnavailableError(err)) return Result.failure(err)
             }
@@ -2243,87 +2392,174 @@ class LiveSession(
         return Result.failure(lastErr ?: IllegalStateException("当前网关不支持远程账号登录"))
     }
 
-    /** 取消正在进行的 DeepSeek 账号登录授权。 */
+    /** 取消正在进行的 DeepSeek 账号登录授权（对齐 `dsh-deepseek-account`：`account/cancelSignIn({ attemptId })`）。 */
     suspend fun cancelAccountLogin(): Result<Unit> {
         if (!::rpc.isInitialized) return Result.failure(IllegalStateException("RPC 尚未就绪"))
         return runCatching {
+            val attemptId = lastSignInAttemptId ?: parseAccountAttempt(fetchAccountState())?.id
+            val payloads = buildList {
+                if (!attemptId.isNullOrBlank()) {
+                    add(buildJsonObject { put("attemptId", attemptId) })
+                }
+                add(buildJsonObject {})
+            }
             for (method in listOf("account/cancelSignIn", "account/cancelLogin")) {
-                val r = runCatching { rpc.call(method, buildJsonObject {}) }
-                if (r.isSuccess) return@runCatching
+                for (args in payloads) {
+                    val r = runCatching { rpc.call(method, args) }
+                    if (r.isSuccess) return@runCatching
+                    val err = r.exceptionOrNull()
+                    if (err != null && !err.message.orEmpty().contains("arguments-invalid", ignoreCase = true)) {
+                        break
+                    }
+                }
             }
             Unit
         }
     }
 
-    /** 退出 DeepSeek 账号登录。 */
+    /** 退出 DeepSeek 账号登录（对齐 `dsh-deepseek-account`：`account/signOut({ client: AccountClientMetadata })`）。 */
     suspend fun signOutAccount(): Result<Unit> {
         if (!::rpc.isInitialized) return Result.failure(IllegalStateException("RPC 尚未就绪"))
+        val client = accountClientMetadata()
+        val clientArgs = buildJsonObject { put("client", client) }
+        val requestArgs = buildJsonObject { put("request", clientArgs) }
+        val emptyArgs = buildJsonObject {}
         val candidates = linkedSetOf("account/signOut", "account/logout", "account/clearSession")
         var lastErr: Throwable? = null
-        for (method in candidates) {
-            val r = runCatching { rpc.call(method, buildJsonObject {}) }
+
+        suspend fun trySignOutMethod(method: String): Result<Unit>? {
+            var r = runCatching { rpc.call(method, clientArgs) }
+            if (r.isFailure && r.exceptionOrNull()?.message?.contains("arguments-invalid", ignoreCase = true) == true) {
+                r = runCatching { rpc.call(method, requestArgs) }
+            }
+            if (r.isFailure && r.exceptionOrNull()?.message?.contains("arguments-invalid", ignoreCase = true) == true) {
+                r = runCatching { rpc.call(method, emptyArgs) }
+            }
             if (r.isSuccess) return Result.success(Unit)
             val err = r.exceptionOrNull()!!
             lastErr = err
             if (!isMethodUnavailableError(err)) return Result.failure(err)
+            return null
+        }
+
+        for (method in candidates) {
+            trySignOutMethod(method)?.let { res ->
+                if (res.isSuccess) lastSignInAttemptId = null
+                return res
+            }
         }
         if (tunnel != null) {
             val discovered = tunnel.discoverAccountEndpoints()
                 .filter { it !in candidates && (it.contains("signOut", true) || it.contains("logout", true)) }
             for (method in discovered) {
-                val r = runCatching { rpc.call(method, buildJsonObject {}) }
-                if (r.isSuccess) return Result.success(Unit)
+                trySignOutMethod(method)?.let { res ->
+                    if (res.isSuccess) lastSignInAttemptId = null
+                    return res
+                }
             }
             val cliRes = tunnel.signOutAccountCli()
-            if (cliRes.isSuccess) return cliRes
+            if (cliRes.isSuccess) {
+                lastSignInAttemptId = null
+                return cliRes
+            }
         }
         return Result.failure(lastErr ?: IllegalStateException("当前网关不支持退出登录"))
     }
 
-    /** 拉取第三方/用户插件列表（优先 RPC，404 时回退到 SSH 宿主机查询）。 */
-    suspend fun fetchUserPlugins(): List<UserPluginItem> {
+    /**
+     * 拉取插件包列表（对齐 DSH `pluginManager/listBundles`）：
+     * 同时返回官方可选扩展包（`officialBundles`）与用户已安装第三方插件包（`userPlugins`）。
+     * 若远端网关未挂载 `pluginManager/listBundles`，回退到旧 RPC 或 SSH 宿主机 `package.json` 查询。
+     */
+    suspend fun fetchPluginBundles(): PluginBundlesResult? {
         if (::rpc.isInitialized) {
+            val rawBundles = runCatching { rpc.callRaw("pluginManager/listBundles", buildJsonObject {}) }.getOrNull()
+            if (rawBundles != null) {
+                return parsePluginBundles(rawBundles)
+            }
             for (method in listOf("pluginManager/list", "plugins/list")) {
                 val raw = runCatching { rpc.callRaw(method, buildJsonObject {}) }.getOrNull() ?: continue
-                return parseUserPluginList(raw)
+                return parsePluginBundles(raw)
             }
         }
-        return tunnel?.listUserPlugins() ?: emptyList()
+        val sshList = tunnel?.listUserPlugins() ?: return null
+        return PluginBundlesResult(
+            officialBundles = emptyList(),
+            userPlugins = sshList,
+        )
     }
 
-    private fun parseUserPluginList(raw: kotlinx.serialization.json.JsonElement): List<UserPluginItem> {
-        fun parseRow(o: JsonObject, fallbackId: String? = null): UserPluginItem? {
-            val id = o.str("id") ?: o.str("name") ?: o.str("packageName") ?: fallbackId ?: return null
-            val name = o.str("displayName") ?: o.str("title") ?: o.str("name") ?: id
-            val enabled = o.str("enabled")?.let { it == "true" } ?: true
-            return UserPluginItem(
-                id = id,
-                name = name,
-                version = o.str("version") ?: "",
-                description = o.str("description") ?: "",
-                enabled = enabled,
-                source = o.str("source") ?: "",
-            )
-        }
-        return when (raw) {
-            is JsonArray -> raw.mapNotNull { (it as? JsonObject)?.let(::parseRow) }
-            is JsonObject -> {
-                val arr = (raw["plugins"] ?: raw["entries"] ?: raw["items"] ?: raw["installed"]) as? JsonArray
-                if (arr != null) {
-                    arr.mapNotNull { (it as? JsonObject)?.let(::parseRow) }
-                } else {
-                    raw.entries.mapNotNull { (k, v) ->
-                        (v as? JsonObject)?.let { parseRow(it, k) }
-                    }
-                }
-            }
-            else -> emptyList()
-        }
-    }
+    /** 拉取第三方/用户插件列表（兼容旧调用入口）。 */
+    suspend fun fetchUserPlugins(): List<UserPluginItem> =
+        fetchPluginBundles()?.userPlugins ?: emptyList()
 
-    /** 搜索或拉取可下载插件目录。 */
+    /** 搜索或拉取可下载插件目录（对齐 DSH `pluginMarket/listIndexes` + `pluginMarket/search`）。 */
     suspend fun fetchAvailablePlugins(query: String = ""): List<MarketPluginItem> {
         if (!::rpc.isInitialized) return emptyList()
+        val installedIds = runCatching {
+            val b = fetchPluginBundles()
+            (b?.userPlugins.orEmpty().filter { it.installed }.map { it.id } +
+                b?.officialBundles.orEmpty().filter { it.installed }.map { it.id }).toHashSet()
+        }.getOrDefault(emptySet())
+
+        val indexesRes = runCatching { rpc.call("pluginMarket/listIndexes", buildJsonObject {}) }.getOrNull()
+        val indexes = (indexesRes?.get("indexes") as? JsonArray).orEmpty().mapNotNull { el ->
+            (el as? JsonObject)?.str("url")?.takeIf { it.isNotBlank() }
+        }
+        if (indexes.isNotEmpty()) {
+            val out = mutableListOf<MarketPluginItem>()
+            val seen = HashSet<String>()
+            for (url in indexes) {
+                val searchArgs = buildJsonObject {
+                    put("url", url)
+                    put("query", buildJsonObject {
+                        if (query.isNotBlank()) put("text", query.trim())
+                        put("sort", buildJsonObject {
+                            put("kind", if (query.isBlank()) "index" else "relevance")
+                        })
+                        put("offset", 0)
+                        put("limit", 50)
+                    })
+                }
+                val searchRes = runCatching { rpc.call("pluginMarket/search", searchArgs) }.getOrNull() ?: continue
+                val entries = searchRes["entries"] as? JsonArray ?: continue
+                for (el in entries) {
+                    val o = el as? JsonObject ?: continue
+                    val pkgName = o.str("name") ?: o.str("id") ?: continue
+                    if (!seen.add(pkgName)) continue
+                    val versionsArr = o["versions"] as? JsonArray
+                    val defaultVer = o.str("defaultVersion") ?: o.str("version") ?: ""
+                    val pickedVersionObj = versionsArr?.firstNotNullOfOrNull { vEl ->
+                        val vo = vEl as? JsonObject ?: return@firstNotNullOfOrNull null
+                        if (defaultVer.isNotBlank() && vo.str("version") == defaultVer) vo else null
+                    } ?: versionsArr?.firstOrNull() as? JsonObject
+                    val installObj = pickedVersionObj?.get("install") as? JsonObject
+                    val installSpec = installObj?.str("spec")
+                        ?: o.str("installSpec")
+                        ?: pkgName
+                    val registry = installObj?.str("registry")
+                    val resolvedVersion = pickedVersionObj?.str("version") ?: defaultVer
+                    val installationObj = o["installation"] as? JsonObject
+                    val installStatus = installationObj?.str("status")
+                    val isInstalled = (installStatus != null && installStatus != "not-installed") ||
+                        pkgName in installedIds ||
+                        installSpec in installedIds
+                    val title = resolveLocalizedText(o["title"]).ifBlank { o.str("displayName") ?: pkgName }
+                    val desc = resolveLocalizedText(o["description"]).ifBlank { o.str("description") ?: "" }
+                    out += MarketPluginItem(
+                        id = pkgName,
+                        name = title,
+                        version = resolvedVersion,
+                        description = desc,
+                        installed = isInstalled,
+                        installSpec = installSpec,
+                        registry = registry,
+                    )
+                }
+            }
+            return out
+        }
+
         val args = buildJsonObject { if (query.isNotBlank()) put("query", query) }
         for (method in listOf("pluginManager/search", "pluginManager/catalog", "pluginMarket/list")) {
             val raw = runCatching { rpc.callRaw(method, args) }.getOrNull() ?: continue
@@ -2337,121 +2573,349 @@ class LiveSession(
                 val id = o.str("id") ?: o.str("name") ?: o.str("packageName") ?: return@mapNotNull null
                 MarketPluginItem(
                     id = id,
-                    name = o.str("displayName") ?: o.str("title") ?: o.str("name") ?: id,
+                    name = resolveLocalizedText(o["title"]).ifBlank { o.str("displayName") ?: o.str("name") ?: id },
                     version = o.str("version") ?: "",
-                    description = o.str("description") ?: "",
-                    installed = o.str("installed") == "true",
+                    description = resolveLocalizedText(o["description"]).ifBlank { o.str("description") ?: "" },
+                    installed = o.str("installed") == "true" || id in installedIds,
                 )
             }
         }
         return emptyList()
     }
 
-    /** 启用/停用指定插件。 */
-    suspend fun setUserPluginEnabled(pluginId: String, enabled: Boolean): Result<Unit> {
+    private fun extractChangeResultFailure(res: JsonObject, defaultMessage: String): String? {
+        val app = res.str("application") ?: return null
+        if (app != "failed" && app != "cancelled") return null
+        val errObj = res["error"] as? JsonObject
+        val pkgRes = res["packageResult"] as? JsonObject
+        val errCode = errObj?.str("code")
+        val pkgKind = pkgRes?.str("kind")
+        val friendlyCode = when (errCode) {
+            "already-installed" -> "该插件已安装"
+            "not-bundle" -> "该包不是有效的 DSH 插件包"
+            "invalid-spec" -> "插件包名称或安装地址格式无效"
+            "incompatible-version" -> "该插件版本与当前网关 DSH 版本不兼容"
+            "unsupported-platform" -> "该插件不支持当前宿主机平台"
+            "management-required" -> "核心管理插件受保护，不能移除"
+            "stale-approval" -> "构建脚本审批已失效，请重试"
+            "unexpected-package" -> "安装的包与预期插件不符"
+            else -> null
+        } ?: when (pkgKind) {
+            "not-found" -> "在源仓库中未找到该插件包"
+            "no-matching-version" -> "未找到匹配版本的插件包"
+            "network" -> "网关访问包仓库网络失败"
+            "timeout" -> "网关下载插件超时"
+            "pnpm-missing" -> "网关宿主机缺少 pnpm 环境"
+            "disk-full" -> "网关宿主机磁盘空间不足"
+            "permission" -> "网关宿主机目录无写入权限"
+            else -> null
+        }
+        return errObj?.str("diagnostic")?.takeIf { it.isNotBlank() }
+            ?: pkgRes?.str("error")?.takeIf { it.isNotBlank() }
+            ?: pkgRes?.str("output")?.takeIf { it.isNotBlank() }?.lines()?.lastOrNull { it.isNotBlank() }
+            ?: friendlyCode
+            ?: errCode?.takeIf { it.isNotBlank() }
+            ?: if (app == "cancelled") "操作已取消" else defaultMessage
+    }
+
+    /**
+     * 启用/停用指定插件包（对齐 DSH `pluginManager/setBundleEnabled`）：
+     * - 若目标官方扩展包处于 `availability == "missing"` 且有 `installTargetSpec`，启用时按 DSH `manager-store.ts` 自动走 `installBundle`；
+     * - 检查返回的 `ChangeResult.application`，若为 `"failed"` 则提取 `error.diagnostic` 报错。
+     */
+    suspend fun setUserPluginEnabled(
+        pluginId: String,
+        enabled: Boolean,
+        availability: String = "profile",
+        installTargetSpec: String? = null,
+    ): Result<Unit> {
         if (!::rpc.isInitialized) return Result.failure(IllegalStateException("RPC 尚未就绪"))
-        val args = buildJsonObject {
-            put("id", pluginId)
+        if (enabled && availability == "missing" && !installTargetSpec.isNullOrBlank()) {
+            return installUserPlugin(
+                packageSpec = installTargetSpec,
+                enabled = true,
+                saveExact = !installTargetSpec.startsWith("link:"),
+            )
+        }
+        val bundleArgs = buildJsonObject {
             put("name", pluginId)
             put("enabled", enabled)
         }
-        var lastErr: Throwable? = null
-        val methods = buildList {
-            add("pluginManager/setEnabled")
-            add(if (enabled) "pluginManager/enable" else "pluginManager/disable")
-            add("plugins/setEnabled")
+        val bundleRes = runCatching { rpc.call("pluginManager/setBundleEnabled", bundleArgs, timeoutMs = 30_000) }
+        if (bundleRes.isSuccess) {
+            val resObj = bundleRes.getOrThrow()
+            val errCode = (resObj["error"] as? JsonObject)?.str("code")
+            if (enabled && resObj.str("application") == "failed" && errCode == "not-installed") {
+                val targetSpec = installTargetSpec
+                    ?: fetchPluginBundles()?.officialBundles?.firstOrNull { it.id == pluginId }?.installTargetSpec
+                if (!targetSpec.isNullOrBlank()) {
+                    return installUserPlugin(
+                        packageSpec = targetSpec,
+                        enabled = true,
+                        saveExact = !targetSpec.startsWith("link:"),
+                    )
+                }
+            }
+            val failMsg = extractChangeResultFailure(resObj, "切换插件状态失败")
+            return if (failMsg != null) Result.failure(IllegalStateException(failMsg))
+            else Result.success(Unit)
         }
-        for (method in methods) {
-            val r = runCatching { rpc.call(method, args) }
-            if (r.isSuccess) return Result.success(Unit)
-            val err = r.exceptionOrNull()!!
-            lastErr = err
-            if (!isMethodUnavailableError(err)) return Result.failure(err)
+        val bundleErr = bundleRes.exceptionOrNull()!!
+        if (!isMethodUnavailableError(bundleErr)) {
+            return Result.failure(bundleErr)
         }
-        // 回退到 settings/mutate 写入 plugin-manager 命名空间
+
+        // 回退到单插件开关或 settings/mutate
+        val pluginRes = runCatching {
+            rpc.call("pluginManager/setPluginEnabled", buildJsonObject {
+                put("id", pluginId)
+                put("enabled", enabled)
+            })
+        }
+        if (pluginRes.isSuccess) {
+            val failMsg = extractChangeResultFailure(pluginRes.getOrThrow(), "切换插件状态失败")
+            return if (failMsg != null) Result.failure(IllegalStateException(failMsg))
+            else Result.success(Unit)
+        }
         val fallback = mutateSettings(
             ns = "plugin-manager",
-            ops = listOf(Triple("set", listOf("plugins", pluginId, "enabled"), JsonPrimitive(enabled))),
+            ops = listOf(Triple("set", listOf("bundles", pluginId, "enabled"), JsonPrimitive(enabled))),
         )
         if (fallback.isSuccess) return Result.success(Unit)
         if (tunnel != null) {
             val sshRes = tunnel.setUserPluginEnabled(pluginId, enabled)
             if (sshRes.isSuccess) return sshRes
         }
-        return Result.failure(lastErr ?: fallback.exceptionOrNull() ?: IllegalStateException("切换插件状态失败"))
+        return Result.failure(bundleErr)
     }
 
-    /** 启停用实验性或清单插件（尝试 `pluginInventory/setEnabled`、`plugin-manager` 或插件自身命名空间）。 */
+    /** 启停用内置/实验性插件条目（对齐 DSH `pluginManager/setPluginEnabled` 与 `pluginManager/setBundleEnabled`）。 */
     suspend fun setInventoryPluginEnabled(entryId: String, moduleName: String, enabled: Boolean): Result<Unit> {
         if (!::rpc.isInitialized) return Result.failure(IllegalStateException("RPC 尚未就绪"))
-        val args = buildJsonObject {
-            put("entryId", entryId)
-            put("moduleName", moduleName)
-            put("enabled", enabled)
+        if (moduleName in EXTENSION_BUNDLES || moduleName in MORE_BUNDLES || moduleName.endsWith("-bundle")) {
+            return setUserPluginEnabled(moduleName, enabled)
         }
-        for (method in listOf("pluginInventory/setEnabled", "pluginInventory/toggle", "pluginManager/setEnabled")) {
-            val r = runCatching { rpc.call(method, args) }
-            if (r.isSuccess) return Result.success(Unit)
-            val err = r.exceptionOrNull()!!
-            if (!isMethodUnavailableError(err)) return Result.failure(err)
+        val pluginRes = runCatching {
+            rpc.call("pluginManager/setPluginEnabled", buildJsonObject {
+                put("id", entryId)
+                put("enabled", enabled)
+            })
         }
+        if (pluginRes.isSuccess) {
+            val resObj = pluginRes.getOrThrow()
+            val failMsg = extractChangeResultFailure(resObj, "切换插件状态失败")
+            if (failMsg == null) return Result.success(Unit)
+        }
+        val bundleRes = setUserPluginEnabled(moduleName, enabled)
+        if (bundleRes.isSuccess) return bundleRes
         val bare = moduleName.substringAfterLast('/').removePrefix("dsh-")
         val nsRes = mutateSettings(
             ns = bare,
             ops = listOf(Triple("set", listOf("enabled"), JsonPrimitive(enabled))),
         )
         if (nsRes.isSuccess) return Result.success(Unit)
-        return setUserPluginEnabled(moduleName, enabled)
+        return bundleRes
     }
 
-    /** 下载并安装插件（优先 RPC，不可用时回退到 SSH 宿主机安装）。 */
-    suspend fun installUserPlugin(packageSpec: String): Result<Unit> {
+    /**
+     * 下载并安装插件包（对齐 DSH `pluginManager/installBundle`）：
+     * - 自动探测 `pluginManager/registries` + `pluginRegistryProbe/fastest`（国内自动优选 npmmirror）；
+     * - 完整透传 180s HTTP 读写超时（避免被旧 35s readTimeout 误杀），若网关反代超时则通过 `waitForInstall(requestId)` 无缝恢复结果；
+     * - 若返回 `application == "failed"` 且存在 `pendingBuilds`（`build-blocked`），自动携带 `approvedBuilds` 重试一次；
+     * - 网关不支持该 RPC 时回退到 SSH 宿主机安装。
+     */
+    suspend fun installUserPlugin(
+        packageSpec: String,
+        enabled: Boolean = true,
+        saveExact: Boolean = false,
+        preferredRegistry: String? = null,
+    ): Result<Unit> {
         if (!::rpc.isInitialized) return Result.failure(IllegalStateException("RPC 尚未就绪"))
         val spec = packageSpec.replace(Regex("[\\u200B-\\u200D\\uFEFF]"), "").trim()
         if (spec.isBlank()) return Result.failure(IllegalArgumentException("插件名称不能为空"))
-        val args = buildJsonObject {
+
+        val explicitRegistry = preferredRegistry?.trim()?.takeIf { it.isNotBlank() }
+        val fastestRegistry = explicitRegistry ?: runCatching {
+            val regInfo = rpc.call("pluginManager/registries", buildJsonObject {}, timeoutMs = 4_000)
+            val configured = regInfo.str("registry") ?: regInfo.str("configured")
+            val resolved = regInfo.str("resolved")
+            if (configured == null && resolved == "https://registry.npmjs.org/") {
+                val probe = rpc.call("pluginRegistryProbe/fastest", buildJsonObject {}, timeoutMs = 4_000)
+                probe.str("fastest")?.takeIf { it.isNotBlank() }
+            } else null
+        }.getOrNull()
+
+        val requestId = UUID.randomUUID().toString()
+        fun buildInstallArgs(approvedBuilds: List<String> = emptyList(), minimal: Boolean = false): JsonObject = buildJsonObject {
             put("spec", spec)
-            put("name", spec)
-            put("packageName", spec)
+            if (!minimal) {
+                put("options", buildJsonObject {
+                    put("enabled", enabled)
+                    if (saveExact) put("saveExact", true)
+                    put("requestId", requestId)
+                    if (!fastestRegistry.isNullOrBlank()) put("registry", fastestRegistry)
+                    if (approvedBuilds.isNotEmpty()) {
+                        put("approvedBuilds", buildJsonArray { approvedBuilds.forEach { add(JsonPrimitive(it)) } })
+                    }
+                })
+            }
         }
-        var lastErr: Throwable? = null
-        for (method in listOf("pluginManager/install", "plugins/install")) {
-            val r = runCatching { rpc.call(method, args, timeoutMs = 90_000) }
-            if (r.isSuccess) return Result.success(Unit)
-            val err = r.exceptionOrNull()!!
-            lastErr = err
-            if (!isMethodUnavailableError(err)) return Result.failure(err)
+
+        suspend fun recoverWaitResult(): JsonObject? {
+            repeat(24) { idx ->
+                if (idx > 0) delay(2_500)
+                val waitRes = runCatching {
+                    rpc.callRaw(
+                        endpoint = "pluginManager/waitForInstall",
+                        args = buildJsonObject { put("requestId", requestId) },
+                        timeoutMs = 30_000,
+                        retryOnTransportError = true,
+                    )
+                }.getOrNull()
+                if (waitRes is JsonObject && waitRes.containsKey("application")) {
+                    return waitRes
+                }
+                // null 代表宿主机的该次安装已经结束：检查是否已出现在已安装列表
+                if (waitRes != null) {
+                    val bundles = runCatching { fetchPluginBundles() }.getOrNull()
+                    val bareName = spec.substringBeforeLast('@').ifBlank { spec }
+                    val found = bundles?.userPlugins.orEmpty().any {
+                        it.id == spec || it.id == bareName || it.source == spec || spec in it.moduleNames
+                    } || bundles?.officialBundles.orEmpty().any {
+                        it.id == spec || it.installTargetSpec == spec
+                    }
+                    if (found) {
+                        return buildJsonObject {
+                            put("changed", true)
+                            put("application", "applied")
+                            put("stage", "enable")
+                            put("target", bareName)
+                        }
+                    }
+                    return null
+                }
+            }
+            return null
+        }
+
+        var r = runCatching {
+            rpc.call(
+                endpoint = "pluginManager/installBundle",
+                args = buildInstallArgs(),
+                timeoutMs = 180_000,
+                retryOnTransportError = false,
+            )
+        }
+        if (r.isFailure) {
+            val firstErr = r.exceptionOrNull()!!
+            val msg = firstErr.message.orEmpty()
+            if (msg.contains("arguments-invalid", ignoreCase = true) || msg.contains("bad-request", ignoreCase = true)) {
+                r = runCatching {
+                    rpc.call("pluginManager/installBundle", buildInstallArgs(minimal = true), timeoutMs = 180_000, retryOnTransportError = false)
+                }
+            } else if (firstErr is DshRpc.ProtocolException) {
+                // Gateway 反代超时或连接断流时，通过 waitForInstall(requestId) 拉取正在进行的安装结果
+                recoverWaitResult()?.let { recovered -> r = Result.success(recovered) }
+            }
+        }
+        if (r.isSuccess) {
+            var resObj = r.getOrThrow()
+            if (resObj.str("application") == "failed") {
+                val pendingBuilds = (resObj["pendingBuilds"] as? JsonArray)
+                    ?.mapNotNull { (it as? JsonPrimitive)?.content?.takeIf(String::isNotBlank) }
+                    .orEmpty()
+                if (pendingBuilds.isNotEmpty()) {
+                    val retry = runCatching {
+                        rpc.call(
+                            endpoint = "pluginManager/installBundle",
+                            args = buildInstallArgs(approvedBuilds = pendingBuilds),
+                            timeoutMs = 180_000,
+                            retryOnTransportError = false,
+                        )
+                    }
+                    if (retry.isSuccess) {
+                        resObj = retry.getOrThrow()
+                    }
+                }
+            }
+            val failMsg = extractChangeResultFailure(resObj, "下载安装插件失败")
+            return if (failMsg != null) Result.failure(IllegalStateException(failMsg))
+            else Result.success(Unit)
+        }
+
+        val err = r.exceptionOrNull()!!
+        if (!isMethodUnavailableError(err)) {
+            return Result.failure(err)
         }
         if (tunnel != null) {
             return tunnel.installUserPlugin(spec)
         }
         return Result.failure(
-            IllegalStateException("当前直连网关不支持远程安装插件，请使用 SSH 连接或在宿主机安装 (${lastErr?.message.orEmpty()})"),
+            IllegalStateException("当前直连网关不支持远程安装插件，请使用 SSH 连接或在宿主机安装 (${err.message.orEmpty()})"),
         )
     }
 
-    /** 删除（卸载）已安装的插件（优先 RPC，不可用时回退到 SSH 宿主机卸载）。 */
+    /** 删除（卸载）已安装的插件包（对齐 DSH `pluginManager/removeBundle`）。 */
     suspend fun uninstallUserPlugin(pluginId: String): Result<Unit> {
         if (!::rpc.isInitialized) return Result.failure(IllegalStateException("RPC 尚未就绪"))
-        val args = buildJsonObject {
-            put("id", pluginId)
-            put("name", pluginId)
-            put("packageName", pluginId)
+        val args = buildJsonObject { put("name", pluginId) }
+        val r = runCatching { rpc.call("pluginManager/removeBundle", args, timeoutMs = 60_000) }
+        if (r.isSuccess) {
+            val resObj = r.getOrThrow()
+            val failMsg = extractChangeResultFailure(resObj, "删除插件失败")
+            return if (failMsg != null) Result.failure(IllegalStateException(failMsg))
+            else Result.success(Unit)
         }
-        var lastErr: Throwable? = null
-        for (method in listOf("pluginManager/uninstall", "pluginManager/remove", "plugins/uninstall")) {
-            val r = runCatching { rpc.call(method, args, timeoutMs = 45_000) }
-            if (r.isSuccess) return Result.success(Unit)
-            val err = r.exceptionOrNull()!!
-            lastErr = err
-            if (!isMethodUnavailableError(err)) return Result.failure(err)
+        val err = r.exceptionOrNull()!!
+        if (!isMethodUnavailableError(err)) {
+            return Result.failure(err)
         }
         if (tunnel != null) {
             return tunnel.uninstallUserPlugin(pluginId)
         }
         return Result.failure(
-            IllegalStateException("当前直连网关不支持远程删除插件，请使用 SSH 连接或在宿主机卸载 (${lastErr?.message.orEmpty()})"),
+            IllegalStateException("当前直连网关不支持远程删除插件，请使用 SSH 连接或在宿主机卸载 (${err.message.orEmpty()})"),
         )
+    }
+
+    /**
+     * 读取插件详细介绍文档（对齐 DSH `pluginManager/readBundleDetail`）：
+     * - `name`：包名（如 `@deepseek-ai/dsh-experimental-auto-review` 或第三方插件 id）
+     * - `language`：如 `zh-CN`，DSH 服务端自动按语言前缀回退到英文 README
+     * - `options.npmFileSources`：未本地展开的包按需指定 npm 文件镜像源
+     */
+    suspend fun fetchPluginBundleDetail(
+        bundleName: String,
+        fromNpm: Boolean = false,
+    ): Result<PluginBundleDetail> {
+        if (!::rpc.isInitialized) return Result.failure(IllegalStateException("RPC 尚未就绪"))
+        val cleanName = bundleName.trim()
+        if (cleanName.isBlank()) return Result.failure(IllegalArgumentException("插件名不能为空"))
+        val sources = buildList {
+            if (fromNpm) {
+                val fastest = runCatching {
+                    rpc.callRaw("pluginRegistryProbe/fastest", buildJsonObject {}, timeoutMs = 4_000)
+                }.getOrNull()
+                val rawFastest = (fastest as? JsonPrimitive)?.content.orEmpty()
+                if (rawFastest.contains("npmmirror", ignoreCase = true) || rawFastest.contains("npm.taobao", ignoreCase = true)) {
+                    add("npmmirror")
+                }
+            }
+        }
+        val lang = java.util.Locale.getDefault().toLanguageTag().ifBlank { "zh-CN" }
+        val args = buildJsonObject {
+            put("name", cleanName)
+            put("language", lang)
+            put("options", buildJsonObject {
+                put("npmFileSources", buildJsonArray {
+                    sources.forEach { add(JsonPrimitive(it)) }
+                })
+            })
+        }
+        return runCatching {
+            val res = rpc.call("pluginManager/readBundleDetail", args, timeoutMs = 20_000)
+            parseBundleDetailStatic(res)
+        }
     }
 
     /**
@@ -2472,6 +2936,9 @@ class LiveSession(
                     "credentials/record-updated",
                     "llm/adapters-updated",
                     "llm/models-updated",
+                    // 插件包与插件市场变更
+                    "plugin-manager/changed",
+                    "plugin-market/changed",
                     // 账号登录态与预设/权限目录变更
                     "deepseek-account/session-expired",
                     "agent-preset/selected",
@@ -2853,15 +3320,42 @@ class LiveSession(
         text: String,
         images: List<OutImage> = emptyList(),
         files: List<OutFile> = emptyList(),
+        modeOverride: String? = null,
     ): String {
-        // 乐观插入放在最前（0ms 本地视觉立即生效），哪怕当前 sessionId 尚待建立也不阻塞界面气泡显示
+        val isBusy = _runningFlow.value || transcript.running
+        val rawMode = (modeOverride ?: promptMode).let { if (it == "steer") "steer" else "queue" }
+        val effectiveMode = if (isBusy) rawMode else "queue"
+        val id = "req-${seq.incrementAndGet()}-${UUID.randomUUID()}"
         val localKey = "opt-${UUID.randomUUID()}"
-        optimistic.add(Optimistic(localKey, text, images.size, files.size))
-        emitItemsChanged(force = true)
+
+        // 空闲态立即渲染乐观 User 气泡（0ms 响应）；运行中排队/插话先进入 QueueDock 状态条，避免聊天末尾卡着重复气泡
+        var addedToQueue = false
+        if (isBusy) {
+            addedToQueue = true
+            pendingQueueSubmissions.add(
+                QueuedMessageItem(
+                    id = id,
+                    text = text,
+                    imageCount = images.size,
+                    fileCount = files.size,
+                    editable = false,
+                    placement = if (effectiveMode == "steer") "steering" else "sending",
+                    requestId = id,
+                )
+            )
+            publishQueue()
+        } else {
+            optimistic.add(Optimistic(localKey, text, images.size, files.size))
+            emitItemsChanged(force = true)
+        }
 
         if (sessionId.isBlank()) {
             val opened = openSession(null, clearOptimistic = false)
             if (!opened || sessionId.isBlank()) {
+                if (addedToQueue) {
+                    pendingQueueSubmissions.removeAll { it.requestId == id }
+                    publishQueue()
+                }
                 throw IllegalStateException("未打开会话且新建会话失败")
             }
         }
@@ -2869,6 +3363,10 @@ class LiveSession(
         // 发送前确认链路与 follow 存活：若退后台或网络切换导致 WS 假连，先温和唤醒自愈再重挂 follow
         if (!::mux.isInitialized || !::rpc.isInitialized) {
             if (!startReady()) {
+                if (addedToQueue) {
+                    pendingQueueSubmissions.removeAll { it.requestId == id }
+                    publishQueue()
+                }
                 throw IllegalStateException("网关连接尚未就绪")
             }
         }
@@ -2877,18 +3375,21 @@ class LiveSession(
             awaitReady(12_000)
         }
         if (!::rpc.isInitialized) {
+            if (addedToQueue) {
+                pendingQueueSubmissions.removeAll { it.requestId == id }
+                publishQueue()
+            }
             throw IllegalStateException("RPC 通道尚未初始化")
         }
         if (sessionId.isNotBlank() && followJobs.none { it.isActive }) {
             runCatching { resyncFollow(force = false) }
         }
-        val id = "req-${seq.incrementAndGet()}-${UUID.randomUUID()}"
         val b64 = java.util.Base64.getEncoder()
         val args = buildJsonObject {
             put("request", buildJsonObject {
                 put("requestId", id)
                 put("sessionId", sessionId)
-                put("mode", promptMode)
+                put("mode", effectiveMode)
                 put("content", buildJsonArray {
                     if (text.isNotBlank()) add(buildJsonObject { put("type", "text"); put("text", text) })
                     for (img in images) {
@@ -2908,9 +3409,112 @@ class LiveSession(
                 })
             })
         }
-        rpc.call("session/prompt", args)
+        val turnBefore = activeTurnEpoch
+        try {
+            rpc.call("session/prompt", args)
+        } catch (t: Throwable) {
+            if (addedToQueue) {
+                pendingQueueSubmissions.removeAll { it.requestId == id }
+                publishQueue()
+            }
+            throw t
+        }
+        if (addedToQueue) {
+            if (effectiveMode == "steer") {
+                // DSH `agent.steer()` 仅将消息写入 inbox.nextStep，不会主动中断正在流式输出的长文本步骤；
+                // 对齐「立即插话」语义：若仍处于提交前的同一运行回合，立即发送 keepInbox=true 的取消请求，
+                // 让当前流式生成立刻中断并保留 inbox，立即切换执行本次插话消息。
+                interruptCurrentTurnForSteer(turnBefore, requestId = id)
+            }
+            scope.launch {
+                runCatching { refreshProjections() }
+                // 若在提交瞬间刚好结束回合、消息已直接作为新回合执行，清理临时发送占位
+                kotlinx.coroutines.delay(400)
+                if (pendingQueueSubmissions.any { it.requestId == id } && !_runningFlow.value) {
+                    pendingQueueSubmissions.removeAll { it.requestId == id }
+                    publishQueue()
+                }
+            }
+        }
         return id
     }
+
+    private suspend fun interruptCurrentTurnForSteer(turnEpochBefore: Int, requestId: String? = null) {
+        if (!(_runningFlow.value || transcript.running)) return
+        if (activeTurnEpoch != turnEpochBefore) return
+        if (requestId != null) {
+            val stillPending = pendingQueueSubmissions.any { it.requestId == requestId } ||
+                projectedInboxItems.any { it.requestId == requestId } ||
+                projectedInboxItems.isEmpty()
+            if (!stillPending) return
+        }
+        runCatching { cancel() }
+    }
+
+    /** 操作排队中的消息：edit（修改纯文本）/ remove（移除）/ steer（转为立即插话），对齐 `session/updateQueue`。 */
+    suspend fun updateQueueItem(itemId: String, kind: String, editedText: String? = null): Result<Unit> = withContext(Dispatchers.IO) {
+        val sid = sessionId
+        if (sid.isBlank() || itemId.isBlank() || !::rpc.isInitialized) {
+            return@withContext Result.failure(IllegalStateException("会话未就绪"))
+        }
+        val actionObj = when (kind) {
+            "edit" -> {
+                val txt = editedText?.trim().orEmpty()
+                if (txt.isEmpty()) return@withContext Result.failure(IllegalArgumentException("消息内容不能为空"))
+                buildJsonObject {
+                    put("kind", "edit")
+                    put("content", buildJsonArray {
+                        add(buildJsonObject {
+                            put("type", "text")
+                            put("text", txt)
+                        })
+                    })
+                }
+            }
+            "remove" -> buildJsonObject { put("kind", "remove") }
+            "steer" -> buildJsonObject { put("kind", "steer") }
+            else -> return@withContext Result.failure(IllegalArgumentException("未知队列动作：$kind"))
+        }
+        val turnBefore = activeTurnEpoch
+        val res = runCatching {
+            rpc.call("session/updateQueue", buildJsonObject {
+                put("request", buildJsonObject {
+                    put("sessionId", sid)
+                    put("itemId", itemId)
+                    put("action", actionObj)
+                })
+            })
+        }
+        res.onSuccess {
+            if (kind == "steer") {
+                interruptCurrentTurnForSteer(turnBefore)
+            }
+            runCatching { refreshProjections() }
+        }.onFailure { err ->
+            val msg = err.message.orEmpty()
+            if (msg.contains("queue-item-not-found") || msg.contains("steer-unavailable")) {
+                runCatching { refreshProjections() }
+                if (kind == "steer") return@withContext Result.success(Unit)
+            }
+        }.map { }
+    }
+
+    /** 按 FIFO 顺序将当前所有排队的 next-turn 消息转为立即插话（对齐 DSH `InputHub.steerQueue`）。 */
+    suspend fun steerAllQueued(): Result<Unit> = withContext(Dispatchers.IO) {
+        val queued = projectedInboxItems.filter { it.placement == "queued" }
+        val turnBefore = activeTurnEpoch
+        for (item in queued) {
+            val r = updateQueueItem(item.id, "steer")
+            if (r.isFailure) return@withContext r
+        }
+        if (queued.isNotEmpty()) {
+            interruptCurrentTurnForSteer(turnBefore)
+        }
+        Result.success(Unit)
+    }
+
+    private fun parseInboxProjection(inboxObj: JsonObject?): List<QueuedMessageItem> =
+        parseInboxProjectionStatic(inboxObj)
 
     /** 发送失败：把乐观项原地转成可见错误提示，用户可重新输入。 */
     suspend fun notifySendFailed(
@@ -3279,15 +3883,26 @@ class LiveSession(
                     data = ev["data"] as? JsonObject ?: JsonObject(emptyMap()),
                 )
                 transcript.applyEvent(e)
-                // follow 回灌真实用户消息 → 移除对应的乐观项（避免同一句显示两遍）
+                if (e.type == "turn/start" || e.type == "turn/end") {
+                    activeTurnEpoch += 1
+                }
+                // follow 回灌真实用户消息 → 移除对应的乐观项与本地队列占位（避免同一句显示两遍）
                 if (e.type == "user/message" &&
                     (e.data["source"] as? JsonObject)?.str("kind") == "user"
                 ) {
-                    confirmOptimistic(
-                        mdTextOf(e.data),
-                        mdImageCountOf(e.data),
-                        mdFileCountOf(e.data),
-                    )
+                    val mText = mdTextOf(e.data)
+                    val mImgs = mdImageCountOf(e.data)
+                    val mFiles = mdFileCountOf(e.data)
+                    confirmOptimistic(mText, mImgs, mFiles)
+                    val mRpcId = (e.data["source"] as? JsonObject)?.str("rpcId")
+                    val removedPending = pendingQueueSubmissions.removeAll { p ->
+                        (mRpcId != null && p.requestId == mRpcId) ||
+                            (p.text == mText && p.imageCount == mImgs && p.fileCount == mFiles)
+                    }
+                    if (removedPending) publishQueue()
+                }
+                if (e.type == "agent/inbox/spliced") {
+                    scope.launch { runCatching { refreshProjections() } }
                 }
                 // 卡片事件：投影 + 工具行双通道。
                 // 投影（userQuestions/actionCards）只收录 timed 版 ask_user_question，
@@ -3460,5 +4075,264 @@ class LiveSession(
         fun localizePermissionOptions(options: List<PermissionOption>): List<PermissionOption> =
             if (options.isEmpty()) defaultPermissionOptions
             else options.map { localizePermissionOption(it.value, it.name, it.description) }
+
+        /** DSH `dsh-official-bundles/src/plugin-manager.ts`：不对外展示的底层应用宿主包。 */
+        val HIDDEN_BUNDLES: Set<String> = setOf(
+            "@deepseek-ai/dsh-base",
+            "@deepseek-ai/dsh-web-app",
+            "@deepseek-ai/dsh-headless",
+            "@deepseek-ai/dsh-sdk-app",
+            "@deepseek-ai/dsh-acp-app",
+            "@deepseek-ai/dsh-sdk-minimal",
+            "@deepseek-ai/dsh-experimental-terminal-bundle",
+            "@deepseek-ai/dsh-experimental-tool-worktree",
+        )
+
+        /** DSH `PluginManagerPage.tsx`：默认优先展示的官方实验性扩展包。 */
+        val EXTENSION_BUNDLES: List<String> = listOf(
+            "@deepseek-ai/dsh-experimental-voice-input-bundle",
+            "@deepseek-ai/dsh-experimental-plugin-market-bundle",
+            "@deepseek-ai/dsh-experimental-auto-review",
+        )
+
+        /** DSH `dsh-official-bundles`：点击「更多」后展开的官方可选扩展包（未启用时默认在主列表收起）。 */
+        val MORE_BUNDLES: List<String> = listOf(
+            "@deepseek-ai/dsh-personalized-recommendations",
+            "@deepseek-ai/dsh-experimental-inspector-profile",
+            "@deepseek-ai/dsh-cua-bundle",
+            "@deepseek-ai/dsh-experimental-cot-translation-bundle",
+            "@deepseek-ai/dsh-experimental-session-search",
+            "@deepseek-ai/dsh-experimental-session-titles-bundle",
+            "@deepseek-ai/dsh-experimental-badge-skill-bundle",
+            "@deepseek-ai/dsh-experimental-ralph-bundle",
+            "@deepseek-ai/dsh-deepseek-chat-import",
+            "@deepseek-ai/dsh-subagent-codex",
+            "@deepseek-ai/dsh-subagent-claude-code",
+            "@deepseek-ai/dsh-subagent-claude",
+            "@deepseek-ai/dsh-experimental-mcp",
+            "@deepseek-ai/dsh-experimental-browser-agent",
+        )
+
+        private val OFFICIAL_BUNDLE_ZH_TITLES: Map<String, Pair<String, String>> = mapOf(
+            "@deepseek-ai/dsh-experimental-voice-input-bundle" to (
+                "语音输入" to "使用本地 SenseVoice 模型将麦克风语音转写到输入框中"
+            ),
+            "@deepseek-ai/dsh-experimental-plugin-market-bundle" to (
+                "自定义插件索引" to "浏览自定义插件索引，在确认后安装其中列出的包。"
+            ),
+            "@deepseek-ai/dsh-experimental-auto-review" to (
+                "自动审批审查" to "开启智能模式（自动审批），使用大模型评估工具调用风险，自动放行安全操作并拦截高危操作。"
+            ),
+            "@deepseek-ai/dsh-subagent-codex" to (
+                "Codex 子智能体" to "使用 Codex 原生认证和设置委派单个任务。"
+            ),
+            "@deepseek-ai/dsh-subagent-claude-code" to (
+                "Claude Code 子智能体" to "使用 Claude Code 原生认证和设置委派单个任务。"
+            ),
+            "@deepseek-ai/dsh-subagent-claude" to (
+                "Claude Code 子智能体" to "使用 Claude Code 原生认证和设置委派单个任务。"
+            ),
+            "@deepseek-ai/dsh-experimental-mcp" to (
+                "MCP" to "连接外部 Model Context Protocol (MCP) 工具与资源服务器。"
+            ),
+            "@deepseek-ai/dsh-experimental-browser-agent" to (
+                "浏览器智能体" to "赋予 Agent 自动控制与浏览网页的能力。"
+            ),
+        )
+
+        /** 解析 DSH `LocalizedText`（既可能是纯字符串，也可能是 `{ "zh": "...", "en": "..." }` 对象）。 */
+        fun resolveLocalizedText(
+            el: kotlinx.serialization.json.JsonElement?,
+            preferZh: Boolean = true,
+        ): String {
+            if (el == null) return ""
+            if (el is JsonPrimitive) {
+                return el.content.takeIf { it != "null" }.orEmpty().trim()
+            }
+            if (el is JsonObject) {
+                val keys = if (preferZh) {
+                    listOf("zh-CN", "zh-Hans", "zh", "en", "en-US")
+                } else {
+                    listOf("en", "en-US", "zh-CN", "zh-Hans", "zh")
+                }
+                for (k in keys) {
+                    val v = (el[k] as? JsonPrimitive)?.content?.takeIf { it.isNotBlank() && it != "null" }
+                    if (v != null) return v.trim()
+                }
+                for ((_, v) in el) {
+                    val s = (v as? JsonPrimitive)?.content?.takeIf { it.isNotBlank() && it != "null" }
+                    if (s != null) return s.trim()
+                }
+            }
+            return ""
+        }
+
+        /**
+         * 解析 `pluginManager/listBundles` 返回的 `BundleInfo[]`（同时兼容旧字典/数组格式），
+         * 1:1 复刻 DSH `PluginManagerPage.tsx` 的可见性过滤、官方实验包排序与用户已安装插件分组。
+         */
+        fun parsePluginBundles(raw: kotlinx.serialization.json.JsonElement): PluginBundlesResult {
+            fun JsonObject.strVal(k: String): String? =
+                (this[k] as? JsonPrimitive)?.content?.takeIf { it.isNotEmpty() && it != "null" }
+            fun JsonObject.boolVal(k: String): Boolean? =
+                (this[k] as? JsonPrimitive)?.let { p ->
+                    p.booleanOrNull ?: when (p.content) {
+                        "true" -> true
+                        "false" -> false
+                        else -> null
+                    }
+                }
+
+            fun parseRow(o: JsonObject, fallbackId: String? = null): UserPluginItem? {
+                val id = o.strVal("name") ?: o.strVal("id") ?: o.strVal("packageName") ?: fallbackId ?: return null
+                if (id in HIDDEN_BUNDLES) return null
+                val official = o.boolVal("official") ?: id.startsWith("@deepseek-ai/")
+                val enabled = o.boolVal("enabled") ?: true
+                val installed = o.boolVal("installed") ?: true
+                val availability = o.strVal("availability") ?: if (installed) "profile" else "missing"
+                val installTargetSpec = (o["installTarget"] as? JsonObject)?.strVal("spec")
+                val removable = o.boolVal("removable") ?: !official
+                val isMoreBundle = id in MORE_BUNDLES
+                val listedByDefault = if (isMoreBundle) false else (o.boolVal("listedByDefault") ?: true)
+                val rows = (o["rows"] as? JsonArray).orEmpty().mapNotNull { it as? JsonObject }
+                val anyRowEnabled = rows.any { it.boolVal("enabled") == true }
+                val meta = o["meta"] as? JsonObject
+                val errObj = (o["error"] as? JsonObject) ?: (meta?.get("error") as? JsonObject)
+                val errorDiagnostic = errObj?.strVal("diagnostic") ?: errObj?.strVal("code") ?: ""
+
+                // 对齐 DSH PluginManagerPage.tsx 可见性规则（MORE_BUNDLES 默认收起在「更多」中，但需保留在列表中供展开）
+                val visible = (listedByDefault || isMoreBundle || enabled || installed || anyRowEnabled) &&
+                    (installed || official || errorDiagnostic.isNotBlank())
+                if (!visible) return null
+
+                val zhFallback = OFFICIAL_BUNDLE_ZH_TITLES[id]
+                val metaTitle = resolveLocalizedText(meta?.get("title"))
+                    .ifBlank { resolveLocalizedText(o["title"]) }
+                    .ifBlank { o.strVal("displayName").orEmpty() }
+                val displayName = when {
+                    metaTitle.isNotBlank() && metaTitle != id -> metaTitle
+                    zhFallback != null -> zhFallback.first
+                    else -> DshSettingsSnapshot.localizedPluginTitle(id, metaTitle.ifBlank { id })
+                }
+
+                val metaDesc = resolveLocalizedText(meta?.get("description"))
+                    .ifBlank { resolveLocalizedText(o["description"]) }
+                val description = when {
+                    metaDesc.isNotBlank() -> metaDesc
+                    zhFallback != null -> zhFallback.second
+                    else -> ""
+                }
+
+                val moduleNames = buildList {
+                    add(id)
+                    rows.forEach { r -> r.strVal("moduleName")?.let(::add) }
+                }.distinct()
+
+                return UserPluginItem(
+                    id = id,
+                    name = displayName,
+                    version = o.strVal("version") ?: "",
+                    description = description,
+                    enabled = enabled,
+                    source = o.strVal("source") ?: "",
+                    official = official,
+                    installed = installed,
+                    availability = availability,
+                    installTargetSpec = installTargetSpec,
+                    removable = removable,
+                    listedByDefault = listedByDefault,
+                    errorDiagnostic = errorDiagnostic,
+                    moduleNames = moduleNames,
+                )
+            }
+
+            val allItems: List<UserPluginItem> = when (raw) {
+                is JsonArray -> raw.mapNotNull { (it as? JsonObject)?.let(::parseRow) }
+                is JsonObject -> {
+                    val arr = (raw["bundles"] ?: raw["plugins"] ?: raw["entries"] ?: raw["items"] ?: raw["installed"]) as? JsonArray
+                    if (arr != null) {
+                        arr.mapNotNull { (it as? JsonObject)?.let(::parseRow) }
+                    } else {
+                        raw.entries.mapNotNull { (k, v) ->
+                            (v as? JsonObject)?.let { parseRow(it, k) }
+                        }
+                    }
+                }
+                else -> emptyList()
+            }
+
+            val officialRaw = allItems.filter { it.official }
+            val byId = officialRaw.associateBy { it.id }
+            val extOrdered = EXTENSION_BUNDLES.mapNotNull { byId[it] }
+            val moreOrdered = MORE_BUNDLES.mapNotNull { byId[it] }
+            val knownSet = (EXTENSION_BUNDLES + MORE_BUNDLES).toHashSet()
+            val otherOfficial = officialRaw.filter { it.id !in knownSet }
+            val officialBundles = extOrdered + otherOfficial + moreOrdered
+
+            val userPlugins = allItems.filter { !it.official }
+            return PluginBundlesResult(
+                officialBundles = officialBundles,
+                userPlugins = userPlugins,
+            )
+        }
+
+        /** 解析服务端 `inbox` 投影（`next-step` 即将插话与 `next-turn` 排队消息）。 */
+        internal fun parseInboxProjectionStatic(inboxObj: JsonObject?): List<QueuedMessageItem> {
+            if (inboxObj == null) return emptyList()
+            fun JsonObject.strVal(key: String): String? =
+                (get(key) as? JsonPrimitive)?.let { runCatching { it.content }.getOrNull() }?.takeIf { it.isNotBlank() && it != "null" }
+            val out = mutableListOf<QueuedMessageItem>()
+            fun parseList(arr: JsonArray?, placement: String) {
+                if (arr == null) return
+                for (el in arr) {
+                    val o = el as? JsonObject ?: continue
+                    val id = o.strVal("id") ?: continue
+                    val blocks = o["content"] as? JsonArray ?: o["blocks"] as? JsonArray
+                    var textOnly = true
+                    val sb = StringBuilder()
+                    var imgCount = 0
+                    var fileCount = 0
+                    blocks?.forEach { bEl ->
+                        val bo = bEl as? JsonObject ?: return@forEach
+                        when (bo.strVal("type")) {
+                            "text" -> sb.append(bo.strVal("text") ?: "")
+                            "image" -> { textOnly = false; imgCount++ }
+                            "file" -> { textOnly = false; fileCount++ }
+                            else -> textOnly = false
+                        }
+                    }
+                    val source = o["source"] as? JsonObject
+                    val rpcId = source?.strVal("rpcId")
+                    out += QueuedMessageItem(
+                        id = id,
+                        text = sb.toString().trim(),
+                        imageCount = imgCount,
+                        fileCount = fileCount,
+                        editable = placement == "queued" && textOnly && sb.isNotBlank(),
+                        placement = placement,
+                        requestId = rpcId,
+                    )
+                }
+            }
+            parseList(inboxObj["next-step"] as? JsonArray, "steering")
+            parseList(inboxObj["next-turn"] as? JsonArray, "queued")
+            return out
+        }
+
+        /** 解析 `pluginManager/readBundleDetail` 返回结果（found / none）。 */
+        internal fun parseBundleDetailStatic(res: JsonObject): PluginBundleDetail {
+            fun JsonObject.strVal(key: String): String? =
+                (get(key) as? JsonPrimitive)?.let { runCatching { it.content }.getOrNull() }?.takeIf { it.isNotBlank() && it != "null" }
+            return if (res.strVal("status") == "found") {
+                PluginBundleDetail(
+                    found = true,
+                    origin = res.strVal("origin").orEmpty(),
+                    path = res.strVal("path").orEmpty(),
+                    markdown = res.strVal("markdown").orEmpty(),
+                )
+            } else {
+                PluginBundleDetail(found = false)
+            }
+        }
     }
 }

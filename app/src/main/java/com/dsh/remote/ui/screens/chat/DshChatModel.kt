@@ -161,13 +161,23 @@ object DshChatModel {
 
     // ---- 分组构建（对齐 process-groups.ts） ----
 
+    private data class PrefixFlowCache(
+        val splitIdx: Int,
+        val transcriptView: String,
+        val firstItem: ChatItem,
+        val lastPrefixItem: ChatItem,
+        val entries: List<FlowEntry>,
+    )
+
+    @Volatile private var prefixFlowCache: PrefixFlowCache? = null
+
     fun buildFlowEntries(
         items: List<ChatItem>,
         sessionRunning: Boolean,
         transcriptView: String = "detailed",
         foldedReplies: String = "all",
     ): List<FlowEntry> {
-        val out = mutableListOf<FlowEntry>()
+        val out = ArrayList<FlowEntry>(items.size)
         val pending = mutableListOf<GroupMember>()
         var pendingTurn = 0
 
@@ -200,7 +210,7 @@ object DshChatModel {
             pending.clear()
         }
 
-        for (item in items) {
+        fun processItem(item: ChatItem) {
             if (pending.isNotEmpty() && item.turn != 0 && pendingTurn != 0 && item.turn != pendingTurn) {
                 flush(closed = true)
             }
@@ -247,6 +257,42 @@ object DshChatModel {
                     pending += GroupMember.Context(item)
                 }
             }
+        }
+
+        // 流式增量优化：最后一条真实 User 消息之前的历史轮次在当前轮流式吐字期间完全固定，
+        // 遇到 Kind.User 必定 flush(closed = true)，因此可在 splitIdx 处安全切分并缓存历史前缀。
+        val splitIdx = items.indexOfLast { it.kind == Kind.User && !it.optimistic }
+        var startIdx = 0
+        if (splitIdx > 0) {
+            val first = items[0]
+            val lastPrefix = items[splitIdx - 1]
+            val cached = prefixFlowCache
+            if (cached != null &&
+                cached.splitIdx == splitIdx &&
+                cached.transcriptView == transcriptView &&
+                cached.firstItem === first &&
+                cached.lastPrefixItem === lastPrefix
+            ) {
+                out.addAll(cached.entries)
+                startIdx = splitIdx
+            } else {
+                for (i in 0 until splitIdx) {
+                    processItem(items[i])
+                }
+                flush(closed = true)
+                prefixFlowCache = PrefixFlowCache(
+                    splitIdx = splitIdx,
+                    transcriptView = transcriptView,
+                    firstItem = first,
+                    lastPrefixItem = lastPrefix,
+                    entries = out.toList(),
+                )
+                startIdx = splitIdx
+            }
+        }
+
+        for (i in startIdx until items.size) {
+            processItem(items[i])
         }
         flush(closed = !sessionRunning)
 
@@ -353,6 +399,11 @@ object DshChatModel {
         "target", "action", "status",
     )
 
+    private val WHITESPACE_REGEX = Regex("\\s+")
+    private val FALLBACK_KEY_REGEXES: List<Regex> = listOf(
+        "description", "command", "query", "url", "file_path", "path", "pattern",
+    ).map { key -> Regex(""""$key"\s*:\s*"([^"\\]*(?:\\.[^"\\]*)*)"""") }
+
     fun liveToolDetail(name: String, argsRaw: String): String {
         val obj = parseJsonObj(argsRaw)
         if (obj != null) {
@@ -363,7 +414,7 @@ object DshChatModel {
                     else -> extractStringOrList(el)
                 }
                 if (!extracted.isNullOrBlank()) {
-                    return extracted.replace(Regex("\\s+"), " ").trim().take(120)
+                    return extracted.replace(WHITESPACE_REGEX, " ").trim().take(120)
                 }
             }
         }
@@ -382,9 +433,9 @@ object DshChatModel {
     private fun toolSummaryFallback(name: String, argsRaw: String): String {
         val trimmed = argsRaw.trim()
         if (trimmed.isEmpty()) return ""
-        // 流式 JSON 未闭合时尝试用正则抓 description / command / query / path
-        for (key in listOf("description", "command", "query", "url", "file_path", "path", "pattern")) {
-            val m = Regex(""""$key"\s*:\s*"([^"\\]*(?:\\.[^"\\]*)*)""").find(trimmed)
+        // 流式 JSON 未闭合时使用预编译正则抓 description / command / query / path
+        for (regex in FALLBACK_KEY_REGEXES) {
+            val m = regex.find(trimmed)
             if (m != null) {
                 val v = m.groupValues[1].replace("\\n", " ").replace("\\\"", "\"").trim()
                 if (v.isNotEmpty()) return v.take(120)
@@ -639,9 +690,25 @@ object DshChatModel {
         }
     }
 
+    private val jsonObjCacheLock = Any()
+    private val jsonObjCache = object : LinkedHashMap<String, JsonObject?>(128, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, JsonObject?>?): Boolean = size > 256
+    }
+
     private fun parseJsonObj(raw: String): JsonObject? {
         if (raw.isBlank()) return null
-        return runCatching { json.parseToJsonElement(raw) as? JsonObject }.getOrNull()
+        val trimmed = raw.trim()
+        if (!trimmed.startsWith("{") || !trimmed.endsWith("}")) return null
+        synchronized(jsonObjCacheLock) {
+            if (jsonObjCache.containsKey(trimmed)) {
+                return jsonObjCache[trimmed]
+            }
+        }
+        val parsed = runCatching { json.parseToJsonElement(trimmed) as? JsonObject }.getOrNull()
+        synchronized(jsonObjCacheLock) {
+            jsonObjCache[trimmed] = parsed
+        }
+        return parsed
     }
 
     private fun jstr(o: JsonObject?, key: String): String? =

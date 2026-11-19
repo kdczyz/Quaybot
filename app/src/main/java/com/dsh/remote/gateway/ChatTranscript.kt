@@ -165,6 +165,13 @@ class ChatTranscript(private val showSynthetic: Boolean = false) {
 
     // ------------------------------------------------------------ 状态
 
+    private data class MergedDurableSnapshot(
+        val items: List<ChatItem>,
+        val callIds: Set<String>,
+        val toolSigs: Set<String>,
+        val turnSteps: Set<String>,
+    )
+
     private val stateLock = Any()
     private val log = java.util.TreeMap<Int, Event>()
     private val drafts = LinkedHashMap<String, Draft>()
@@ -173,7 +180,12 @@ class ChatTranscript(private val showSynthetic: Boolean = false) {
     private val unresolved = LinkedHashSet<ToolBuilder>()
     private var itemsCache: List<ChatItem>? = null
     private var durableCache: List<ChatItem>? = null
+    private var mergedDurableCache: MergedDurableSnapshot? = null
     private var runningOverride: Boolean? = null
+    private var turnBoundsValid = false
+    private var cachedLastTurnStartSeq = -1
+    private var cachedLastTurnEndSeq = -1
+    private var cachedLastTurnStartTime: Long? = null
     @Volatile var cursor = -1; private set
     @Volatile var seedCursor = -1; private set
     @Volatile var hasMoreHistory = false; private set
@@ -190,34 +202,41 @@ class ChatTranscript(private val showSynthetic: Boolean = false) {
     /** 原始有序事件快照（供官方轨迹面板还原轮次、步骤、计时与 Token 用量）。 */
     fun rawEventsSnapshot(): List<Event> = synchronized(stateLock) { log.values.toList() }
 
+    private fun ensureTurnBoundsLocked() {
+        if (turnBoundsValid) return
+        var lastStart = -1
+        var lastEnd = -1
+        var lastStartTime: Long? = null
+        for (e in log.values) {
+            if (e.type == "turn/start") {
+                lastStart = e.seq
+                lastStartTime = e.time.takeIf { it > 0L }
+            } else if (e.type == "turn/end") {
+                lastEnd = e.seq
+            }
+        }
+        cachedLastTurnStartSeq = lastStart
+        cachedLastTurnEndSeq = lastEnd
+        cachedLastTurnStartTime = lastStartTime
+        turnBoundsValid = true
+    }
+
     /** 是否有 turn 在跑（Host 状态覆盖 > 从日志推导）。 */
     val running: Boolean
         get() = synchronized(stateLock) {
             runningOverride?.let { return@synchronized it }
-            var lastStart = -1
-            var lastEnd = -1
-            for (e in log.values) {
-                if (e.type == "turn/start") lastStart = e.seq
-                if (e.type == "turn/end") lastEnd = e.seq
-            }
-            lastStart >= 0 && lastEnd < lastStart
+            ensureTurnBoundsLocked()
+            cachedLastTurnStartSeq >= 0 && cachedLastTurnEndSeq < cachedLastTurnStartSeq
         }
 
     /** 当前运行中 Turn 的开始时间戳（ms），供实时“深度求索中，用时 Xs”计时器使用。 */
     val activeTurnStartTime: Long?
         get() = synchronized(stateLock) {
             if (!running) return@synchronized null
-            var lastStartTime: Long? = null
-            var lastStartSeq = -1
-            var lastEndSeq = -1
-            for (e in log.values) {
-                if (e.type == "turn/start") {
-                    lastStartSeq = e.seq
-                    lastStartTime = e.time.takeIf { it > 0L }
-                }
-                if (e.type == "turn/end") lastEndSeq = e.seq
-            }
-            if (lastStartSeq >= 0 && lastEndSeq < lastStartSeq) lastStartTime else null
+            ensureTurnBoundsLocked()
+            if (cachedLastTurnStartSeq >= 0 && cachedLastTurnEndSeq < cachedLastTurnStartSeq) {
+                cachedLastTurnStartTime
+            } else null
         }
 
     // ------------------------------------------------------------ 事件应用
@@ -292,22 +311,22 @@ class ChatTranscript(private val showSynthetic: Boolean = false) {
         }
     }
 
-    /** assistant-stream 生命期事件。 */
+    /** assistant-stream 生命期事件（仅影响 drafts，保留 durableCache 与 mergedDurableCache）。 */
     fun applyStreamStarted(attemptId: String, turn: Int, step: Int) = synchronized(stateLock) {
         drafts[attemptId] = Draft(attemptId, turn, step)
-        invalidate()
+        invalidateDrafts()
     }
 
     fun applyChunk(attemptId: String, index: Int, chunk: StreamChunk): Boolean = synchronized(stateLock) {
         val draft = drafts.getOrPut(attemptId) {
-            val lastTurn = log.values.lastOrNull { it.type == "turn/start" }?.data?.let { jint(it, "turn") } ?: 0
-            val lastStep = log.values.lastOrNull { it.type == "step/start" }?.data?.let { jint(it, "step") } ?: 0
+            val lastTurn = log.descendingMap().values.firstOrNull { it.type == "turn/start" }?.data?.let { jint(it, "turn") } ?: 0
+            val lastStep = log.descendingMap().values.firstOrNull { it.type == "step/start" }?.data?.let { jint(it, "step") } ?: 0
             Draft(attemptId, lastTurn, lastStep)
         }
         if (index < draft.nextIndex) return@synchronized false
         draft.apply(chunk)
         draft.nextIndex = index + 1
-        invalidate()
+        invalidateDrafts()
         true
     }
 
@@ -318,12 +337,12 @@ class ChatTranscript(private val showSynthetic: Boolean = false) {
         } else {
             draft.streaming = false
         }
-        invalidate()
+        invalidateDrafts()
     }
 
     fun applyStatus(running: Boolean) = synchronized(stateLock) {
         runningOverride = running
-        invalidate()
+        invalidateDrafts()
     }
 
     fun seedFromCache(
@@ -359,6 +378,11 @@ class ChatTranscript(private val showSynthetic: Boolean = false) {
         seedCursor = -1
         itemsCache = null
         durableCache = null
+        mergedDurableCache = null
+        turnBoundsValid = false
+        cachedLastTurnStartSeq = -1
+        cachedLastTurnEndSeq = -1
+        cachedLastTurnStartTime = null
         runningOverride = null
         cursor = -1
         hasMoreHistory = false
@@ -385,9 +409,15 @@ class ChatTranscript(private val showSynthetic: Boolean = false) {
         }
     }
 
+    private fun invalidateDrafts() {
+        itemsCache = null
+    }
+
     private fun invalidate() {
         itemsCache = null
         durableCache = null
+        mergedDurableCache = null
+        turnBoundsValid = false
     }
 
     private fun _folds(e: Event): Boolean = when (e.type) {
@@ -403,23 +433,36 @@ class ChatTranscript(private val showSynthetic: Boolean = false) {
 
     // ------------------------------------------------------------ 渲染
 
-    /** 当前 ChatItem 列表（缓存；相关事件变化时重建）。 */
-    fun items(): List<ChatItem> = synchronized(stateLock) {
-        itemsCache?.let { return@synchronized it }
+    private fun buildMergedDurableLocked(): MergedDurableSnapshot {
+        mergedDurableCache?.let { return it }
         val durable = buildDurable()
         val merged = if (seedItems.isEmpty()) durable else mergeById(seedItems, durable)
+        val callIds = merged.mapNotNullTo(HashSet()) { it.tool?.callId?.takeIf(String::isNotBlank) }
+        val toolSigs = merged.mapNotNullTo(HashSet()) { it.tool?.let { t -> "${it.turn}:${t.name}:${t.arguments}" } }
+        val turnSteps = merged
+            .filter { it.kind == Kind.Assistant || it.kind == Kind.Thinking }
+            .mapTo(HashSet()) { "${it.kind.name}:${it.turn}:${it.step}" }
+        return MergedDurableSnapshot(merged, callIds, toolSigs, turnSteps).also {
+            mergedDurableCache = it
+        }
+    }
+
+    /** 当前 ChatItem 列表（缓存；流式 delta 期间复用 mergedDurableCache，仅合并活跃草稿）。 */
+    fun items(): List<ChatItem> = synchronized(stateLock) {
+        itemsCache?.let { return@synchronized it }
+        val snap = buildMergedDurableLocked()
+        val merged = snap.items
         if (drafts.isEmpty()) {
             itemsCache = merged
             return@synchronized merged
         }
-        val out = mutableListOf<ChatItem>()
+        val out = ArrayList<ChatItem>(merged.size + drafts.size * 2)
         out.addAll(merged)
         // 若 durable 里已经有同 callId / 同轮步的已提交项，草稿里的同项不再重复展示
-        val durableCallIds = merged.mapNotNullTo(HashSet()) { it.tool?.callId?.takeIf(String::isNotBlank) }
-        val durableToolSigs = merged.mapNotNullTo(HashSet()) { it.tool?.let { t -> "${it.turn}:${t.name}:${t.arguments}" } }
-        val durableTurnSteps = merged
-            .filter { it.kind == Kind.Assistant || it.kind == Kind.Thinking }
-            .mapTo(HashSet()) { "${it.kind.name}:${it.turn}:${it.step}" }
+        val durableCallIds = snap.callIds
+        val durableToolSigs = snap.toolSigs
+        val durableTurnSteps = snap.turnSteps
+        val tailAssistantOrThinking = if (merged.size > 6) merged.subList(merged.size - 6, merged.size) else merged
         for (d in drafts.values) {
             for (item in d.items()) {
                 when (item.kind) {
@@ -432,7 +475,7 @@ class ChatTranscript(private val showSynthetic: Boolean = false) {
                     Kind.Assistant, Kind.Thinking -> {
                         if (d.turn > 0 && "${item.kind.name}:${d.turn}:${d.step}" in durableTurnSteps) continue
                         val trimmed = item.text.trim()
-                        if (trimmed.isNotEmpty() && merged.any {
+                        if (trimmed.isNotEmpty() && tailAssistantOrThinking.any {
                                 it.kind == item.kind &&
                                     (it.turn == item.turn || item.turn == 0) &&
                                     it.text.trim() == trimmed

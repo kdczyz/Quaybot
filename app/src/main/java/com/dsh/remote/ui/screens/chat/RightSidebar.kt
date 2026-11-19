@@ -382,20 +382,62 @@ internal fun ReplicaRightSidebar(
     hasSshHost: Boolean = false,
     onSampleRemoteHostStats: (suspend (needInitialStatDelta: Boolean) -> String?)? = null,
 ) {
-    val ledger = remember(events, items) { TrajectoryModel.build(events, items) }
-    val perf = remember(ledger, events, items, usageStats, turns, steps, speedText, cacheHitText, totalText, activeContextWindow) {
-        computePerformanceUsage(
-            ledger = ledger,
-            events = events,
-            items = items,
-            usage = usageStats,
-            turnsFallback = turns,
-            stepsFallback = steps,
-            speedTextFallback = speedText,
-            cacheHitTextFallback = cacheHitText,
-            totalTextFallback = totalText,
-            activeContextWindow = activeContextWindow,
+    val sidebarMoving = com.dsh.remote.ui.screens.LocalSidebarMoving.current
+    var ledger by remember { mutableStateOf(TrajectoryModel.build(emptyList(), emptyList())) }
+    var perf by remember {
+        mutableStateOf(
+            computePerformanceUsage(
+                ledger = ledger,
+                events = emptyList(),
+                items = emptyList(),
+                usage = usageStats,
+                turnsFallback = turns,
+                stepsFallback = steps,
+                speedTextFallback = speedText,
+                cacheHitTextFallback = cacheHitText,
+                totalTextFallback = totalText,
+                activeContextWindow = activeContextWindow,
+            ),
         )
+    }
+    var lastComputeAt by remember { mutableStateOf(0L) }
+    LaunchedEffect(
+        events,
+        items,
+        usageStats,
+        turns,
+        steps,
+        speedText,
+        cacheHitText,
+        totalText,
+        activeContextWindow,
+        sidebarMoving,
+    ) {
+        if (sidebarMoving && ledger.records.isNotEmpty()) return@LaunchedEffect
+        val now = System.currentTimeMillis()
+        val elapsed = now - lastComputeAt
+        if (ledger.records.isNotEmpty() && elapsed in 1..220) {
+            delay(220 - elapsed)
+        }
+        val (builtLedger, builtPerf) = withContext(Dispatchers.Default) {
+            val l = TrajectoryModel.build(events, items)
+            val p = computePerformanceUsage(
+                ledger = l,
+                events = events,
+                items = items,
+                usage = usageStats,
+                turnsFallback = turns,
+                stepsFallback = steps,
+                speedTextFallback = speedText,
+                cacheHitTextFallback = cacheHitText,
+                totalTextFallback = totalText,
+                activeContextWindow = activeContextWindow,
+            )
+            l to p
+        }
+        lastComputeAt = System.currentTimeMillis()
+        ledger = builtLedger
+        perf = builtPerf
     }
 
     var actualDuration by remember { mutableStateOf(true) }
