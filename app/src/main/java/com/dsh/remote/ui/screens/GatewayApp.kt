@@ -204,7 +204,17 @@ fun GatewayApp(vm: GatewayViewModel = viewModel()) {
             for (i in old.indices) {
                 val a = old[i]
                 val b = next[i]
-                if (a.sessionId != b.sessionId || a.title != b.title || a.cwd != b.cwd || a.turns != b.turns || a.blank != b.blank) {
+                if (a.sessionId != b.sessionId ||
+                    a.title != b.title ||
+                    a.cwd != b.cwd ||
+                    a.turns != b.turns ||
+                    a.blank != b.blank ||
+                    a.running != b.running ||
+                    a.statusKind != b.statusKind ||
+                    a.waitingLabel != b.waitingLabel ||
+                    a.endedAt != b.endedAt ||
+                    a.agentPreset != b.agentPreset
+                ) {
                     return true
                 }
             }
@@ -241,6 +251,11 @@ fun GatewayApp(vm: GatewayViewModel = viewModel()) {
         // 文件夹：优先与 DSH 桌面客户端（workspace/follow + tree.ts）一比一对齐 ——
         // 📌 置顶 / 各工作区（public-bot、DS Bot、bot、dsh-bot、默认工作区） / 未分组 / 📦 已归档；
         // 未选中的空白占位会话（blank=true）自动隐藏，杜绝 (空会话) 污染列表。
+        val activeAgentPreset by live.agentPresetFlow.collectAsState()
+        val effectivePresetId = activeAgentPreset?.takeIf { it.isNotBlank() }
+            ?: vm.uiPrefs.defaultPreset.takeIf { it.isNotBlank() }
+            ?: vm.agentPresets.firstOrNull { it.isDefault }?.id
+            ?: "standard"
         val folders = remember(summaries, workspaceState, collapsedFolders, sessionId) {
             val pinnedIds = workspaceState.pinnedIds
             val archivedIds = workspaceState.archivedIds
@@ -253,6 +268,10 @@ fun GatewayApp(vm: GatewayViewModel = viewModel()) {
                 archived = s.sessionId in archivedIds,
                 turns = s.turns,
                 cwd = s.cwd,
+                agentPreset = s.agentPreset,
+                statusKind = s.statusKind,
+                waitingLabel = s.waitingLabel,
+                endedAt = s.endedAt,
             )
             val out = mutableListOf<ReplicaFolder>()
             val visibleSummaries = summaries.filter { !it.blank || it.sessionId == sessionId }
@@ -263,6 +282,7 @@ fun GatewayApp(vm: GatewayViewModel = viewModel()) {
                 id = "pinned", name = "置顶",
                 sessions = pinned.map { toSession(it, "pinned") },
                 expanded = "pinned" !in collapsedFolders,
+                isSpecialGroup = true,
             )
             val unpinned = active.filter { it.sessionId !in pinnedIds }
             if (workspaces.isNotEmpty()) {
@@ -288,6 +308,8 @@ fun GatewayApp(vm: GatewayViewModel = viewModel()) {
                         name = displayName,
                         sessions = members.map { toSession(it, ws.workspaceId) },
                         expanded = ws.workspaceId !in collapsedFolders,
+                        cwd = ws.path,
+                        isSpecialGroup = false,
                     )
                 }
                 val stray = unpinned.filter { it.sessionId !in accounted }
@@ -297,16 +319,19 @@ fun GatewayApp(vm: GatewayViewModel = viewModel()) {
                         name = "未分组",
                         sessions = stray.map { toSession(it, "ungrouped") },
                         expanded = "ungrouped" !in collapsedFolders,
+                        isSpecialGroup = true,
                     )
                 }
             } else {
-                // workspace/follow 尚未返回或远端无工作区表：按 cwd 分组（禁止用布尔 Comparator 的 toSortedMap 吞键）
+                // workspace/follow 尚未返回或远端无工作区表：按 cwd 分组
                 val byCwd = unpinned.groupBy { it.cwd.ifBlank { "(未知目录)" } }
                 byCwd.forEach { (k, v) ->
                     out += ReplicaFolder(
-                        id = k, name = k,
+                        id = k, name = k.substringAfterLast('/').ifBlank { k },
                         sessions = v.map { toSession(it, k) },
                         expanded = k !in collapsedFolders,
+                        cwd = if (k == "(未知目录)") "" else k,
+                        isSpecialGroup = k == "(未知目录)",
                     )
                 }
             }
@@ -315,6 +340,7 @@ fun GatewayApp(vm: GatewayViewModel = viewModel()) {
                 id = "archived", name = "已归档",
                 sessions = archived.map { toSession(it, "archived") },
                 expanded = "archived" !in collapsedFolders,
+                isSpecialGroup = true,
             )
             out
         }
@@ -460,6 +486,36 @@ fun GatewayApp(vm: GatewayViewModel = viewModel()) {
                     else if (vm.registry.entries.isEmpty()) showAddAuto = true
                 }
                 override fun onRightSidebarTabSelect(tab: String) { vm.updateRightSidebarTab(tab) }
+                override fun onSelectAgentPreset(presetId: String) {
+                    vm.selectNewSessionPreset(presetId)
+                }
+                override fun onNewSessionInWorkspace(cwd: String) {
+                    accountPanelExpanded = false
+                    showSettings = false
+                    vm.startNewSessionWithOptions(cwd = cwd, agentPreset = effectivePresetId)
+                    reloadSessions()
+                }
+                override fun onBrowseHostDirectory(path: String?) {
+                    vm.loadHostDirectories(path)
+                }
+                override fun onCreateHostDirectory(parentPath: String, name: String) {
+                    vm.createHostDirectoryAndEnter(parentPath, name)
+                }
+                override fun onCreateWorkspace(path: String) {
+                    vm.createWorkspace(path) { reloadSessions() }
+                }
+                override fun onRenameWorkspace(workspaceId: String, title: String) {
+                    vm.renameWorkspace(workspaceId, title)
+                    reloadSessions()
+                }
+                override fun onDeleteWorkspace(workspaceId: String) {
+                    vm.deleteWorkspace(workspaceId)
+                    reloadSessions()
+                }
+                override fun onArchiveWorkspace(workspaceId: String, workspaceTitle: String, sessionIds: List<String>) {
+                    vm.archiveWorkspaceSessions(sessionIds, workspaceTitle)
+                    reloadSessions()
+                }
             }
         }
         val chatScrollAnchor = remember(live, sessionId) { ChatScrollAnchorHolder() }
@@ -500,6 +556,15 @@ fun GatewayApp(vm: GatewayViewModel = viewModel()) {
             permissionValue = permission.orEmpty(),
             promptMode = vm.promptMode,
             queuedItems = queuedItems,
+            agentPresets = vm.agentPresets,
+            activePresetId = effectivePresetId,
+            hostHome = live.hostHome,
+            hostRemoteUrl = live.remoteBaseUrl ?: live.hostHeader,
+            hostIsGatewayOnly = !live.hasSshHost,
+            sessionCwd = live.sessionCwd,
+            hostDirectoryListing = vm.hostDirectoryListing,
+            hostDirectoryLoading = vm.hostDirectoryLoading,
+            hostDirectoryError = vm.hostDirectoryError,
         )
         // 消息区与轨迹侧栏分别按需订阅 live.itemsFlow 与 live.usageFlow：流式吐字期间不再牵动顶栏/左栏/输入栏重组
         ChatReplicaScreen(
@@ -558,6 +623,10 @@ fun GatewayApp(vm: GatewayViewModel = viewModel()) {
                     anchorTurn = chatScrollAnchor.turn,
                     anchorSeq = chatScrollAnchor.seq,
                     hasSshHost = live.hasSshHost,
+                    hostLabel = vm.activeEntryName,
+                    hostHome = live.hostHome,
+                    hostRemoteUrl = live.remoteBaseUrl ?: live.hostHeader,
+                    sessionCwd = live.sessionCwd,
                     onSampleRemoteHostStats = { needInitialDelta ->
                         live.sampleRemoteHostStatsOutput(needInitialDelta)
                     },
@@ -609,9 +678,14 @@ fun GatewayApp(vm: GatewayViewModel = viewModel()) {
                 },
                 workspaces = workspaceChoices,
                 agentPresets = vm.agentPresets,
-                selectedPresetId = selectedPresetId,
+                selectedPresetId = effectivePresetId,
                 onSelectWorkspace = { cwd -> vm.selectNewSessionWorkspace(cwd) },
                 onSelectPreset = { pid -> vm.selectNewSessionPreset(pid) },
+                hostDirectoryListing = vm.hostDirectoryListing,
+                hostDirectoryLoading = vm.hostDirectoryLoading,
+                hostDirectoryError = vm.hostDirectoryError,
+                onBrowseHostDirectory = { vm.loadHostDirectories(it) },
+                onCreateHostDirectory = { p, n -> vm.createHostDirectoryAndEnter(p, n) },
             )
         }
         // 权限选择器：优先使用服务端 permissionPresets/catalog

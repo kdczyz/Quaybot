@@ -380,6 +380,10 @@ internal fun ReplicaRightSidebar(
     anchorTurn: Int? = null,
     anchorSeq: Int? = null,
     hasSshHost: Boolean = false,
+    hostLabel: String = "",
+    hostHome: String = "",
+    hostRemoteUrl: String? = null,
+    sessionCwd: String = "",
     onSampleRemoteHostStats: (suspend (needInitialStatDelta: Boolean) -> String?)? = null,
 ) {
     val sidebarMoving = com.dsh.remote.ui.screens.LocalSidebarMoving.current
@@ -440,6 +444,7 @@ internal fun ReplicaRightSidebar(
         perf = builtPerf
     }
 
+    var showToolsBar by remember { mutableStateOf(false) }
     var actualDuration by remember { mutableStateOf(true) }
     var searchQuery by remember { mutableStateOf("") }
     var activeFilter by remember { mutableStateOf(TrajectoryModel.RecordFilter.ALL) }
@@ -516,211 +521,211 @@ internal fun ReplicaRightSidebar(
             .fillMaxWidth(0.84f)
             .fillMaxHeight()
             .background(Color.Transparent)
-            .padding(start = 18.dp, end = 14.dp, top = 8.dp, bottom = 14.dp),
+            .padding(start = 16.dp, end = 14.dp, top = 8.dp, bottom = 12.dp),
     ) {
-        // 顶部切换表：「轨迹」 / 「性能用量」
-        RightSidebarModeTabs(
-            selectedTab = selectedTab,
-            onSelectTab = onSelectTab,
-        )
-        Spacer(Modifier.height(8.dp))
+        // 简约顶栏：「轨迹 / 性能」分段切换 + 右侧轻量检索与折叠图标
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Box(modifier = Modifier.weight(1f)) {
+                RightSidebarModeTabs(
+                    selectedTab = selectedTab,
+                    onSelectTab = onSelectTab,
+                )
+            }
+            if (selectedTab != "usage") {
+                Spacer(Modifier.width(6.dp))
+                val filterActive = showToolsBar || searchQuery.isNotBlank() || activeFilter != TrajectoryModel.RecordFilter.ALL
+                Surface(
+                    shape = CircleShape,
+                    color = if (filterActive) LinkBlue.copy(alpha = 0.14f) else SurfaceWhite,
+                    border = BorderStroke(1.dp, if (filterActive) LinkBlue.copy(alpha = 0.45f) else BorderLight.copy(alpha = 0.6f)),
+                    modifier = Modifier
+                        .size(34.dp)
+                        .clip(CircleShape)
+                        .clickable { showToolsBar = !showToolsBar },
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        Icon(
+                            imageVector = Icons.Filled.Search,
+                            contentDescription = "搜索与筛选",
+                            tint = if (filterActive) LinkBlue else TextGray,
+                            modifier = Modifier.size(16.dp),
+                        )
+                    }
+                }
+                Spacer(Modifier.width(6.dp))
+                Surface(
+                    shape = CircleShape,
+                    color = if (allTurnsCollapsed) LinkBlue.copy(alpha = 0.14f) else SurfaceWhite,
+                    border = BorderStroke(1.dp, if (allTurnsCollapsed) LinkBlue.copy(alpha = 0.45f) else BorderLight.copy(alpha = 0.6f)),
+                    modifier = Modifier
+                        .size(34.dp)
+                        .clip(CircleShape)
+                        .clickable {
+                            allTurnsCollapsed = !allTurnsCollapsed
+                            turnCollapsedOverrides.clear()
+                        },
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        Icon(
+                            imageVector = if (allTurnsCollapsed) Icons.Filled.UnfoldMore else Icons.Filled.UnfoldLess,
+                            contentDescription = if (allTurnsCollapsed) "展开全部轮次" else "收起全部轮次",
+                            tint = if (allTurnsCollapsed) LinkBlue else TextGray,
+                            modifier = Modifier.size(16.dp),
+                        )
+                    }
+                }
+            }
+        }
+        Spacer(Modifier.height(10.dp))
 
         if (selectedTab == "usage") {
             PerformanceUsageTab(
                 perf = perf,
                 hasSshHost = hasSshHost,
+                hostLabel = hostLabel,
+                hostHome = hostHome,
+                hostRemoteUrl = hostRemoteUrl,
+                sessionCwd = sessionCwd,
                 onSampleRemoteHostStats = onSampleRemoteHostStats,
                 modifier = Modifier.weight(1f),
             )
         } else {
-            // 1. 工具栏（移除顶部搜索切换按钮，保留时长/轮次/调用/子调用）
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(5.dp),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .horizontalScroll(rememberScrollState()),
-            ) {
-                ToolbarChip(
-                    icon = Icons.Filled.Schedule,
-                    label = "时长",
-                    active = actualDuration,
-                    onClick = { actualDuration = !actualDuration },
-                )
-                ToolbarChip(
-                    icon = if (allTurnsCollapsed) Icons.Filled.UnfoldMore else Icons.Filled.UnfoldLess,
-                    label = "轮次",
-                    active = allTurnsCollapsed,
-                    onClick = {
-                        allTurnsCollapsed = !allTurnsCollapsed
-                        turnCollapsedOverrides.clear()
-                    },
-                )
-                ToolbarChip(
-                    icon = AgentTraceGlyph.TOOL_CALLING.imageVector,
-                    label = "调用",
-                    active = expandToolsInline,
-                    onClick = { expandToolsInline = !expandToolsInline },
-                )
-                ToolbarChip(
-                    icon = AgentTraceGlyph.SUBAGENT_DELEGATION.imageVector,
-                    label = "子调用",
-                    active = showSubCalls,
-                    onClick = { showSubCalls = !showSubCalls },
-                )
-            }
-
-            // 2. 常驻搜索栏（随时输入过滤轨迹）
-            Spacer(Modifier.height(8.dp))
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(10.dp))
-                    .background(SurfaceWhite)
-                    .border(1.dp, BorderLight, RoundedCornerShape(10.dp))
-                    .padding(horizontal = 10.dp, vertical = 7.dp),
-            ) {
-                Icon(Icons.Filled.Search, contentDescription = null, tint = TextGray, modifier = Modifier.size(15.dp))
-                Spacer(Modifier.width(6.dp))
-                BasicTextField(
-                    value = searchQuery,
-                    onValueChange = { searchQuery = it },
-                    singleLine = true,
-                    cursorBrush = SolidColor(LinkBlue),
-                    textStyle = TextStyle(color = TextWhite, fontSize = 13.sp),
-                    modifier = Modifier.weight(1f),
-                    decorationBox = { inner ->
-                        if (searchQuery.isEmpty()) Text("搜索工具、参数、思考或 #序号…", color = TextGray, fontSize = 13.sp)
-                        inner()
-                    },
-                )
-                if (searchQuery.isNotEmpty()) {
-                    Icon(
-                        Icons.Filled.Close,
-                        contentDescription = "清空",
-                        tint = TextGray,
-                        modifier = Modifier.size(16.dp).clickable { searchQuery = "" },
-                    )
-                }
-            }
-
-            // 3. 类别图例兼筛选器（输入 / 模型 / 工具 / 错误 / 压缩）
-            Spacer(Modifier.height(8.dp))
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .horizontalScroll(rememberScrollState()),
-            ) {
-                LegendFilterPill("全部", null, null, activeFilter == TrajectoryModel.RecordFilter.ALL) {
-                    activeFilter = TrajectoryModel.RecordFilter.ALL
-                }
-                LegendFilterPill("输入", TraceSuccessGreen, AgentTraceGlyph.CONTEXT_INJECTION, activeFilter == TrajectoryModel.RecordFilter.INPUT) {
-                    activeFilter = toggleFilter(activeFilter, TrajectoryModel.RecordFilter.INPUT)
-                }
-                LegendFilterPill("模型", TraceRunningBlue, AgentTraceGlyph.THINKING_REASONING, activeFilter == TrajectoryModel.RecordFilter.MODEL) {
-                    activeFilter = toggleFilter(activeFilter, TrajectoryModel.RecordFilter.MODEL)
-                }
-                LegendFilterPill("工具", TraceSuccessGreen, AgentTraceGlyph.TOOL_CALLING, activeFilter == TrajectoryModel.RecordFilter.TOOL) {
-                    activeFilter = toggleFilter(activeFilter, TrajectoryModel.RecordFilter.TOOL)
-                }
-                if (ledger.errorCount > 0) {
-                    LegendFilterPill("错误 (${ledger.errorCount})", TraceErrorRed, AgentTraceGlyph.ERROR_EXCEPTION, activeFilter == TrajectoryModel.RecordFilter.ERROR) {
-                        activeFilter = toggleFilter(activeFilter, TrajectoryModel.RecordFilter.ERROR)
-                    }
-                }
-                if (ledger.records.any { it.isCompactCategory }) {
-                    LegendFilterPill("压缩", TrajCyan, AgentTraceGlyph.CONTEXT_COMPACT, activeFilter == TrajectoryModel.RecordFilter.COMPACT) {
-                        activeFilter = toggleFilter(activeFilter, TrajectoryModel.RecordFilter.COMPACT)
-                    }
-                }
-            }
-
-            // 4. 横向交互时间线（点击任意时间点块 -> 展开所属轮次并平滑滚动定位到下方对应 # 卡片）
-            if (timelineRecords.isNotEmpty()) {
-                Spacer(Modifier.height(8.dp))
-                Surface(
-                    shape = RoundedCornerShape(10.dp),
-                    color = SurfaceWhite,
-                    border = BorderStroke(1.dp, BorderLight),
-                    modifier = Modifier.fillMaxWidth(),
+            // 按需展开的简约检索/过滤条：默认隐藏，最大化轨迹视野
+            if (showToolsBar || searchQuery.isNotBlank() || activeFilter != TrajectoryModel.RecordFilter.ALL) {
+                Column(
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(bottom = 10.dp),
                 ) {
-                    Column(Modifier.padding(horizontal = 8.dp, vertical = 7.dp)) {
-                        Row(
-                            horizontalArrangement = Arrangement.spacedBy(2.dp),
-                            modifier = Modifier.fillMaxWidth().height(16.dp),
-                        ) {
-                            val shown = timelineRecords.takeLast(44)
-                            shown.forEach { rec ->
-                                val w = if (actualDuration) {
-                                    ((rec.durationMs ?: 120L).coerceIn(100L, 12000L)).toFloat()
-                                } else 1f
-                                val isSelectedBlock = selectedTimelineRecordId == rec.id
-                                Box(
-                                    modifier = Modifier
-                                        .weight(w)
-                                        .fillMaxHeight()
-                                        .clip(RoundedCornerShape(3.dp))
-                                        .background(recordColor(rec))
-                                        .then(
-                                            if (isSelectedBlock) Modifier.border(1.5.dp, TextWhite, RoundedCornerShape(3.dp))
-                                            else Modifier,
-                                        )
-                                        .clickable {
-                                            selectedTimelineRecordId = rec.id
-                                            highlightedRecordId = rec.id
-                                            val turnIdx = visibleTurns.indexOfFirst { tg -> tg.records.any { it.id == rec.id } }
-                                            if (turnIdx >= 0) {
-                                                val turnKey = visibleTurns[turnIdx].turn ?: (-1000 - turnIdx)
-                                                val wasCollapsed = turnCollapsedOverrides[turnKey] ?: allTurnsCollapsed
-                                                if (wasCollapsed) {
-                                                    turnCollapsedOverrides[turnKey] = false
-                                                    pendingAnimateScroll = true
-                                                    pendingScrollRecordId = rec.id
-                                                } else {
-                                                    val idx = computeLazyItemIndexForRecord(
-                                                        visibleTurns = visibleTurns,
-                                                        recordId = rec.id,
-                                                        hasMoreHistory = hasMoreHistory,
-                                                    ) { tk, _ ->
-                                                        turnCollapsedOverrides[tk] ?: allTurnsCollapsed
-                                                    }
-                                                    if (idx != null) {
-                                                        coroutineScope.launch { trajListState.animateScrollToItem(idx) }
-                                                    }
-                                                }
-                                            }
-                                        },
-                                )
-                            }
-                        }
-                        Spacer(Modifier.height(4.dp))
-                        Row(
-                            Modifier.fillMaxWidth(),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                        ) {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                            ) {
-                                StateDotLabel(TraceRunningBlue, "运行")
-                                StateDotLabel(TraceSuccessGreen, "完成")
-                                StateDotLabel(TraceErrorRed, "报错")
-                            }
-                            Text(
-                                text = "共 ${timelineRecords.size} 项 · ${TrajectoryModel.formatDuration(ledger.totalDurationMs)}",
-                                fontSize = 10.5.sp,
-                                color = TextGray,
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(SurfaceWhite)
+                            .border(1.dp, BorderLight.copy(alpha = 0.65f), RoundedCornerShape(10.dp))
+                            .padding(horizontal = 10.dp, vertical = 7.dp),
+                    ) {
+                        Icon(Icons.Filled.Search, contentDescription = null, tint = LinkBlue, modifier = Modifier.size(15.dp))
+                        Spacer(Modifier.width(6.dp))
+                        BasicTextField(
+                            value = searchQuery,
+                            onValueChange = { searchQuery = it },
+                            singleLine = true,
+                            cursorBrush = SolidColor(LinkBlue),
+                            textStyle = TextStyle(color = TextWhite, fontSize = 12.5.sp),
+                            modifier = Modifier.weight(1f),
+                            decorationBox = { inner ->
+                                if (searchQuery.isEmpty()) Text("搜索工具、思考或 #序号…", color = TextGray, fontSize = 12.5.sp)
+                                inner()
+                            },
+                        )
+                        if (searchQuery.isNotEmpty()) {
+                            Icon(
+                                Icons.Filled.Close,
+                                contentDescription = "清空",
+                                tint = TextGray,
+                                modifier = Modifier.size(15.dp).clickable { searchQuery = "" },
                             )
                         }
                     }
+
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                    ) {
+                        LegendFilterPill("全部", null, null, activeFilter == TrajectoryModel.RecordFilter.ALL) {
+                            activeFilter = TrajectoryModel.RecordFilter.ALL
+                        }
+                        LegendFilterPill("模型", TraceRunningBlue, AgentTraceGlyph.THINKING_REASONING, activeFilter == TrajectoryModel.RecordFilter.MODEL) {
+                            activeFilter = toggleFilter(activeFilter, TrajectoryModel.RecordFilter.MODEL)
+                        }
+                        LegendFilterPill("工具", TraceSuccessGreen, AgentTraceGlyph.TOOL_CALLING, activeFilter == TrajectoryModel.RecordFilter.TOOL) {
+                            activeFilter = toggleFilter(activeFilter, TrajectoryModel.RecordFilter.TOOL)
+                        }
+                        if (ledger.errorCount > 0) {
+                            LegendFilterPill("错误 (${ledger.errorCount})", TraceErrorRed, AgentTraceGlyph.ERROR_EXCEPTION, activeFilter == TrajectoryModel.RecordFilter.ERROR) {
+                                activeFilter = toggleFilter(activeFilter, TrajectoryModel.RecordFilter.ERROR)
+                            }
+                        }
+                        ToolbarChip(
+                            icon = AgentTraceGlyph.TOOL_CALLING.imageVector,
+                            label = "详参",
+                            active = expandToolsInline,
+                            onClick = { expandToolsInline = !expandToolsInline },
+                        )
+                        ToolbarChip(
+                            icon = AgentTraceGlyph.SUBAGENT_DELEGATION.imageVector,
+                            label = "子调用",
+                            active = showSubCalls,
+                            onClick = { showSubCalls = !showSubCalls },
+                        )
+                    }
                 }
             }
 
-            Spacer(Modifier.height(10.dp))
+            // 精简时间分布条（无多余重边框与重复图例，点击直接跳转到对应节点）
+            if (timelineRecords.isNotEmpty()) {
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(2.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(bottom = 10.dp)
+                        .height(10.dp),
+                ) {
+                    val shown = timelineRecords.takeLast(44)
+                    shown.forEach { rec ->
+                        val w = if (actualDuration) {
+                            ((rec.durationMs ?: 120L).coerceIn(100L, 12000L)).toFloat()
+                        } else 1f
+                        val isSelectedBlock = selectedTimelineRecordId == rec.id
+                        Box(
+                            modifier = Modifier
+                                .weight(w)
+                                .fillMaxHeight()
+                                .clip(RoundedCornerShape(3.dp))
+                                .background(recordColor(rec))
+                                .then(
+                                    if (isSelectedBlock) Modifier.border(1.5.dp, TextWhite, RoundedCornerShape(3.dp))
+                                    else Modifier,
+                                )
+                                .clickable {
+                                    selectedTimelineRecordId = rec.id
+                                    highlightedRecordId = rec.id
+                                    val turnIdx = visibleTurns.indexOfFirst { tg -> tg.records.any { it.id == rec.id } }
+                                    if (turnIdx >= 0) {
+                                        val turnKey = visibleTurns[turnIdx].turn ?: (-1000 - turnIdx)
+                                        val wasCollapsed = turnCollapsedOverrides[turnKey] ?: allTurnsCollapsed
+                                        if (wasCollapsed) {
+                                            turnCollapsedOverrides[turnKey] = false
+                                            pendingAnimateScroll = true
+                                            pendingScrollRecordId = rec.id
+                                        } else {
+                                            val idx = computeLazyItemIndexForRecord(
+                                                visibleTurns = visibleTurns,
+                                                recordId = rec.id,
+                                                hasMoreHistory = hasMoreHistory,
+                                            ) { tk, _ ->
+                                                turnCollapsedOverrides[tk] ?: allTurnsCollapsed
+                                            }
+                                            if (idx != null) {
+                                                coroutineScope.launch { trajListState.animateScrollToItem(idx) }
+                                            }
+                                        }
+                                    }
+                                },
+                        )
+                    }
+                }
+            }
 
             // 5. 分轮次事件账本（LazyColumn）：SVG 节点 + 垂直时间连线，点击任意 # 卡片向下展开详单
             LazyColumn(
@@ -890,27 +895,29 @@ private fun SidebarModeTabPill(
 private fun PerformanceUsageTab(
     perf: PerformanceUsageSummary,
     hasSshHost: Boolean = false,
+    hostLabel: String = "",
+    hostHome: String = "",
+    hostRemoteUrl: String? = null,
+    sessionCwd: String = "",
     onSampleRemoteHostStats: (suspend (needInitialStatDelta: Boolean) -> String?)? = null,
     modifier: Modifier = Modifier,
 ) {
-    val context = LocalContext.current
-    val localSampler = remember(context) { DeviceSystemStatsSampler(context.applicationContext) }
-    var deviceStats by remember { mutableStateOf<DeviceSystemStats?>(null) }
+    var deviceStats by remember(hasSshHost, onSampleRemoteHostStats) { mutableStateOf<DeviceSystemStats?>(null) }
 
-    LaunchedEffect(hasSshHost, onSampleRemoteHostStats, localSampler) {
+    LaunchedEffect(hasSshHost, onSampleRemoteHostStats) {
+        if (!hasSshHost || onSampleRemoteHostStats == null) {
+            deviceStats = null
+            return@LaunchedEffect
+        }
         var prevRemoteProcStat: ProcStatSample? = null
         while (isActive) {
-            if (hasSshHost && onSampleRemoteHostStats != null) {
-                val raw = onSampleRemoteHostStats(prevRemoteProcStat == null)
-                val parsed = raw?.let { parseRemoteHostStats(it, prevRemoteProcStat) }
-                if (parsed != null) {
-                    prevRemoteProcStat = parsed.nextProcStat
-                    deviceStats = parsed.stats
-                }
-            } else {
-                deviceStats = withContext(Dispatchers.IO) { localSampler.sample() }
+            val raw = onSampleRemoteHostStats(prevRemoteProcStat == null)
+            val parsed = raw?.let { parseRemoteHostStats(it, prevRemoteProcStat) }
+            if (parsed != null) {
+                prevRemoteProcStat = parsed.nextProcStat
+                deviceStats = parsed.stats
             }
-            delay(1_000L)
+            delay(1_500L)
         }
     }
 
@@ -920,7 +927,16 @@ private fun PerformanceUsageTab(
             .fillMaxWidth()
             .verticalScroll(rememberScrollState()),
     ) {
-        LocalDeviceInfoCard(stats = deviceStats, isSshMode = hasSshHost)
+        if (hasSshHost) {
+            LocalDeviceInfoCard(stats = deviceStats, isSshMode = true)
+        } else {
+            GatewayHostInfoCard(
+                hostLabel = hostLabel,
+                hostRemoteUrl = hostRemoteUrl,
+                hostHome = hostHome,
+                sessionCwd = sessionCwd,
+            )
+        }
 
         // 卡片 1：上下文已用（对照 DSH 上下文弹窗）
         Surface(
@@ -1035,6 +1051,69 @@ private fun PerformanceUsageTab(
                 Spacer(Modifier.height(8.dp))
                 UsageStatRow("输出", "${formatCommaTokens(perf.outputTokens)} tok")
             }
+        }
+    }
+}
+
+/**
+ * Gateway 直连模式远程主机信息卡片：显示真实的 Gateway 主机名称/地址、宿主目录与工作区，
+ * 绝不降级采样本机手机端硬件指标冒充远程主机。
+ */
+@Composable
+private fun GatewayHostInfoCard(
+    hostLabel: String,
+    hostRemoteUrl: String?,
+    hostHome: String,
+    sessionCwd: String,
+) {
+    Surface(
+        shape = RoundedCornerShape(14.dp),
+        color = SurfaceWhite,
+        border = BorderStroke(1.dp, BorderLight.copy(alpha = 0.7f)),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Column(
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+            modifier = Modifier.padding(13.dp),
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+                Icon(Icons.Filled.Memory, contentDescription = null, tint = LinkBlue, modifier = Modifier.size(16.dp))
+                Spacer(Modifier.width(6.dp))
+                Text(
+                    text = "Gateway 主机信息",
+                    fontSize = 13.5.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = TextWhite,
+                    modifier = Modifier.weight(1f),
+                )
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(LinkBlue.copy(alpha = 0.14f))
+                        .padding(horizontal = 7.dp, vertical = 2.dp),
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(5.5.dp)
+                            .clip(CircleShape)
+                            .background(LinkBlue),
+                    )
+                    Spacer(Modifier.width(4.dp))
+                    Text("直连", fontSize = 10.5.sp, fontWeight = FontWeight.Medium, color = LinkBlue)
+                }
+            }
+            HorizontalDivider(Modifier.padding(vertical = 4.dp), color = BorderLight.copy(alpha = 0.5f))
+            if (hostLabel.isNotBlank()) UsageStatRow("设备名称", hostLabel)
+            val addr = hostRemoteUrl?.trim().orEmpty()
+            if (addr.isNotBlank()) UsageStatRow("网关地址", addr)
+            if (hostHome.isNotBlank()) UsageStatRow("宿主目录", hostHome)
+            if (sessionCwd.isNotBlank()) UsageStatRow("工作区路径", sessionCwd)
+            Text(
+                text = "当前以 Gateway HTTPS/WebSocket 直连远程网关（CPU/内存硬件监控仅 SSH 模式可用）",
+                fontSize = 11.sp,
+                color = TextGray.copy(alpha = 0.85f),
+            )
         }
     }
 }

@@ -455,6 +455,106 @@ object DshSettingsSnapshot {
         else -> null
     }
 
+    data class DirtySettingOp(
+        val ns: String,
+        val path: List<String>,
+        val op: String, // "set" | "unset"
+        val value: JsonElement? = null,
+    )
+
+    /** 在本地设置快照中按路径做不可变乐观更新（供并发快点时保底状态不回跳）。 */
+    fun withUpdatedValue(
+        settings: Value?,
+        ns: String,
+        path: List<String>,
+        newValue: JsonElement,
+        bumpRevision: Boolean = false,
+    ): Value? {
+        if (settings == null || path.isEmpty()) return settings
+        val updatedNamespaces = settings.namespaces.map { item ->
+            if (item.ns != ns) item
+            else item.copy(
+                value = setJsonPath(item.value, path, newValue),
+                revision = if (bumpRevision) item.revision + 1 else item.revision,
+            )
+        }
+        return settings.copy(namespaces = updatedNamespaces, updatedAt = System.currentTimeMillis())
+    }
+
+    /** 在本地设置快照中按路径移除键值（`unset` 乐观投影）。 */
+    fun withUnsetValue(
+        settings: Value?,
+        ns: String,
+        path: List<String>,
+        bumpRevision: Boolean = false,
+    ): Value? {
+        if (settings == null || path.isEmpty()) return settings
+        val updatedNamespaces = settings.namespaces.map { item ->
+            if (item.ns != ns) item
+            else item.copy(
+                value = unsetJsonPath(item.value, path),
+                revision = if (bumpRevision) item.revision + 1 else item.revision,
+            )
+        }
+        return settings.copy(namespaces = updatedNamespaces, updatedAt = System.currentTimeMillis())
+    }
+
+    /**
+     * 方案二（局部更新 + 脏数据保护）：
+     * 网关返回或推送全量快照时，仅覆盖未处于 `syncingKeys` / 待防抖队列中的字段；
+     * 仍在同步中的字段继续保留用户刚点的本地值，防止 A 响应覆盖尚未生效的 B。
+     */
+    fun mergePreservingDirty(
+        serverSnapshot: Value,
+        dirtyOps: Collection<DirtySettingOp>,
+    ): Value {
+        if (dirtyOps.isEmpty()) return serverSnapshot
+        var merged = serverSnapshot
+        for (dirty in dirtyOps) {
+            if (dirty.path.isEmpty()) continue
+            val resolvedNs = when (dirty.ns) {
+                "permission", "permission-presets" ->
+                    merged.find("permission")?.ns ?: merged.find("permission-presets")?.ns ?: dirty.ns
+                "ui-settings", "developer-tools" ->
+                    merged.find("ui-settings")?.ns ?: merged.find("developer-tools")?.ns ?: dirty.ns
+                else -> dirty.ns
+            }
+            merged = if (dirty.op == "unset") {
+                withUnsetValue(merged, resolvedNs, dirty.path, bumpRevision = false) ?: merged
+            } else if (dirty.value != null) {
+                withUpdatedValue(merged, resolvedNs, dirty.path, dirty.value, bumpRevision = false) ?: merged
+            } else {
+                merged
+            }
+        }
+        return merged
+    }
+
+    private fun setJsonPath(obj: JsonObject, path: List<String>, newValue: JsonElement): JsonObject {
+        val key = path.first()
+        val nextChild = if (path.size == 1) {
+            newValue
+        } else {
+            val existing = obj[key] as? JsonObject ?: JsonObject(emptyMap())
+            setJsonPath(existing, path.drop(1), newValue)
+        }
+        val mutable = obj.toMutableMap()
+        mutable[key] = nextChild
+        return JsonObject(mutable)
+    }
+
+    private fun unsetJsonPath(obj: JsonObject, path: List<String>): JsonObject {
+        val key = path.first()
+        val mutable = obj.toMutableMap()
+        if (path.size == 1) {
+            mutable.remove(key)
+        } else {
+            val existing = obj[key] as? JsonObject ?: return obj
+            mutable[key] = unsetJsonPath(existing, path.drop(1))
+        }
+        return JsonObject(mutable)
+    }
+
     private fun JsonObject?.str(key: String): String? =
         this?.get(key)?.let { runCatching { it.jsonPrimitive.content }.getOrNull() }
 

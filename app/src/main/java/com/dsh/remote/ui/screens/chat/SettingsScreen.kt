@@ -897,7 +897,7 @@ internal fun SettingsScreen(
                                         val firstWallet = (acc.recharge + acc.bonus).firstOrNull()
                                         if (firstWallet != null) {
                                             val sym = if (firstWallet.currency.equals("USD", true)) "$" else "¥"
-                                            "余额 $sym${firstWallet.balance}"
+                                            "余额 $sym${com.dsh.remote.gateway.DshAccountSnapshot.formatBalance(firstWallet.balance)}"
                                         } else "已登录"
                                     }
                                 }
@@ -2295,11 +2295,11 @@ internal fun SettingsScreen(
                                         } else {
                                             acc.recharge.forEach { w ->
                                                 val sym = if (w.currency.equals("USD", true)) "$" else "¥"
-                                                InfoKVRow("充值钱包", "$sym${w.balance}")
+                                                InfoKVRow("充值钱包", "$sym${com.dsh.remote.gateway.DshAccountSnapshot.formatBalance(w.balance)}")
                                             }
                                             acc.bonus.forEach { w ->
                                                 val sym = if (w.currency.equals("USD", true)) "$" else "¥"
-                                                InfoKVRow("赠送额度", "$sym${w.balance}")
+                                                InfoKVRow("赠送额度", "$sym${com.dsh.remote.gateway.DshAccountSnapshot.formatBalance(w.balance)}")
                                             }
                                         }
                                     }

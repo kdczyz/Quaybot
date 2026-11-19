@@ -107,6 +107,11 @@ internal fun RemoteMessageList(
     selectedPresetId: String = "standard",
     onSelectWorkspace: ((String) -> Unit)? = null,
     onSelectPreset: ((String) -> Unit)? = null,
+    hostDirectoryListing: LiveSession.HostDirectoryListing? = null,
+    hostDirectoryLoading: Boolean = false,
+    hostDirectoryError: String? = null,
+    onBrowseHostDirectory: (String?) -> Unit = {},
+    onCreateHostDirectory: (parentPath: String, name: String) -> Unit = { _, _ -> },
     sidebarMoving: Boolean = com.dsh.remote.ui.screens.LocalSidebarMoving.current,
 ) {
     val uiPrefs = DshTheme.prefs
@@ -160,6 +165,11 @@ internal fun RemoteMessageList(
                 selectedPresetId = selectedPresetId,
                 onSelectWorkspace = onSelectWorkspace,
                 onSelectPreset = onSelectPreset,
+                hostDirectoryListing = hostDirectoryListing,
+                hostDirectoryLoading = hostDirectoryLoading,
+                hostDirectoryError = hostDirectoryError,
+                onBrowseHostDirectory = onBrowseHostDirectory,
+                onCreateHostDirectory = onCreateHostDirectory,
                 sidebarMoving = sidebarMoving,
             )
         }
@@ -188,6 +198,11 @@ private fun RemoteMessageListContent(
     selectedPresetId: String = "standard",
     onSelectWorkspace: ((String) -> Unit)? = null,
     onSelectPreset: ((String) -> Unit)? = null,
+    hostDirectoryListing: LiveSession.HostDirectoryListing? = null,
+    hostDirectoryLoading: Boolean = false,
+    hostDirectoryError: String? = null,
+    onBrowseHostDirectory: (String?) -> Unit = {},
+    onCreateHostDirectory: (parentPath: String, name: String) -> Unit = { _, _ -> },
     sidebarMoving: Boolean = com.dsh.remote.ui.screens.LocalSidebarMoving.current,
 ) {
     val rawItems by live.itemsFlow.collectAsState()
@@ -368,6 +383,11 @@ private fun RemoteMessageListContent(
             selectedPresetId = selectedPresetId,
             onSelectWorkspace = onSelectWorkspace,
             onSelectPreset = onSelectPreset,
+            hostDirectoryListing = hostDirectoryListing,
+            hostDirectoryLoading = hostDirectoryLoading,
+            hostDirectoryError = hostDirectoryError,
+            onBrowseHostDirectory = onBrowseHostDirectory,
+            onCreateHostDirectory = onCreateHostDirectory,
             modifier = modifier.padding(contentPadding),
         )
         return
@@ -594,6 +614,11 @@ private fun DshEmptyHero(
     selectedPresetId: String = "standard",
     onSelectWorkspace: ((String) -> Unit)? = null,
     onSelectPreset: ((String) -> Unit)? = null,
+    hostDirectoryListing: LiveSession.HostDirectoryListing? = null,
+    hostDirectoryLoading: Boolean = false,
+    hostDirectoryError: String? = null,
+    onBrowseHostDirectory: (String?) -> Unit = {},
+    onCreateHostDirectory: (parentPath: String, name: String) -> Unit = { _, _ -> },
     modifier: Modifier = Modifier,
 ) {
     val titleColor = if (light) Color(0xFF1F2329) else Color(0xFFE8E8F0)
@@ -603,7 +628,6 @@ private fun DshEmptyHero(
 
     var showWorkspacePicker by remember { mutableStateOf(false) }
     var showPresetPicker by remember { mutableStateOf(false) }
-    var customCwdInput by remember(cwd) { mutableStateOf(cwd) }
 
     val presets = agentPresets.ifEmpty {
         listOf(
@@ -623,69 +647,21 @@ private fun DshEmptyHero(
     }
 
     if (showWorkspacePicker && onSelectWorkspace != null) {
-        AlertDialog(
-            onDismissRequest = { showWorkspacePicker = false },
-            containerColor = SurfaceWhite,
-            titleContentColor = TextWhite,
-            textContentColor = TextWhite,
-            title = { Text("选择工作区", color = TextWhite, fontSize = 16.sp, fontWeight = FontWeight.SemiBold) },
-            text = {
-                Column(
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
-                    modifier = Modifier.fillMaxWidth().verticalScroll(rememberScrollState()),
-                ) {
-                    workspaces.forEach { (wsTitle, wsPath) ->
-                        val isSel = wsPath.trimEnd('/') == cwd.trimEnd('/')
-                        Surface(
-                            shape = RoundedCornerShape(10.dp),
-                            color = if (isSel) LinkBlue.copy(alpha = 0.14f) else ChipBg,
-                            border = BorderStroke(1.dp, if (isSel) LinkBlue else BorderLight),
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clip(RoundedCornerShape(10.dp))
-                                .clickable {
-                                    showWorkspacePicker = false
-                                    onSelectWorkspace(wsPath)
-                                },
-                        ) {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
-                            ) {
-                                Column(Modifier.weight(1f)) {
-                                    Text(wsTitle, fontSize = 13.5.sp, fontWeight = FontWeight.Medium, color = TextWhite)
-                                    Text(wsPath, fontSize = 11.5.sp, color = TextGray, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                }
-                                if (isSel) {
-                                    Icon(Icons.Filled.Check, contentDescription = null, tint = LinkBlue, modifier = Modifier.size(16.dp))
-                                }
-                            }
-                        }
-                    }
-                    Spacer(Modifier.height(4.dp))
-                    Text("或输入自定义目录路径", fontSize = 12.sp, color = TextGray)
-                    OutlinedTextField(
-                        value = customCwdInput,
-                        onValueChange = { customCwdInput = it },
-                        singleLine = true,
-                        placeholder = { Text("/path/to/workspace", color = TextGray) },
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                }
+        HostDirectoryBrowserDialog(
+            title = "选择工作区目录",
+            confirmLabel = "使用此目录",
+            initialPath = cwd.takeIf { it.isNotBlank() },
+            recentWorkspaces = workspaces,
+            listing = hostDirectoryListing,
+            loading = hostDirectoryLoading,
+            error = hostDirectoryError,
+            onBrowsePath = onBrowseHostDirectory,
+            onCreateDirectory = onCreateHostDirectory,
+            onConfirmPath = { selectedPath ->
+                showWorkspacePicker = false
+                onSelectWorkspace(selectedPath)
             },
-            confirmButton = {
-                TextButton(
-                    enabled = customCwdInput.isNotBlank(),
-                    onClick = {
-                        val path = customCwdInput.trim()
-                        showWorkspacePicker = false
-                        onSelectWorkspace(path)
-                    },
-                ) { Text("确定", color = LinkBlue) }
-            },
-            dismissButton = {
-                TextButton(onClick = { showWorkspacePicker = false }) { Text("取消", color = TextGray) }
-            },
+            onDismiss = { showWorkspacePicker = false },
         )
     }
 

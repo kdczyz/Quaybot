@@ -57,17 +57,24 @@ data class ReplicaSession(
     val pinned: Boolean = false,
     val folder: String = "",
     val archived: Boolean = false,
-    // 沿用 remote 选择页的格式：turns 是会话轮数（行尾显示 “N轮”），cwd 是工作目录
+    // 沿用 remote 选择页的格式：turns 是会话轮数，cwd 是工作目录
     // （左侧边栏按 cwd 分组，置顶组在前、已归档组在后）
     val turns: Int = 0,
-    val cwd: String = ""
+    val cwd: String = "",
+    val agentPreset: String = "",
+    val statusKind: com.dsh.remote.gateway.LiveSession.SessionStatusKind =
+        com.dsh.remote.gateway.LiveSession.SessionStatusKind.IDLE,
+    val waitingLabel: String? = null,
+    val endedAt: Long = 0L,
 )
 
 data class ReplicaFolder(
     val id: String,
     val name: String,
     val sessions: List<ReplicaSession>,
-    val expanded: Boolean = true
+    val expanded: Boolean = true,
+    val cwd: String = "",
+    val isSpecialGroup: Boolean = false,
 ) {
     val count: Int get() = sessions.size
 }
@@ -159,6 +166,15 @@ data class ChatReplicaUiState(
     val permissionValue: String = "",
     val promptMode: String = "queue",
     val queuedItems: List<com.dsh.remote.gateway.LiveSession.QueuedMessageItem> = emptyList(),
+    val agentPresets: List<com.dsh.remote.gateway.LiveSession.AgentPresetItem> = emptyList(),
+    val activePresetId: String = "standard",
+    val hostHome: String = "",
+    val hostRemoteUrl: String? = null,
+    val hostIsGatewayOnly: Boolean = false,
+    val sessionCwd: String = "",
+    val hostDirectoryListing: com.dsh.remote.gateway.LiveSession.HostDirectoryListing? = null,
+    val hostDirectoryLoading: Boolean = false,
+    val hostDirectoryError: String? = null,
 )
 
 // ---- UI 动作：各叶子组件的回调收拢到这里 ----
@@ -212,6 +228,14 @@ interface ChatReplicaActions {
     fun onOpenFeedback() {}
     fun onBannerClick() {}
     fun onRightSidebarTabSelect(tab: String) {}
+    fun onSelectAgentPreset(presetId: String) {}
+    fun onNewSessionInWorkspace(cwd: String) {}
+    fun onBrowseHostDirectory(path: String? = null) {}
+    fun onCreateHostDirectory(parentPath: String, name: String) {}
+    fun onCreateWorkspace(path: String) {}
+    fun onRenameWorkspace(workspaceId: String, title: String) {}
+    fun onDeleteWorkspace(workspaceId: String) {}
+    fun onArchiveWorkspace(workspaceId: String, workspaceTitle: String, sessionIds: List<String>) {}
 }
 
 // ---- 接 remote 的数据源：UI 只依赖这个接口，不直接依赖 GatewayViewModel ----

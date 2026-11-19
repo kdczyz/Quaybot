@@ -630,6 +630,37 @@ internal fun ReplicaInputBar(
                             )
                         }
                     }
+                } else if (isRunning && expanded && !canSend && queuedItems.any { it.placement == "queued" }) {
+                    Surface(
+                        shape = RoundedCornerShape(18.dp),
+                        color = LinkBlue.copy(alpha = 0.14f),
+                        border = BorderStroke(1.dp, LinkBlue.copy(alpha = 0.45f)),
+                        modifier = Modifier
+                            .align(Alignment.BottomEnd)
+                            .padding(end = 56.dp, bottom = 11.dp)
+                            .height(34.dp)
+                            .clip(RoundedCornerShape(18.dp))
+                            .clickable(onClick = onSteerAllQueued),
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(3.dp),
+                            modifier = Modifier.padding(horizontal = 10.dp),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.Bolt,
+                                contentDescription = "全部插话",
+                                tint = LinkBlue,
+                                modifier = Modifier.size(13.dp),
+                            )
+                            Text(
+                                text = "全部插话",
+                                fontSize = 11.5.sp,
+                                fontWeight = FontWeight.Medium,
+                                color = LinkBlue,
+                            )
+                        }
+                    }
                 } else if (expanded || !isRunning) {
                     IconButton(
                         onClick = {},

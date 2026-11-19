@@ -445,7 +445,24 @@ fun ChatReplicaScreen(
                 onSessionPinToggle = { actions.onSessionPinToggle(it) },
                 onSessionRename = { id, title -> actions.onSessionRename(id, title) },
                 onSessionFork = { actions.onSessionFork(it) },
-                onSessionArchive = { actions.onSessionArchive(it) }
+                onSessionArchive = { actions.onSessionArchive(it) },
+                agentPresets = state.agentPresets,
+                activePresetId = state.activePresetId,
+                onSelectAgentPreset = { actions.onSelectAgentPreset(it) },
+                onNewSessionInWorkspace = { cwd ->
+                    actions.onNewSessionInWorkspace(cwd)
+                    showSidebar = false
+                    animateOffsetTo(0f)
+                },
+                hostDirectoryListing = state.hostDirectoryListing,
+                hostDirectoryLoading = state.hostDirectoryLoading,
+                hostDirectoryError = state.hostDirectoryError,
+                onBrowseHostDirectory = { actions.onBrowseHostDirectory(it) },
+                onCreateHostDirectory = { p, n -> actions.onCreateHostDirectory(p, n) },
+                onCreateWorkspace = { actions.onCreateWorkspace(it) },
+                onRenameWorkspace = { id, title -> actions.onRenameWorkspace(id, title) },
+                onDeleteWorkspace = { actions.onDeleteWorkspace(it) },
+                onArchiveWorkspace = { id, title, sids -> actions.onArchiveWorkspace(id, title, sids) },
             )
         }
 
@@ -472,6 +489,9 @@ fun ChatReplicaScreen(
                         activeContextWindow = state.activeContextWindow,
                         selectedTab = state.rightSidebarTab,
                         onSelectTab = { actions.onRightSidebarTabSelect(it) },
+                        hostHome = state.hostHome,
+                        hostRemoteUrl = state.hostRemoteUrl,
+                        sessionCwd = state.sessionCwd,
                     )
                 }
             }

@@ -35,6 +35,8 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import java.io.File
@@ -465,8 +467,9 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
                 val savedSid = prefs.getString("lastSessionId_${entry.id}", null)
                 if (freshSession) {
                     // 按启动设置新开一个会话页
+                    val activePreset = uiPrefs.defaultPreset.takeIf { it.isNotBlank() }
                     val openedNew = withTimeoutOrNull(45_000) {
-                        live.openSession(null, onLocalReady = { connectingStatus = null })
+                        live.openSession(null, onLocalReady = { connectingStatus = null }, agentPreset = activePreset)
                     } ?: false
                     if (openedNew && live.sessionId.isNotBlank()) {
                         prefs.edit().putString("lastSessionId_${entry.id}", live.sessionId).apply()
@@ -537,10 +540,9 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
                     runCatching { live.fetchAgentPresets() }.getOrNull()?.let {
                         if (it.isNotEmpty()) agentPresets = it
                     }
-                    live.fetchDshSettings()?.let { raw ->
-                        val parsed = DshSettingsSnapshot.parse(raw)
-                        dshSettings = parsed
-                        parsed.busyEnterMode()?.let { promptMode = it }
+                    val parsed = live.fetchDshSettings()?.let { DshSettingsSnapshot.parse(it) }
+                    if (parsed != null) {
+                        applyServerSettingsPreservingSyncing(parsed)
                     }
                 }
             } catch (e: kotlinx.coroutines.CancellationException) {
@@ -700,6 +702,13 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
 
     private fun closeActiveOnly() {
         connectJob?.cancel()
+        debounceFlushJob?.cancel()
+        synchronized(pendingDebounceLock) {
+            pendingDebounceMap.clear()
+            syncingSettingMap.clear()
+        }
+        syncingInventoryPlugins.clear()
+        syncingUserPlugins.clear()
         accountPollJob?.cancel()
         accountPollJob = null
         accountSignOutJob?.cancel()
@@ -846,8 +855,7 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
             runCatching { live.fetchPermissionCatalog() }
             live.fetchDshSettings()?.let { raw ->
                 val parsed = DshSettingsSnapshot.parse(raw)
-                dshSettings = parsed
-                syncUiPrefsFromSnapshot(parsed)
+                applyServerSettingsPreservingSyncing(parsed)
             }
         }
     }
@@ -1038,6 +1046,7 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun stopSettingsSync() {
+        flushPendingSettingsNow()
         settingsWatchDispose?.invoke()
         settingsWatchDispose = null
     }
@@ -1194,7 +1203,55 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
         return path
     }
 
-    /** 用户点横幅“重新加载”或下拉刷新：先拉主配置并立刻解除“同步中…”，其余目录并行拉取且各自独立超时。 */
+    private data class SettingSyncKey(val ns: String, val path: List<String>)
+
+    private data class PendingSettingMutation(
+        val ns: String,
+        val path: List<String>,
+        val op: String,
+        val value: kotlinx.serialization.json.JsonElement?,
+        val seqGen: Long,
+        val isExplicitUnsetToast: Boolean = false,
+    )
+
+    private val settingsWriteMutex = Mutex()
+    private val dshSettingEpoch = java.util.concurrent.atomic.AtomicInteger(0)
+    private val settingMutationSeq = java.util.concurrent.atomic.AtomicLong(0L)
+    private val pendingDebounceLock = Any()
+    private val pendingDebounceMap = LinkedHashMap<SettingSyncKey, PendingSettingMutation>()
+    private val syncingSettingMap = java.util.concurrent.ConcurrentHashMap<SettingSyncKey, PendingSettingMutation>()
+    private var debounceFlushJob: Job? = null
+
+    /**
+     * 方案二（局部更新 + 脏数据保护）：
+     * 合并远端返回/推送的全量设置快照时，跳过所有仍处于防抖队列或同步飞行中的键 (`syncingSettingMap`)，
+     * 保证已点的 B/C 绝不会被 A 的旧快照覆盖回跳。
+     */
+    private fun applyServerSettingsPreservingSyncing(parsed: DshSettingsSnapshot.Value) {
+        val dirtySnapshot: List<DshSettingsSnapshot.DirtySettingOp> = synchronized(pendingDebounceLock) {
+            val combined = LinkedHashMap<SettingSyncKey, PendingSettingMutation>()
+            combined.putAll(syncingSettingMap)
+            combined.putAll(pendingDebounceMap)
+            combined.values.map {
+                DshSettingsSnapshot.DirtySettingOp(ns = it.ns, path = it.path, op = it.op, value = it.value)
+            }
+        }
+        val merged = DshSettingsSnapshot.mergePreservingDirty(parsed, dirtySnapshot)
+        dshSettings = merged
+        syncUiPrefsFromSnapshot(merged)
+    }
+
+    /** 立即冲刷待防抖队列（关闭设置页或批量提交同命名空间前调用）。 */
+    fun flushPendingSettingsNow() {
+        debounceFlushJob?.cancel()
+        val hasPending = synchronized(pendingDebounceLock) { pendingDebounceMap.isNotEmpty() }
+        if (!hasPending) return
+        viewModelScope.launch(kotlinx.coroutines.Dispatchers.IO) {
+            flushPendingSettingsToGateway()
+        }
+    }
+
+    /** 用户点横幅“重新加载”或下拉刷新：先拉主配置并按 `syncingKeys` 保护合并，再并行拉目录。 */
     fun refreshDshSettings(announceChange: Boolean = true): Boolean {
         val live = activeLive ?: run {
             settingsSyncStatus = "离线（显示本地快照）"
@@ -1210,13 +1267,15 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
             if (parsed == null) {
                 settingsSyncStatus = "已连接（部分配置仅本地生效）"
             } else {
-                dshSettings = parsed
-                syncUiPrefsFromSnapshot(parsed)
-                settingsSyncStatus = "已同步 · ${java.text.SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date())}"
+                applyServerSettingsPreservingSyncing(parsed)
+                val hasDirty = syncingSettingMap.isNotEmpty() || synchronized(pendingDebounceLock) { pendingDebounceMap.isNotEmpty() }
+                if (!hasDirty) {
+                    settingsSyncStatus = "已同步 · ${java.text.SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date())}"
+                }
                 if (announceChange) settingsChangedElsewhere = false
             }
 
-            // 并行拉取提供商目录、内置插件清单、插件包（官方实验扩展 + 已安装第三方插件）、Agent 预设与凭据状态
+            // 并行拉取提供商目录、内置插件清单、插件包（带 syncingKeys 保护）、Agent 预设与凭据状态
             coroutineScope {
                 val dirDef = async { withTimeoutOrNull(6_000) { live.fetchProviderDirectory() } ?: emptyList() }
                 val invDef = async { withTimeoutOrNull(6_000) { live.fetchPluginInventory() } }
@@ -1229,12 +1288,12 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
                 val presets = preDef.await()
                 if (gen != settingsFetchGeneration) return@coroutineScope
                 if (dir.isNotEmpty()) providerDirectory = dir
-                if (inv != null) pluginInventory = inv
+                if (inv != null) pluginInventory = mergeInventoryPreservingSyncing(inv)
                 if (bundles != null) {
                     if (bundles.officialBundles.isNotEmpty() || officialBundles.isEmpty()) {
-                        officialBundles = bundles.officialBundles
+                        officialBundles = mergeUserPluginsPreservingSyncing(bundles.officialBundles)
                     }
-                    userPlugins = bundles.userPlugins
+                    userPlugins = mergeUserPluginsPreservingSyncing(bundles.userPlugins)
                 }
                 if (presets.isNotEmpty()) agentPresets = presets
 
@@ -1266,63 +1325,148 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
     var settingsSaving by mutableStateOf(false)
         private set
 
+    /**
+     * 写单条设置（方案一 350ms 防抖批量合并 + 方案二 `syncingKeys` 脏保护 + 方案三 FIFO 串行互斥提交）：
+     * - 每次点击立即乐观更新 `uiPrefs` 与 `dshSettings`，并将 `(ns, path)` 加入 `syncingSettingMap` 与防抖合并池；
+     * - 连续快速点击多个设置项时，350ms 后按命名空间合并成最少批次数，串行发往网关；
+     * - 同步或推送回来的快照会跳过所有仍在同步队列内的字段，彻底杜绝状态跳回。
+     */
     fun mutateDshSetting(
         ns: String,
         path: List<String>,
         value: kotlinx.serialization.json.JsonElement? = null,
         unset: Boolean = false,
     ) {
-        if (!unset) applyOptimisticUiPrefMutation(ns, path, value)
+        val snapBefore = dshSettings
+        val resolvedNs = resolveSettingsNamespace(ns, snapBefore)
+        val resolvedPath = resolveSettingsPath(resolvedNs, path, snapBefore)
+        val seq = settingMutationSeq.incrementAndGet()
+        dshSettingEpoch.incrementAndGet()
+
+        if (unset) {
+            dshSettings = DshSettingsSnapshot.withUnsetValue(snapBefore, resolvedNs, resolvedPath, bumpRevision = true)
+        } else {
+            applyOptimisticUiPrefMutation(ns, path, value)
+            if (value != null) {
+                dshSettings = DshSettingsSnapshot.withUpdatedValue(
+                    snapBefore, resolvedNs, resolvedPath, value, bumpRevision = true,
+                )
+            }
+        }
+
+        if (activeLive == null) return
+        val key = SettingSyncKey(resolvedNs, resolvedPath)
+        val entry = PendingSettingMutation(
+            ns = resolvedNs,
+            path = resolvedPath,
+            op = if (unset) "unset" else "set",
+            value = value,
+            seqGen = seq,
+            isExplicitUnsetToast = unset,
+        )
+        synchronized(pendingDebounceLock) {
+            syncingSettingMap[key] = entry
+            pendingDebounceMap[key] = entry
+        }
+        settingsSyncStatus = "待同步…"
+
+        debounceFlushJob?.cancel()
+        debounceFlushJob = viewModelScope.launch(kotlinx.coroutines.Dispatchers.IO) {
+            delay(350)
+            flushPendingSettingsToGateway()
+        }
+    }
+
+    private suspend fun flushPendingSettingsToGateway() {
         val live = activeLive ?: return
-        viewModelScope.launch(kotlinx.coroutines.Dispatchers.IO) {
-            settingsSaving = true
-            try {
+        val batchEntries: List<PendingSettingMutation> = synchronized(pendingDebounceLock) {
+            if (pendingDebounceMap.isEmpty()) return
+            pendingDebounceMap.values.toList().also { pendingDebounceMap.clear() }
+        }
+
+        settingsSaving = true
+        try {
+            settingsWriteMutex.withLock {
                 var snap = dshSettings ?: withTimeoutOrNull(5_000) { live.fetchDshSettings() }?.let { raw ->
-                    DshSettingsSnapshot.parse(raw).also { dshSettings = it }
+                    DshSettingsSnapshot.parse(raw).also { applyServerSettingsPreservingSyncing(it) }
                 }
-                val resolvedNs = resolveSettingsNamespace(ns, snap)
-                val nsEntry = snap?.find(resolvedNs)
-                // 若当前连接的 DSH 服务端未挂载该前端偏好命名空间（如无桌面的精简网关），则仅保留本地生效，不报拒绝错误
-                if (snap != null && nsEntry == null) {
-                    settingsSyncStatus = "已应用（服务端未启用该偏好项）"
-                    return@launch
-                }
-                val resolvedPath = resolveSettingsPath(resolvedNs, path, snap)
-                var rev = nsEntry?.revision
-                var r = live.mutateSetting(resolvedNs, resolvedPath, value, unset, rev)
-                // 版本号冲突（settings/conflict）时自动刷新一次最新 revision 后重试
-                val errStr = r.exceptionOrNull()?.message.orEmpty()
-                if (r.isFailure && errStr.contains("conflict", ignoreCase = true)) {
-                    snap = withTimeoutOrNull(5_000) { live.fetchDshSettings() }?.let { raw ->
-                        DshSettingsSnapshot.parse(raw).also { dshSettings = it }
+                val byNs = batchEntries.groupBy { it.ns }
+                var anyUnsetSucceeded = false
+
+                for ((reqNs, entriesInNs) in byNs) {
+                    val actualNs = resolveSettingsNamespace(reqNs, snap)
+                    val nsEntry = snap?.find(actualNs)
+                    if (snap != null && nsEntry == null) {
+                        for (e in entriesInNs) {
+                            syncingSettingMap.entries.removeAll { it.key == SettingSyncKey(e.ns, e.path) && it.value.seqGen <= e.seqGen }
+                        }
+                        settingsSyncStatus = "已应用（服务端未启用该偏好项）"
+                        continue
                     }
-                    rev = snap?.find(resolvedNs)?.revision
-                    r = live.mutateSetting(resolvedNs, resolvedPath, value, unset, rev)
+
+                    val ops = entriesInNs.map { e ->
+                        val p = resolveSettingsPath(actualNs, e.path, snap)
+                        Triple(e.op, p, e.value)
+                    }
+                    var rev = nsEntry?.revision
+                    var r = live.mutateSettings(actualNs, ops, rev)
+                    val errStr = r.exceptionOrNull()?.message.orEmpty()
+                    if (r.isFailure && errStr.contains("conflict", ignoreCase = true)) {
+                        val latestSnap = withTimeoutOrNull(5_000) { live.fetchDshSettings() }?.let { raw ->
+                            DshSettingsSnapshot.parse(raw)
+                        }
+                        rev = latestSnap?.find(actualNs)?.revision
+                        r = live.mutateSettings(actualNs, ops, rev)
+                    }
+
+                    if (r.isSuccess) {
+                        if (entriesInNs.any { it.isExplicitUnsetToast }) anyUnsetSucceeded = true
+                        for (e in entriesInNs) {
+                            syncingSettingMap.entries.removeAll { it.key == SettingSyncKey(e.ns, e.path) && it.value.seqGen <= e.seqGen }
+                        }
+                        // 只推进本地该命名空间 revision，避免等待全量拉取阻塞队列
+                        r.getOrNull()?.let { resObj ->
+                            val newRev = (resObj["revision"] as? kotlinx.serialization.json.JsonPrimitive)?.content?.toLongOrNull()
+                            if (newRev != null) {
+                                snap = snap?.let { cur ->
+                                    cur.copy(namespaces = cur.namespaces.map { if (it.ns == actualNs) it.copy(revision = newRev) else it })
+                                }
+                            }
+                        }
+                    } else {
+                        val err = r.exceptionOrNull()
+                        for (e in entriesInNs) {
+                            syncingSettingMap.entries.removeAll { it.key == SettingSyncKey(e.ns, e.path) && it.value.seqGen <= e.seqGen }
+                        }
+                        val msg = err?.message.orEmpty()
+                        if (msg.contains("No configurable plugin entry", ignoreCase = true) ||
+                            msg.contains("namespace", ignoreCase = true) ||
+                            msg.contains("unknown", ignoreCase = true)
+                        ) {
+                            settingsSyncStatus = "已本地保存"
+                        } else {
+                            // 仅对失败项从网关拉取真相并局部还原，其余未失败且排队中的项受 syncingSettingMap 保护不受影响
+                            withTimeoutOrNull(5_000) { live.fetchDshSettings() }?.let { raw ->
+                                applyServerSettingsPreservingSyncing(DshSettingsSnapshot.parse(raw))
+                            }
+                            actionMessage = "保存失败：${msg.ifBlank { err?.javaClass?.simpleName ?: "未知错误" }}"
+                            actionUndo = null
+                        }
+                    }
                 }
-                r.onSuccess {
-                    refreshDshSettings(announceChange = false)
+
+                val hasMorePending = syncingSettingMap.isNotEmpty() || synchronized(pendingDebounceLock) { pendingDebounceMap.isNotEmpty() }
+                if (!hasMorePending) {
                     settingsSyncStatus = "已同步 · ${java.text.SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date())}"
-                    if (unset) {
+                    if (anyUnsetSucceeded) {
                         actionMessage = "已恢复默认配置"
                         actionUndo = null
                     }
-                }.onFailure { e ->
-                    refreshDshSettings(announceChange = false)
-                    val msg = e.message.orEmpty()
-                    if (msg.contains("No configurable plugin entry", ignoreCase = true) ||
-                        msg.contains("namespace", ignoreCase = true) ||
-                        msg.contains("unknown", ignoreCase = true)
-                    ) {
-                        // 客户端偏好在精简服务端不存在对应插件条目时静默降级为本地持久化
-                        settingsSyncStatus = "已本地保存"
-                    } else {
-                        actionMessage = "保存失败：${msg.ifBlank { e.javaClass.simpleName }}"
-                        actionUndo = null
-                    }
                 }
-            } finally {
-                settingsSaving = false
             }
+        } finally {
+            val stillDirty = syncingSettingMap.isNotEmpty() || synchronized(pendingDebounceLock) { pendingDebounceMap.isNotEmpty() }
+            if (!stillDirty) settingsSaving = false
         }
     }
 
@@ -1331,38 +1475,84 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
         ops: List<Triple<String, List<String>, kotlinx.serialization.json.JsonElement?>>,
         onDone: ((Boolean) -> Unit)? = null,
     ) {
-        val live = activeLive ?: return
+        val snapBefore = dshSettings
+        val preNs = resolveSettingsNamespace(ns, snapBefore)
+        val seq = settingMutationSeq.incrementAndGet()
+        dshSettingEpoch.incrementAndGet()
+
+        var optimisticSnap = snapBefore
+        val keysAndEntries = mutableListOf<Pair<SettingSyncKey, PendingSettingMutation>>()
+        ops.forEach { (kind, p, v) ->
+            val resolvedP = resolveSettingsPath(preNs, p, optimisticSnap)
+            val key = SettingSyncKey(preNs, resolvedP)
+            val entry = PendingSettingMutation(preNs, resolvedP, kind, v, seq)
+            keysAndEntries += key to entry
+            if (kind == "set" && v != null) {
+                applyOptimisticUiPrefMutation(ns, p, v)
+                optimisticSnap = DshSettingsSnapshot.withUpdatedValue(
+                    optimisticSnap, preNs, resolvedP, v, bumpRevision = true,
+                )
+            } else if (kind == "unset") {
+                optimisticSnap = DshSettingsSnapshot.withUnsetValue(
+                    optimisticSnap, preNs, resolvedP, bumpRevision = true,
+                )
+            }
+        }
+        dshSettings = optimisticSnap
+        val live = activeLive ?: run {
+            onDone?.invoke(false)
+            return
+        }
+        synchronized(pendingDebounceLock) {
+            for ((k, e) in keysAndEntries) {
+                syncingSettingMap[k] = e
+                pendingDebounceMap.remove(k) // 显式批量提交接管这些路径
+            }
+        }
         viewModelScope.launch(kotlinx.coroutines.Dispatchers.IO) {
             settingsSaving = true
             try {
-                var snap = dshSettings ?: withTimeoutOrNull(5_000) { live.fetchDshSettings() }?.let { raw ->
-                    DshSettingsSnapshot.parse(raw).also { dshSettings = it }
-                }
-                val resolvedNs = resolveSettingsNamespace(ns, snap)
-                var rev = snap?.find(resolvedNs)?.revision
-                var r = live.mutateSettings(resolvedNs, ops, rev)
-                val errStr = r.exceptionOrNull()?.message.orEmpty()
-                if (r.isFailure && errStr.contains("conflict", ignoreCase = true)) {
-                    snap = withTimeoutOrNull(5_000) { live.fetchDshSettings() }?.let { raw ->
-                        DshSettingsSnapshot.parse(raw).also { dshSettings = it }
+                // 若此前还有防抖未发的其他改动，先串行冲刷再写本批，严格保证 FIFO 顺序
+                flushPendingSettingsToGateway()
+                settingsWriteMutex.withLock {
+                    var snap = dshSettings ?: withTimeoutOrNull(5_000) { live.fetchDshSettings() }?.let { raw ->
+                        DshSettingsSnapshot.parse(raw).also { applyServerSettingsPreservingSyncing(it) }
                     }
-                    rev = snap?.find(resolvedNs)?.revision
-                    r = live.mutateSettings(resolvedNs, ops, rev)
-                }
-                r.onSuccess {
-                    refreshDshSettings(announceChange = false)
-                    loadModelCatalog()
-                    actionMessage = "配置已保存"
-                    actionUndo = null
-                    onDone?.invoke(true)
-                }.onFailure { e ->
-                    refreshDshSettings(announceChange = false)
-                    actionMessage = "保存失败：${e.message ?: e.javaClass.simpleName}"
-                    actionUndo = null
-                    onDone?.invoke(false)
+                    val resolvedNs = resolveSettingsNamespace(ns, snap)
+                    var rev = snap?.find(resolvedNs)?.revision
+                    var r = live.mutateSettings(resolvedNs, ops, rev)
+                    val errStr = r.exceptionOrNull()?.message.orEmpty()
+                    if (r.isFailure && errStr.contains("conflict", ignoreCase = true)) {
+                        val latestSnap = withTimeoutOrNull(5_000) { live.fetchDshSettings() }?.let { raw ->
+                            DshSettingsSnapshot.parse(raw)
+                        }
+                        rev = latestSnap?.find(resolvedNs)?.revision
+                        r = live.mutateSettings(resolvedNs, ops, rev)
+                    }
+                    for ((k, e) in keysAndEntries) {
+                        syncingSettingMap.entries.removeAll { it.key == k && it.value.seqGen <= e.seqGen }
+                    }
+                    r.onSuccess {
+                        val hasMorePending = syncingSettingMap.isNotEmpty() || synchronized(pendingDebounceLock) { pendingDebounceMap.isNotEmpty() }
+                        if (!hasMorePending) {
+                            refreshDshSettings(announceChange = false)
+                            loadModelCatalog()
+                        }
+                        actionMessage = "配置已保存"
+                        actionUndo = null
+                        onDone?.invoke(true)
+                    }.onFailure { e ->
+                        withTimeoutOrNull(5_000) { live.fetchDshSettings() }?.let { raw ->
+                            applyServerSettingsPreservingSyncing(DshSettingsSnapshot.parse(raw))
+                        }
+                        actionMessage = "保存失败：${e.message ?: e.javaClass.simpleName}"
+                        actionUndo = null
+                        onDone?.invoke(false)
+                    }
                 }
             } finally {
-                settingsSaving = false
+                val stillDirty = syncingSettingMap.isNotEmpty() || synchronized(pendingDebounceLock) { pendingDebounceMap.isNotEmpty() }
+                if (!stillDirty) settingsSaving = false
             }
         }
     }
@@ -1518,12 +1708,45 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
         return live.fetchPluginBundleDetail(bundleName, fromNpm)
     }
 
-    /** 启停用实验性或清单插件。 */
+    private val pluginToggleMutex = Mutex()
+    private val pluginToggleSeq = java.util.concurrent.atomic.AtomicLong(0L)
+    private val syncingInventoryPlugins = java.util.concurrent.ConcurrentHashMap<String, Pair<Long, Boolean>>()
+    private val syncingUserPlugins = java.util.concurrent.ConcurrentHashMap<String, Pair<Long, Boolean>>()
+
+    private fun mergeInventoryPreservingSyncing(inv: LiveSession.PluginInventoryData): LiveSession.PluginInventoryData {
+        if (syncingInventoryPlugins.isEmpty()) return inv
+        return inv.copy(
+            entries = inv.entries.map { row ->
+                val over = syncingInventoryPlugins["${row.entryId}|${row.moduleName}"]?.second
+                    ?: syncingInventoryPlugins["|${row.moduleName}"]?.second
+                if (over != null) row.copy(enabled = over) else row
+            },
+            agentPresets = inv.agentPresets.map { grp ->
+                grp.copy(rows = grp.rows.map { row ->
+                    val over = syncingInventoryPlugins["${row.entryId}|${row.moduleName}"]?.second
+                        ?: syncingInventoryPlugins["|${row.moduleName}"]?.second
+                    if (over != null) row.copy(enabled = over) else row
+                })
+            },
+        )
+    }
+
+    private fun mergeUserPluginsPreservingSyncing(list: List<LiveSession.UserPluginItem>): List<LiveSession.UserPluginItem> {
+        if (syncingUserPlugins.isEmpty()) return list
+        return list.map { item ->
+            val over = syncingUserPlugins[item.id]?.second
+            if (over != null) item.copy(enabled = over) else item
+        }
+    }
+
+    /** 启停用实验性或清单插件（方案二 syncingKeys 保护 + 方案三 FIFO 串行队列）。 */
     fun toggleInventoryPlugin(entryId: String, moduleName: String, enabled: Boolean) {
         val live = activeLive ?: return
-        val prev = pluginInventory
-        if (prev != null) {
-            pluginInventory = prev.copy(
+        val key = "$entryId|$moduleName"
+        val mySeq = pluginToggleSeq.incrementAndGet()
+        syncingInventoryPlugins[key] = mySeq to enabled
+        pluginInventory = pluginInventory?.let { prev ->
+            prev.copy(
                 entries = prev.entries.map { if (it.entryId == entryId || it.moduleName == moduleName) it.copy(enabled = enabled) else it },
                 agentPresets = prev.agentPresets.map { grp ->
                     grp.copy(rows = grp.rows.map { if (it.entryId == entryId || it.moduleName == moduleName) it.copy(enabled = enabled) else it })
@@ -1531,50 +1754,86 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
             )
         }
         viewModelScope.launch(kotlinx.coroutines.Dispatchers.IO) {
-            live.setInventoryPluginEnabled(entryId, moduleName, enabled).onSuccess {
-                refreshDshSettings(announceChange = false)
-                actionMessage = if (enabled) "已启用插件" else "已停用插件"
-                actionUndo = null
-            }.onFailure { e ->
-                pluginInventory = prev
-                actionMessage = "切换插件状态失败：${e.message ?: "未知错误"}"
-                actionUndo = null
+            pluginToggleMutex.withLock {
+                val res = live.setInventoryPluginEnabled(entryId, moduleName, enabled)
+                syncingInventoryPlugins.compute(key) { _, cur ->
+                    if (cur != null && cur.first <= mySeq) null else cur
+                }
+                res.onSuccess {
+                    if (syncingInventoryPlugins.isEmpty() && syncingUserPlugins.isEmpty()) {
+                        refreshDshSettings(announceChange = false)
+                    }
+                    actionMessage = if (enabled) "已启用插件" else "已停用插件"
+                    actionUndo = null
+                }.onFailure { e ->
+                    // 仅回滚本项，不动其余仍在排队/刚切过的插件
+                    val freshInv = live.fetchPluginInventory()
+                    if (freshInv != null) {
+                        pluginInventory = mergeInventoryPreservingSyncing(freshInv)
+                    } else {
+                        pluginInventory = pluginInventory?.let { prev ->
+                            prev.copy(
+                                entries = prev.entries.map { if (it.entryId == entryId || it.moduleName == moduleName) it.copy(enabled = !enabled) else it },
+                                agentPresets = prev.agentPresets.map { grp ->
+                                    grp.copy(rows = grp.rows.map { if (it.entryId == entryId || it.moduleName == moduleName) it.copy(enabled = !enabled) else it })
+                                },
+                            )
+                        }
+                    }
+                    actionMessage = "切换插件状态失败：${e.message ?: "未知错误"}"
+                    actionUndo = null
+                }
             }
         }
     }
 
-    /** 启停用插件包（官方实验扩展包或用户已安装第三方插件包）。 */
+    /** 启停用插件包（官方实验扩展包或用户已安装第三方插件包，方案二 syncingKeys 保护 + 方案三 FIFO 串行队列）。 */
     fun toggleUserPlugin(pluginId: String, enabled: Boolean) {
         val live = activeLive ?: return
-        val prevUser = userPlugins
-        val prevOfficial = officialBundles
-        val target = prevOfficial.firstOrNull { it.id == pluginId }
-            ?: prevUser.firstOrNull { it.id == pluginId }
+        val mySeq = pluginToggleSeq.incrementAndGet()
+        syncingUserPlugins[pluginId] = mySeq to enabled
+        val target = officialBundles.firstOrNull { it.id == pluginId }
+            ?: userPlugins.firstOrNull { it.id == pluginId }
         val displayTitle = target?.name?.ifBlank { pluginId } ?: pluginId
-        userPlugins = prevUser.map { if (it.id == pluginId) it.copy(enabled = enabled) else it }
-        officialBundles = prevOfficial.map { if (it.id == pluginId) it.copy(enabled = enabled) else it }
+        userPlugins = userPlugins.map { if (it.id == pluginId) it.copy(enabled = enabled) else it }
+        officialBundles = officialBundles.map { if (it.id == pluginId) it.copy(enabled = enabled) else it }
+
         viewModelScope.launch(kotlinx.coroutines.Dispatchers.IO) {
-            live.setUserPluginEnabled(
-                pluginId = pluginId,
-                enabled = enabled,
-                availability = target?.availability ?: "profile",
-                installTargetSpec = target?.installTargetSpec,
-            ).onSuccess {
-                val refreshed = live.fetchPluginBundles()
-                if (refreshed != null) {
-                    if (refreshed.officialBundles.isNotEmpty() || officialBundles.isEmpty()) {
-                        officialBundles = refreshed.officialBundles
-                    }
-                    userPlugins = refreshed.userPlugins
+            pluginToggleMutex.withLock {
+                val res = live.setUserPluginEnabled(
+                    pluginId = pluginId,
+                    enabled = enabled,
+                    availability = target?.availability ?: "profile",
+                    installTargetSpec = target?.installTargetSpec,
+                )
+                syncingUserPlugins.compute(pluginId) { _, cur ->
+                    if (cur != null && cur.first <= mySeq) null else cur
                 }
-                refreshDshSettings(announceChange = false)
-                actionMessage = if (enabled) "已启用插件 $displayTitle" else "已停用插件 $displayTitle"
-                actionUndo = null
-            }.onFailure { e ->
-                userPlugins = prevUser
-                officialBundles = prevOfficial
-                actionMessage = "切换插件状态失败：${e.message ?: "未知错误"}"
-                actionUndo = null
+                res.onSuccess {
+                    val refreshed = live.fetchPluginBundles()
+                    if (refreshed != null) {
+                        if (refreshed.officialBundles.isNotEmpty() || officialBundles.isEmpty()) {
+                            officialBundles = mergeUserPluginsPreservingSyncing(refreshed.officialBundles)
+                        }
+                        userPlugins = mergeUserPluginsPreservingSyncing(refreshed.userPlugins)
+                    }
+                    if (syncingUserPlugins.isEmpty() && syncingInventoryPlugins.isEmpty()) {
+                        refreshDshSettings(announceChange = false)
+                    }
+                    actionMessage = if (enabled) "已启用插件 $displayTitle" else "已停用插件 $displayTitle"
+                    actionUndo = null
+                }.onFailure { e ->
+                    val refreshed = live.fetchPluginBundles()
+                    if (refreshed != null) {
+                        officialBundles = mergeUserPluginsPreservingSyncing(refreshed.officialBundles)
+                        userPlugins = mergeUserPluginsPreservingSyncing(refreshed.userPlugins)
+                    } else {
+                        userPlugins = userPlugins.map { if (it.id == pluginId) it.copy(enabled = !enabled) else it }
+                        officialBundles = officialBundles.map { if (it.id == pluginId) it.copy(enabled = !enabled) else it }
+                    }
+                    actionMessage = "切换插件状态失败：${e.message ?: "未知错误"}"
+                    actionUndo = null
+                }
             }
         }
     }
@@ -1738,14 +1997,127 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    /** 在新建/空白会话页切换工作区目录：以新 cwd 重建空白会话并保存。 */
+    var hostDirectoryListing by mutableStateOf<LiveSession.HostDirectoryListing?>(null)
+        private set
+    var hostDirectoryLoading by mutableStateOf(false)
+        private set
+    var hostDirectoryError by mutableStateOf<String?>(null)
+        private set
+
+    /** 浏览电脑宿主机的目录列表（`directoryPicker/list`）。 */
+    fun loadHostDirectories(path: String? = null) {
+        val live = activeLive ?: run {
+            hostDirectoryError = "未连接网关"
+            return
+        }
+        hostDirectoryLoading = true
+        hostDirectoryError = null
+        viewModelScope.launch(kotlinx.coroutines.Dispatchers.IO) {
+            live.listHostDirectories(path).onSuccess { listing ->
+                hostDirectoryListing = listing
+                hostDirectoryError = null
+            }.onFailure { e ->
+                hostDirectoryError = e.message ?: "读取电脑目录失败"
+            }
+            hostDirectoryLoading = false
+        }
+    }
+
+    /** 在电脑宿主机当前浏览目录下创建新文件夹并自动进入该目录。 */
+    fun createHostDirectoryAndEnter(parentPath: String, folderName: String, onCreatedPath: ((String) -> Unit)? = null) {
+        val live = activeLive ?: return
+        val name = folderName.trim()
+        if (name.isEmpty()) return
+        hostDirectoryLoading = true
+        viewModelScope.launch(kotlinx.coroutines.Dispatchers.IO) {
+            live.createHostDirectory(parentPath, name).onSuccess { createdPath ->
+                live.listHostDirectories(createdPath).onSuccess { listing ->
+                    hostDirectoryListing = listing
+                }
+                hostDirectoryError = null
+                onCreatedPath?.invoke(createdPath)
+            }.onFailure { e ->
+                hostDirectoryError = e.message ?: "创建文件夹失败"
+                actionMessage = "新建文件夹失败：${e.message}"
+                actionUndo = null
+            }
+            hostDirectoryLoading = false
+        }
+    }
+
+    /** 添加宿主机工作区（`workspace/create`）。 */
+    fun createWorkspace(path: String, onDone: ((LiveSession.WorkspaceFolder?) -> Unit)? = null) {
+        val live = activeLive ?: return
+        val clean = path.trim()
+        if (clean.isBlank()) return
+        viewModelScope.launch(kotlinx.coroutines.Dispatchers.IO) {
+            live.createWorkspace(clean).onSuccess { folder ->
+                actionMessage = "已添加工作区：${folder?.title ?: clean.substringAfterLast('/')}"
+                actionUndo = null
+                onDone?.invoke(folder)
+            }.onFailure { e ->
+                actionMessage = "添加工作区失败：${e.message ?: "未知错误"}"
+                actionUndo = null
+            }
+        }
+    }
+
+    /** 修改工作区名称（`workspace/rename`）。 */
+    fun renameWorkspace(workspaceId: String, title: String) {
+        val live = activeLive ?: return
+        val clean = title.trim()
+        if (clean.isBlank()) return
+        viewModelScope.launch(kotlinx.coroutines.Dispatchers.IO) {
+            report(live.renameWorkspace(workspaceId, clean), "工作区已重命名")
+        }
+    }
+
+    /** 删除工作区入口（`workspace/delete`）。 */
+    fun deleteWorkspace(workspaceId: String) {
+        val live = activeLive ?: return
+        viewModelScope.launch(kotlinx.coroutines.Dispatchers.IO) {
+            report(live.deleteWorkspace(workspaceId), "已移除工作区")
+        }
+    }
+
+    /** 一键归档工作区内所有活跃会话。 */
+    fun archiveWorkspaceSessions(sessionIds: List<String>, workspaceTitle: String) {
+        val live = activeLive ?: return
+        if (sessionIds.isEmpty()) {
+            actionMessage = "该工作区暂无可归档会话"
+            actionUndo = null
+            return
+        }
+        viewModelScope.launch(kotlinx.coroutines.Dispatchers.IO) {
+            val res = live.archiveWorkspaceSessions(sessionIds, stopActivity = false)
+            when (res) {
+                is LiveSession.ActionResult.Ok -> {
+                    actionMessage = res.value?.takeIf { it.isNotBlank() } ?: "已一键归档「$workspaceTitle」会话"
+                    actionUndo = null
+                }
+                is LiveSession.ActionResult.Active -> {
+                    // 工作区有运行中会话：询问用户确认停止并归档
+                    archiveConfirm = res.info.copy(title = "$workspaceTitle（含运行中任务）")
+                }
+                is LiveSession.ActionResult.Fail -> {
+                    actionMessage = "归档失败：${res.message}"
+                    actionUndo = null
+                }
+            }
+        }
+    }
+
+    /** 切换当前（或空白新）会话工作区路径。 */
     fun selectNewSessionWorkspace(cwd: String) {
         val live = activeLive ?: return
         val target = cwd.trim()
         if (target.isBlank()) return
         viewModelScope.launch(kotlinx.coroutines.Dispatchers.IO) {
             try {
-                val ok = live.openSession(null, cwd = target)
+                // 同时注册工作区分组（若已存在服务端会幂等返回）并用新 cwd 建空白会话
+                runCatching { live.createWorkspace(target) }
+                val activePreset = live.agentPresetFlow.value ?: uiPrefs.defaultPreset
+                val ok = live.openSession(null, cwd = target, agentPreset = activePreset)
                 if (ok && live.sessionId.isNotBlank()) {
                     prefs.edit().putString("lastSessionId_${live.entryId}", live.sessionId).apply()
                     refreshPermission()
@@ -1760,33 +2132,48 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    /** 在新建/空白会话页切换工作模式（Agent 预设）：更新默认预设并重建空白会话使之立即生效。 */
+    /** 切换工作模式（动态支持全部 DSH Agent 预设，含用户自定义预设）：优先直调 `agentPresets/select` 或带 `agentPreset` 新建会话。 */
     fun selectNewSessionPreset(presetId: String) {
         val live = activeLive ?: return
         viewModelScope.launch(kotlinx.coroutines.Dispatchers.IO) {
             mutateDshSetting("agent-preset-registry", listOf("selectedDefault"), kotlinx.serialization.json.JsonPrimitive(presetId))
             val curCwd = live.sessionCwd.takeIf { it.isNotBlank() }
+            if (live.sessionId.isNotBlank()) {
+                val res = live.selectAgentPreset(presetId, live.sessionId)
+                if (res.isSuccess) {
+                    refreshPermission()
+                    actionMessage = "已切换为「${agentPresets.firstOrNull { it.id == presetId }?.name ?: presetId}」"
+                    actionUndo = null
+                    return@launch
+                }
+            }
             if (live.itemsFlow.value.isEmpty()) {
-                val ok = live.openSession(null, cwd = curCwd)
+                val ok = live.openSession(null, cwd = curCwd, agentPreset = presetId)
                 if (ok && live.sessionId.isNotBlank()) {
                     prefs.edit().putString("lastSessionId_${live.entryId}", live.sessionId).apply()
                     refreshPermission()
                 }
             }
-            actionMessage = "已切换工作模式"
+            actionMessage = "已切换为「${agentPresets.firstOrNull { it.id == presetId }?.name ?: presetId}」"
             actionUndo = null
         }
     }
 
     /** 新建会话并进入聊天 */
     fun startNewSession() {
+        startNewSessionWithOptions(cwd = null, agentPreset = null)
+    }
+
+    /** 新建会话并进入聊天（可选指定工作区目录与预设，默认沿用已选预设）。 */
+    fun startNewSessionWithOptions(cwd: String? = null, agentPreset: String? = null) {
         val live = activeLive ?: return
         showPicker = false
         clearPendingAttachments()
         viewModelScope.launch(kotlinx.coroutines.Dispatchers.IO) {
             connectingStatus = null
             try {
-                val ok = live.openSession(null)
+                val resolvedPreset = agentPreset ?: uiPrefs.defaultPreset.takeIf { it.isNotBlank() }
+                val ok = live.openSession(null, cwd = cwd, agentPreset = resolvedPreset)
                 if (!ok) {
                     actionMessage = "新建会话失败：${live.status.value}"
                     actionUndo = null

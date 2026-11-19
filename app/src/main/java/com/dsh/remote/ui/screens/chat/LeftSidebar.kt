@@ -48,26 +48,34 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Archive
+import androidx.compose.material.icons.filled.CallSplit
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.ContentCopy
+import androidx.compose.material.icons.filled.CreateNewFolder
+import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Folder
+import androidx.compose.material.icons.filled.FolderOpen
+import androidx.compose.material.icons.filled.Hub
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material.icons.filled.PushPin
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Terminal
+import androidx.compose.material.icons.filled.Unarchive
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.DropdownMenu
-import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TextField
+import androidx.compose.ui.window.Dialog
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -338,6 +346,37 @@ internal fun filterSidebarFolders(
  * - 中部：会话分组列表（支持底部搜索按钮展开实时搜索过滤）
  * - 底部：`[ 🔍 搜索会话 ]  [ 锚定底部、水滴融合向上及两侧展开的主机胶囊 ]  [ ⚙ 设置 ]`
  */
+internal fun formatRelativeTimeZh(timestampMs: Long, nowMs: Long = System.currentTimeMillis()): String {
+    if (timestampMs <= 0L) return ""
+    val diffSec = ((nowMs - timestampMs) / 1000L).coerceAtLeast(0L)
+    return when {
+        diffSec < 60L -> "刚刚"
+        diffSec < 3600L -> "${diffSec / 60L}分钟前"
+        diffSec < 86400L -> "${diffSec / 3600L}小时前"
+        diffSec < 86400L * 30L -> "${diffSec / 86400L}天前"
+        else -> {
+            val cal = java.util.Calendar.getInstance().apply { timeInMillis = timestampMs }
+            val m = cal.get(java.util.Calendar.MONTH) + 1
+            val d = cal.get(java.util.Calendar.DAY_OF_MONTH)
+            "${m}月${d}日"
+        }
+    }
+}
+
+private fun presetDisplayName(preset: com.dsh.remote.gateway.LiveSession.AgentPresetItem?, fallbackId: String): String {
+    val id = preset?.id ?: fallbackId
+    return when (id) {
+        "standard" -> "标准模式"
+        "ptc" -> "PTC 模式"
+        "minimal" -> "极简模式"
+        "cordis" -> "创造模式"
+        else -> preset?.name?.takeIf { it.isNotBlank() } ?: id.ifBlank { "标准模式" }
+    }
+}
+
+/**
+ * 左侧边栏：顶栏（动态 Agent 预设选择 + 新建会话）→ 搜索条 → 工作区 + 会话分组列表 → 底部液态融合胶囊 Dock。
+ */
 @Composable
 internal fun ReplicaLeftSidebar(
     modifier: Modifier = Modifier,
@@ -366,6 +405,19 @@ internal fun ReplicaLeftSidebar(
     onSessionRename: (String, String) -> Unit,
     onSessionFork: (String) -> Unit,
     onSessionArchive: (String) -> Unit,
+    agentPresets: List<com.dsh.remote.gateway.LiveSession.AgentPresetItem> = emptyList(),
+    activePresetId: String = "standard",
+    onSelectAgentPreset: (String) -> Unit = {},
+    onNewSessionInWorkspace: (String) -> Unit = {},
+    hostDirectoryListing: com.dsh.remote.gateway.LiveSession.HostDirectoryListing? = null,
+    hostDirectoryLoading: Boolean = false,
+    hostDirectoryError: String? = null,
+    onBrowseHostDirectory: (String?) -> Unit = {},
+    onCreateHostDirectory: (parentPath: String, name: String) -> Unit = { _, _ -> },
+    onCreateWorkspace: (String) -> Unit = {},
+    onRenameWorkspace: (workspaceId: String, title: String) -> Unit = { _, _ -> },
+    onDeleteWorkspace: (workspaceId: String) -> Unit = {},
+    onArchiveWorkspace: (workspaceId: String, workspaceTitle: String, sessionIds: List<String>) -> Unit = { _, _, _ -> },
 ) {
     var searchOpen by remember { mutableStateOf(false) }
     var searchQuery by remember { mutableStateOf("") }
@@ -375,10 +427,41 @@ internal fun ReplicaLeftSidebar(
         else searchQuery = ""
     }
 
-    var menuSessionId by remember { mutableStateOf<String?>(null) }
+    var actionCardSession by remember { mutableStateOf<ReplicaSession?>(null) }
     var renameSession by remember { mutableStateOf<ReplicaSession?>(null) }
     var renameText by remember { mutableStateOf("") }
+
+    var actionCardFolder by remember { mutableStateOf<ReplicaFolder?>(null) }
+    var renameFolderTarget by remember { mutableStateOf<ReplicaFolder?>(null) }
+    var renameFolderText by remember { mutableStateOf("") }
+    var deleteFolderTarget by remember { mutableStateOf<ReplicaFolder?>(null) }
+
+    var showPresetPicker by remember { mutableStateOf(false) }
+    var showCreateWorkspaceDialog by remember { mutableStateOf(false) }
+
     val clipboard = LocalClipboardManager.current
+
+    // 相对时间每 30 秒轻微滴答一次，确保“刚刚 -> 1分钟前”自然更新
+    var timeTick by remember { mutableStateOf(System.currentTimeMillis()) }
+    LaunchedEffect(Unit) {
+        while (true) {
+            kotlinx.coroutines.delay(30_000L)
+            timeTick = System.currentTimeMillis()
+        }
+    }
+
+    val effectivePresets = remember(agentPresets, activePresetId) {
+        agentPresets.ifEmpty {
+            listOf(
+                com.dsh.remote.gateway.LiveSession.AgentPresetItem("standard", "标准模式", "通用工具与平衡策略", activePresetId == "standard", true),
+                com.dsh.remote.gateway.LiveSession.AgentPresetItem("ptc", "PTC 模式", "适合复杂编程与代码任务", activePresetId == "ptc", true),
+                com.dsh.remote.gateway.LiveSession.AgentPresetItem("minimal", "极简模式", "精简工具集，响应更快", activePresetId == "minimal", true),
+                com.dsh.remote.gateway.LiveSession.AgentPresetItem("cordis", "创造模式", "完整扩展与自主探索", activePresetId == "cordis", true),
+            )
+        }
+    }
+    val currentPresetItem = effectivePresets.firstOrNull { it.id == activePresetId }
+    val activePresetLabel = presetDisplayName(currentPresetItem, activePresetId)
 
     val displayedFolders = remember(folders, searchOpen, searchQuery) {
         if (searchOpen && searchQuery.isNotBlank()) filterSidebarFolders(folders, searchQuery)
@@ -420,7 +503,7 @@ internal fun ReplicaLeftSidebar(
                             slideOutHorizontally(
                                 animationSpec = tween(durationMillis = 220, easing = FastOutSlowInEasing),
                             ) { fullWidth -> -(fullWidth * 0.16f).toInt() } +
-                                fadeOut(tween(durationMillis = 180)),
+                                fadeOut(tween(tweenDurationMs())),
                         )
                 } else {
                     (slideInHorizontally(
@@ -431,7 +514,7 @@ internal fun ReplicaLeftSidebar(
                             slideOutHorizontally(
                                 animationSpec = tween(durationMillis = 220, easing = FastOutSlowInEasing),
                             ) { fullWidth -> (fullWidth * 0.16f).toInt() } +
-                                fadeOut(tween(durationMillis = 180)),
+                                fadeOut(tween(tweenDurationMs())),
                         )
                 }.using(SizeTransform(clip = true))
             },
@@ -442,159 +525,232 @@ internal fun ReplicaLeftSidebar(
                     settingsContent(onCloseSettings)
                 }
             } else {
-                // 会话列表区（底部预留 62dp 给底部悬浮胶囊行，展开时面板自底部向上悬浮覆盖，列表不抖动）
+                // 会话列表区（底部预留 62dp 给底部悬浮胶囊行）
                 Column(
                     modifier = Modifier
                         .fillMaxSize()
-                        .padding(start = 24.dp, end = 16.dp, top = 16.dp, bottom = 24.dp),
+                        .padding(start = 18.dp, end = 14.dp, top = 14.dp, bottom = 22.dp),
                 ) {
-            // 顶部一行：模式切换胶囊 + 新建会话按钮
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Box(
-                    contentAlignment = Alignment.Center,
-                    modifier = Modifier
-                        .weight(1f)
-                        .height(48.dp)
-                        .clip(RoundedCornerShape(24.dp))
-                        .background(BubbleGray)
-                        .clickable { onModeToggle() },
-                ) {
-                    AnimatedContent(
-                        targetState = selectedMode.label,
-                        transitionSpec = { fadeIn(tween(180)) togetherWith fadeOut(tween(150)) },
-                        label = "modeText",
-                    ) { mode ->
-                        Text(mode, color = TextWhite, fontSize = 15.sp, fontWeight = FontWeight.Bold)
-                    }
-                }
-                Spacer(modifier = Modifier.width(12.dp))
-                Box(
-                    contentAlignment = Alignment.Center,
-                    modifier = Modifier
-                        .size(48.dp)
-                        .clip(CircleShape)
-                        .background(BubbleGray)
-                        .clickable { onNewSession() },
-                ) {
-                    Icon(Icons.Filled.Add, contentDescription = "新建会话", tint = TextWhite, modifier = Modifier.size(24.dp))
-                }
-            }
-
-            Spacer(modifier = Modifier.height(14.dp))
-
-            // 可平滑展开收起的会话搜索框
-            AnimatedVisibility(
-                visible = searchOpen,
-                enter = expandVertically(tween(200, easing = FastOutSlowInEasing)) + fadeIn(tween(180)),
-                exit = shrinkVertically(tween(180, easing = FastOutSlowInEasing)) + fadeOut(tween(140)),
-            ) {
-                Surface(
-                    shape = RoundedCornerShape(22.dp),
-                    color = SurfaceWhite,
-                    border = BorderStroke(1.dp, BorderLight),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(bottom = 12.dp),
-                ) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp),
-                    ) {
-                        Icon(Icons.Filled.Search, contentDescription = null, tint = LinkBlue, modifier = Modifier.size(18.dp))
-                        Spacer(Modifier.width(8.dp))
-                        BasicTextField(
-                            value = searchQuery,
-                            onValueChange = { searchQuery = it },
-                            singleLine = true,
-                            cursorBrush = SolidColor(LinkBlue),
-                            textStyle = TextStyle(color = TextWhite, fontSize = 14.sp),
-                            decorationBox = { inner ->
-                                if (searchQuery.isEmpty()) {
-                                    Text("搜索会话标题或工作目录…", color = TextGray, fontSize = 13.5.sp, maxLines = 1)
-                                }
-                                inner()
-                            },
+                    // 顶部一行：动态 Agent 预设选择胶囊 + 新建会话按钮
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Surface(
+                            shape = RoundedCornerShape(20.dp),
+                            color = BubbleGray,
+                            border = BorderStroke(1.dp, BorderLight.copy(alpha = 0.55f)),
                             modifier = Modifier
                                 .weight(1f)
-                                .focusRequester(searchFocusRequester),
-                        )
-                        Icon(
-                            imageVector = Icons.Filled.Close,
-                            contentDescription = "关闭搜索",
-                            tint = TextGray,
-                            modifier = Modifier
-                                .size(18.dp)
-                                .clip(CircleShape)
-                                .clickable {
-                                    if (searchQuery.isNotEmpty()) searchQuery = ""
-                                    else searchOpen = false
-                                },
-                        )
-                    }
-                }
-            }
-
-            Text(
-                text = if (searchOpen && searchQuery.isNotBlank()) "搜索结果" else "旁聊",
-                color = TextGray,
-                fontSize = 14.sp,
-            )
-            Spacer(modifier = Modifier.height(10.dp))
-
-            // 会话分组列表
-            LazyColumn(modifier = Modifier.weight(1f)) {
-                if (displayedFolders.isEmpty() && searchOpen && searchQuery.isNotBlank()) {
-                    item(key = "search-empty") {
-                        Text(
-                            text = "未找到包含“${searchQuery.trim()}”的会话",
-                            color = TextGray,
-                            fontSize = 13.5.sp,
-                            modifier = Modifier.padding(vertical = 18.dp, horizontal = 4.dp),
-                        )
-                    }
-                }
-                displayedFolders.forEachIndexed { folderIndex, folder ->
-                    val visibleSessions = if (folder.id == "archived") folder.sessions
-                    else folder.sessions.filter { !it.archived }
-                    val orderedSessions = visibleSessions.sortedByDescending { it.pinned }
-                    item(key = "header-${folder.id}") {
-                        FolderHeader(folder.id, folder.name, orderedSessions.size, folder.expanded) {
-                            onFolderToggle(folder.id)
+                                .height(40.dp)
+                                .clip(RoundedCornerShape(20.dp))
+                                .clickable { showPresetPicker = true },
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.Center,
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .padding(horizontal = 12.dp),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Filled.Hub,
+                                    contentDescription = null,
+                                    tint = LinkBlue,
+                                    modifier = Modifier.size(15.dp),
+                                )
+                                Spacer(Modifier.width(6.dp))
+                                Text(
+                                    text = activePresetLabel,
+                                    color = TextWhite,
+                                    fontSize = 13.5.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f, fill = false),
+                                )
+                                Spacer(Modifier.width(4.dp))
+                                Icon(
+                                    imageVector = Icons.Filled.KeyboardArrowDown,
+                                    contentDescription = "切换预设模式",
+                                    tint = TextGray,
+                                    modifier = Modifier.size(15.dp),
+                                )
+                            }
                         }
-                    }
-                    if (folder.expanded) {
-                        items(orderedSessions, key = { it.id }) { item ->
-                            Box(modifier = Modifier.padding(start = 16.dp)) {
-                                SessionRow(
-                                    item = item,
-                                    isActive = item.id == currentSessionId,
-                                    isSwitching = item.id == switchingSessionId,
-                                    menuOpen = menuSessionId == item.id,
-                                    onClick = {
-                                        searchOpen = false
-                                        onSessionClick(item.id)
-                                    },
-                                    onLongClick = { menuSessionId = item.id },
-                                    onDismissMenu = { menuSessionId = null },
-                                    onTogglePin = { onSessionPinToggle(item.id); menuSessionId = null },
-                                    onRename = { renameSession = item; renameText = item.title; menuSessionId = null },
-                                    onFork = { onSessionFork(item.id); menuSessionId = null },
-                                    onCopyId = { clipboard.setText(AnnotatedString(item.id)); menuSessionId = null },
-                                    onArchive = { onSessionArchive(item.id); menuSessionId = null },
+                        Spacer(modifier = Modifier.width(10.dp))
+                        Surface(
+                            shape = CircleShape,
+                            color = LinkBlue.copy(alpha = 0.14f),
+                            border = BorderStroke(1.dp, LinkBlue.copy(alpha = 0.35f)),
+                            modifier = Modifier
+                                .size(40.dp)
+                                .clip(CircleShape)
+                                .clickable { onNewSession() },
+                        ) {
+                            Box(contentAlignment = Alignment.Center) {
+                                Icon(
+                                    imageVector = Icons.Filled.Add,
+                                    contentDescription = "新建会话",
+                                    tint = LinkBlue,
+                                    modifier = Modifier.size(20.dp),
                                 )
                             }
                         }
                     }
-                    if (folderIndex < displayedFolders.size - 1) {
-                        item(key = "gap-$folderIndex") {
-                            Spacer(modifier = Modifier.height(8.dp))
+
+                    Spacer(modifier = Modifier.height(12.dp))
+
+                    // 可平滑展开收起的会话搜索框
+                    AnimatedVisibility(
+                        visible = searchOpen,
+                        enter = expandVertically(tween(200, easing = FastOutSlowInEasing)) + fadeIn(tween(180)),
+                        exit = shrinkVertically(tween(180, easing = FastOutSlowInEasing)) + fadeOut(tween(140)),
+                    ) {
+                        Surface(
+                            shape = RoundedCornerShape(16.dp),
+                            color = SurfaceWhite,
+                            border = BorderStroke(1.dp, BorderLight),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(bottom = 10.dp),
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                            ) {
+                                Icon(Icons.Filled.Search, contentDescription = null, tint = LinkBlue, modifier = Modifier.size(16.dp))
+                                Spacer(Modifier.width(7.dp))
+                                BasicTextField(
+                                    value = searchQuery,
+                                    onValueChange = { searchQuery = it },
+                                    singleLine = true,
+                                    cursorBrush = SolidColor(LinkBlue),
+                                    textStyle = TextStyle(color = TextWhite, fontSize = 13.sp),
+                                    decorationBox = { inner ->
+                                        if (searchQuery.isEmpty()) {
+                                            Text("搜索会话标题或工作目录…", color = TextGray, fontSize = 12.5.sp, maxLines = 1)
+                                        }
+                                        inner()
+                                    },
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .focusRequester(searchFocusRequester),
+                                )
+                                Icon(
+                                    imageVector = Icons.Filled.Close,
+                                    contentDescription = "关闭搜索",
+                                    tint = TextGray,
+                                    modifier = Modifier
+                                        .size(16.dp)
+                                        .clip(CircleShape)
+                                        .clickable {
+                                            if (searchQuery.isNotEmpty()) searchQuery = ""
+                                            else searchOpen = false
+                                        },
+                                )
+                            }
                         }
                     }
-                }
-            }
 
-            // 预留给底部 Dock 的安全空间（10dp 间距 + 52dp 默认胶囊高度）
-            Spacer(modifier = Modifier.height(62.dp))
+                    // 标题行：「工作区与会话」 + 新建工作区（浏览电脑文件夹）
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 4.dp),
+                    ) {
+                        Text(
+                            text = if (searchOpen && searchQuery.isNotBlank()) "搜索结果" else "工作区",
+                            color = TextGray,
+                            fontSize = 11.5.sp,
+                            fontWeight = FontWeight.Medium,
+                            modifier = Modifier.weight(1f),
+                        )
+                        Surface(
+                            shape = RoundedCornerShape(999.dp),
+                            color = ChipBg,
+                            border = BorderStroke(1.dp, BorderLight.copy(alpha = 0.6f)),
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(999.dp))
+                                .clickable { showCreateWorkspaceDialog = true },
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Filled.CreateNewFolder,
+                                    contentDescription = "新建工作区",
+                                    tint = LinkBlue,
+                                    modifier = Modifier.size(13.dp),
+                                )
+                                Spacer(Modifier.width(4.dp))
+                                Text(
+                                    text = "新建工作区",
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    color = TextWhite.copy(alpha = 0.9f),
+                                )
+                            }
+                        }
+                    }
+                    Spacer(modifier = Modifier.height(6.dp))
+
+                    // 会话分组列表
+                    LazyColumn(modifier = Modifier.weight(1f)) {
+                        if (displayedFolders.isEmpty() && searchOpen && searchQuery.isNotBlank()) {
+                            item(key = "search-empty") {
+                                Text(
+                                    text = "未找到包含“${searchQuery.trim()}”的会话",
+                                    color = TextGray,
+                                    fontSize = 12.5.sp,
+                                    modifier = Modifier.padding(vertical = 18.dp, horizontal = 4.dp),
+                                )
+                            }
+                        }
+                        displayedFolders.forEachIndexed { folderIndex, folder ->
+                            val visibleSessions = if (folder.id == "archived") folder.sessions
+                            else folder.sessions.filter { !it.archived }
+                            val orderedSessions = visibleSessions.sortedByDescending { it.pinned }
+                            item(key = "header-${folder.id}") {
+                                FolderHeader(
+                                    folderId = folder.id,
+                                    name = folder.name,
+                                    count = orderedSessions.size,
+                                    expanded = folder.expanded,
+                                    isSpecialGroup = folder.isSpecialGroup,
+                                    onClick = { onFolderToggle(folder.id) },
+                                    onLongClick = { actionCardFolder = folder },
+                                    onQuickNewSession = if (!folder.isSpecialGroup && folder.cwd.isNotBlank()) {
+                                        { onNewSessionInWorkspace(folder.cwd) }
+                                    } else null,
+                                )
+                            }
+                            if (folder.expanded) {
+                                items(orderedSessions, key = { it.id }) { item ->
+                                    Box(modifier = Modifier.padding(start = 10.dp, bottom = 2.dp)) {
+                                        SessionRow(
+                                            item = item,
+                                            isActive = item.id == currentSessionId,
+                                            isSwitching = item.id == switchingSessionId,
+                                            nowMs = timeTick,
+                                            onClick = {
+                                                searchOpen = false
+                                                onSessionClick(item.id)
+                                            },
+                                            onLongClick = { actionCardSession = item },
+                                        )
+                                    }
+                                }
+                            }
+                            if (folderIndex < displayedFolders.size - 1) {
+                                item(key = "gap-$folderIndex") {
+                                    Spacer(modifier = Modifier.height(6.dp))
+                                }
+                            }
+                        }
+                    }
+
+                    // 预留给底部 Dock 的安全空间（10dp 间距 + 52dp 默认胶囊高度）
+                    Spacer(modifier = Modifier.height(62.dp))
                 }
             }
         }
@@ -603,7 +759,7 @@ internal fun ReplicaLeftSidebar(
             BackHandler { onAccountCollapse() }
         }
 
-        // 展开时点侧边栏任意空白/列表区域立即收起主机胶囊（点主页面右侧遮罩与滑动收起由 ChatReplicaScreen 联动收起）
+        // 展开时点侧边栏任意空白/列表区域立即收起主机胶囊
         if (accountPanelExpanded) {
             Box(
                 modifier = Modifier
@@ -615,12 +771,12 @@ internal fun ReplicaLeftSidebar(
             )
         }
 
-        // 锚定底部的液态水滴融合 Dock（居中胶囊向两侧融合搜索/设置圆钮并向上平滑伸展）
+        // 锚定底部的液态水滴融合 Dock
         LiquidAccountDock(
             modifier = Modifier
                 .align(Alignment.BottomCenter)
                 .fillMaxWidth()
-                .padding(start = 24.dp, end = 16.dp, bottom = 24.dp),
+                .padding(start = 18.dp, end = 14.dp, bottom = 22.dp),
             progressProvider = { expandProgress },
             accountPanelExpanded = accountPanelExpanded,
             searchOpen = searchOpen && !showingSettings,
@@ -650,12 +806,182 @@ internal fun ReplicaLeftSidebar(
         )
     }
 
+    // ---- 动态 Agent 预设选择器弹窗 ----
+    if (showPresetPicker) {
+        AlertDialog(
+            onDismissRequest = { showPresetPicker = false },
+            containerColor = SurfaceWhite,
+            titleContentColor = TextWhite,
+            textContentColor = TextWhite,
+            title = { Text("切换工作模式（Agent 预设）", color = TextWhite, fontSize = 15.5.sp, fontWeight = FontWeight.SemiBold) },
+            text = {
+                Column(
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 360.dp)
+                        .verticalScroll(rememberScrollState()),
+                ) {
+                    effectivePresets.forEach { preset ->
+                        val isSel = preset.id == activePresetId
+                        val label = presetDisplayName(preset, preset.id)
+                        Surface(
+                            shape = RoundedCornerShape(12.dp),
+                            color = if (isSel) LinkBlue.copy(alpha = 0.14f) else ChipBg,
+                            border = BorderStroke(1.dp, if (isSel) LinkBlue.copy(alpha = 0.65f) else BorderLight.copy(alpha = 0.6f)),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(12.dp))
+                                .clickable(enabled = preset.broken.isBlank()) {
+                                    showPresetPicker = false
+                                    onSelectAgentPreset(preset.id)
+                                },
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                            ) {
+                                Column(Modifier.weight(1f)) {
+                                    Row(verticalAlignment = Alignment.CenterVertically) {
+                                        Text(
+                                            text = label,
+                                            fontSize = 13.5.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = if (preset.broken.isNotBlank()) TextGray else TextWhite,
+                                        )
+                                        if (!preset.builtIn) {
+                                            Spacer(Modifier.width(6.dp))
+                                            Surface(
+                                                shape = RoundedCornerShape(6.dp),
+                                                color = LinkBlue.copy(alpha = 0.14f),
+                                            ) {
+                                                Text(
+                                                    text = "自定义",
+                                                    fontSize = 10.sp,
+                                                    color = LinkBlue,
+                                                    modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp),
+                                                )
+                                            }
+                                        }
+                                    }
+                                    if (preset.description.isNotBlank()) {
+                                        Spacer(Modifier.height(2.dp))
+                                        Text(
+                                            text = preset.description,
+                                            fontSize = 11.5.sp,
+                                            color = TextGray,
+                                            maxLines = 2,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                    }
+                                    if (preset.broken.isNotBlank()) {
+                                        Text(
+                                            text = "不可用：${preset.broken}",
+                                            fontSize = 11.sp,
+                                            color = Color(0xFFEF4444),
+                                        )
+                                    }
+                                }
+                                if (isSel) {
+                                    Icon(Icons.Filled.Check, contentDescription = null, tint = LinkBlue, modifier = Modifier.size(17.dp))
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { showPresetPicker = false }) { Text("关闭", color = LinkBlue) }
+            },
+        )
+    }
+
+    // ---- 新建工作区：直接浏览电脑主机目录并可创建新文件夹 ----
+    if (showCreateWorkspaceDialog) {
+        val recentPairs = folders.filter { !it.isSpecialGroup && it.cwd.isNotBlank() }
+            .map { it.name to it.cwd }
+        HostDirectoryBrowserDialog(
+            title = "新建工作区（选择电脑文件夹）",
+            confirmLabel = "设为工作区",
+            initialPath = null,
+            recentWorkspaces = recentPairs,
+            listing = hostDirectoryListing,
+            loading = hostDirectoryLoading,
+            error = hostDirectoryError,
+            onBrowsePath = onBrowseHostDirectory,
+            onCreateDirectory = onCreateHostDirectory,
+            onConfirmPath = { selectedPath ->
+                showCreateWorkspaceDialog = false
+                onCreateWorkspace(selectedPath)
+            },
+            onDismiss = { showCreateWorkspaceDialog = false },
+        )
+    }
+
+    // ---- 会话长按悬浮功能卡片 ----
+    actionCardSession?.let { target ->
+        SessionActionCardDialog(
+            session = target,
+            onDismiss = { actionCardSession = null },
+            onTogglePin = {
+                actionCardSession = null
+                onSessionPinToggle(target.id)
+            },
+            onRename = {
+                actionCardSession = null
+                renameSession = target
+                renameText = target.title
+            },
+            onFork = {
+                actionCardSession = null
+                onSessionFork(target.id)
+            },
+            onCopyId = {
+                actionCardSession = null
+                clipboard.setText(AnnotatedString(target.id))
+            },
+            onArchive = {
+                actionCardSession = null
+                onSessionArchive(target.id)
+            },
+        )
+    }
+
+    // ---- 工作区文件夹长按悬浮功能卡片 ----
+    actionCardFolder?.let { folder ->
+        val activeIds = folder.sessions.filter { !it.archived }.map { it.id }
+        WorkspaceActionCardDialog(
+            folder = folder,
+            activeSessionCount = activeIds.size,
+            onDismiss = { actionCardFolder = null },
+            onNewSession = {
+                actionCardFolder = null
+                if (folder.cwd.isNotBlank()) onNewSessionInWorkspace(folder.cwd)
+            },
+            onRename = {
+                actionCardFolder = null
+                renameFolderTarget = folder
+                renameFolderText = folder.name
+            },
+            onArchiveAll = {
+                actionCardFolder = null
+                onArchiveWorkspace(folder.id, folder.name, activeIds)
+            },
+            onDelete = {
+                actionCardFolder = null
+                deleteFolderTarget = folder
+            },
+        )
+    }
+
+    // ---- 重命名会话弹窗 ----
     renameSession?.let { target ->
         AlertDialog(
             onDismissRequest = { renameSession = null },
             containerColor = SurfaceWhite,
             titleContentColor = TextWhite,
             textContentColor = TextWhite,
+            title = { Text("重命名会话", fontSize = 15.5.sp, fontWeight = FontWeight.SemiBold) },
             confirmButton = {
                 TextButton(onClick = {
                     if (renameText.isNotBlank()) onSessionRename(target.id, renameText.trim())
@@ -666,16 +992,78 @@ internal fun ReplicaLeftSidebar(
                 TextButton(onClick = { renameSession = null }) { Text("取消", color = TextGray) }
             },
             text = {
-                TextField(
+                OutlinedTextField(
                     value = renameText,
                     onValueChange = { renameText = it },
                     singleLine = true,
                     label = { Text("会话名称") },
+                    modifier = Modifier.fillMaxWidth(),
                 )
             },
         )
     }
+
+    // ---- 重命名工作区弹窗 ----
+    renameFolderTarget?.let { folder ->
+        AlertDialog(
+            onDismissRequest = { renameFolderTarget = null },
+            containerColor = SurfaceWhite,
+            titleContentColor = TextWhite,
+            textContentColor = TextWhite,
+            title = { Text("重命名工作区", fontSize = 15.5.sp, fontWeight = FontWeight.SemiBold) },
+            confirmButton = {
+                TextButton(
+                    enabled = renameFolderText.isNotBlank(),
+                    onClick = {
+                        onRenameWorkspace(folder.id, renameFolderText.trim())
+                        renameFolderTarget = null
+                    },
+                ) { Text("保存", color = LinkBlue) }
+            },
+            dismissButton = {
+                TextButton(onClick = { renameFolderTarget = null }) { Text("取消", color = TextGray) }
+            },
+            text = {
+                OutlinedTextField(
+                    value = renameFolderText,
+                    onValueChange = { renameFolderText = it },
+                    singleLine = true,
+                    label = { Text("工作区显示名称") },
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            },
+        )
+    }
+
+    // ---- 删除工作区确认弹窗 ----
+    deleteFolderTarget?.let { folder ->
+        AlertDialog(
+            onDismissRequest = { deleteFolderTarget = null },
+            containerColor = SurfaceWhite,
+            titleContentColor = TextWhite,
+            textContentColor = TextWhite,
+            title = { Text("移除工作区「${folder.name}」？", fontSize = 15.5.sp, fontWeight = FontWeight.SemiBold) },
+            text = {
+                Text(
+                    "仅移除工作区分组，不会删除电脑磁盘上的文件夹或历史会话记录。",
+                    fontSize = 13.sp,
+                    color = TextGray,
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    onDeleteWorkspace(folder.id)
+                    deleteFolderTarget = null
+                }) { Text("移除", color = Color(0xFFEF4444), fontWeight = FontWeight.SemiBold) }
+            },
+            dismissButton = {
+                TextButton(onClick = { deleteFolderTarget = null }) { Text("取消", color = TextGray) }
+            },
+        )
+    }
 }
+
+private fun tweenDurationMs(): Int = 180
 
 private class LiquidDockStateHolder {
     var expandedH: Float = 0f
@@ -1041,31 +1429,74 @@ private fun LiquidAccountDock(
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
-private fun FolderHeader(folderId: String, name: String, count: Int, expanded: Boolean, onClick: () -> Unit) {
+private fun FolderHeader(
+    folderId: String,
+    name: String,
+    count: Int,
+    expanded: Boolean,
+    isSpecialGroup: Boolean = false,
+    onClick: () -> Unit,
+    onLongClick: () -> Unit = {},
+    onQuickNewSession: (() -> Unit)? = null,
+) {
     Row(
         verticalAlignment = Alignment.CenterVertically,
-        modifier = Modifier.fillMaxWidth().clickable(onClick = onClick).padding(vertical = 8.dp),
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(10.dp))
+            .combinedClickable(
+                onClick = onClick,
+                onLongClick = if (!isSpecialGroup) onLongClick else null,
+            )
+            .padding(horizontal = 6.dp, vertical = 6.dp),
     ) {
         Icon(
-            when (folderId) {
+            imageVector = when (folderId) {
                 "pinned" -> Icons.Filled.PushPin
                 "archived" -> Icons.Filled.Archive
-                else -> Icons.Filled.Folder
+                else -> if (expanded) Icons.Filled.FolderOpen else Icons.Filled.Folder
             },
             contentDescription = null,
-            tint = TextGray,
-            modifier = Modifier.size(20.dp),
+            tint = when (folderId) {
+                "pinned" -> Color(0xFFF59E0B)
+                "archived" -> TextGray.copy(alpha = 0.72f)
+                else -> LinkBlue.copy(alpha = 0.88f)
+            },
+            modifier = Modifier.size(15.dp),
         )
-        Spacer(modifier = Modifier.width(8.dp))
-        Text(name, color = TextWhite, fontSize = 16.sp, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
-        Text("$count", color = TextGray, fontSize = 13.sp)
+        Spacer(modifier = Modifier.width(7.dp))
+        Text(
+            text = name,
+            color = if (isSpecialGroup) TextGray else TextWhite.copy(alpha = 0.92f),
+            fontSize = 12.5.sp,
+            fontWeight = FontWeight.SemiBold,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f),
+        )
+        if (onQuickNewSession != null) {
+            IconButton(
+                onClick = onQuickNewSession,
+                modifier = Modifier.size(22.dp),
+            ) {
+                Icon(
+                    imageVector = Icons.Filled.Add,
+                    contentDescription = "在工作区新建会话",
+                    tint = TextGray,
+                    modifier = Modifier.size(13.5.dp),
+                )
+            }
+        }
         Spacer(modifier = Modifier.width(4.dp))
+        Text("$count", color = TextGray.copy(alpha = 0.78f), fontSize = 11.sp)
+        Spacer(modifier = Modifier.width(2.dp))
         Icon(
-            if (expanded) Icons.Filled.KeyboardArrowDown else Icons.AutoMirrored.Filled.KeyboardArrowRight,
+            imageVector = if (expanded) Icons.Filled.KeyboardArrowDown else Icons.AutoMirrored.Filled.KeyboardArrowRight,
             contentDescription = if (expanded) "折叠" else "展开",
-            tint = TextGray,
-            modifier = Modifier.size(20.dp),
+            tint = TextGray.copy(alpha = 0.75f),
+            modifier = Modifier.size(15.dp),
         )
     }
 }
@@ -1076,53 +1507,255 @@ private fun SessionRow(
     item: ReplicaSession,
     isActive: Boolean,
     isSwitching: Boolean = false,
-    menuOpen: Boolean,
+    nowMs: Long = System.currentTimeMillis(),
     onClick: () -> Unit,
     onLongClick: () -> Unit,
-    onDismissMenu: () -> Unit,
+) {
+    val bgColor = when {
+        isActive -> SessionActiveGray
+        item.pinned -> BubbleGray.copy(alpha = 0.65f)
+        else -> Color.Transparent
+    }
+    val statusDotColor: Color? = when (item.statusKind) {
+        com.dsh.remote.gateway.LiveSession.SessionStatusKind.RUNNING -> Color(0xFF3B82F6)       // 蓝：正在运行
+        com.dsh.remote.gateway.LiveSession.SessionStatusKind.WAITING_INPUT -> Color(0xFFF59E0B) // 黄：卡片/审批等待
+        com.dsh.remote.gateway.LiveSession.SessionStatusKind.ERROR -> Color(0xFFEF4444)         // 红：报错/中断
+        com.dsh.remote.gateway.LiveSession.SessionStatusKind.UNREAD_DONE -> Color(0xFF22C55E)   // 绿：完成未读
+        com.dsh.remote.gateway.LiveSession.SessionStatusKind.IDLE -> null
+    }
+    val trailingText = when {
+        item.statusKind == com.dsh.remote.gateway.LiveSession.SessionStatusKind.WAITING_INPUT && !item.waitingLabel.isNullOrBlank() ->
+            item.waitingLabel
+        else -> formatRelativeTimeZh(item.endedAt, nowMs)
+    }
+    val trailingColor = when (item.statusKind) {
+        com.dsh.remote.gateway.LiveSession.SessionStatusKind.WAITING_INPUT -> Color(0xFFF59E0B)
+        com.dsh.remote.gateway.LiveSession.SessionStatusKind.RUNNING -> Color(0xFF3B82F6)
+        com.dsh.remote.gateway.LiveSession.SessionStatusKind.ERROR -> Color(0xFFEF4444)
+        else -> TextGray.copy(alpha = 0.85f)
+    }
+
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(10.dp))
+            .background(bgColor)
+            .combinedClickable(onClick = onClick, onLongClick = onLongClick)
+            .padding(horizontal = 10.dp, vertical = 8.5.dp),
+    ) {
+        if (statusDotColor != null) {
+            Box(
+                modifier = Modifier
+                    .size(7.dp)
+                    .clip(CircleShape)
+                    .background(statusDotColor),
+            )
+            Spacer(modifier = Modifier.width(7.dp))
+        }
+        Text(
+            text = item.title,
+            color = if (isActive) TextWhite else TextWhite.copy(alpha = 0.9f),
+            fontSize = 13.5.sp,
+            fontWeight = if (isActive) FontWeight.SemiBold else FontWeight.Normal,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f),
+        )
+        if (isSwitching) {
+            Spacer(modifier = Modifier.width(6.dp))
+            CircularProgressIndicator(
+                modifier = Modifier.size(13.dp),
+                strokeWidth = 1.8.dp,
+                color = LinkBlue,
+            )
+        }
+        if (trailingText.isNotBlank()) {
+            Spacer(modifier = Modifier.width(6.dp))
+            Text(
+                text = trailingText,
+                color = trailingColor,
+                fontSize = 11.sp,
+                maxLines = 1,
+            )
+        }
+        if (item.pinned) {
+            Spacer(modifier = Modifier.width(5.dp))
+            Icon(
+                imageVector = Icons.Filled.PushPin,
+                contentDescription = "已置顶",
+                tint = Color(0xFFF59E0B).copy(alpha = 0.85f),
+                modifier = Modifier.size(12.5.dp),
+            )
+        }
+    }
+}
+
+@Composable
+private fun SessionActionCardDialog(
+    session: ReplicaSession,
+    onDismiss: () -> Unit,
     onTogglePin: () -> Unit,
     onRename: () -> Unit,
     onFork: () -> Unit,
     onCopyId: () -> Unit,
     onArchive: () -> Unit,
 ) {
-    val highlighted = isActive || item.pinned
-    Box {
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            modifier = Modifier
-                .fillMaxWidth()
-                .then(
-                    if (highlighted) Modifier.clip(RoundedCornerShape(24.dp))
-                        .background(if (isActive) SessionActiveGray else BubbleGray)
-                    else Modifier,
-                )
-                .combinedClickable(onClick = onClick, onLongClick = onLongClick)
-                .padding(horizontal = if (highlighted) 16.dp else 0.dp, vertical = 12.dp),
+    Dialog(onDismissRequest = onDismiss) {
+        Surface(
+            shape = RoundedCornerShape(18.dp),
+            color = SurfaceWhite,
+            border = BorderStroke(1.dp, BorderLight.copy(alpha = 0.7f)),
+            modifier = Modifier.fillMaxWidth(),
         ) {
-            Text(item.title, color = TextWhite, fontSize = if (highlighted) 16.sp else 17.sp, modifier = Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis)
-            if (isSwitching) {
-                CircularProgressIndicator(
-                    modifier = Modifier.size(16.dp),
-                    strokeWidth = 2.dp,
-                    color = TextGray,
+            Column(modifier = Modifier.padding(14.dp)) {
+                Text(
+                    text = session.title,
+                    fontSize = 15.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = TextWhite,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
                 )
-                Spacer(modifier = Modifier.width(8.dp))
-            }
-            if (item.turns > 0) {
-                Text("${item.turns}轮", color = TextGray, fontSize = 12.sp)
-                Spacer(modifier = Modifier.width(8.dp))
-            }
-            if (item.pinned) {
-                Icon(Icons.Filled.PushPin, contentDescription = "已置顶", tint = TextGray, modifier = Modifier.size(20.dp))
+                if (session.cwd.isNotBlank()) {
+                    Spacer(Modifier.height(2.dp))
+                    Text(
+                        text = session.cwd,
+                        fontSize = 11.sp,
+                        color = TextGray,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                Spacer(Modifier.height(10.dp))
+                HorizontalDivider(color = BorderLight.copy(alpha = 0.5f))
+                Spacer(Modifier.height(6.dp))
+                ActionCardItem(
+                    icon = Icons.Filled.PushPin,
+                    label = if (session.pinned) "取消置顶" else "置顶会话",
+                    onClick = onTogglePin,
+                )
+                ActionCardItem(
+                    icon = Icons.Filled.Edit,
+                    label = "重命名会话",
+                    onClick = onRename,
+                )
+                ActionCardItem(
+                    icon = Icons.Filled.CallSplit,
+                    label = "分叉分支会话 (Fork)",
+                    onClick = onFork,
+                )
+                ActionCardItem(
+                    icon = Icons.Filled.ContentCopy,
+                    label = "复制 Session ID",
+                    onClick = onCopyId,
+                )
+                ActionCardItem(
+                    icon = if (session.archived) Icons.Filled.Unarchive else Icons.Filled.Archive,
+                    label = if (session.archived) "取消归档" else "归档会话",
+                    tint = if (session.archived) LinkBlue else Color(0xFFF59E0B),
+                    onClick = onArchive,
+                )
             }
         }
-        DropdownMenu(expanded = menuOpen, onDismissRequest = onDismissMenu) {
-            DropdownMenuItem(text = { Text(if (item.pinned) "取消置顶" else "置顶会话") }, onClick = onTogglePin)
-            DropdownMenuItem(text = { Text("重命名") }, onClick = onRename)
-            DropdownMenuItem(text = { Text("分叉会话") }, onClick = onFork)
-            DropdownMenuItem(text = { Text("复制 Session ID") }, onClick = onCopyId)
-            DropdownMenuItem(text = { Text(if (item.archived) "取消归档" else "归档会话") }, onClick = onArchive)
+    }
+}
+
+@Composable
+private fun WorkspaceActionCardDialog(
+    folder: ReplicaFolder,
+    activeSessionCount: Int,
+    onDismiss: () -> Unit,
+    onNewSession: () -> Unit,
+    onRename: () -> Unit,
+    onArchiveAll: () -> Unit,
+    onDelete: () -> Unit,
+) {
+    Dialog(onDismissRequest = onDismiss) {
+        Surface(
+            shape = RoundedCornerShape(18.dp),
+            color = SurfaceWhite,
+            border = BorderStroke(1.dp, BorderLight.copy(alpha = 0.7f)),
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Column(modifier = Modifier.padding(14.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Icon(Icons.Filled.FolderOpen, contentDescription = null, tint = LinkBlue, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(8.dp))
+                    Text(
+                        text = folder.name,
+                        fontSize = 15.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = TextWhite,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                if (folder.cwd.isNotBlank()) {
+                    Spacer(Modifier.height(2.dp))
+                    Text(
+                        text = folder.cwd,
+                        fontSize = 11.sp,
+                        color = TextGray,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                Spacer(Modifier.height(10.dp))
+                HorizontalDivider(color = BorderLight.copy(alpha = 0.5f))
+                Spacer(Modifier.height(6.dp))
+                if (folder.cwd.isNotBlank()) {
+                    ActionCardItem(
+                        icon = Icons.Filled.Add,
+                        label = "在此工作区新建会话",
+                        tint = LinkBlue,
+                        onClick = onNewSession,
+                    )
+                }
+                ActionCardItem(
+                    icon = Icons.Filled.Edit,
+                    label = "编辑工作区名称",
+                    onClick = onRename,
+                )
+                ActionCardItem(
+                    icon = Icons.Filled.Archive,
+                    label = if (activeSessionCount > 0) "一键归档工作区会话 ($activeSessionCount)" else "一键归档工作区会话",
+                    tint = Color(0xFFF59E0B),
+                    onClick = onArchiveAll,
+                )
+                ActionCardItem(
+                    icon = Icons.Filled.DeleteOutline,
+                    label = "删除工作区",
+                    tint = Color(0xFFEF4444),
+                    onClick = onDelete,
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun ActionCardItem(
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    label: String,
+    tint: Color = TextWhite,
+    onClick: () -> Unit,
+) {
+    Surface(
+        shape = RoundedCornerShape(10.dp),
+        color = Color.Transparent,
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(10.dp))
+            .clickable(onClick = onClick),
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 10.dp),
+        ) {
+            Icon(icon, contentDescription = null, tint = tint, modifier = Modifier.size(17.dp))
+            Spacer(Modifier.width(10.dp))
+            Text(label, fontSize = 13.5.sp, fontWeight = FontWeight.Medium, color = tint)
         }
     }
 }
