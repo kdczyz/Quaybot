@@ -13,7 +13,7 @@ import java.util.concurrent.TimeUnit
 /**
  * DSH Web 网关的 WebSocket 腿。
  *
- * 连接目标：ws(s)://<host>/api（带签名 cookie）。
+ * 连接目标：ws(s)://<host>/api/remote.mux（带签名 cookie 与 Host fence）。
  * 连接代际语义（已验证）：`$events` 逻辑流的 ready 帧携带 Host home 并确立 generation，
  * 之后控制器才开始 baseline 读 —— App 以收到首个 ready 帧作为"WS 腿通"的判定。
  */

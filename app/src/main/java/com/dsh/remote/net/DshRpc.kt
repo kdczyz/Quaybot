@@ -45,6 +45,8 @@ class DshRpc(
     private val onRecoverLink: (suspend () -> Boolean)? = null,
     /** 局域网直连分片桥接（存在且可达时优先替代 SSH 转发执行 RPC）。 */
     private val lanBridgeProvider: (() -> LanBridgeEndpoint?)? = null,
+    /** 仅对显式勾选自签证书的网关放松 TLS 校验（默认关闭）。 */
+    private val allowInsecureTls: Boolean = false,
 ) {
     class RpcError(
         val code: String,
@@ -58,6 +60,13 @@ class DshRpc(
     private val client = OkHttpClient.Builder()
         .connectTimeout(10, TimeUnit.SECONDS)
         .readTimeout(35, TimeUnit.SECONDS)
+        .apply {
+            if (allowInsecureTls) {
+                val tm = TlsSupport.trustAllManager()
+                sslSocketFactory(TlsSupport.trustAllContext(tm).socketFactory, tm)
+                hostnameVerifier(TlsSupport.acceptAllHostnames())
+            }
+        }
         .build()
     private val lanClient = OkHttpClient.Builder()
         .connectionPool(okhttp3.ConnectionPool(0, 1, TimeUnit.MILLISECONDS))

@@ -71,6 +71,8 @@ class LiveSession(
      * 返回 true 表示链路可用、可以继续建 mux。
      */
     private val refreshLink: (suspend () -> Boolean)? = null,
+    /** 仅对显式勾选自签证书的网关放松 TLS 校验（默认关闭）。 */
+    private val allowInsecureTls: Boolean = false,
 ) {
     private val scopeErrorHandler = CoroutineExceptionHandler { _, e ->
         if (e !is CancellationException) {
@@ -1077,6 +1079,7 @@ class LiveSession(
                     linkOk
                 },
                 lanBridgeProvider = { tunnel?.lanBridge },
+                allowInsecureTls = allowInsecureTls,
             )
             rpc = DshRpc(
                 cookieProvider = { cookieJar.loadAllAsHeader() },
@@ -1086,6 +1089,7 @@ class LiveSession(
                 baseUrl = baseUrl,
                 onRecoverLink = { refreshLink?.invoke() ?: true },
                 lanBridgeProvider = { tunnel?.lanBridge },
+                allowInsecureTls = allowInsecureTls,
             )
         }
         if (!::rpc.isInitialized) {
@@ -1097,6 +1101,7 @@ class LiveSession(
                 baseUrl = baseUrl,
                 onRecoverLink = { refreshLink?.invoke() ?: true },
                 lanBridgeProvider = { tunnel?.lanBridge },
+                allowInsecureTls = allowInsecureTls,
             )
         }
         val ready = CompletableDeferred<DshMux.Generation>()

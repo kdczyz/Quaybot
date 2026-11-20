@@ -65,7 +65,6 @@ import com.dsh.remote.gateway.ChatTranscript.ChatItem
 import com.dsh.remote.gateway.ChatTranscript.ToolStatus
 import com.dsh.remote.ui.md.MarkdownBody
 import com.dsh.remote.ui.screens.chat.DshChatModel.GroupMember
-import com.dsh.remote.ui.screens.prettyArgs
 import java.net.URI
 
 /** DSH 过程组：参考 agent_svg.html 的 SVG 节点 + 垂直连线轨迹卡片，采用蓝（运行态）/ 绿（完成态）/ 红（报错）三色语义。 */

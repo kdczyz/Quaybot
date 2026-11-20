@@ -65,6 +65,11 @@ data class GatewayEntry(
     val launchToken: String = "",
     /** 已兑换成功的 dsh-auth-* 会话 Cookie 序列化快照（30 天有效期，随加密注册表持久化） */
     val authCookieJson: String = "",
+    /**
+     * 允许不校验证书的 TLS（自签 / 内网 CA）。默认关闭，只对用户在连接里显式勾选的网关生效，
+     * 作用于 HTTP 腿、WebSocket 腿与 Typert RPC。
+     */
+    val allowInsecureTls: Boolean = false,
     val createdAt: Long = System.currentTimeMillis(),
     val lastTestedAt: Long = 0,
     val lastTestSummary: String = "",

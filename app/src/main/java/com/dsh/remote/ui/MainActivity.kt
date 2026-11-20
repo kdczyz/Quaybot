@@ -14,6 +14,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.ViewModelProvider
 import com.dsh.remote.SshKeyStore
+import com.dsh.remote.ssh.KnownHostsStore
 import com.dsh.remote.ui.screens.GatewayApp
 import com.dsh.remote.ui.screens.chat.DshTheme
 
@@ -21,6 +22,8 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         SshKeyStore.init(this)
+        SshKeyStore.cleanupTemps()
+        KnownHostsStore.init(this)
         enableEdgeToEdge()
 
         // 应用从后台回到前台：主动触发网关链路自愈（WebSocket/SSH/cookie），

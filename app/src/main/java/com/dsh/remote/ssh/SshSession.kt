@@ -101,30 +101,42 @@ class SshSession private constructor(val session: Session) {
             knownHosts: String? = null,
         ): SshSession = withContext(Dispatchers.IO) {
             val jsch = JSch()
-            if (!knownHosts.isNullOrBlank()) jsch.setKnownHosts(knownHosts)
-            val keyDir = java.io.File(SshKeyStore.keysDir())
-            if (keyName.isNotBlank()) {
-                val f = java.io.File(keyDir, keyName)
-                if (f.exists()) jsch.addIdentity(f.absolutePath)
+            // 主机密钥固定（TOFU）：首次连接信任并写入 App 私有 known_hosts，
+            // 之后同名主机的公钥变化会被 JSch 直接拒绝，避免中间人。
+            val knownHostsPath = knownHosts?.takeIf { it.isNotBlank() } ?: KnownHostsStore.path()
+            runCatching { jsch.setKnownHosts(knownHostsPath) }
+            // 私钥只在内存/临时文件中解密：materialize 到私有 cacheDir，认证结束立即删除。
+            val keyNames = if (keyName.isNotBlank()) {
+                listOf(keyName)
             } else {
-                keyDir.listFiles()?.filter { it.isFile }?.forEach { f ->
-                    runCatching { jsch.addIdentity(f.absolutePath) }
-                }
+                SshKeyStore.listKeys().map { it.name }
             }
-            val s = jsch.getSession(user, host, port)
-            if (password.isNotBlank()) s.setPassword(password)
-            s.setConfig(
-                "PreferredAuthentications",
-                if (password.isNotBlank()) "publickey,password,keyboard-interactive" else "publickey"
-            )
-            if (knownHosts.isNullOrBlank()) s.setConfig("StrictHostKeyChecking", "accept-new")
-            // 调大 JSch Channel 输入管道缓冲区（默认仅 32KB，大历史快照可达 1~2MB+，设为 16MB 防阻塞）
-            s.setConfig("max_input_buffer_size", (16 * 1024 * 1024).toString())
-            s.serverAliveInterval = 15_000
-            s.serverAliveCountMax = 3
-            s.timeout = 15_000
-            s.connect()
-            SshSession(s)
+            val tempKeys = keyNames.mapNotNull { n ->
+                runCatching { SshKeyStore.materialize(n) }.getOrNull()
+            }
+            try {
+                tempKeys.forEach { f -> runCatching { jsch.addIdentity(f.absolutePath) } }
+                val s = jsch.getSession(user, host, port)
+                if (password.isNotBlank()) s.setPassword(password)
+                s.setConfig(
+                    "PreferredAuthentications",
+                    if (password.isNotBlank()) "publickey,password,keyboard-interactive" else "publickey"
+                )
+                // 调用方显式指定的 known_hosts 视为严格校验；默认的 TOFU 文件允许首次写入。
+                s.setConfig(
+                    "StrictHostKeyChecking",
+                    if (knownHosts.isNullOrBlank()) "accept-new" else "yes",
+                )
+                // 调大 JSch Channel 输入管道缓冲区（默认仅 32KB，大历史快照可达 1~2MB+，设为 16MB 防阻塞）
+                s.setConfig("max_input_buffer_size", (16 * 1024 * 1024).toString())
+                s.serverAliveInterval = 15_000
+                s.serverAliveCountMax = 3
+                s.timeout = 15_000
+                s.connect()
+                SshSession(s)
+            } finally {
+                tempKeys.forEach { runCatching { it.delete() } }
+            }
         }
     }
 

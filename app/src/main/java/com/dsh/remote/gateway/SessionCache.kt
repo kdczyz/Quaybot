@@ -1,6 +1,8 @@
 package com.dsh.remote.gateway
 
 import android.content.Context
+import androidx.security.crypto.EncryptedFile
+import androidx.security.crypto.MasterKey
 import com.dsh.remote.gateway.ChatTranscript.ChatItem
 import com.dsh.remote.gateway.ChatTranscript.CompactionInfo
 import com.dsh.remote.gateway.ChatTranscript.Kind
@@ -30,10 +32,32 @@ import java.util.concurrent.ConcurrentHashMap
  * `cursor` 是这份缓存覆盖到的远端 seq（DSH 的 session log 序号）。
  * 打开会话时先从内存/磁盘秒开渲染底座，随后 `session/follow` 增量补齐缺口。
  */
-class SessionCache(context: Context) {
+class SessionCache(private val context: Context) {
     private val prefs = context.getSharedPreferences("dsh_cache", Context.MODE_PRIVATE)
     private val dir = File(context.filesDir, "session_cache").apply { mkdirs() }
     private val json = Json { ignoreUnknownKeys = true }
+
+    /** 加密落盘（Keystore 主密钥 + AES256-GCM-HKDF）：聊天记录可能包含代码、路径与密钥片段。 */
+    private val masterKey: MasterKey by lazy {
+        MasterKey.Builder(context).setKeyScheme(MasterKey.KeyScheme.AES256_GCM).build()
+    }
+
+    private fun encrypted(file: File): EncryptedFile = EncryptedFile.Builder(
+        context, file, masterKey, EncryptedFile.FileEncryptionScheme.AES256_GCM_HKDF_4KB
+    ).build()
+
+    /** 读取缓存文本；旧版本的明文 JSON 自动兼容，下一次 save 即成加密格式。 */
+    private fun readStore(file: File): String? = runCatching {
+        encrypted(file).openFileInput().use { it.readBytes().decodeToString() }
+    }.getOrElse {
+        runCatching { file.readText() }.getOrNull()
+    }
+
+    private fun writeStore(file: File, text: String) {
+        // EncryptedFile 的 AAD 绑定文件名且要求目标不存在 → 先删旧文件再写。
+        if (file.exists()) file.delete()
+        encrypted(file).openFileOutput().use { it.write(text.encodeToByteArray()) }
+    }
     /** 内存级热缓存：同一应用周期内切换会话 0 磁盘 IO、0 反序列化延迟 */
     private val memoryCache = ConcurrentHashMap<String, Entry>()
 
@@ -138,13 +162,17 @@ class SessionCache(context: Context) {
     ) {
         if (!isEnabled || sessionId.isBlank() || (items.isEmpty() && cards.isEmpty())) return
         val now = System.currentTimeMillis()
-        val sorted = items.sortedBy { it.seq }
+        val allSorted = items.sortedBy { it.seq }
+        // 单会话行数上限：保留最近窗口，裁剪掉的最旧行用 hasMore 标记，避免整份缓存无限膨胀。
+        val trimmed = allSorted.size > MAX_ITEMS_PER_SESSION
+        val sorted = if (trimmed) allSorted.takeLast(MAX_ITEMS_PER_SESSION) else allSorted
+        val effectiveHasMore = hasMore || trimmed
         memoryCache[sessionId] = Entry(
             items = sorted,
             cursor = cursor,
             savedAt = now,
             cwd = cwd,
-            hasMore = hasMore,
+            hasMore = effectiveHasMore,
             cards = cards,
             todos = todos,
         )
@@ -157,7 +185,7 @@ class SessionCache(context: Context) {
                 put("cursor", JsonPrimitive(cursor))
                 put("savedAt", JsonPrimitive(now))
                 if (cwd.isNotEmpty()) put("cwd", JsonPrimitive(cwd))
-                if (hasMore) put("hasMore", JsonPrimitive(true))
+                if (effectiveHasMore) put("hasMore", JsonPrimitive(true))
                 put("items", arr)
                 if (cards.isNotEmpty()) {
                     put("cards", buildJsonArray { cards.forEach { add(DshCards.encodeCard(it)) } })
@@ -166,7 +194,7 @@ class SessionCache(context: Context) {
                     put("todos", buildJsonArray { todos.forEach { add(DshCards.encodeTodo(it)) } })
                 }
             }
-            fileFor(sessionId).writeText(root.toString())
+            writeStore(fileFor(sessionId), root.toString())
             enforceLimit()
         }
     }
@@ -180,16 +208,15 @@ class SessionCache(context: Context) {
         runCatching {
             val f = fileFor(sessionId)
             if (!f.exists()) return
-            val root = json.parseToJsonElement(f.readText()).jsonObject
+            val existingText = readStore(f) ?: return
+            val root = json.parseToJsonElement(existingText).jsonObject
+            // 保留 cards/todos 等全部未变字段，只更新 cursor 与时间戳（旧实现会丢卡片）。
             val updated = buildJsonObject {
-                put("version", JsonPrimitive(2))
+                root.forEach { (k, v) -> if (k != "cursor" && k != "savedAt") put(k, v) }
                 put("cursor", JsonPrimitive(cursor))
                 put("savedAt", JsonPrimitive(System.currentTimeMillis()))
-                root["cwd"]?.let { put("cwd", it) }
-                root["hasMore"]?.let { put("hasMore", it) }
-                put("items", root["items"] ?: buildJsonArray { })
             }
-            f.writeText(updated.toString())
+            writeStore(f, updated.toString())
         }
     }
 
@@ -200,8 +227,9 @@ class SessionCache(context: Context) {
         memoryCache[sessionId]?.let { return it }
         val f = fileFor(sessionId)
         if (!f.exists()) return null
+        val raw = readStore(f) ?: return null
         return runCatching {
-            val root = json.parseToJsonElement(f.readText())
+            val root = json.parseToJsonElement(raw)
             // 新格式：对象；旧格式：数组（version 1）
             val itemsEl: kotlinx.serialization.json.JsonArray?
             val cursor: Int
@@ -319,11 +347,18 @@ class SessionCache(context: Context) {
     private fun enforceLimit() {
         val max = maxSessions.coerceAtLeast(1)
         val files = dir.listFiles()?.sortedByDescending { it.lastModified() } ?: return
-        if (files.size > max) {
-            files.drop(max).forEach {
-                val sid = it.nameWithoutExtension
-                memoryCache.remove(sid)
-                runCatching { it.delete() }
+        var kept = 0
+        var bytes = 0L
+        for (f in files) {
+            val exceedCount = kept >= max
+            // 至少保留一份，避免单文件超限时把缓存清空。
+            val exceedBytes = kept > 0 && bytes + f.length() > MAX_TOTAL_BYTES
+            if (exceedCount || exceedBytes) {
+                memoryCache.remove(f.nameWithoutExtension)
+                runCatching { f.delete() }
+            } else {
+                kept++
+                bytes += f.length()
             }
         }
     }
@@ -342,5 +377,12 @@ class SessionCache(context: Context) {
     fun clearAll() {
         memoryCache.clear()
         dir.listFiles()?.forEach { runCatching { it.delete() } }
+    }
+
+    private companion object {
+        /** 单会话最多保留的消息行数（超出裁剪最旧行并置 hasMore）。 */
+        const val MAX_ITEMS_PER_SESSION = 800
+        /** 缓存目录总大小上限；超出按最后修改时间淘汰最旧会话。 */
+        const val MAX_TOTAL_BYTES = 64L * 1024 * 1024
     }
 }

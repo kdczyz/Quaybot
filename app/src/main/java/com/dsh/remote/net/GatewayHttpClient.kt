@@ -28,16 +28,9 @@ class GatewayHttpClient(
         .followRedirects(false)   // 303 要自己读 Set-Cookie，不能自动跟
         .apply {
             if (allowInsecureTls) {
-                val trustAll = object : javax.net.ssl.X509TrustManager {
-                    override fun checkClientTrusted(chain: Array<java.security.cert.X509Certificate>?, authType: String?) {}
-                    override fun checkServerTrusted(chain: Array<java.security.cert.X509Certificate>?, authType: String?) {}
-                    override fun getAcceptedIssuers(): Array<java.security.cert.X509Certificate> = arrayOf()
-                }
-                val ssl = javax.net.ssl.SSLContext.getInstance("TLS").apply {
-                    init(null, arrayOf(trustAll), java.security.SecureRandom())
-                }
-                sslSocketFactory(ssl.socketFactory, trustAll)
-                hostnameVerifier { _, _ -> true }
+                val tm = TlsSupport.trustAllManager()
+                sslSocketFactory(TlsSupport.trustAllContext(tm).socketFactory, tm)
+                hostnameVerifier(TlsSupport.acceptAllHostnames())
             }
         }
         .build()

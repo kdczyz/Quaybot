@@ -61,6 +61,8 @@ class DshMux(
     private val beforeReconnect: (suspend () -> Boolean)? = null,
     /** 局域网直连分片桥接（存在且可达时优先替代 SSH/单 WebSocket，避开 40KB TCP 断流）。 */
     private val lanBridgeProvider: (() -> LanBridgeEndpoint?)? = null,
+    /** 仅对显式勾选自签证书的网关放松 TLS 校验（默认关闭）。 */
+    private val allowInsecureTls: Boolean = false,
 ) {
     companion object {
         const val EVENTS = "\$events"
@@ -118,7 +120,24 @@ class DshMux(
         .readTimeout(20, TimeUnit.SECONDS)
         .followRedirects(false)
         .pingInterval(25, TimeUnit.SECONDS) // 兼容局域网 Wi-Fi 大帧传输抖动，仍低于 DSH Host ~30s 空闲断链阈值
+        .apply {
+            if (allowInsecureTls) {
+                val tm = TlsSupport.trustAllManager()
+                sslSocketFactory(TlsSupport.trustAllContext(tm).socketFactory, tm)
+                hostnameVerifier(TlsSupport.acceptAllHostnames())
+            }
+        }
         .build()
+
+    /**
+     * `$events` 发射：缓冲满（UI 卡顿或短时间大量事件）时改为挂起发射。
+     * 审批请求、标题/状态变更走同一条流，丢弃一次就可能让 UI 永远停在旧状态。
+     */
+    private fun emitEvent(value: JsonObject) {
+        if (!_events.tryEmit(value)) {
+            scope.launch { _events.emit(value) }
+        }
+    }
 
     /** 用于立即打断 reconnectLoop 退避睡眠的唤醒通道 */
     private val wakeChannel = Channel<Unit>(Channel.CONFLATED)
@@ -346,7 +365,7 @@ class DshMux(
                             )
                         )
                     } else {
-                        _events.tryEmit(value)
+                        emitEvent(value)
                     }
                 } else {
                     streamItems[streamId]?.tryEmit(value)
@@ -425,23 +444,19 @@ class DshMux(
                 }
                 return@launch
             }
-            // send 返回 false = socket 刚死（退后台/隧道闪断）：立即触发重连并在新代际自动重发一次
+            // send 返回 false = socket 已死。这里不再在同一代际上「重新登记 + 重发」：
+            // abortPendingStreams 会先 complete 掉这个 end，重发出去的帧又会在新代际建立一条
+            // 没人等待的流（双重打开 + 资源泄漏）。直接把失败交给上层重试，由下一次 open 落到新代际。
             if (!sendFrame(openFrame)) {
-                android.util.Log.i("DshMux", "open($endpoint) send on stale socket, reconnecting & retrying once")
-                // 重新登记（abortPendingStreams 会清理旧登记）
-                forceReconnect()
-                streamItems[streamId] = flow
-                streamEnds[streamId] = end
-                if (!waitUntilHealthy(10_000) || !sendFrame(openFrame)) {
-                    android.util.Log.w("DshMux", "open($endpoint) retry send failed")
-                    runCatching {
-                        end.complete(buildJsonObject {
-                            put("type", "error")
-                            put("code", "mux/send-failed")
-                            put("message", "websocket closed before open frame")
-                        })
-                    }
+                android.util.Log.i("DshMux", "open($endpoint) send on stale socket, abort & reconnect")
+                runCatching {
+                    end.complete(buildJsonObject {
+                        put("type", "error")
+                        put("code", "mux/send-failed")
+                        put("message", "websocket closed before open frame")
+                    })
                 }
+                forceReconnect()
             }
         }
         // 清理：流结束后移除登记

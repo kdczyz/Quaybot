@@ -18,12 +18,12 @@ import com.dsh.remote.gateway.DshAccountSnapshot
 import com.dsh.remote.gateway.DshSettingsSnapshot
 import com.dsh.remote.gateway.GatewayEntry
 import com.dsh.remote.gateway.GatewayRegistry
-import com.dsh.remote.gateway.GatewaySession
 import com.dsh.remote.gateway.LiveSession
 import com.dsh.remote.gateway.gatewayAuthority
 import com.dsh.remote.gateway.normalizeGatewayUrlAndToken
 import com.dsh.remote.net.GatewayHttpClient
 import com.dsh.remote.net.MemoryCookieJar
+import com.dsh.remote.ssh.KnownHostsStore
 import com.dsh.remote.ssh.SshTunnelConnector
 import com.dsh.remote.store.SecureGatewayStore
 import com.dsh.remote.ui.screens.chat.AttachmentUploadStatus
@@ -50,6 +50,30 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
     private val tester = ConnectionTester()
     private val prefs = app.getSharedPreferences("dsh-remote", android.content.Context.MODE_PRIVATE)
 
+    /**
+     * 局域网分片桥接开关（默认关闭）。
+     *
+     * 桥接在宿主机 0.0.0.0 上以明文 HTTP 转发 dsh-auth cookie，只适合完全可信的局域网；
+     * 默认关闭时所有流量走 SSH 隧道 / TLS 直连。
+     */
+    var lanBridgeEnabled by mutableStateOf(prefs.getBoolean("lan_bridge_enabled", false))
+        private set
+
+    fun updateLanBridgeEnabled(enabled: Boolean) {
+        if (lanBridgeEnabled == enabled) return
+        lanBridgeEnabled = enabled
+        prefs.edit().putBoolean("lan_bridge_enabled", enabled).apply()
+    }
+
+    /** 已固定（TOFU）的 SSH 主机密钥条目数。 */
+    fun knownHostsCount(): Int = runCatching { KnownHostsStore.lines().size }.getOrDefault(0)
+
+    /**
+     * 清空已固定的主机密钥：所有 SSH 主机下次连接将重新走 TOFU。
+     * 仅用于主机确实重装/换钥后的人工重置。
+     */
+    fun resetKnownHosts(): Boolean = runCatching { KnownHostsStore.clear() }.getOrDefault(false)
+
     /** 会话消息本地缓存（设置页可开关/改上限/清除） */
     val sessionCache = com.dsh.remote.gateway.SessionCache(app.applicationContext)
 
@@ -60,9 +84,6 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
         private set
 
     var testing by mutableStateOf<String?>(null)   // 正在测试的 entryId
-        private set
-
-    var activeSession by mutableStateOf<GatewaySession?>(null)
         private set
 
     /** 聊天页的活跃会话（隧道/登录/ready 全部完成） */
@@ -309,6 +330,7 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
                             keyName = entry.keyName,
                             forceRestart = forceRestart,
                             adopt = entry.adopt,
+                            lanBridgeEnabled = lanBridgeEnabled,
                         )
                         tunnel = connector
                         showConnectingBanner("正在建立 SSH 隧道…")
@@ -359,10 +381,17 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
                             return@launch
                         }
                         val exportedCookies = cookieJar.exportJson()
+                        // secret_* 是桌面客户端的 browser-session 主密钥：只在内存使用，
+                        // 绝不写进（即使已加密的）注册表，避免手机成为长期可伪造的会话来源。
+                        val isSecretToken = effectiveToken.startsWith("secret_")
+                        val persistedToken = if (isSecretToken) "" else effectiveToken
+                        val persistedCookies = if (isSecretToken) "" else {
+                            exportedCookies.ifBlank { currentEntry.authCookieJson }
+                        }
                         val updatedEntry = currentEntry.copy(
                             url = cleanUrl,
-                            launchToken = effectiveToken,
-                            authCookieJson = exportedCookies.ifBlank { currentEntry.authCookieJson },
+                            launchToken = persistedToken,
+                            authCookieJson = persistedCookies,
                         )
                         if (updatedEntry != currentEntry) {
                             update(updatedEntry)
@@ -375,6 +404,7 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
                 lateinit var live: LiveSession
                 live = LiveSession(
                     entry.id, localPort, hostHeader, cookieJar, tunnel, baseUrl, sessionCache,
+                    allowInsecureTls = entry.allowInsecureTls,
                     refreshLink = refreshLink@{
                         when (entry.kind) {
                             ConnectionKind.SSH -> {
@@ -430,8 +460,11 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
                                     cookieJar.clear()
                                     if (http.exchangeTokenForCookie(u, tok, auth)) {
                                         val exported = cookieJar.exportJson()
-                                        if (exported.isNotBlank()) {
+                                        val isSecretToken = tok.startsWith("secret_")
+                                        if (!isSecretToken && exported.isNotBlank()) {
                                             update(latest.copy(url = u, launchToken = tok, authCookieJson = exported))
+                                        } else if (isSecretToken) {
+                                            update(latest.copy(url = u, launchToken = "", authCookieJson = ""))
                                         }
                                         return@refreshLink true
                                     }

@@ -30,6 +30,13 @@ class SshTunnelConnector(
     private val forceRestart: Boolean = false,
     /** 接管已有实例：远端那个用别的命令启动的实例也照样复用，不报错、尽量不重启。 */
     private val adopt: Boolean = false,
+    /**
+     * 是否部署局域网分片桥接（默认关闭）。
+     *
+     * 桥接服务监听宿主机 0.0.0.0 并以明文 HTTP 转发 cookie，只应在完全可信的内网显式开启；
+     * 关闭时全部流量走 SSH direct-tcpip 转发。
+     */
+    private val lanBridgeEnabled: Boolean = false,
 ) {
     private var shell: SshSession? = null
     private var forwarder: LocalForwarder? = null
@@ -174,7 +181,7 @@ class SshTunnelConnector(
             (shell ?: throw IllegalStateException("ssh closed")) to (endpoint?.port ?: ep.port)
         }
         forwarder = fwd
-        setupLanBridge(s, host, ep.port, onLog)
+        if (lanBridgeEnabled) setupLanBridge(s, host, ep.port, onLog)
         onLog("tunnel up: 127.0.0.1:${fwd.port} -> $host:${ep.port} (via ssh)")
         fwd.port to ep.port
     }
@@ -289,7 +296,7 @@ class SshTunnelConnector(
                     }
                 ) { (shell ?: throw IllegalStateException("ssh closed")) to endpoint!!.port }
                 forwarder = fwd
-                setupLanBridge(s, host, ep.port, onLog)
+                if (lanBridgeEnabled) setupLanBridge(s, host, ep.port, onLog)
                 onLog("SSH 重连完成: 127.0.0.1:${fwd.port} -> $host:${ep.port}")
                 true
             } catch (e: Exception) {

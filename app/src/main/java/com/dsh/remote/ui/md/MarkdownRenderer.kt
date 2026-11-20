@@ -770,6 +770,64 @@ private fun highlightCode(line: String, lang: String, base: Color): AnnotatedStr
  * Mermaid 图表：WebView + mermaid.js 把文本 DSL 渲染成 SVG 流程图/时序图。
  * 离线或加载失败时降级为等宽文本块。
  */
+
+// ---------------------------------------------------------------- WebView 安全基线
+
+/**
+ * 图表 / 公式 WebView 的公共安全基线：
+ * - 完全离线：脚本、样式、字体全部来自 assets/web/，禁止任何网络加载；
+ * - 关闭 file/content 访问、混合内容与多窗口，避免模型输出拼出的 HTML 获得本地读取能力；
+ * - 不使用 addJavascriptInterface（高度回读改走 document.title → WebChromeClient）。
+ */
+private const val WEB_ASSET_BASE = "file:///android_asset/web/"
+
+private fun android.webkit.WebView.hardenForOfflineContent() {
+    settings.javaScriptEnabled = true
+    settings.domStorageEnabled = false
+    settings.allowFileAccess = false
+    settings.allowContentAccess = false
+    settings.allowFileAccessFromFileURLs = false
+    settings.allowUniversalAccessFromFileURLs = false
+    settings.blockNetworkLoads = true
+    settings.blockNetworkImage = true
+    settings.loadsImagesAutomatically = true
+    settings.mixedContentMode = android.webkit.WebSettings.MIXED_CONTENT_NEVER_ALLOW
+    settings.cacheMode = android.webkit.WebSettings.LOAD_NO_CACHE
+    settings.javaScriptCanOpenWindowsAutomatically = false
+    settings.setSupportMultipleWindows(false)
+}
+
+/**
+ * 把任意文本安全地放进 JS 模板字符串 / 内联脚本：
+ * 先转义反斜杠、反引号、`$`，再把 `</` 变成 `<\/`，避免 `</script>` 提前闭合标签。
+ */
+private fun escapeForInlineScript(raw: String): String =
+    raw.replace("\\", "\\\\")
+        .replace("`", "\\`")
+        .replace("$", "\\$")
+        .replace("</", "<\\/")
+
+/** 高度回读：页面把高度写进 document.title，WebChromeClient 收到后同步到 Compose 状态。 */
+private fun attachHeightReporter(webView: android.webkit.WebView, onHeight: (Int) -> Unit) {
+    webView.webChromeClient = object : android.webkit.WebChromeClient() {
+        override fun onReceivedTitle(view: android.webkit.WebView, title: String?) {
+            if (title == null || !title.startsWith("dsheight:")) return
+            title.removePrefix("dsheight:").toIntOrNull()?.let(onHeight)
+        }
+    }
+}
+
+private fun heightReportScript(maxPx: Int): String = """
+    function dshReport() {
+      var h = Math.max(document.body.scrollHeight, document.documentElement.scrollHeight);
+      if (h > 0) document.title = 'dsheight:' + Math.min(h, $maxPx);
+    }
+    dshReport();
+    setTimeout(dshReport, 300);
+    setTimeout(dshReport, 1200);
+    setTimeout(dshReport, 2400);
+""".trimIndent()
+
 @Composable
 private fun MermaidView(code: String) {
     val scheme = MaterialTheme.colorScheme
@@ -783,46 +841,34 @@ private fun MermaidView(code: String) {
         factory = { ctx ->
             android.webkit.WebView(ctx).apply {
                 setBackgroundColor(android.graphics.Color.TRANSPARENT)
-                settings.javaScriptEnabled = true
-                settings.loadsImagesAutomatically = true
-                settings.domStorageEnabled = true
+                hardenForOfflineContent()
                 settings.useWideViewPort = true
                 settings.loadWithOverviewMode = true
+                attachHeightReporter(this) { heightPx = it.coerceIn(120, 2400) }
                 webViewClient = object : android.webkit.WebViewClient() {
-                    override fun onPageFinished(view: android.webkit.WebView, url: String?) {
-                        view.evaluateJavascript("document.body.scrollHeight") { v ->
-                            v?.toIntOrNull()?.let { heightPx = it.coerceIn(120, 1600) }
-                        }
-                    }
                     override fun onReceivedError(
                         view: android.webkit.WebView, request: android.webkit.WebResourceRequest,
                         error: android.webkit.WebResourceError,
-                    ) { webOk = false }
+                    ) {
+                        if (request.isForMainFrame) webOk = false
+                    }
                 }
-                addJavascriptInterface(object {
-                    @android.webkit.JavascriptInterface
-                    fun Height(h: Int) { heightPx = h.coerceIn(120, 1600) }
-                }, "MermaidBridge")
-                val escaped = code.replace("\\", "\\\\").replace("`", "\\`")
-                    .replace("$", "\\$")
+                val escaped = escapeForInlineScript(code)
                 val html = """
                     <!doctype html><html><head><meta charset="utf-8">
                     <meta name="viewport" content="width=device-width, initial-scale=1">
+                    <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self' data:">
                     <style>html,body{margin:0;padding:8px;background:transparent;overflow-x:auto}
                     .mermaid{background:transparent}</style>
-                    <script type="module">
-                      import mermaid from 'https://cdn.jsdelivr.net/npm/mermaid@10/dist/mermaid.esm.min.mjs';
-                      mermaid.initialize({startOnLoad:true, theme:'dark', securityLevel:'loose'});
-                      window.MermaidReady = true;
-                    </script></head><body>
-                    <div class="mermaid">`$escaped`</div>
+                    <script src="mermaid.min.js"></script>
+                    </head><body>
+                    <pre class="mermaid">`$escaped`</pre>
                     <script>
-                      setTimeout(function(){
-                        if(window.MermaidBridge) MermaidBridge.Height(document.body.scrollHeight);
-                      }, 1200);
+                      mermaid.initialize({startOnLoad:true, theme:'dark', securityLevel:'strict', htmlLabels:false});
+                      ${heightReportScript(2400)}
                     </script></body></html>
                 """.trimIndent()
-                loadDataWithBaseURL("https://cdn.jsdelivr.net", html, "text/html", "utf-8", null)
+                loadDataWithBaseURL(WEB_ASSET_BASE, html, "text/html", "utf-8", null)
             }
         },
         modifier = Modifier.fillMaxWidth().padding(vertical = 6.dp).height((heightPx / 2.4f).dp),
@@ -1117,43 +1163,34 @@ private fun AccordionView(summary: String, body: String, defaultOpen: Boolean) {
  * 数学公式：优先用 WebView + KaTeX 渲染；
  * WebView 不可用或离线时降级为等宽文本块。
  */
+
 @Composable
 private fun MathView(formula: String) {
     val scheme = MaterialTheme.colorScheme
     var webOk by remember(formula) { mutableStateOf(true) }
+    var heightPx by remember(formula) { mutableStateOf(120) }
     if (webOk) {
-        var heightPx by remember(formula) { mutableStateOf(120) }
         androidx.compose.ui.viewinterop.AndroidView(
             factory = { ctx ->
                 android.webkit.WebView(ctx).apply {
                     setBackgroundColor(android.graphics.Color.TRANSPARENT)
-                    settings.javaScriptEnabled = true
-                    settings.loadsImagesAutomatically = true
-                    settings.blockNetworkLoads = false
+                    hardenForOfflineContent()
+                    attachHeightReporter(this) { heightPx = it.coerceIn(60, 2000) }
                     webViewClient = object : android.webkit.WebViewClient() {
-                        override fun onPageFinished(view: android.webkit.WebView, url: String?) {
-                            view.evaluateJavascript(
-                                "(function(){var h=document.body.scrollHeight;" +
-                                    "window.MathHeight&&window.MathHeight(h);return h;})()"
-                            ) { v -> v?.toIntOrNull()?.let { heightPx = it } }
-                        }
                         override fun onReceivedError(
-                            view: android.webkit.WebView, request: android.webkit.WebResourceRequest, error: android.webkit.WebResourceError
+                            view: android.webkit.WebView, request: android.webkit.WebResourceRequest,
+                            error: android.webkit.WebResourceError,
                         ) {
-                            webOk = false
+                            if (request.isForMainFrame) webOk = false
                         }
                     }
-                    addJavascriptInterface(object {
-                        @android.webkit.JavascriptInterface
-                        fun MathHeight(h: Int) { heightPx = h.coerceIn(60, 1200) }
-                    }, "MathBridge")
-                    val escaped = formula
-                        .replace("\\", "\\\\").replace("`", "\\`").replace("$", "\\$")
+                    val escaped = escapeForInlineScript(formula)
                     val html = """
                         <!doctype html><html><head><meta charset="utf-8">
                         <meta name="viewport" content="width=device-width, initial-scale=1">
-                        <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.9/dist/katex.min.css">
-                        <script src="https://cdn.jsdelivr.net/npm/katex@0.16.9/dist/katex.min.js"></script>
+                        <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self' data:">
+                        <link rel="stylesheet" href="katex.min.css">
+                        <script src="katex.min.js"></script>
                         <style>body{margin:0;padding:6px 2px;background:transparent;color:#ddd;
                           font-size:15px;overflow-x:auto}
                           .katex{color:#e6e6e6}</style></head><body>
@@ -1163,11 +1200,10 @@ private fun MathView(formula: String) {
                             katex.render(`$escaped`, document.getElementById('m'),
                               {displayMode:true, throwOnError:false});
                           } catch(e) { document.getElementById('m').textContent = `$escaped`; }
-                          window.MathHeight = function(h){ if(window.MathBridge) MathBridge.MathHeight(h); };
-                          setTimeout(function(){ window.MathHeight(document.body.scrollHeight); }, 300);
+                          ${heightReportScript(2000)}
                         </script></body></html>
                     """.trimIndent()
-                    loadDataWithBaseURL("https://cdn.jsdelivr.net", html, "text/html", "utf-8", null)
+                    loadDataWithBaseURL(WEB_ASSET_BASE, html, "text/html", "utf-8", null)
                 }
             },
             modifier = Modifier.fillMaxWidth().padding(vertical = 6.dp).height((heightPx / 2.4f).dp),

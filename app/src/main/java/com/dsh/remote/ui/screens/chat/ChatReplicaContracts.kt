@@ -10,8 +10,8 @@ import kotlinx.coroutines.flow.StateFlow
 // 不用改叶子 UI。
 //
 // 入口：
-// - ChatReplicaScreen(onMenuClick, onInviteClick) 是当前已实现的简版入口，
-//   完整入口 ChatReplicaScreen(state, actions, dataSource) 尚未实现。
+// - ChatReplicaScreen(state, actions, dataSource) 是当前主入口（GatewayApp 的聊天分支），
+//   数据源由 RemoteChatReplicaAdapter 提供；旧的 ChatScreen 入口已删除。
 // - ReplicaMessage 在 ChatReplicaTheme.kt：(text, isUser, card: ReplicaCard? = null)；
 //   ReplicaCard(title, subtitle) 也在 Theme.kt，本文件不再重复声明，避免重定义。
 //

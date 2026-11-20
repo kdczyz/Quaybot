@@ -229,6 +229,10 @@ internal fun SettingsScreen(
     onToggleCache: (Boolean) -> Unit = {},
     onClearCache: () -> Unit = {},
     onUpdateStartupSessionMode: (String) -> Unit = {},
+    onToggleLanBridge: (Boolean) -> Unit = {},
+    lanBridgeEnabled: Boolean = false,
+    onResetKnownHosts: () -> Unit = {},
+    knownHostsCount: Int = 0,
     onOpenKeyManager: (() -> Unit)? = null,
     onDiscoverModels: suspend (
         settingsNs: String,
@@ -2476,6 +2480,31 @@ internal fun SettingsScreen(
                                 checked = dsh.cacheEnabled,
                                 onCheckedChange = onToggleCache,
                             )
+                            HorizontalDivider(Modifier.padding(vertical = 12.dp), color = BorderLight.copy(alpha = 0.6f))
+                            SettingSwitchRow(
+                                title = "局域网分片直连（实验）",
+                                subtitle = "绕开单 TCP 40KB 断流；桥接为明文 HTTP 且会转发会话 Cookie，仅限完全可信内网",
+                                checked = lanBridgeEnabled,
+                                onCheckedChange = onToggleLanBridge,
+                            )
+                            Row(
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                modifier = Modifier.padding(top = 10.dp),
+                            ) {
+                                Surface(
+                                    shape = RoundedCornerShape(10.dp),
+                                    color = ChipBg,
+                                    border = BorderStroke(1.dp, BorderLight),
+                                    modifier = Modifier.clip(RoundedCornerShape(10.dp)).clickable(onClick = onResetKnownHosts),
+                                ) {
+                                    Text(
+                                        if (knownHostsCount > 0) "重置 SSH 主机密钥（$knownHostsCount）" else "重置 SSH 主机密钥",
+                                        fontSize = 13.sp,
+                                        color = TextWhite,
+                                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                                    )
+                                }
+                            }
                             Row(
                                 horizontalArrangement = Arrangement.spacedBy(10.dp),
                                 modifier = Modifier.padding(top = 10.dp),

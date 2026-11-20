@@ -1815,6 +1815,7 @@ private fun EditGatewayDialog(vm: GatewayViewModel, entry: GatewayEntry, onDismi
     var name by remember { mutableStateOf(entry.name) }
     var url by remember { mutableStateOf(entry.url) }
     var token by remember { mutableStateOf(entry.launchToken) }
+    var allowInsecureTls by remember { mutableStateOf(entry.allowInsecureTls) }
     val inputColors = themedInputColors()
     val fieldShape = RoundedCornerShape(14.dp)
 
@@ -1853,6 +1854,19 @@ private fun EditGatewayDialog(vm: GatewayViewModel, entry: GatewayEntry, onDismi
             colors = inputColors,
             modifier = Modifier.fillMaxWidth(),
         )
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier.fillMaxWidth().padding(top = 12.dp),
+        ) {
+            Column(Modifier.weight(1f)) {
+                Text("允许自签名 TLS 证书", fontSize = 13.5.sp, color = TextWhite)
+                Text(
+                    "仅当网关使用自签/内网证书时开启，会跳过证书与主机名校验",
+                    fontSize = 11.5.sp, color = TextGray,
+                )
+            }
+            Switch(checked = allowInsecureTls, onCheckedChange = { allowInsecureTls = it })
+        }
         Spacer(Modifier.height(16.dp))
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
             TextButton(onClick = { vm.delete(entry.id); onDismiss() }) {
@@ -1865,7 +1879,14 @@ private fun EditGatewayDialog(vm: GatewayViewModel, entry: GatewayEntry, onDismi
             Button(
                 enabled = url.isNotBlank(),
                 onClick = {
-                    vm.updateLive(entry.copy(name = name.trim().ifBlank { url.trim() }, url = url.trim(), launchToken = token.trim()))
+                    vm.updateLive(
+                        entry.copy(
+                            name = name.trim().ifBlank { url.trim() },
+                            url = url.trim(),
+                            launchToken = token.trim(),
+                            allowInsecureTls = allowInsecureTls,
+                        )
+                    )
                     onDismiss()
                 },
                 colors = ButtonDefaults.buttonColors(containerColor = LinkBlue),
@@ -2074,6 +2095,10 @@ private fun EmbeddedSidebarSettings(
         onToggleCache = { vm.updateCacheEnabled(it) },
         onClearCache = { vm.clearCache() },
         onUpdateStartupSessionMode = { vm.updateStartupSessionMode(it) },
+        onToggleLanBridge = { vm.updateLanBridgeEnabled(it) },
+        lanBridgeEnabled = vm.lanBridgeEnabled,
+        onResetKnownHosts = { vm.resetKnownHosts() },
+        knownHostsCount = vm.knownHostsCount(),
         onOpenKeyManager = onOpenKeyManager,
         onDiscoverModels = onDiscoverModels,
         onStartAccountLogin = { onOpenUrl -> vm.startDeepSeekAccountLogin(onOpenUrl) },

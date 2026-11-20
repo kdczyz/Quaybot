@@ -115,7 +115,7 @@ class ConnectionTester {
         if (entry.authCookieJson.isNotBlank()) {
             cookieJar.importJson(entry.authCookieJson, authority)
         }
-        val http = GatewayHttpClient(cookieJar, allowInsecureTls = false, hostHeader = authority)
+        val http = GatewayHttpClient(cookieJar, allowInsecureTls = entry.allowInsecureTls, hostHeader = authority)
 
         val httpLeg = http.probeRoot(cleanUrl, null, authority)
         legs += Leg.Step("HTTP 腿", httpLeg != GatewayHttpClient.HttpLegResult.UNREACHABLE,
