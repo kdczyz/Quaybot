@@ -62,6 +62,11 @@ class LanMuxSocket(
 
     private val client = sharedBridgeClient
 
+    /** 事件缓冲满时挂起发射：LAN 链路下的快照/中断事件不能静默丢弃。 */
+    private suspend fun emitEvent(ev: GatewayWebSocket.WsEvent) {
+        _events.emit(ev)
+    }
+
     fun connect() {
         if (closed) return
         pollJob = scope.launch {
@@ -90,7 +95,7 @@ class LanMuxSocket(
                     }
                 }
                 if (ok == null || closed) {
-                    _events.tryEmit(GatewayWebSocket.WsEvent.Failed(IllegalStateException("lan bridge connect failed")))
+                    emitEvent(GatewayWebSocket.WsEvent.Failed(IllegalStateException("lan bridge connect failed")))
                     return@launch
                 }
 
@@ -102,7 +107,7 @@ class LanMuxSocket(
                     .code(101)
                     .message("Switching Protocols")
                     .build()
-                _events.tryEmit(GatewayWebSocket.WsEvent.Opened(syntheticResp))
+                emitEvent(GatewayWebSocket.WsEvent.Opened(syntheticResp))
 
                 var seq = 0L
                 val chunkBuf = HashMap<Long, Array<String?>>()
@@ -128,7 +133,7 @@ class LanMuxSocket(
                         consecutiveErrors++
                         android.util.Log.w("DshLan", "poll error #$consecutiveErrors: ${e.message}")
                         if (consecutiveErrors >= 3) {
-                            _events.tryEmit(GatewayWebSocket.WsEvent.Failed(e))
+                            emitEvent(GatewayWebSocket.WsEvent.Failed(e))
                             break
                         }
                         kotlinx.coroutines.delay(150)
@@ -146,7 +151,7 @@ class LanMuxSocket(
                         when (item["t"]?.jsonPrimitive?.content) {
                             "m" -> {
                                 val d = item["d"]?.jsonPrimitive?.content ?: continue
-                                _events.tryEmit(GatewayWebSocket.WsEvent.Text(d))
+                                emitEvent(GatewayWebSocket.WsEvent.Text(d))
                             }
                             "z" -> {
                                 val id = item["id"]?.jsonPrimitive?.content?.toLongOrNull() ?: continue
@@ -161,13 +166,13 @@ class LanMuxSocket(
                                     chunkBuf.remove(id)
                                     val joined = arr.joinToString("")
                                     val full = decompressZlibBase64(joined)
-                                    _events.tryEmit(GatewayWebSocket.WsEvent.Text(full))
+                                    emitEvent(GatewayWebSocket.WsEvent.Text(full))
                                 }
                             }
                         }
                     }
                     if (obj["closed"]?.jsonPrimitive?.booleanOrNull == true) {
-                        _events.tryEmit(GatewayWebSocket.WsEvent.Closed(1000, "lan bridge ws closed"))
+                        emitEvent(GatewayWebSocket.WsEvent.Closed(1000, "lan bridge ws closed"))
                         break
                     }
                 }
@@ -175,7 +180,7 @@ class LanMuxSocket(
                 if (!closed) {
                     isOpen = false
                     android.util.Log.w("DshLan", "bridge loop failed: ${e.message}")
-                    _events.tryEmit(GatewayWebSocket.WsEvent.Failed(e))
+                    emitEvent(GatewayWebSocket.WsEvent.Failed(e))
                 }
             } finally {
                 isOpen = false

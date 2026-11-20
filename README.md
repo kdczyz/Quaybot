@@ -73,6 +73,11 @@ keyPassword=...
 - 仅 `zh` 文案，尚未接入 Android 资源本地化
 - 单元测试集中在解析/合并层；网络层（mux/RPC/桥接）仍以真机回放验证为主
 
+## CI
+
+`ci/github-actions-android.yml` 是 Actions 配置模板；复制到 `.github/workflows/android.yml` 即可启用。
+推送 workflow 文件需要给 gh token 追加 `workflow` 权限：`gh auth refresh -s workflow`。
+
 ## 目录
 
 - `docs/DELIVERY.md`：逐轮故障复盘（真机日志 → 根因 → 修法）

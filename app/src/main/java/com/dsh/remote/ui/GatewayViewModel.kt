@@ -363,7 +363,7 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
                         if (currentEntry.authCookieJson.isNotBlank()) {
                             cookieJar.importJson(currentEntry.authCookieJson, authority)
                         }
-                        val http = GatewayHttpClient(cookieJar, hostHeader = authority)
+                        val http = GatewayHttpClient(cookieJar, allowInsecureTls = currentEntry.allowInsecureTls, hostHeader = authority)
                         showConnectingBanner("正在连接中…")
                         var authed = false
                         // 1) 若已持久化 30 天有效期的 dsh-auth-* cookie，先校验是否仍被网关接受（切网关/重启 App/网关重启后均直接复用）
@@ -452,7 +452,7 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
                                 if (live.hostHeader != auth) {
                                     live.hostHeader = auth
                                 }
-                                val http = GatewayHttpClient(cookieJar, hostHeader = auth)
+                                val http = GatewayHttpClient(cookieJar, allowInsecureTls = latest.allowInsecureTls, hostHeader = auth)
                                 if (cookieJar.hasCookieFor(auth) && http.checkHealth(u, auth)) {
                                     return@refreshLink true
                                 }
