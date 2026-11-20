@@ -45,13 +45,17 @@ import androidx.compose.material.icons.filled.ArrowUpward
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Bolt
 import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.Checklist
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.Queue
+import androidx.compose.material.icons.filled.RadioButtonUnchecked
 import androidx.compose.material.icons.filled.Stop
+import androidx.compose.material.icons.filled.Terminal
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -92,6 +96,7 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.TextFieldValue
@@ -105,6 +110,7 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Popup
 import androidx.compose.ui.window.PopupPositionProvider
 import androidx.compose.ui.window.PopupProperties
+import com.dsh.remote.gateway.DshCards
 import com.dsh.remote.gateway.DshDeliverables
 import com.dsh.remote.gateway.LiveSession
 import kotlinx.coroutines.Dispatchers
@@ -148,6 +154,9 @@ internal fun ReplicaInputBar(
     onRetryAttachment: (String) -> Unit = {},
     onExecuteSlashCommand: (String) -> Unit = {},
     onOpenFeedback: () -> Unit = {},
+    todos: List<DshCards.Todo> = emptyList(),
+    runningCommands: List<LiveSession.RunningCommandItem> = emptyList(),
+    onInterruptCommand: (LiveSession.RunningCommandItem) -> Unit = {},
     ignoreIme: Boolean = false,
     onCardHeightChanged: (Int) -> Unit = {},
     modifier: Modifier = Modifier,
@@ -364,6 +373,29 @@ internal fun ReplicaInputBar(
                 .onSizeChanged { onCardHeightChanged(it.height) },
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
+            AnimatedVisibility(
+                visible = runningCommands.isNotEmpty() && slashTrigger == null,
+                enter = expandVertically(tween(200, easing = SpringEase)) + fadeIn(tween(180)),
+                exit = shrinkVertically(tween(180, easing = SpringEase)) + fadeOut(tween(140)),
+            ) {
+                RunningCommandsDock(
+                    commands = runningCommands,
+                    isLight = isLight,
+                    onInterrupt = onInterruptCommand,
+                )
+            }
+
+            AnimatedVisibility(
+                visible = todos.isNotEmpty() && slashTrigger == null,
+                enter = expandVertically(tween(200, easing = SpringEase)) + fadeIn(tween(180)),
+                exit = shrinkVertically(tween(180, easing = SpringEase)) + fadeOut(tween(140)),
+            ) {
+                TodoDockCard(
+                    todos = todos,
+                    isLight = isLight,
+                )
+            }
+
             AnimatedVisibility(
                 visible = queuedItems.isNotEmpty() && slashTrigger == null,
                 enter = expandVertically(tween(200, easing = SpringEase)) + fadeIn(tween(180)),
@@ -1484,6 +1516,318 @@ private fun PendingQueueDock(
                                         )
                                     }
                                 }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/**
+ * 正在执行的外部子进程监控条（输入框上方极简超窄单行）：
+ * - 严格只展示由 Agent 通过 DSH Task Runner / 终端工具拉起的外部耗时子进程；
+ * - 单条进程：仅一行极简条（`[Terminal] [命令] [中断]`）；
+ * - 多条进程：默认折叠为一行（`[Terminal] [N tasks running · 首条命令] [▲]`），点击展开逐行独立中断。
+ */
+@Composable
+private fun RunningCommandsDock(
+    commands: List<LiveSession.RunningCommandItem>,
+    isLight: Boolean,
+    onInterrupt: (LiveSession.RunningCommandItem) -> Unit,
+) {
+    if (commands.isEmpty()) return
+    var expanded by remember { mutableStateOf(false) }
+    LaunchedEffect(commands.size) {
+        if (commands.size <= 1) expanded = false
+    }
+
+    val bg = if (isLight) Color(0xFFFDFEFE) else Color(0xFF151923)
+    val border = if (isLight) Color(0xFFE2E8F0) else Color(0xFF283244)
+    val primaryText = if (isLight) Color(0xFF1F2937) else Color(0xFFE5E7EB)
+    val mutedText = if (isLight) Color(0xFF6B7280) else Color(0xFF9CA3AF)
+    val dividerColor = if (isLight) Color(0xFFEFF2F7) else Color(0xFF222A3A)
+
+    Surface(
+        shape = RoundedCornerShape(10.dp),
+        color = bg,
+        border = BorderStroke(0.5.dp, border),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        if (commands.size == 1) {
+            val cmd = commands.first()
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(7.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 10.dp, vertical = 5.5.dp),
+            ) {
+                Icon(
+                    imageVector = Icons.Filled.Terminal,
+                    contentDescription = null,
+                    tint = mutedText,
+                    modifier = Modifier.size(14.dp),
+                )
+                Text(
+                    text = cmd.label,
+                    fontSize = 12.sp,
+                    fontFamily = FontFamily.Monospace,
+                    color = primaryText,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                )
+                InterruptCommandPill(
+                    stopping = cmd.stopping,
+                    isLight = isLight,
+                    onClick = { onInterrupt(cmd) },
+                )
+            }
+        } else {
+            val front = commands.first()
+            Column(modifier = Modifier.fillMaxWidth()) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(7.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable { expanded = !expanded }
+                        .padding(horizontal = 10.dp, vertical = 5.5.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.Terminal,
+                        contentDescription = null,
+                        tint = mutedText,
+                        modifier = Modifier.size(14.dp),
+                    )
+                    Text(
+                        text = "${commands.size} tasks running · ${front.label}",
+                        fontSize = 12.sp,
+                        fontFamily = FontFamily.Monospace,
+                        color = primaryText,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f),
+                    )
+                    Icon(
+                        imageVector = if (expanded) Icons.Filled.KeyboardArrowDown else Icons.Filled.KeyboardArrowUp,
+                        contentDescription = if (expanded) "收起" else "展开",
+                        tint = mutedText,
+                        modifier = Modifier.size(16.dp),
+                    )
+                }
+
+                AnimatedVisibility(
+                    visible = expanded,
+                    enter = expandVertically(tween(160, easing = SpringEase)) + fadeIn(tween(140)),
+                    exit = shrinkVertically(tween(140, easing = SpringEase)) + fadeOut(tween(120)),
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(max = 144.dp),
+                    ) {
+                        HorizontalDivider(thickness = 0.5.dp, color = dividerColor)
+                        commands.forEachIndexed { idx, cmd ->
+                            if (idx > 0) {
+                                HorizontalDivider(thickness = 0.5.dp, color = dividerColor)
+                            }
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(7.dp),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 10.dp, vertical = 5.5.dp),
+                            ) {
+                                Text(
+                                    text = cmd.label,
+                                    fontSize = 12.sp,
+                                    fontFamily = FontFamily.Monospace,
+                                    color = primaryText,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f),
+                                )
+                                InterruptCommandPill(
+                                    stopping = cmd.stopping,
+                                    isLight = isLight,
+                                    onClick = { onInterrupt(cmd) },
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun InterruptCommandPill(
+    stopping: Boolean,
+    isLight: Boolean,
+    onClick: () -> Unit,
+) {
+    val bg = if (stopping) {
+        if (isLight) Color(0xFFF3F4F6) else Color(0xFF272B36)
+    } else {
+        if (isLight) Color(0xFFFEE2E2) else Color(0xFF3A1D20)
+    }
+    val fg = if (stopping) {
+        if (isLight) Color(0xFF9CA3AF) else Color(0xFF6B7280)
+    } else {
+        if (isLight) Color(0xFFDC2626) else Color(0xFFF87171)
+    }
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(2.dp),
+        modifier = Modifier
+            .clip(RoundedCornerShape(6.dp))
+            .background(bg)
+            .clickable(enabled = !stopping, onClick = onClick)
+            .padding(horizontal = 7.dp, vertical = 2.5.dp),
+    ) {
+        Icon(
+            imageVector = Icons.Filled.Stop,
+            contentDescription = null,
+            tint = fg,
+            modifier = Modifier.size(11.dp),
+        )
+        Text(
+            text = if (stopping) "中断中" else "中断",
+            fontSize = 11.sp,
+            fontWeight = FontWeight.Medium,
+            color = fg,
+            maxLines = 1,
+        )
+    }
+}
+
+/**
+ * 任务计划折叠卡片（输入框上方）：
+ * 默认紧凑单行展示进度，点击可展开/收起全部计划项，已完成项打绿色对号。
+ */
+@Composable
+private fun TodoDockCard(
+    todos: List<DshCards.Todo>,
+    isLight: Boolean,
+) {
+    if (todos.isEmpty()) return
+    var expanded by remember { mutableStateOf(false) }
+
+    val doneCount = remember(todos) { todos.count { it.status == "completed" } }
+    val activeTodo = remember(todos) {
+        todos.firstOrNull { it.status == "in_progress" }
+            ?: todos.firstOrNull { it.status != "completed" }
+    }
+
+    val bg = if (isLight) Color(0xFFFDFEFE) else Color(0xFF151923)
+    val border = if (isLight) Color(0xFFE2E8F0) else Color(0xFF283244)
+    val primaryText = if (isLight) Color(0xFF1F2937) else Color(0xFFE5E7EB)
+    val mutedText = if (isLight) Color(0xFF6B7280) else Color(0xFF9CA3AF)
+    val dividerColor = if (isLight) Color(0xFFEFF2F7) else Color(0xFF222A3A)
+    val doneGreen = Color(0xFF16A34A)
+    val activeBlue = Color(0xFF3B82F6)
+
+    Surface(
+        shape = RoundedCornerShape(12.dp),
+        color = bg,
+        border = BorderStroke(0.5.dp, border),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Column(modifier = Modifier.fillMaxWidth()) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable { expanded = !expanded }
+                    .padding(horizontal = 12.dp, vertical = 8.dp),
+            ) {
+                Icon(
+                    imageVector = Icons.Filled.Checklist,
+                    contentDescription = null,
+                    tint = if (doneCount == todos.size) doneGreen else activeBlue,
+                    modifier = Modifier.size(15.dp),
+                )
+                Text(
+                    text = "任务计划 ($doneCount/${todos.size})",
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Medium,
+                    color = primaryText,
+                    maxLines = 1,
+                )
+                if (!expanded && activeTodo != null) {
+                    Text(
+                        text = activeTodo.content,
+                        fontSize = 12.sp,
+                        color = mutedText,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f),
+                    )
+                } else {
+                    Spacer(Modifier.weight(1f))
+                }
+                Icon(
+                    imageVector = if (expanded) Icons.Filled.KeyboardArrowDown else Icons.Filled.KeyboardArrowUp,
+                    contentDescription = if (expanded) "收起" else "展开",
+                    tint = mutedText,
+                    modifier = Modifier.size(16.dp),
+                )
+            }
+
+            AnimatedVisibility(
+                visible = expanded,
+                enter = expandVertically(tween(180, easing = SpringEase)) + fadeIn(tween(150)),
+                exit = shrinkVertically(tween(150, easing = SpringEase)) + fadeOut(tween(120)),
+            ) {
+                Column(modifier = Modifier.fillMaxWidth()) {
+                    HorizontalDivider(thickness = 0.5.dp, color = dividerColor)
+                    Column(
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(max = 180.dp)
+                            .padding(horizontal = 12.dp, vertical = 8.dp),
+                    ) {
+                        todos.forEach { todo ->
+                            val isDone = todo.status == "completed"
+                            val isInProgress = todo.status == "in_progress"
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                when {
+                                    isDone -> Icon(
+                                        imageVector = Icons.Filled.CheckCircle,
+                                        contentDescription = "已完成",
+                                        tint = doneGreen,
+                                        modifier = Modifier.size(15.dp),
+                                    )
+                                    isInProgress -> CircularProgressIndicator(
+                                        strokeWidth = 1.6.dp,
+                                        color = activeBlue,
+                                        modifier = Modifier.size(13.dp),
+                                    )
+                                    else -> Icon(
+                                        imageVector = Icons.Filled.RadioButtonUnchecked,
+                                        contentDescription = "待办",
+                                        tint = mutedText,
+                                        modifier = Modifier.size(15.dp),
+                                    )
+                                }
+                                Text(
+                                    text = todo.content,
+                                    fontSize = 12.5.sp,
+                                    color = if (isDone) mutedText else primaryText,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f),
+                                )
                             }
                         }
                     }

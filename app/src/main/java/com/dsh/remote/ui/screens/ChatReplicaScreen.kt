@@ -569,6 +569,9 @@ fun ChatReplicaScreen(
                 onRetryAttachment = { actions.onRetryAttachment(it) },
                 onExecuteSlashCommand = { actions.onExecuteSlashCommand(it) },
                 onOpenFeedback = { actions.onOpenFeedback() },
+                todos = state.todos,
+                runningCommands = state.runningCommands,
+                onInterruptCommand = { actions.onInterruptCommand(it) },
                 ignoreIme = sidebarActive,
                 onCardHeightChanged = { inputBarHeightPx = it },
                 modifier = Modifier

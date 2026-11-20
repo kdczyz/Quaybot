@@ -313,6 +313,54 @@ class LiveSession(
     private val _todosFlow = MutableStateFlow<List<DshCards.Todo>>(emptyList())
     val todosFlow: StateFlow<List<DshCards.Todo>> = _todosFlow
 
+    /** 正在执行的外部子进程项（严格对齐 DSH `job/list` 后台作业与前台正在运行的 Shell 命令）。 */
+    data class RunningCommandItem(
+        val id: String,
+        val label: String,
+        val progress: String = "",
+        val source: String = "job", // "job" | "tool"
+        val stopping: Boolean = false,
+    )
+
+    private val _jobsFlow = MutableStateFlow<List<RunningCommandItem>>(emptyList())
+    val jobsFlow: StateFlow<List<RunningCommandItem>> = _jobsFlow
+    private val _runningCommandsFlow = MutableStateFlow<List<RunningCommandItem>>(emptyList())
+    val runningCommandsFlow: StateFlow<List<RunningCommandItem>> = _runningCommandsFlow
+    private var jobsWatchJob: Job? = null
+
+    private fun publishRunningCommands(itemsSnapshot: List<ChatTranscript.ChatItem>? = null) {
+        val out = LinkedHashMap<String, RunningCommandItem>()
+        for (job in _jobsFlow.value) {
+            out[job.id] = job
+        }
+        val items = itemsSnapshot ?: transcript.items()
+        for (it in items) {
+            if (it.kind != ChatTranscript.Kind.Tool) continue
+            // 仅外部终端/Shell 命令处于实际 RUNNING 状态才显示，排除 STREAMING 传参、模型思考、读文件/搜索等
+            if (it.toolStatus != ChatTranscript.ToolStatus.RUNNING) continue
+            val t = it.tool ?: continue
+            val name = t.name
+            val isExternalShell = name in setOf("bash", "pwsh", "exec_command", "write_stdin") ||
+                name.startsWith("terminal_")
+            if (!isExternalShell) continue
+            val label = com.dsh.remote.ui.screens.chat.DshChatModel.liveToolDetail(name, t.arguments)
+                .ifBlank { name }
+            if (out.values.any { it.label == label }) continue
+            val key = "tool:${t.callId.ifBlank { it.key }}"
+            out[key] = RunningCommandItem(
+                id = t.callId.ifBlank { it.key },
+                label = label,
+                progress = "",
+                source = "tool",
+                stopping = false,
+            )
+        }
+        val next = out.values.toList()
+        if (_runningCommandsFlow.value != next) {
+            _runningCommandsFlow.value = next
+        }
+    }
+
     /** 排队 / 插话收件箱条目（来自 `inbox` 投影的 `next-turn` / `next-step` 与本地发送中占位）。 */
     data class QueuedMessageItem(
         val id: String,
@@ -1487,6 +1535,7 @@ class LiveSession(
                         _status.value = "ready: $sessionCwd"
                         sessionOpened = true
                         startUsageLoop()
+                        startJobsWatcher(sessionId)
                         return true
                     }
                     android.util.Log.w("DshLive", "incremental follow timed out, falling back to full sync")
@@ -1573,6 +1622,7 @@ class LiveSession(
             sessionOpened = true
             onLocalReady?.invoke()
             startUsageLoop()
+            startJobsWatcher(sessionId)
             scope.launch {
                 fetchSlashCommands()
                 fetchHostDesktopInfo()
@@ -3396,7 +3446,7 @@ class LiveSession(
         ActionResult.Ok()
     }
 
-    /** 宿主机目录树项（`directoryPicker/list`）。 */
+    /** 宿主机目录树项（`directoryPicker/list` 或桌面版降级浏览）。 */
     data class HostDirectoryCrumb(val name: String, val path: String, val hidden: Boolean = false)
     data class HostDirectoryEntry(val name: String, val path: String, val hidden: Boolean = false)
     data class HostDirectoryListing(
@@ -3407,56 +3457,368 @@ class LiveSession(
         val truncated: Boolean = false,
     )
 
-    /** 列出宿主机文件系统目录（`directoryPicker/list`），无需手动输入路径。 */
-    suspend fun listHostDirectories(path: String? = null): Result<HostDirectoryListing> = withContext(Dispatchers.IO) {
-        runCatching {
-            if (!::rpc.isInitialized) throw IllegalStateException("网关连接尚未就绪")
-            val args = buildJsonObject {
-                path?.takeIf { it.isNotBlank() }?.let { put("path", it) }
+    /** 桌面版 DSH（`native` picker）不支持 `directoryPicker/list` 时记为 true，后续直接走降级通道。 */
+    @Volatile
+    private var directoryPickerBrowseUnavailable = false
+
+    private fun isDirectoryPickerBrowseUnavailable(e: Throwable): Boolean {
+        if (e is DshRpc.RpcError && e.code == "directory-picker/unavailable") return true
+        val msg = e.message.orEmpty()
+        return msg.contains("directory-picker/unavailable", ignoreCase = true) ||
+            msg.contains("needs the browse capability", ignoreCase = true)
+    }
+
+    private fun shSingleQuote(s: String): String = "'" + s.replace("'", "'\\''") + "'"
+
+    private fun psSingleQuote(s: String): String = "'" + s.replace("'", "''") + "'"
+
+    private fun buildHostDirectoryCrumbs(path: String): List<HostDirectoryCrumb> {
+        val trimmed = path.trim()
+        if (trimmed.isEmpty()) return emptyList()
+        // Windows 盘符路径（例如 C:\Users\foo）
+        if (trimmed.length >= 2 && trimmed[1] == ':' && trimmed[0].isLetter()) {
+            val normalized = trimmed.replace('/', '\\').trimEnd('\\')
+            val driveRoot = "${normalized.substring(0, 2)}\\"
+            val rest = normalized.substring(2).trimStart('\\')
+            val out = mutableListOf(HostDirectoryCrumb(name = driveRoot, path = driveRoot))
+            if (rest.isNotEmpty()) {
+                var acc = normalized.substring(0, 2)
+                for (seg in rest.split('\\').filter { it.isNotEmpty() }) {
+                    acc = "$acc\\$seg"
+                    out.add(HostDirectoryCrumb(name = seg, path = acc, hidden = seg.startsWith(".")))
+                }
             }
-            val v = rpc.call("directoryPicker/list", args, timeoutMs = 15_000)
-            val crumbs = (v["crumbs"] as? JsonArray).orEmpty().mapNotNull { el ->
-                val o = el as? JsonObject ?: return@mapNotNull null
-                val p = o.str("path") ?: return@mapNotNull null
-                HostDirectoryCrumb(
-                    name = o.str("name") ?: p,
-                    path = p,
-                    hidden = o.str("hidden") == "true",
-                )
+            return out
+        }
+        // POSIX 路径（macOS / Linux）
+        val normalized = if (trimmed == "/") "/" else trimmed.trimEnd('/')
+        val out = mutableListOf(HostDirectoryCrumb(name = "/", path = "/"))
+        if (normalized == "/") return out
+        var acc = ""
+        for (seg in normalized.trimStart('/').split('/').filter { it.isNotEmpty() }) {
+            acc = "$acc/$seg"
+            out.add(HostDirectoryCrumb(name = seg, path = acc, hidden = seg.startsWith(".")))
+        }
+        return out
+    }
+
+    private fun parseTaggedHostListing(decoded: String, fallbackPath: String?): HostDirectoryListing {
+        var resolvedPath = fallbackPath.orEmpty()
+        var home = ""
+        val names = mutableListOf<String>()
+        for (rawLine in decoded.lineSequence()) {
+            val line = rawLine.trimEnd('\r')
+            if (line.startsWith("ERR\t")) {
+                throw IllegalStateException(line.removePrefix("ERR\t").ifBlank { "无法读取该目录" })
+            } else if (line.startsWith("P\t")) {
+                resolvedPath = line.removePrefix("P\t")
+            } else if (line.startsWith("H\t")) {
+                home = line.removePrefix("H\t")
+            } else if (line.startsWith("D\t")) {
+                val n = line.removePrefix("D\t")
+                if (n.isNotEmpty() && n != "." && n != "..") names.add(n)
             }
-            val entries = (v["entries"] as? JsonArray).orEmpty().mapNotNull { el ->
-                val o = el as? JsonObject ?: return@mapNotNull null
-                val p = o.str("path") ?: return@mapNotNull null
-                HostDirectoryEntry(
-                    name = o.str("name") ?: p.substringAfterLast('/'),
-                    path = p,
-                    hidden = o.str("hidden") == "true",
-                )
-            }
-            HostDirectoryListing(
-                path = v.str("path") ?: path.orEmpty(),
-                home = v.str("home").orEmpty(),
-                crumbs = crumbs,
-                entries = entries,
-                truncated = v.str("truncated") == "true",
-            )
+        }
+        if (resolvedPath.isBlank()) {
+            throw IllegalStateException("宿主机目录解析为空")
+        }
+        val isWin = resolvedPath.length >= 2 && resolvedPath[1] == ':' && resolvedPath[0].isLetter()
+        val sep = if (isWin) "\\" else "/"
+        val base = if (isWin) resolvedPath.trimEnd('\\', '/') else if (resolvedPath == "/") "" else resolvedPath.trimEnd('/')
+        val sorted = names.distinct().sortedWith(String.CASE_INSENSITIVE_ORDER)
+        val cap = 500
+        val truncated = sorted.size > cap
+        val entries = sorted.take(cap).map { name ->
+            val fullPath = if (base.isEmpty()) "/$name" else "$base$sep$name"
+            HostDirectoryEntry(name = name, path = fullPath, hidden = name.startsWith("."))
+        }
+        return HostDirectoryListing(
+            path = resolvedPath,
+            home = home.ifBlank { hostHome },
+            crumbs = buildHostDirectoryCrumbs(resolvedPath),
+            entries = entries,
+            truncated = truncated,
+        )
+    }
+
+    private fun buildPosixListScript(path: String?, withSentinels: Boolean = false): String {
+        val targetArg = if (path.isNullOrBlank()) "''" else shSingleQuote(path)
+        // 纯 POSIX sh（零 python/node 外部依赖，不触发 macOS Xcode CLT 弹窗），兼容 zsh/bash/fish/sh
+        val core = "t=\$1; [ -z \"\$t\" ] && t=\"\$HOME\"; " +
+            "if ! cd \"\$t\" 2>/dev/null; then printf \"ERR\\t无法访问目录: %s\\n\" \"\$t\"; else " +
+            "p=\$(pwd -P 2>/dev/null || pwd); printf \"P\\t%s\\nH\\t%s\\n\" \"\$p\" \"\$HOME\"; " +
+            "for d in .* *; do [ \"\$d\" = \".\" ] || [ \"\$d\" = \"..\" ] && continue; " +
+            "[ -d \"\$d\" ] && printf \"D\\t%s\\n\" \"\$d\"; done; fi | base64 | tr -d \"\\r\\n\""
+        return if (withSentinels) {
+            "sh -c 'b=\$($core); printf \"%s%s%s%s%s\\n\" \"__DSH_DIR_\" \"B__\" \"\$b\" \"__DSH_DIR_\" \"E__\"' _ $targetArg"
+        } else {
+            "sh -c '$core' _ $targetArg"
         }
     }
 
-    /** 在宿主机指定目录下新建子文件夹（`directoryPicker/createDirectory`）。 */
+    private fun buildWindowsListCommand(path: String?): String {
+        val targetExpr = if (path.isNullOrBlank()) "\$env:USERPROFILE" else psSingleQuote(path)
+        val ps = "\$t=$targetExpr; if(-not (Test-Path -LiteralPath \$t -PathType Container)){ \$o=\"ERR`t无法访问目录: \$t\" } else { " +
+            "\$p=(Resolve-Path -LiteralPath \$t).Path; \$lines=@(\"P`t\$p\",\"H`t\$env:USERPROFILE\"); " +
+            "Get-ChildItem -LiteralPath \$p -Directory -Force -ErrorAction SilentlyContinue | ForEach-Object { \$lines+=\"D`t\"+\$_.Name }; " +
+            "\$o=\$lines -join \"`n\" }; " +
+            "\$b=[Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes(\$o)); " +
+            "Write-Output (\"__DSH_DIR_\"+\"B__\"+\$b+\"__DSH_DIR_\"+\"E__\")"
+        val encoded = android.util.Base64.encodeToString(ps.toByteArray(Charsets.UTF_16LE), android.util.Base64.NO_WRAP)
+        return "powershell -NoProfile -NonInteractive -EncodedCommand $encoded"
+    }
+
+    private fun buildPosixMkdirScript(parentPath: String, name: String, withSentinels: Boolean = false): String {
+        val cleanName = name.trim().trimStart('/').trimEnd('/')
+        val full = if (parentPath == "/") "/$cleanName" else "${parentPath.trimEnd('/')}/$cleanName"
+        val core = "if mkdir -p -- \"\$1\" 2>/dev/null; then printf \"OK\\t%s\\n\" \"\$1\"; " +
+            "else printf \"ERR\\t创建目录失败: %s\\n\" \"\$1\"; fi | base64 | tr -d \"\\r\\n\""
+        return if (withSentinels) {
+            "sh -c 'b=\$($core); printf \"%s%s%s%s%s\\n\" \"__DSH_DIR_\" \"B__\" \"\$b\" \"__DSH_DIR_\" \"E__\"' _ ${shSingleQuote(full)}"
+        } else {
+            "sh -c '$core' _ ${shSingleQuote(full)}"
+        }
+    }
+
+    private fun buildWindowsMkdirCommand(parentPath: String, name: String): String {
+        val cleanName = name.trim().trimStart('\\', '/').trimEnd('\\', '/')
+        val full = "${parentPath.trimEnd('\\', '/')}\\$cleanName"
+        val ps = "try { New-Item -ItemType Directory -Force -Path ${psSingleQuote(full)} | Out-Null; \$o=\"OK`t\"+${psSingleQuote(full)} } " +
+            "catch { \$o=\"ERR`t\"+\$_.Exception.Message }; " +
+            "\$b=[Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes(\$o)); " +
+            "Write-Output (\"__DSH_DIR_\"+\"B__\"+\$b+\"__DSH_DIR_\"+\"E__\")"
+        val encoded = android.util.Base64.encodeToString(ps.toByteArray(Charsets.UTF_16LE), android.util.Base64.NO_WRAP)
+        return "powershell -NoProfile -NonInteractive -EncodedCommand $encoded"
+    }
+
+    private fun decodeBase64Utf8(raw: String): String {
+        val cleaned = raw.replace(Regex("[^A-Za-z0-9+/=]"), "")
+        if (cleaned.isEmpty()) throw IllegalStateException("宿主机返回空数据")
+        val bytes = android.util.Base64.decode(cleaned, android.util.Base64.DEFAULT)
+        return String(bytes, Charsets.UTF_8)
+    }
+
+    /**
+     * 通过 DSH 内置 `terminal/create` + `terminal/attach` + `terminal/close` 在桌面版宿主机静默执行单次目录命令。
+     * 命令内部将起止哨兵拆段打印，确保 PTY 输入回显中绝不出现完整哨兵，100% 精准提取结果并立即关闭临时终端。
+     */
+    private suspend fun runDesktopTerminalProbe(
+        posixScript: String,
+        windowsCommand: String,
+        timeoutMs: Long = 15_000,
+    ): String {
+        if (!::rpc.isInitialized || !::mux.isInitialized) {
+            throw IllegalStateException("网关连接尚未就绪")
+        }
+        val targetSid = sessionId.takeIf { it.isNotBlank() }
+            ?: sessionsFlow.value.firstOrNull()?.sessionId
+            ?: throw IllegalStateException("桌面版 DSH 暂不支持目录浏览且当前无可用会话，请先打开或新建一个会话")
+        val termId = "dsh-dir-${UUID.randomUUID().toString().take(8)}"
+        val created = rpc.call(
+            "terminal/create",
+            buildJsonObject {
+                put("agentId", targetSid)
+                put("request", buildJsonObject {
+                    put("id", termId)
+                    put("cols", 240)
+                    put("rows", 24)
+                })
+            },
+            timeoutMs = 12_000,
+        )
+        val shellName = ((created["shell"] as? JsonObject)?.str("name") ?: "").lowercase()
+        val termCwd = created.str("cwd").orEmpty()
+        val isWindows = shellName.contains("cmd") || shellName.contains("powershell") || shellName.contains("pwsh") ||
+            (termCwd.length >= 2 && termCwd[1] == ':' && termCwd[0].isLetter())
+
+        val handle = mux.openStream(
+            "terminal/attach",
+            buildJsonObject {
+                put("agentId", targetSid)
+                put("id", termId)
+            },
+        )
+        val resultDeferred = kotlinx.coroutines.CompletableDeferred<String>()
+        val beginMarker = "__DSH_DIR_B__"
+        val endMarker = "__DSH_DIR_E__"
+        val collectorJob = scope.launch {
+            val buf = StringBuilder()
+            var commandSent = false
+            try {
+                handle.flow.collect { frame ->
+                    val type = frame.str("type")
+                    if (type == "snapshot" && !commandSent) {
+                        commandSent = true
+                        val cmdLine = if (isWindows) {
+                            "$windowsCommand\r"
+                        } else {
+                            "$posixScript\r"
+                        }
+                        mux.sendItem(
+                            handle.streamId,
+                            buildJsonObject {
+                                put("type", "write")
+                                put("sequence", 1)
+                                put("data", cmdLine)
+                            },
+                        )
+                    } else if (type == "output") {
+                        val data = frame.str("data").orEmpty()
+                        if (data.isNotEmpty()) {
+                            buf.append(data)
+                            val s = buf.toString()
+                            val bIdx = s.indexOf(beginMarker)
+                            if (bIdx >= 0) {
+                                val eIdx = s.indexOf(endMarker, bIdx + beginMarker.length)
+                                if (eIdx > bIdx) {
+                                    val payload = s.substring(bIdx + beginMarker.length, eIdx)
+                                    resultDeferred.complete(payload)
+                                }
+                            }
+                        }
+                    }
+                }
+            } catch (t: Throwable) {
+                if (!resultDeferred.isCompleted) resultDeferred.completeExceptionally(t)
+            }
+        }
+        return try {
+            val rawB64 = kotlinx.coroutines.withTimeout(timeoutMs) {
+                resultDeferred.await()
+            }
+            decodeBase64Utf8(rawB64)
+        } finally {
+            collectorJob.cancel()
+            runCatching { mux.cancelStream(handle.streamId) }
+            runCatching {
+                rpc.call(
+                    "terminal/close",
+                    buildJsonObject {
+                        put("agentId", targetSid)
+                        put("id", termId)
+                    },
+                    timeoutMs = 5_000,
+                    retryOnTransportError = false,
+                )
+            }
+        }
+    }
+
+    /** 列出宿主机文件系统目录：优先 `directoryPicker/list`，桌面版（`native` picker）自动降级到 SSH 或 DSH 内置终端。 */
+    suspend fun listHostDirectories(path: String? = null): Result<HostDirectoryListing> = withContext(Dispatchers.IO) {
+        runCatching {
+            if (!::rpc.isInitialized) throw IllegalStateException("网关连接尚未就绪")
+            if (!directoryPickerBrowseUnavailable) {
+                val args = buildJsonObject {
+                    path?.takeIf { it.isNotBlank() }?.let { put("path", it) }
+                }
+                val nativeRes = runCatching { rpc.call("directoryPicker/list", args, timeoutMs = 15_000) }
+                if (nativeRes.isSuccess) {
+                    val v = nativeRes.getOrThrow()
+                    val crumbs = (v["crumbs"] as? JsonArray).orEmpty().mapNotNull { el ->
+                        val o = el as? JsonObject ?: return@mapNotNull null
+                        val p = o.str("path") ?: return@mapNotNull null
+                        HostDirectoryCrumb(
+                            name = o.str("name") ?: p,
+                            path = p,
+                            hidden = o.str("hidden") == "true",
+                        )
+                    }
+                    val entries = (v["entries"] as? JsonArray).orEmpty().mapNotNull { el ->
+                        val o = el as? JsonObject ?: return@mapNotNull null
+                        val p = o.str("path") ?: return@mapNotNull null
+                        HostDirectoryEntry(
+                            name = o.str("name") ?: p.substringAfterLast('/'),
+                            path = p,
+                            hidden = o.str("hidden") == "true",
+                        )
+                    }
+                    return@runCatching HostDirectoryListing(
+                        path = v.str("path") ?: path.orEmpty(),
+                        home = v.str("home").orEmpty(),
+                        crumbs = crumbs,
+                        entries = entries,
+                        truncated = v.str("truncated") == "true",
+                    )
+                }
+                val err = nativeRes.exceptionOrNull()!!
+                if (!isDirectoryPickerBrowseUnavailable(err)) throw err
+                directoryPickerBrowseUnavailable = true
+            }
+
+            // 降级通道 1：存在 SSH 隧道时直接通过 SSH 执行零依赖 POSIX 脚本（最快、不创建终端）
+            val ssh = tunnel
+            if (ssh != null) {
+                val sshOut = ssh.runHostScript(buildPosixListScript(path), timeoutMs = 15_000)
+                if (sshOut.isSuccess) {
+                    val decoded = decodeBase64Utf8(sshOut.getOrThrow())
+                    return@runCatching parseTaggedHostListing(decoded, path)
+                }
+            }
+
+            // 降级通道 2：纯 Gateway 直连桌面版 DSH（Mac / Windows / Linux），通过内置终端静默列出目录
+            val decoded = runDesktopTerminalProbe(
+                posixScript = buildPosixListScript(path, withSentinels = true),
+                windowsCommand = buildWindowsListCommand(path),
+                timeoutMs = 15_000,
+            )
+            parseTaggedHostListing(decoded, path)
+        }
+    }
+
+    /** 在宿主机指定目录下新建子文件夹：优先 `directoryPicker/createDirectory`，桌面版自动降级到 SSH 或 DSH 内置终端。 */
     suspend fun createHostDirectory(parentPath: String, name: String): Result<String> = withContext(Dispatchers.IO) {
         runCatching {
             if (!::rpc.isInitialized) throw IllegalStateException("网关连接尚未就绪")
-            val raw = rpc.callRaw(
-                "directoryPicker/createDirectory",
-                buildJsonObject {
-                    put("path", parentPath)
-                    put("name", name)
-                },
-                timeoutMs = 15_000,
-            )
-            runCatching { raw.jsonPrimitive.content }.getOrNull()?.takeIf { it.isNotBlank() }
-                ?: "$parentPath/$name"
+            if (!directoryPickerBrowseUnavailable) {
+                val nativeRes = runCatching {
+                    rpc.callRaw(
+                        "directoryPicker/createDirectory",
+                        buildJsonObject {
+                            put("path", parentPath)
+                            put("name", name)
+                        },
+                        timeoutMs = 15_000,
+                    )
+                }
+                if (nativeRes.isSuccess) {
+                    val raw = nativeRes.getOrThrow()
+                    return@runCatching runCatching { raw.jsonPrimitive.content }.getOrNull()?.takeIf { it.isNotBlank() }
+                        ?: "$parentPath/$name"
+                }
+                val err = nativeRes.exceptionOrNull()!!
+                if (!isDirectoryPickerBrowseUnavailable(err)) throw err
+                directoryPickerBrowseUnavailable = true
+            }
+
+            val ssh = tunnel
+            val decoded = if (ssh != null) {
+                val sshOut = ssh.runHostScript(buildPosixMkdirScript(parentPath, name), timeoutMs = 15_000)
+                if (sshOut.isSuccess) {
+                    decodeBase64Utf8(sshOut.getOrThrow())
+                } else {
+                    runDesktopTerminalProbe(
+                        posixScript = buildPosixMkdirScript(parentPath, name, withSentinels = true),
+                        windowsCommand = buildWindowsMkdirCommand(parentPath, name),
+                        timeoutMs = 15_000,
+                    )
+                }
+            } else {
+                runDesktopTerminalProbe(
+                    posixScript = buildPosixMkdirScript(parentPath, name, withSentinels = true),
+                    windowsCommand = buildWindowsMkdirCommand(parentPath, name),
+                    timeoutMs = 15_000,
+                )
+            }
+            val line = decoded.lineSequence().firstOrNull { it.isNotBlank() }?.trimEnd('\r').orEmpty()
+            if (line.startsWith("ERR\t")) {
+                throw IllegalStateException(line.removePrefix("ERR\t"))
+            }
+            if (line.startsWith("OK\t")) {
+                line.removePrefix("OK\t").ifBlank { "$parentPath/$name" }
+            } else {
+                "$parentPath/$name"
+            }
         }
     }
 
@@ -4064,6 +4426,75 @@ class LiveSession(
         })
     }
 
+    /** 订阅 DSH `job/list` 实时流，跟踪当前会话正在运行或停止中的外部异步作业。 */
+    private fun startJobsWatcher(targetSid: String) {
+        jobsWatchJob?.cancel()
+        _jobsFlow.value = emptyList()
+        publishRunningCommands()
+        if (targetSid.isBlank()) return
+        jobsWatchJob = scope.launch {
+            while (!sessionClosed && sessionId == targetSid) {
+                if (!::mux.isInitialized || !_generationReady()) {
+                    delay(500)
+                    continue
+                }
+                val res = runCatching {
+                    val (flow, end) = mux.open("job/list", buildJsonObject {
+                        put("request", buildJsonObject { put("sessionId", targetSid) })
+                    })
+                    val collector = launch {
+                        flow.collect { frame ->
+                            if (sessionId != targetSid) return@collect
+                            if (frame.str("type") == "rows") {
+                                val arr = frame["jobs"] as? JsonArray ?: JsonArray(emptyList())
+                                val liveJobs = arr.mapNotNull { el ->
+                                    val o = el as? JsonObject ?: return@mapNotNull null
+                                    val st = o.str("status") ?: return@mapNotNull null
+                                    if (st != "running" && st != "stopping") return@mapNotNull null
+                                    val jid = o.str("id") ?: return@mapNotNull null
+                                    RunningCommandItem(
+                                        id = jid,
+                                        label = o.str("label")?.takeIf { it.isNotBlank() } ?: o.str("kind") ?: jid,
+                                        progress = o.str("progress").orEmpty(),
+                                        source = "job",
+                                        stopping = st == "stopping",
+                                    )
+                                }
+                                _jobsFlow.value = liveJobs
+                                publishRunningCommands()
+                            }
+                        }
+                    }
+                    end.await()
+                    collector.cancel()
+                }
+                if (res.isFailure) delay(2_000) else delay(800)
+            }
+        }
+    }
+
+    /** 中断单个 DSH 外部后台作业（`job/kill`）。 */
+    suspend fun killJob(jobId: String): Result<String> = withContext(Dispatchers.IO) {
+        val sid = sessionId
+        if (sid.isBlank() || jobId.isBlank() || !::rpc.isInitialized) {
+            return@withContext Result.failure(IllegalStateException("会话未就绪"))
+        }
+        _jobsFlow.value = _jobsFlow.value.map { if (it.id == jobId) it.copy(stopping = true) else it }
+        publishRunningCommands()
+        runCatching {
+            val res = rpc.call("job/kill", buildJsonObject {
+                put("request", buildJsonObject {
+                    put("sessionId", sid)
+                    put("jobId", jobId)
+                })
+            })
+            res.str("outcome") ?: "requested"
+        }.onFailure {
+            _jobsFlow.value = _jobsFlow.value.map { if (it.id == jobId) it.copy(stopping = false) else it }
+            publishRunningCommands()
+        }
+    }
+
     /**
      * 增量事件后延迟落盘（合并 2s 内的多次变更）。
      *
@@ -4323,6 +4754,7 @@ class LiveSession(
         _runningFlow.value = transcript.running
         _turnStartTimeFlow.value = transcript.activeTurnStartTime
         refreshDeliverablesIfChanged()
+        publishRunningCommands()
         itemsDirty.set(true)
         catalogSignalDirty.set(true)
         if (force) {

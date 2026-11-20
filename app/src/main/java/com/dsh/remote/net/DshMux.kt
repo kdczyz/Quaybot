@@ -19,6 +19,7 @@ import kotlinx.coroutines.selects.select
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.jsonObject
@@ -369,8 +370,21 @@ class DshMux(
         }
     }
 
+    /** 双向/服务端逻辑流句柄：暴露 streamId 以便支持上行 item 写入与精准取消。 */
+    data class StreamHandle(
+        val streamId: String,
+        val flow: SharedFlow<JsonObject>,
+        val end: CompletableDeferred<JsonObject?>,
+    )
+
     /** 打开一个逻辑流，返回 item 流与结束帧。若当前正处于闪断重连，自动唤醒并等待 READY 后无感发送。 */
     fun open(endpoint: String, args: JsonObject): Pair<SharedFlow<JsonObject>, CompletableDeferred<JsonObject?>> {
+        val h = openStream(endpoint, args)
+        return h.flow to h.end
+    }
+
+    /** 打开一个带 streamId 句柄的逻辑流（用于 `terminal/attach` 等需要上行写入或主动取消的流）。 */
+    fun openStream(endpoint: String, args: JsonObject): StreamHandle {
         val streamId = UUID.randomUUID().toString()
         // replay = 64：防止局域网/本地回环下服务端首帧（如 session/follow snapshot）在调用方
         // flow.collect 挂起前就已经到达并被 tryEmit 丢弃，彻底根治“偶发收不到 snapshot 卡在加载会话”。
@@ -436,7 +450,17 @@ class DshMux(
             streamItems.remove(streamId)
             streamEnds.remove(streamId)
         }
-        return flow to end
+        return StreamHandle(streamId, flow, end)
+    }
+
+    /** 向已打开的双向流发送上行 item 帧（对齐 DSH `pumpUplink`: `{type:"item", streamId, value}`）。 */
+    fun sendItem(streamId: String, value: JsonElement): Boolean {
+        val f = buildJsonObject {
+            put("type", "item")
+            put("streamId", streamId)
+            put("value", value)
+        }
+        return sendFrame(f.toString())
     }
 
     fun cancelStream(streamId: String) {

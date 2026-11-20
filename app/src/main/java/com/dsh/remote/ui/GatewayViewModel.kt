@@ -2548,6 +2548,30 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    /** 中断运行中的外部进程：后台作业调 `job/kill`，前台正在执行的 Shell 调 `session/cancel`。 */
+    fun interruptRunningCommand(cmd: LiveSession.RunningCommandItem) {
+        val live = activeLive ?: return
+        viewModelScope.launch(kotlinx.coroutines.Dispatchers.IO) {
+            if (cmd.source == "job") {
+                live.killJob(cmd.id).onSuccess {
+                    actionMessage = "已请求中断：${cmd.label}"
+                    actionUndo = null
+                }.onFailure { e ->
+                    actionMessage = "中断进程失败：${e.message ?: "未知错误"}"
+                    actionUndo = null
+                }
+            } else {
+                runCatching { live.cancel() }.onSuccess {
+                    actionMessage = "已中断当前命令"
+                    actionUndo = null
+                }.onFailure { e ->
+                    actionMessage = "中断失败：${e.message ?: "未知错误"}"
+                    actionUndo = null
+                }
+            }
+        }
+    }
+
     // ---- 官方交互卡片（提问 / 计划审查 / 审批 / 行动卡） ----
     // UI 直接从 activeLive.cardsFlow 订阅：卡片投影随会话走，不另存副本。
 

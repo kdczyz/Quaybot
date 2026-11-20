@@ -315,7 +315,6 @@ private fun RemoteMessageListContent(
     }
 
     val totalRenderCount = flowEntries.size +
-        (if (todos.isNotEmpty()) 1 else 0) +
         (if (running) 1 else 0) +
         cards.size +
         approvals.size
@@ -331,7 +330,7 @@ private fun RemoteMessageListContent(
     }
 
     // 追踪主聊天视口当前停留的消息轮次与 seq，供右侧轨迹侧边栏打开时自动定位（不以 flowEntries 为 key，避免流式每 50ms 重启协程）
-    val todosOffset = if (todos.isNotEmpty()) 1 else 0
+    val todosOffset = 0
     val anchorCallback by rememberUpdatedState(onVisibleAnchorChanged)
     val latestFlowEntries by rememberUpdatedState(flowEntries)
     LaunchedEffect(listState, todosOffset, autoFollow) {
@@ -373,7 +372,7 @@ private fun RemoteMessageListContent(
         }
     }
 
-    if (flowEntries.isEmpty() && !running && cards.isEmpty() && approvals.isEmpty() && todos.isEmpty()) {
+    if (flowEntries.isEmpty() && !running && cards.isEmpty() && approvals.isEmpty()) {
         DshEmptyHero(
             sessionReady = activeSessionId.isNotBlank(),
             cwd = live.sessionCwd,
@@ -398,13 +397,6 @@ private fun RemoteMessageListContent(
         state = listState,
         contentPadding = contentPadding,
     ) {
-        if (todos.isNotEmpty()) {
-            item(key = "dsh-todos") {
-                DshTodoList(todos = todos, light = light)
-                Spacer(Modifier.height(6.dp))
-            }
-        }
-
         itemsIndexed(
             items = flowEntries,
             key = { idx, _ -> entryKeys[idx] },
@@ -489,8 +481,8 @@ private fun RemoteMessageListContent(
 
         if (running) {
             item(key = "dsh-running-status") {
-                DshRunningStatusRow(startTime = turnStartTime, light = light)
-                Spacer(Modifier.height(8.dp))
+                DshElapsedTimerTail(startTime = turnStartTime, light = light)
+                Spacer(Modifier.height(6.dp))
             }
         }
 
@@ -913,8 +905,12 @@ private fun UserBubble(text: String, light: Boolean = false, images: Int = 0, fi
     }
 }
 
+/**
+ * 生成文本右下角极简流光运行计时：删除原「深度求索中」大卡片，
+ * 仅在生成内容右下角展示本次提问已运行时间，并带有从左到右流光效果。
+ */
 @Composable
-private fun DshRunningStatusRow(startTime: Long?, light: Boolean) {
+private fun DshElapsedTimerTail(startTime: Long?, light: Boolean) {
     var now by remember(startTime) { mutableLongStateOf(System.currentTimeMillis()) }
     LaunchedEffect(startTime) {
         while (true) {
@@ -922,50 +918,32 @@ private fun DshRunningStatusRow(startTime: Long?, light: Boolean) {
             delay(1000)
         }
     }
-    val elapsedSec = if (startTime != null && startTime > 0L) ((now - startTime).coerceAtLeast(1000L) / 1000L) else null
-    val label = if (startTime != null && startTime > 0L) {
+    val elapsedText = if (startTime != null && startTime > 0L) {
         val elapsed = (now - startTime).coerceAtLeast(1000L)
-        "深度求索中 · ${DshChatModel.formatElapsed(elapsed)}"
+        DshChatModel.formatElapsed(elapsed)
     } else {
-        "深度求索中"
+        "1秒"
     }
-    Surface(
-        shape = RoundedCornerShape(11.dp),
-        color = TraceRunningBlue.copy(alpha = if (light) 0.06f else 0.09f),
-        border = BorderStroke(1.dp, TraceRunningBlue.copy(alpha = 0.30f)),
+    val baseColor = if (light) Color(0xFF8C93A1) else Color(0xFF8E95A5)
+    val highlightColor = if (light) Color(0xFF1F2937) else Color(0xFFFFFFFF)
+
+    Row(
+        horizontalArrangement = Arrangement.End,
+        verticalAlignment = Alignment.CenterVertically,
         modifier = Modifier
             .fillMaxWidth()
-            .padding(vertical = 4.dp),
+            .padding(top = 2.dp, end = 2.dp),
     ) {
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
-        ) {
-            AgentSvgBadge(
-                glyph = AgentTraceGlyph.THINKING_REASONING,
-                overrideColor = TraceRunningBlue,
-                boxSize = 24.dp,
-                iconSize = 13.dp,
-                cornerRadius = 7.dp,
-                activePulse = true,
-            )
-            Spacer(Modifier.width(9.dp))
-            Text(
-                text = label,
-                fontSize = 13.sp,
-                color = if (light) Color(0xFF1D4ED8) else TraceRunningBlue,
-                fontWeight = FontWeight.Medium,
-                modifier = Modifier.weight(1f),
-            )
-            if (elapsedSec != null) {
-                Text(
-                    text = "${elapsedSec}s",
-                    fontSize = 11.sp,
-                    fontFamily = FontFamily.Monospace,
-                    color = TraceRunningBlue,
-                )
-            }
-        }
+        ShimmerSweepText(
+            text = elapsedText,
+            active = true,
+            baseColor = baseColor,
+            highlightColor = highlightColor,
+            fontSize = 11.5.sp,
+            lineHeight = 16.sp,
+            fontFamily = FontFamily.Monospace,
+            maxLines = 1,
+        )
     }
 }
 

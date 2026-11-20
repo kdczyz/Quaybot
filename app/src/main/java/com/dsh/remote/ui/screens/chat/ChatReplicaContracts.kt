@@ -175,6 +175,8 @@ data class ChatReplicaUiState(
     val hostDirectoryListing: com.dsh.remote.gateway.LiveSession.HostDirectoryListing? = null,
     val hostDirectoryLoading: Boolean = false,
     val hostDirectoryError: String? = null,
+    val todos: List<com.dsh.remote.gateway.DshCards.Todo> = emptyList(),
+    val runningCommands: List<com.dsh.remote.gateway.LiveSession.RunningCommandItem> = emptyList(),
 )
 
 // ---- UI 动作：各叶子组件的回调收拢到这里 ----
@@ -236,6 +238,7 @@ interface ChatReplicaActions {
     fun onRenameWorkspace(workspaceId: String, title: String) {}
     fun onDeleteWorkspace(workspaceId: String) {}
     fun onArchiveWorkspace(workspaceId: String, workspaceTitle: String, sessionIds: List<String>) {}
+    fun onInterruptCommand(command: com.dsh.remote.gateway.LiveSession.RunningCommandItem) {}
 }
 
 // ---- 接 remote 的数据源：UI 只依赖这个接口，不直接依赖 GatewayViewModel ----

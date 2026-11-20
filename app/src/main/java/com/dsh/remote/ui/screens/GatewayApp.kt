@@ -169,6 +169,7 @@ fun GatewayApp(vm: GatewayViewModel = viewModel()) {
         // 官方交互卡片（提问 / 计划审查 / 审批 / 行动卡）：比一对接 DSH 的 session/projections
         val cards by live.cardsFlow.collectAsState()
         val todos by live.todosFlow.collectAsState()
+        val runningCommands by live.runningCommandsFlow.collectAsState()
         val approvals by live.approvalsFlow.collectAsState()
         val queuedItems by live.queueFlow.collectAsState()
         val running by live.runningFlow.collectAsState()
@@ -516,6 +517,9 @@ fun GatewayApp(vm: GatewayViewModel = viewModel()) {
                     vm.archiveWorkspaceSessions(sessionIds, workspaceTitle)
                     reloadSessions()
                 }
+                override fun onInterruptCommand(command: LiveSession.RunningCommandItem) {
+                    vm.interruptRunningCommand(command)
+                }
             }
         }
         val chatScrollAnchor = remember(live, sessionId) { ChatScrollAnchorHolder() }
@@ -565,6 +569,8 @@ fun GatewayApp(vm: GatewayViewModel = viewModel()) {
             hostDirectoryListing = vm.hostDirectoryListing,
             hostDirectoryLoading = vm.hostDirectoryLoading,
             hostDirectoryError = vm.hostDirectoryError,
+            todos = todos,
+            runningCommands = runningCommands,
         )
         // 消息区与轨迹侧栏分别按需订阅 live.itemsFlow 与 live.usageFlow：流式吐字期间不再牵动顶栏/左栏/输入栏重组
         ChatReplicaScreen(

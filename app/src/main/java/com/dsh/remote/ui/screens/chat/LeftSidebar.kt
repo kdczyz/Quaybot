@@ -531,16 +531,16 @@ internal fun ReplicaLeftSidebar(
                         .fillMaxSize()
                         .padding(start = 18.dp, end = 14.dp, top = 14.dp, bottom = 22.dp),
                 ) {
-                    // 顶部一行：动态 Agent 预设选择胶囊 + 新建会话按钮
+                    // 顶部一行：动态 Agent 预设选择胶囊 + 新建会话按钮（整体尺寸与字号放大 10%）
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Surface(
-                            shape = RoundedCornerShape(20.dp),
+                            shape = RoundedCornerShape(22.dp),
                             color = BubbleGray,
                             border = BorderStroke(1.dp, BorderLight.copy(alpha = 0.55f)),
                             modifier = Modifier
                                 .weight(1f)
-                                .height(40.dp)
-                                .clip(RoundedCornerShape(20.dp))
+                                .height(44.dp)
+                                .clip(RoundedCornerShape(22.dp))
                                 .clickable { showPresetPicker = true },
                         ) {
                             Row(
@@ -548,40 +548,40 @@ internal fun ReplicaLeftSidebar(
                                 horizontalArrangement = Arrangement.Center,
                                 modifier = Modifier
                                     .fillMaxSize()
-                                    .padding(horizontal = 12.dp),
+                                    .padding(horizontal = 14.dp),
                             ) {
                                 Icon(
                                     imageVector = Icons.Filled.Hub,
                                     contentDescription = null,
                                     tint = LinkBlue,
-                                    modifier = Modifier.size(15.dp),
+                                    modifier = Modifier.size(17.dp),
                                 )
-                                Spacer(Modifier.width(6.dp))
+                                Spacer(Modifier.width(7.dp))
                                 Text(
                                     text = activePresetLabel,
                                     color = TextWhite,
-                                    fontSize = 13.5.sp,
+                                    fontSize = 15.sp,
                                     fontWeight = FontWeight.SemiBold,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis,
                                     modifier = Modifier.weight(1f, fill = false),
                                 )
-                                Spacer(Modifier.width(4.dp))
+                                Spacer(Modifier.width(5.dp))
                                 Icon(
                                     imageVector = Icons.Filled.KeyboardArrowDown,
                                     contentDescription = "切换预设模式",
                                     tint = TextGray,
-                                    modifier = Modifier.size(15.dp),
+                                    modifier = Modifier.size(17.dp),
                                 )
                             }
                         }
-                        Spacer(modifier = Modifier.width(10.dp))
+                        Spacer(modifier = Modifier.width(11.dp))
                         Surface(
                             shape = CircleShape,
                             color = LinkBlue.copy(alpha = 0.14f),
                             border = BorderStroke(1.dp, LinkBlue.copy(alpha = 0.35f)),
                             modifier = Modifier
-                                .size(40.dp)
+                                .size(44.dp)
                                 .clip(CircleShape)
                                 .clickable { onNewSession() },
                         ) {
@@ -590,7 +590,7 @@ internal fun ReplicaLeftSidebar(
                                     imageVector = Icons.Filled.Add,
                                     contentDescription = "新建会话",
                                     tint = LinkBlue,
-                                    modifier = Modifier.size(20.dp),
+                                    modifier = Modifier.size(22.dp),
                                 )
                             }
                         }
@@ -650,7 +650,7 @@ internal fun ReplicaLeftSidebar(
                         }
                     }
 
-                    // 标题行：「工作区与会话」 + 新建工作区（浏览电脑文件夹）
+                    // 标题行：「工作区」 + 新建工作区（浏览电脑文件夹）
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
                         modifier = Modifier
@@ -660,7 +660,7 @@ internal fun ReplicaLeftSidebar(
                         Text(
                             text = if (searchOpen && searchQuery.isNotBlank()) "搜索结果" else "工作区",
                             color = TextGray,
-                            fontSize = 11.5.sp,
+                            fontSize = 13.sp,
                             fontWeight = FontWeight.Medium,
                             modifier = Modifier.weight(1f),
                         )
@@ -674,18 +674,18 @@ internal fun ReplicaLeftSidebar(
                         ) {
                             Row(
                                 verticalAlignment = Alignment.CenterVertically,
-                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                                modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp),
                             ) {
                                 Icon(
                                     imageVector = Icons.Filled.CreateNewFolder,
                                     contentDescription = "新建工作区",
                                     tint = LinkBlue,
-                                    modifier = Modifier.size(13.dp),
+                                    modifier = Modifier.size(14.5.dp),
                                 )
-                                Spacer(Modifier.width(4.dp))
+                                Spacer(Modifier.width(5.dp))
                                 Text(
                                     text = "新建工作区",
-                                    fontSize = 11.sp,
+                                    fontSize = 12.sp,
                                     fontWeight = FontWeight.Medium,
                                     color = TextWhite.copy(alpha = 0.9f),
                                 )
@@ -1445,12 +1445,12 @@ private fun FolderHeader(
         verticalAlignment = Alignment.CenterVertically,
         modifier = Modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(10.dp))
+            .clip(RoundedCornerShape(11.dp))
             .combinedClickable(
                 onClick = onClick,
                 onLongClick = if (!isSpecialGroup) onLongClick else null,
             )
-            .padding(horizontal = 6.dp, vertical = 6.dp),
+            .padding(horizontal = 7.dp, vertical = 7.dp),
     ) {
         Icon(
             imageVector = when (folderId) {
@@ -1464,13 +1464,13 @@ private fun FolderHeader(
                 "archived" -> TextGray.copy(alpha = 0.72f)
                 else -> LinkBlue.copy(alpha = 0.88f)
             },
-            modifier = Modifier.size(15.dp),
+            modifier = Modifier.size(17.dp),
         )
-        Spacer(modifier = Modifier.width(7.dp))
+        Spacer(modifier = Modifier.width(8.dp))
         Text(
             text = name,
             color = if (isSpecialGroup) TextGray else TextWhite.copy(alpha = 0.92f),
-            fontSize = 12.5.sp,
+            fontSize = 14.sp,
             fontWeight = FontWeight.SemiBold,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
@@ -1479,24 +1479,24 @@ private fun FolderHeader(
         if (onQuickNewSession != null) {
             IconButton(
                 onClick = onQuickNewSession,
-                modifier = Modifier.size(22.dp),
+                modifier = Modifier.size(26.dp),
             ) {
                 Icon(
                     imageVector = Icons.Filled.Add,
                     contentDescription = "在工作区新建会话",
                     tint = TextGray,
-                    modifier = Modifier.size(13.5.dp),
+                    modifier = Modifier.size(15.dp),
                 )
             }
         }
-        Spacer(modifier = Modifier.width(4.dp))
-        Text("$count", color = TextGray.copy(alpha = 0.78f), fontSize = 11.sp)
-        Spacer(modifier = Modifier.width(2.dp))
+        Spacer(modifier = Modifier.width(5.dp))
+        Text("$count", color = TextGray.copy(alpha = 0.78f), fontSize = 12.sp)
+        Spacer(modifier = Modifier.width(3.dp))
         Icon(
             imageVector = if (expanded) Icons.Filled.KeyboardArrowDown else Icons.AutoMirrored.Filled.KeyboardArrowRight,
             contentDescription = if (expanded) "折叠" else "展开",
             tint = TextGray.copy(alpha = 0.75f),
-            modifier = Modifier.size(15.dp),
+            modifier = Modifier.size(17.dp),
         )
     }
 }
@@ -1517,10 +1517,10 @@ private fun SessionRow(
         else -> Color.Transparent
     }
     val statusDotColor: Color? = when (item.statusKind) {
-        com.dsh.remote.gateway.LiveSession.SessionStatusKind.RUNNING -> Color(0xFF3B82F6)       // 蓝：正在运行
-        com.dsh.remote.gateway.LiveSession.SessionStatusKind.WAITING_INPUT -> Color(0xFFF59E0B) // 黄：卡片/审批等待
-        com.dsh.remote.gateway.LiveSession.SessionStatusKind.ERROR -> Color(0xFFEF4444)         // 红：报错/中断
-        com.dsh.remote.gateway.LiveSession.SessionStatusKind.UNREAD_DONE -> Color(0xFF22C55E)   // 绿：完成未读
+        com.dsh.remote.gateway.LiveSession.SessionStatusKind.RUNNING -> Color(0xFF3B82F6)
+        com.dsh.remote.gateway.LiveSession.SessionStatusKind.WAITING_INPUT -> Color(0xFFF59E0B)
+        com.dsh.remote.gateway.LiveSession.SessionStatusKind.ERROR -> Color(0xFFEF4444)
+        com.dsh.remote.gateway.LiveSession.SessionStatusKind.UNREAD_DONE -> Color(0xFF22C55E)
         com.dsh.remote.gateway.LiveSession.SessionStatusKind.IDLE -> null
     }
     val trailingText = when {
@@ -1539,53 +1539,53 @@ private fun SessionRow(
         verticalAlignment = Alignment.CenterVertically,
         modifier = Modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(10.dp))
+            .clip(RoundedCornerShape(11.dp))
             .background(bgColor)
             .combinedClickable(onClick = onClick, onLongClick = onLongClick)
-            .padding(horizontal = 10.dp, vertical = 8.5.dp),
+            .padding(horizontal = 11.dp, vertical = 9.5.dp),
     ) {
         if (statusDotColor != null) {
             Box(
                 modifier = Modifier
-                    .size(7.dp)
+                    .size(8.dp)
                     .clip(CircleShape)
                     .background(statusDotColor),
             )
-            Spacer(modifier = Modifier.width(7.dp))
+            Spacer(modifier = Modifier.width(8.dp))
         }
         Text(
             text = item.title,
             color = if (isActive) TextWhite else TextWhite.copy(alpha = 0.9f),
-            fontSize = 13.5.sp,
+            fontSize = 15.sp,
             fontWeight = if (isActive) FontWeight.SemiBold else FontWeight.Normal,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
             modifier = Modifier.weight(1f),
         )
         if (isSwitching) {
-            Spacer(modifier = Modifier.width(6.dp))
+            Spacer(modifier = Modifier.width(7.dp))
             CircularProgressIndicator(
-                modifier = Modifier.size(13.dp),
-                strokeWidth = 1.8.dp,
+                modifier = Modifier.size(14.5.dp),
+                strokeWidth = 2.dp,
                 color = LinkBlue,
             )
         }
         if (trailingText.isNotBlank()) {
-            Spacer(modifier = Modifier.width(6.dp))
+            Spacer(modifier = Modifier.width(7.dp))
             Text(
                 text = trailingText,
                 color = trailingColor,
-                fontSize = 11.sp,
+                fontSize = 12.sp,
                 maxLines = 1,
             )
         }
         if (item.pinned) {
-            Spacer(modifier = Modifier.width(5.dp))
+            Spacer(modifier = Modifier.width(6.dp))
             Icon(
                 imageVector = Icons.Filled.PushPin,
                 contentDescription = "已置顶",
                 tint = Color(0xFFF59E0B).copy(alpha = 0.85f),
-                modifier = Modifier.size(12.5.dp),
+                modifier = Modifier.size(14.dp),
             )
         }
     }

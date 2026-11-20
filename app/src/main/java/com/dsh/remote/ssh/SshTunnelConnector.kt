@@ -695,6 +695,23 @@ class SshTunnelConnector(
         if (res.exitCode != 0 && res.stdout.isBlank()) null else res.stdout
     }
 
+    /** 在远端 SSH 主机执行轻量脚本并返回标准输出（用于桌面版 DSH 缺少 `directoryPicker/list` 时的目录浏览与建目录）。 */
+    suspend fun runHostScript(script: String, timeoutMs: Long = 15_000): Result<String> = withContext(Dispatchers.IO) {
+        runCatching {
+            val s = shell?.takeIf { it.isAlive() }
+                ?: run {
+                    ensureAlive()
+                    shell?.takeIf { it.isAlive() }
+                }
+                ?: throw IllegalStateException("SSH 通道未就绪")
+            val res = s.run(script, timeoutMs)
+            if (res.exitCode != 0 && res.stdout.isBlank()) {
+                throw IllegalStateException(res.stderr.trim().ifBlank { "远端命令执行失败 (exit=${res.exitCode})" })
+            }
+            res.stdout
+        }
+    }
+
     fun close() {
         forwarder?.close()
         forwarder = null
