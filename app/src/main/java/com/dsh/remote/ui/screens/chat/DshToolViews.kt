@@ -128,13 +128,14 @@ internal fun DshProcessGroupRow(
                         append(" · ").append(group.detail)
                     }
                 }
+                val termSp = DshTheme.terminalFontSizeSp
                 ShimmerSweepText(
                     text = headerText,
                     active = isRunning,
                     baseColor = if (hasError) TraceErrorRed else mutedText,
                     highlightColor = shimmerHighlight,
-                    fontSize = 13.sp,
-                    lineHeight = 19.sp,
+                    fontSize = termSp.sp,
+                    lineHeight = (termSp * 1.46f).sp,
                     fontWeight = if (isRunning || hasError) FontWeight.Medium else FontWeight.Normal,
                     maxLines = 1,
                     modifier = Modifier.weight(1f),
@@ -351,13 +352,15 @@ internal fun DshThinkingRow(member: GroupMember.Thinking, light: Boolean, forceR
                 append("思考推理")
                 if (!isRunning && member.summary.isNotBlank()) append("  ").append(member.summary)
             }
+            val termSp = DshTheme.terminalFontSizeSp
+            val subTermSp = (termSp - 0.5f).coerceIn(10f, 20f)
             ShimmerSweepText(
                 text = headerText,
                 active = isRunning,
                 baseColor = muted,
                 highlightColor = shimmerHighlight,
-                fontSize = 12.5.sp,
-                lineHeight = 18.sp,
+                fontSize = subTermSp.sp,
+                lineHeight = (subTermSp * 1.44f).sp,
                 maxLines = 1,
                 modifier = Modifier.weight(1f),
             )
@@ -386,10 +389,11 @@ internal fun DshThinkingRow(member: GroupMember.Thinking, light: Boolean, forceR
                     .heightIn(max = 56.dp)
                     .verticalScroll(previewScroll),
             ) {
+                val thinkSp = (DshTheme.terminalFontSizeSp - 1f).coerceIn(10f, 19f)
                 Text(
                     text = member.cleanText,
-                    fontSize = 12.sp,
-                    lineHeight = 18.sp,
+                    fontSize = thinkSp.sp,
+                    lineHeight = (thinkSp * 1.5f).sp,
                     color = muted,
                     modifier = Modifier.fillMaxWidth(),
                 )
@@ -416,14 +420,15 @@ internal fun DshContextRow(item: ChatItem, light: Boolean) {
             .clickable(enabled = item.text.isNotBlank()) { open = !open }
             .padding(vertical = 3.dp),
     ) {
+        val ctxSp = (DshTheme.terminalFontSizeSp - 0.5f).coerceIn(10f, 20f)
         Text(
             text = buildString {
                 append(title)
                 if (label.isNotBlank()) append("  ").append(label)
                 if (item.contextDetail.isNotBlank()) append(" · ").append(item.contextDetail)
             },
-            fontSize = 12.5.sp,
-            lineHeight = 18.sp,
+            fontSize = ctxSp.sp,
+            lineHeight = (ctxSp * 1.44f).sp,
             color = muted,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
@@ -433,8 +438,8 @@ internal fun DshContextRow(item: ChatItem, light: Boolean) {
             Column(Modifier.padding(top = 5.dp)) {
                 Text(
                     item.text,
-                    fontSize = 11.5.sp,
-                    lineHeight = 17.sp,
+                    fontSize = (ctxSp - 1f).coerceAtLeast(10f).sp,
+                    lineHeight = (ctxSp * 1.42f).sp,
                     fontFamily = FontFamily.Monospace,
                     color = muted,
                 )
@@ -533,13 +538,14 @@ internal fun DshToolRow(
                 )
                 Spacer(Modifier.width(6.dp))
             }
+            val toolRowSp = (DshTheme.terminalFontSizeSp - 0.5f).coerceIn(10f, 20f)
             ShimmerSweepText(
                 text = combinedRowText,
                 active = isRunningState,
                 baseColor = inlineColor,
                 highlightColor = shimmerHighlight,
-                fontSize = 12.5.sp,
-                lineHeight = 18.sp,
+                fontSize = toolRowSp.sp,
+                lineHeight = (toolRowSp * 1.44f).sp,
                 maxLines = if (expanded) 2 else 1,
                 modifier = Modifier.weight(1f),
             )
@@ -692,18 +698,19 @@ private fun WebFetchBody(card: DshChatModel.WebFetchCard, contentText: String, l
 private fun SearchBody(card: DshChatModel.SearchCard, light: Boolean) {
     val textColor = if (light) Color(0xFF1F2329) else Color(0xFFE8E8F0)
     val muted = if (light) Color(0xFF6B7280) else Color(0xFF9BA0AF)
+    val codeSp = DshTheme.codeFontSizeSp
     if (card.isMatches) {
         if (card.files.isEmpty()) {
-            Text("无结果", fontSize = 12.sp, color = muted)
+            Text("无结果", fontSize = codeSp.sp, color = muted)
             return
         }
         card.files.take(20).forEach { fg ->
             Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                Text(fg.path, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, fontFamily = FontFamily.Monospace, color = textColor)
+                Text(fg.path, fontSize = codeSp.sp, fontWeight = FontWeight.SemiBold, fontFamily = FontFamily.Monospace, color = textColor)
                 fg.matches.take(8).forEach { m ->
                     Text(
                         "${m.lineNumber}: ${m.line.trim()}",
-                        fontSize = 11.5.sp,
+                        fontSize = (codeSp - 0.5f).coerceAtLeast(10f).sp,
                         fontFamily = FontFamily.Monospace,
                         color = muted,
                         maxLines = 2,
@@ -714,11 +721,11 @@ private fun SearchBody(card: DshChatModel.SearchCard, light: Boolean) {
         }
     } else {
         if (card.paths.isEmpty()) {
-            Text("无结果", fontSize = 12.sp, color = muted)
+            Text("无结果", fontSize = codeSp.sp, color = muted)
             return
         }
         card.paths.take(30).forEach { p ->
-            Text(p, fontSize = 11.5.sp, fontFamily = FontFamily.Monospace, color = textColor)
+            Text(p, fontSize = (codeSp - 0.5f).coerceAtLeast(10f).sp, fontFamily = FontFamily.Monospace, color = textColor)
         }
     }
     if (card.truncated) {
@@ -731,9 +738,11 @@ private fun TerminalBody(card: DshChatModel.TerminalCard, light: Boolean) {
     val textColor = if (light) Color(0xFF1F2329) else Color(0xFFE8E8F0)
     val muted = if (light) Color(0xFF6B7280) else Color(0xFF9BA0AF)
     val cmdBg = if (light) Color(0xFFF3F4F6) else Color(0xFF12141C)
+    val termSp = DshTheme.terminalFontSizeSp
+    val outSp = (termSp - 0.5f).coerceAtLeast(10f)
 
     if (!card.cwd.isNullOrBlank()) {
-        Text("目录: ${card.cwd}", fontSize = 11.sp, fontFamily = FontFamily.Monospace, color = muted)
+        Text("目录: ${card.cwd}", fontSize = (termSp - 1.5f).coerceAtLeast(10f).sp, fontFamily = FontFamily.Monospace, color = muted)
     }
     Box(
         Modifier
@@ -743,7 +752,7 @@ private fun TerminalBody(card: DshChatModel.TerminalCard, light: Boolean) {
             .horizontalScroll(rememberScrollState())
             .padding(8.dp),
     ) {
-        Text("$ ${card.command}", fontSize = 12.sp, fontFamily = FontFamily.Monospace, color = textColor)
+        Text("$ ${card.command}", fontSize = termSp.sp, lineHeight = (termSp * 1.45f).sp, fontFamily = FontFamily.Monospace, color = textColor)
     }
     if (card.output.isNotBlank()) {
         val out = if (card.output.length > 3000) card.output.take(3000) + "\n… (已截断)" else card.output
@@ -752,10 +761,10 @@ private fun TerminalBody(card: DshChatModel.TerminalCard, light: Boolean) {
                 .fillMaxWidth()
                 .horizontalScroll(rememberScrollState()),
         ) {
-            Text(out, fontSize = 11.5.sp, lineHeight = 17.sp, fontFamily = FontFamily.Monospace, color = muted)
+            Text(out, fontSize = outSp.sp, lineHeight = (outSp * 1.48f).sp, fontFamily = FontFamily.Monospace, color = muted)
         }
     } else if (!card.running) {
-        Text("无输出", fontSize = 11.5.sp, color = muted)
+        Text("无输出", fontSize = outSp.sp, color = muted)
     }
 }
 
@@ -763,13 +772,14 @@ private fun TerminalBody(card: DshChatModel.TerminalCard, light: Boolean) {
 private fun ReadBody(card: DshChatModel.ReadCard, light: Boolean) {
     val textColor = if (light) Color(0xFF1F2329) else Color(0xFFE8E8F0)
     val muted = if (light) Color(0xFF6B7280) else Color(0xFF9BA0AF)
-    Text("${card.path} · 共 ${card.totalLines} 行", fontSize = 11.5.sp, fontFamily = FontFamily.Monospace, color = muted)
+    val codeSp = DshTheme.codeFontSizeSp
+    Text("${card.path} · 共 ${card.totalLines} 行", fontSize = (codeSp - 0.5f).coerceAtLeast(10f).sp, fontFamily = FontFamily.Monospace, color = muted)
     Column(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState())) {
         card.lines.take(40).forEach { ln ->
             Text(
                 "${ln.number.toString().padStart(4)}  ${ln.text}",
-                fontSize = 11.5.sp,
-                lineHeight = 17.sp,
+                fontSize = codeSp.sp,
+                lineHeight = (codeSp * 1.48f).sp,
                 fontFamily = FontFamily.Monospace,
                 color = textColor,
             )
@@ -784,15 +794,16 @@ private fun DiffBody(hunks: List<DshChatModel.DiffHunk>, light: Boolean) {
     val delFg = if (light) Color(0xFFB91C1C) else Color(0xFFE57373)
     val addFg = if (light) Color(0xFF15803D) else Color(0xFF81C784)
     val muted = if (light) Color(0xFF6B7280) else Color(0xFF9BA0AF)
+    val codeSp = DshTheme.codeFontSizeSp
 
     hunks.forEach { hunk ->
-        Text(hunk.path, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, fontFamily = FontFamily.Monospace, color = muted)
+        Text(hunk.path, fontSize = codeSp.sp, fontWeight = FontWeight.SemiBold, fontFamily = FontFamily.Monospace, color = muted)
         Column(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState())) {
             hunk.oldText?.lines()?.take(20)?.forEach { line ->
                 Text(
                     "- $line",
-                    fontSize = 11.5.sp,
-                    lineHeight = 17.sp,
+                    fontSize = codeSp.sp,
+                    lineHeight = (codeSp * 1.48f).sp,
                     fontFamily = FontFamily.Monospace,
                     color = delFg,
                     modifier = Modifier.fillMaxWidth().background(delBg).padding(horizontal = 4.dp),
@@ -801,8 +812,8 @@ private fun DiffBody(hunks: List<DshChatModel.DiffHunk>, light: Boolean) {
             hunk.newText.lines().take(25).forEach { line ->
                 Text(
                     "+ $line",
-                    fontSize = 11.5.sp,
-                    lineHeight = 17.sp,
+                    fontSize = codeSp.sp,
+                    lineHeight = (codeSp * 1.48f).sp,
                     fontFamily = FontFamily.Monospace,
                     color = addFg,
                     modifier = Modifier.fillMaxWidth().background(addBg).padding(horizontal = 4.dp),
@@ -816,12 +827,13 @@ private fun DiffBody(hunks: List<DshChatModel.DiffHunk>, light: Boolean) {
 private fun GenericToolBody(item: ChatItem, light: Boolean) {
     val muted = if (light) Color(0xFF6B7280) else Color(0xFF9BA0AF)
     val textColor = if (light) Color(0xFF1F2329) else Color(0xFFE8E8F0)
+    val codeSp = DshTheme.codeFontSizeSp
     val args = item.tool?.arguments
     if (!args.isNullOrBlank()) {
         Text(
             prettyArgs(args),
-            fontSize = 11.5.sp,
-            lineHeight = 17.sp,
+            fontSize = codeSp.sp,
+            lineHeight = (codeSp * 1.48f).sp,
             fontFamily = FontFamily.Monospace,
             color = muted,
         )
@@ -829,13 +841,13 @@ private fun GenericToolBody(item: ChatItem, light: Boolean) {
     if (item.toolErrorMessage.isNotBlank()) {
         Text(
             item.toolErrorMessage,
-            fontSize = 12.sp,
+            fontSize = codeSp.sp,
             color = if (light) Color(0xFFDC2626) else Color(0xFFEF5350),
         )
     }
     if (item.toolResult.isNotBlank()) {
         if (!args.isNullOrBlank()) HorizontalDivider()
         val res = if (item.toolResult.length > 2500) item.toolResult.take(2500) + "\n… (已截断)" else item.toolResult
-        Text(res, fontSize = 11.5.sp, lineHeight = 17.sp, fontFamily = FontFamily.Monospace, color = textColor)
+        Text(res, fontSize = codeSp.sp, lineHeight = (codeSp * 1.48f).sp, fontFamily = FontFamily.Monospace, color = textColor)
     }
 }

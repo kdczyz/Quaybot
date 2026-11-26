@@ -65,14 +65,32 @@ internal object DshTheme {
 
     val isLight: Boolean get() = palette.isLight
     val textFontSizeSp: Float get() = prefs.fontSize.toFloat().coerceIn(10f, 22f)
-    val codeFontSizeSp: Float get() = prefs.codeFontSize.toFloat().coerceIn(10f, 16f)
+    val codeFontSizeSp: Float get() = prefs.codeFontSize.toFloat().coerceIn(10f, 20f)
     val terminalFontSizeSp: Float get() = prefs.terminalFontSize.toFloat().coerceIn(10f, 20f)
-    val fontFamily: FontFamily
+    val typographyStyle: String
         get() = when {
             prefs.textFontFamily.contains("serif", ignoreCase = true) &&
-                !prefs.textFontFamily.contains("sans", ignoreCase = true) -> FontFamily.Serif
-            prefs.textFontFamily.contains("mono", ignoreCase = true) -> FontFamily.Monospace
-            else -> FontFamily.Default
+                !prefs.textFontFamily.contains("sans", ignoreCase = true) -> "serif"
+            prefs.textFontFamily.contains("mono", ignoreCase = true) -> "mono"
+            else -> "default"
+        }
+    val fontFamily: FontFamily
+        get() = when (typographyStyle) {
+            "serif" -> FontFamily.Serif
+            "mono" -> FontFamily.Monospace
+            else -> FontFamily.SansSerif
+        }
+    val letterSpacingSp: Float
+        get() = when (typographyStyle) {
+            "serif" -> 0.45f
+            "mono" -> 0.2f
+            else -> 0f
+        }
+    val lineHeightMultiplier: Float
+        get() = when (typographyStyle) {
+            "serif" -> 1.78f
+            "mono" -> 1.66f
+            else -> 1.62f
         }
 
     fun apply(uiPrefs: UiPreferences, systemDark: Boolean) {

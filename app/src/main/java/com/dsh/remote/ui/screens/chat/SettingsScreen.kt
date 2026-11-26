@@ -55,6 +55,7 @@ import androidx.compose.material.icons.filled.Language
 import androidx.compose.material.icons.filled.LightMode
 import androidx.compose.material.icons.filled.Login
 import androidx.compose.material.icons.filled.Logout
+import androidx.compose.material.icons.filled.Notifications
 import androidx.compose.material.icons.filled.Palette
 import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.PowerSettingsNew
@@ -113,6 +114,8 @@ import com.dsh.remote.gateway.DshSettingsSnapshot.SchemaField
 import com.dsh.remote.gateway.DshSettingsSnapshot.TabSection
 import com.dsh.remote.gateway.DshSettingsSnapshot.UiPreferences
 import com.dsh.remote.gateway.LiveSession
+import com.dsh.remote.notify.NotificationPreferences
+import com.dsh.remote.ui.MainActivity
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonElement
@@ -179,6 +182,7 @@ private enum class SettingsPage(val title: String) {
     USER_PLUGINS("插件"),
     PLUGINS("内置插件"),
     PRESETS("Agent 预设"),
+    NOTIFICATIONS("手机通知"),
     SYSTEM("系统与存储"),
 }
 
@@ -217,10 +221,24 @@ internal fun SettingsScreen(
     onClose: () -> Unit,
     onDisconnect: () -> Unit,
     onRefresh: () -> Unit,
+    onSilentRefresh: () -> Unit = onRefresh,
     onAcknowledgeChange: () -> Unit,
     onOpenDocument: () -> Unit,
     onMutateSetting: (ns: String, path: List<String>, value: JsonElement?, unset: Boolean) -> Unit,
     onMutateSettingBatch: (ns: String, ops: List<Triple<String, List<String>, JsonElement?>>) -> Unit = { _, _ -> },
+    onSaveProviderConfig: ((
+        ns: String,
+        ops: List<Triple<String, List<String>, JsonElement?>>,
+        credRef: String,
+        newKey: String,
+        clearKey: Boolean,
+    ) -> Unit)? = null,
+    onRemoveProviderConfig: ((
+        provider: String,
+        ns: String,
+        path: List<String>,
+        credRef: String,
+    ) -> Unit)? = null,
     onSetPromptMode: (String) -> Unit,
     onSelectModel: (provider: String, model: String, effort: String?) -> Unit,
     onSetPermission: (String) -> Unit,
@@ -255,6 +273,11 @@ internal fun SettingsScreen(
     onLoadPluginDetail: suspend (bundleName: String, fromNpm: Boolean) -> Result<LiveSession.PluginBundleDetail> = { _, _ ->
         Result.failure(IllegalStateException("网关未连接"))
     },
+    notificationPrefs: NotificationPreferences = NotificationPreferences(),
+    hasNotificationPermission: Boolean = true,
+    onUpdateNotificationPrefs: ((NotificationPreferences) -> NotificationPreferences) -> Unit = {},
+    onSendTestNotification: () -> Unit = {},
+    onOpenSystemNotificationSettings: () -> Unit = {},
 ) {
     val context = LocalContext.current
     var currentPage by remember { mutableStateOf(SettingsPage.HOME) }
@@ -273,7 +296,7 @@ internal fun SettingsScreen(
     val expandedPluginConfigs = remember { mutableStateMapOf<String, Boolean>() }
 
     var editingTextField by remember { mutableStateOf<Triple<DshSettingsSnapshot.Namespace, SchemaField, String>?>(null) }
-    var editingProvider by remember { mutableStateOf<AddedProviderCardModel?>(null) }
+    var editingProviderKey by remember { mutableStateOf<String?>(null) }
     var showAddProviderDialog by remember { mutableStateOf(false) }
     var viewingPresetGuide by remember { mutableStateOf<LiveSession.AgentPresetItem?>(null) }
     var viewingPluginDetail by remember { mutableStateOf<PluginDetailTarget?>(null) }
@@ -284,14 +307,20 @@ internal fun SettingsScreen(
     }
 
     LaunchedEffect(currentPage, dsh.connected) {
-        if (currentPage == SettingsPage.USER_PLUGINS && dsh.connected) {
-            onRefresh()
+        if (!dsh.connected) return@LaunchedEffect
+        when (currentPage) {
+            SettingsPage.USER_PLUGINS -> onRefresh()
+            SettingsPage.MODELS -> onSilentRefresh()
+            else -> Unit
         }
     }
 
     val settings = dsh.settings
     val writable = settings?.writable == true
     val uiPrefs = dsh.uiPrefs
+    val addedProviders = remember(dsh.providerDirectory, settings, dsh.credentials, dsh.modelCatalog) {
+        buildAddedProviders(dsh)
+    }
     val isLight = DshTheme.isLight
     val iconBlueBg = if (isLight) Color(0xFFE7F0FE) else Color(0xFF21344F)
     val iconBlueTint = if (isLight) Color(0xFF0A7CFF) else Color(0xFF7CB7FF)
@@ -476,21 +505,46 @@ internal fun SettingsScreen(
         )
     }
 
-    editingProvider?.let { prov ->
-        BackHandler { editingProvider = null }
+    val saveProviderBundle: (
+        ns: String,
+        ops: List<Triple<String, List<String>, JsonElement?>>,
+        credRef: String,
+        newKey: String,
+        clearKey: Boolean,
+    ) -> Unit = onSaveProviderConfig ?: { ns, ops, credRef, newKey, clearKey ->
+        if (clearKey && credRef.isNotBlank()) onClearCredential(credRef)
+        else if (newKey.isNotBlank() && credRef.isNotBlank()) onSaveCredential(credRef, newKey)
+        if (ops.isNotEmpty() && ns.isNotBlank()) onMutateSettingBatch(ns, ops)
+    }
+    val removeProviderBundle: (
+        provider: String,
+        ns: String,
+        path: List<String>,
+        credRef: String,
+    ) -> Unit = onRemoveProviderConfig ?: { _, ns, path, credRef ->
+        if (ns.isNotBlank() && path.isNotEmpty()) onMutateSettingBatch(ns, listOf(Triple("unset", path, null)))
+        if (credRef.isNotBlank()) onClearCredential(credRef)
+    }
+
+    val activeEditingProvider = editingProviderKey?.let { key ->
+        addedProviders.firstOrNull { "${it.provider}#${it.settingsNs}" == key }
+    }
+    LaunchedEffect(editingProviderKey, activeEditingProvider) {
+        if (editingProviderKey != null && activeEditingProvider == null) {
+            editingProviderKey = null
+        }
+    }
+
+    activeEditingProvider?.let { prov ->
+        BackHandler { editingProviderKey = null }
         ProviderEditorPage(
             provider = prov,
             dsh = dsh,
             embedded = embedded,
             onDiscoverModels = onDiscoverModels,
             onSave = { newKey, clearKey, newBaseUrl, customDisplayName, customProto, modelsArray, resetModels, dsThinking, dsEffort ->
-                if (clearKey && prov.credRef.isNotBlank()) {
-                    onClearCredential(prov.credRef)
-                } else if (newKey.isNotBlank()) {
-                    onSaveCredential(prov.credRef, newKey.trim())
-                }
+                val ops = mutableListOf<Triple<String, List<String>, JsonElement?>>()
                 if (prov.settingsNs.isNotBlank()) {
-                    val ops = mutableListOf<Triple<String, List<String>, JsonElement?>>()
                     val basePath = prov.settingsPath + "baseURL"
                     if (newBaseUrl.isNotBlank()) {
                         ops += Triple("set", basePath, JsonPrimitive(newBaseUrl.trim()))
@@ -517,29 +571,32 @@ internal fun SettingsScreen(
                     if (!dsEffort.isNullOrBlank()) {
                         ops += Triple("set", prov.settingsPath + "reasoningEffort", JsonPrimitive(dsEffort))
                     }
-                    if (ops.isNotEmpty()) onMutateSettingBatch(prov.settingsNs, ops)
                 }
-                editingProvider = null
+                saveProviderBundle(
+                    prov.settingsNs,
+                    ops,
+                    prov.credRef,
+                    newKey.trim(),
+                    clearKey,
+                )
+                editingProviderKey = null
             },
             onRemove = {
-                if (prov.settingsNs.isNotBlank() && prov.settingsPath.isNotEmpty()) {
-                    onMutateSettingBatch(prov.settingsNs, listOf(Triple("unset", prov.settingsPath, null)))
-                }
-                if (prov.credRef.isNotBlank()) onClearCredential(prov.credRef)
-                editingProvider = null
+                removeProviderBundle(prov.provider, prov.settingsNs, prov.settingsPath, prov.credRef)
+                editingProviderKey = null
             },
-            onBack = { editingProvider = null },
+            onBack = { editingProviderKey = null },
         )
         return
     }
 
     if (showAddProviderDialog) {
         BackHandler { showAddProviderDialog = false }
-        val addedKeys = remember(dsh.providerDirectory, settings, dsh.credentials) {
-            buildAddedProviders(dsh).mapTo(HashSet()) { it.provider }
+        val addedKeys = remember(addedProviders) {
+            addedProviders.mapTo(HashSet()) { it.provider }
         }
         val availableCatalog = dsh.providerDirectory.filter {
-            it.provider !in addedKeys && it.settingsNs.isNotBlank()
+            it.provider !in addedKeys && it.settingsNs.isNotBlank() && !it.declared
         }
         AddProviderPage(
             catalogOptions = availableCatalog,
@@ -548,9 +605,8 @@ internal fun SettingsScreen(
             onDiscoverModels = onDiscoverModels,
             onAddCatalog = { item, apiKey, baseUrl, modelsArray ->
                 val credRef = derivedCredRef(item.provider)
-                if (apiKey.isNotBlank()) onSaveCredential(credRef, apiKey.trim())
+                val ops = mutableListOf<Triple<String, List<String>, JsonElement?>>()
                 if (item.settingsNs.isNotBlank()) {
-                    val ops = mutableListOf<Triple<String, List<String>, JsonElement?>>()
                     ops += Triple("set", item.settingsPath + "apiKeyEnv", JsonPrimitive(credRef))
                     if (baseUrl.isNotBlank()) {
                         ops += Triple("set", item.settingsPath + "baseURL", JsonPrimitive(baseUrl.trim()))
@@ -558,14 +614,19 @@ internal fun SettingsScreen(
                     if (modelsArray != null) {
                         ops += Triple("set", item.settingsPath + "models", modelsArray)
                     }
-                    onMutateSettingBatch(item.settingsNs, ops)
                 }
+                saveProviderBundle(
+                    item.settingsNs,
+                    ops,
+                    credRef,
+                    apiKey.trim(),
+                    false,
+                )
                 showAddProviderDialog = false
             },
             onAddCustom = { displayName, protocol, baseUrl, apiKey, modelsArray ->
                 val routeId = "custom_${System.currentTimeMillis() % 100000}"
                 val credRef = "CUSTOM_${routeId.uppercase()}_API_KEY"
-                if (apiKey.isNotBlank()) onSaveCredential(credRef, apiKey.trim())
                 val profileObj = buildJsonObject {
                     put("displayName", displayName.trim())
                     put("api", protocol)
@@ -573,7 +634,13 @@ internal fun SettingsScreen(
                     if (apiKey.isNotBlank()) put("apiKeyEnv", credRef)
                     put("models", modelsArray)
                 }
-                onMutateSettingBatch("llm-pi-ai", listOf(Triple("set", listOf("providers", routeId), profileObj)))
+                saveProviderBundle(
+                    "llm-pi-ai",
+                    listOf(Triple("set", listOf("providers", routeId), profileObj)),
+                    if (apiKey.isNotBlank()) credRef else "",
+                    apiKey.trim(),
+                    false,
+                )
                 showAddProviderDialog = false
             },
             onBack = { showAddProviderDialog = false },
@@ -646,9 +713,6 @@ internal fun SettingsScreen(
     }
 
     // ---- 主视图框架 ----
-    val addedProviders = remember(dsh.providerDirectory, settings, dsh.credentials, dsh.modelCatalog) {
-        buildAddedProviders(dsh)
-    }
     val permDisplay = DshSettingsSnapshot.localizedOptionLabel(uiPrefs.defaultPermission)
     val appearanceDisplay = DshSettingsSnapshot.localizedOptionLabel(uiPrefs.appearance)
     val transcriptDisplay = DshSettingsSnapshot.localizedOptionLabel(uiPrefs.transcriptView)
@@ -854,6 +918,9 @@ internal fun SettingsScreen(
                             },
                             SearchSettingEntry("引擎与连接", "网关状态、打开配置文件、断开连接", Icons.Filled.Storage, iconSlateBg, iconSlateTint, "引擎 网关 配置文件 同步 断开") {
                                 currentPage = SettingsPage.ENGINE
+                            },
+                            SearchSettingEntry("手机通知", "任务完成、中断、报错、审批与提问提醒", Icons.Filled.Notifications, iconAmberBg, iconAmberTint, "通知 推送 提醒 审批 提问 报错 中断 完成 后台 保活") {
+                                currentPage = SettingsPage.NOTIFICATIONS
                             },
                             SearchSettingEntry("系统与存储", "启动页面、语言、对话日志与本地缓存", Icons.Filled.Language, iconSlateBg, iconSlateTint, "系统 启动 新建 上次退出 页面 语言 中文 英文 日志 缓存 密钥 ssh") {
                                 currentPage = SettingsPage.SYSTEM
@@ -1102,6 +1169,19 @@ internal fun SettingsScreen(
                                 )
                                 SettingsRowDivider()
                                 SettingsNavRow(
+                                    icon = Icons.Filled.Notifications,
+                                    iconBg = iconAmberBg,
+                                    iconTint = iconAmberTint,
+                                    title = "手机通知",
+                                    trailingText = when {
+                                        !hasNotificationPermission -> "未授权"
+                                        notificationPrefs.enabled -> "已开启"
+                                        else -> "已关闭"
+                                    },
+                                    onClick = { currentPage = SettingsPage.NOTIFICATIONS },
+                                )
+                                SettingsRowDivider()
+                                SettingsNavRow(
                                     icon = Icons.Filled.Language,
                                     iconBg = iconSlateBg,
                                     iconTint = iconSlateTint,
@@ -1132,30 +1212,63 @@ internal fun SettingsScreen(
                         }
                     } else {
                         items(addedProviders, key = { "prov#${it.provider}#${it.settingsNs}" }) { prov ->
+                            val modelCount = remember(dsh.modelCatalog, settings, prov) {
+                                val fromSettings = (resolveJsonObject(settings?.find(prov.settingsNs)?.user, prov.settingsPath)?.get("models") as? kotlinx.serialization.json.JsonArray)?.size
+                                fromSettings ?: dsh.modelCatalog.count { it.provider == prov.provider }
+                            }
                             Surface(
                                 shape = RoundedCornerShape(16.dp),
                                 color = SurfaceWhite,
                                 border = BorderStroke(1.dp, BorderLight.copy(alpha = 0.85f)),
-                                modifier = Modifier.fillMaxWidth(),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(16.dp))
+                                    .clickable { editingProviderKey = "${prov.provider}#${prov.settingsNs}" },
                             ) {
                                 Row(
                                     verticalAlignment = Alignment.CenterVertically,
                                     modifier = Modifier.padding(horizontal = 16.dp, vertical = 14.dp),
                                 ) {
-                                    Text(prov.displayName, fontSize = 16.sp, fontWeight = FontWeight.Medium, color = TextWhite)
-                                    Spacer(Modifier.width(8.dp))
-                                    Box(
-                                        modifier = Modifier
-                                            .size(8.dp)
-                                            .clip(CircleShape)
-                                            .background(if (prov.keyConfigured) Color(0xFF22C55E) else Color(0xFFF59E0B)),
-                                    )
-                                    Spacer(Modifier.weight(1f))
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Row(verticalAlignment = Alignment.CenterVertically) {
+                                            Text(
+                                                prov.displayName,
+                                                fontSize = 16.sp,
+                                                fontWeight = FontWeight.Medium,
+                                                color = TextWhite,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                            )
+                                            Spacer(Modifier.width(8.dp))
+                                            Box(
+                                                modifier = Modifier
+                                                    .size(8.dp)
+                                                    .clip(CircleShape)
+                                                    .background(if (prov.keyConfigured) Color(0xFF22C55E) else Color(0xFFF59E0B)),
+                                            )
+                                        }
+                                        val subParts = buildList {
+                                            if (modelCount > 0) add("$modelCount 个模型")
+                                            add(if (prov.keyConfigured) "已配置密钥" else "未配置密钥")
+                                            if (prov.baseUrl.isNotBlank()) add(prov.baseUrl.removePrefix("https://").removePrefix("http://"))
+                                        }.joinToString(" · ")
+                                        Spacer(Modifier.height(3.dp))
+                                        Text(
+                                            subParts,
+                                            fontSize = 12.sp,
+                                            color = TextGray,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                    }
+                                    Spacer(Modifier.width(10.dp))
                                     Surface(
                                         shape = RoundedCornerShape(8.dp),
                                         color = ChipBg,
                                         border = BorderStroke(1.dp, BorderLight),
-                                        modifier = Modifier.clip(RoundedCornerShape(8.dp)).clickable { editingProvider = prov },
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(8.dp))
+                                            .clickable { editingProviderKey = "${prov.provider}#${prov.settingsNs}" },
                                     ) {
                                         Text("编辑", fontSize = 13.sp, color = TextWhite, modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp))
                                     }
@@ -1288,17 +1401,17 @@ internal fun SettingsScreen(
                                 Spacer(Modifier.height(8.dp))
                                 FontStepperRow(
                                     title = "代码字号",
-                                    subtitle = "用于代码块、行内代码与工具输出",
+                                    subtitle = "用于代码块、行内代码、文件预览与工具代码输出",
                                     value = uiPrefs.codeFontSize,
                                     min = 10,
-                                    max = 16,
+                                    max = 20,
                                     unit = "像素",
                                     onChange = { onMutateSetting("ui-theme", listOf("codeFontSize"), JsonPrimitive(it), false) },
                                 )
                                 Spacer(Modifier.height(10.dp))
                                 FontStepperRow(
                                     title = "终端与轨迹字号",
-                                    subtitle = "用于侧边栏详情与日志输出",
+                                    subtitle = "用于聊天轨迹步骤、思考推理与终端命令输出",
                                     value = uiPrefs.terminalFontSize,
                                     min = 10,
                                     max = 20,
@@ -1327,6 +1440,48 @@ internal fun SettingsScreen(
                                         onMutateSetting("ui-theme", listOf("textFontFamily"), JsonPrimitive(fam), false)
                                     },
                                 )
+                                Spacer(Modifier.height(12.dp))
+                                // 实时所见即所得排版预览卡片：调节字号/代码字号/终端字号/正文排版风格时即时反馈
+                                Surface(
+                                    shape = RoundedCornerShape(10.dp),
+                                    color = ChipBg,
+                                    border = BorderStroke(0.5.dp, BorderLight),
+                                    modifier = Modifier.fillMaxWidth(),
+                                ) {
+                                    Column(
+                                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                                        modifier = Modifier.padding(12.dp),
+                                    ) {
+                                        Text("排版实时预览", fontSize = 11.5.sp, color = TextGray, fontWeight = FontWeight.Medium)
+                                        Text(
+                                            text = "正文效果：DeepSeek Harness 远程助手（abc 123）",
+                                            fontFamily = DshTheme.fontFamily,
+                                            fontSize = DshTheme.textFontSizeSp.sp,
+                                            letterSpacing = DshTheme.letterSpacingSp.sp,
+                                            lineHeight = (DshTheme.textFontSizeSp * DshTheme.lineHeightMultiplier).sp,
+                                            color = TextWhite,
+                                        )
+                                        Text(
+                                            text = "val code = \"代码字号 ${uiPrefs.codeFontSize}px\"",
+                                            fontFamily = androidx.compose.ui.text.font.FontFamily.Monospace,
+                                            fontSize = DshTheme.codeFontSizeSp.sp,
+                                            color = LinkBlue,
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .clip(RoundedCornerShape(6.dp))
+                                                .background(CodeBg)
+                                                .padding(horizontal = 8.dp, vertical = 5.dp),
+                                        )
+                                        Text(
+                                            text = "$ 终端与轨迹字号 ${uiPrefs.terminalFontSize}px · 运行命令 ls -la",
+                                            fontFamily = androidx.compose.ui.text.font.FontFamily.Monospace,
+                                            fontSize = DshTheme.terminalFontSizeSp.sp,
+                                            color = TextGray,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                    }
+                                }
                             }
                         }
                     }
@@ -2439,6 +2594,208 @@ internal fun SettingsScreen(
                                             Text("断开连接", fontSize = 13.sp, color = Color(0xFFDC2626))
                                         }
                                     }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // ==================== 二级页：手机通知 ====================
+                SettingsPage.NOTIFICATIONS -> {
+                    if (!hasNotificationPermission) {
+                        item(key = "sub-notif-perm") {
+                            Surface(
+                                shape = RoundedCornerShape(14.dp),
+                                color = Color(0xFFFEF3C7),
+                                border = BorderStroke(1.dp, Color(0xFFF59E0B).copy(alpha = 0.45f)),
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Filled.Notifications,
+                                        contentDescription = null,
+                                        tint = Color(0xFFD97706),
+                                        modifier = Modifier.size(20.dp),
+                                    )
+                                    Column(Modifier.weight(1f)) {
+                                        Text(
+                                            "尚未开启系统通知权限",
+                                            fontSize = 14.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = Color(0xFF92400E),
+                                        )
+                                        Text(
+                                            "授权后可在任务完成、中断、报错、审批与提问时实时推送到通知栏",
+                                            fontSize = 12.sp,
+                                            color = Color(0xFF92400E).copy(alpha = 0.85f),
+                                        )
+                                    }
+                                    Surface(
+                                        shape = RoundedCornerShape(8.dp),
+                                        color = Color(0xFFD97706),
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(8.dp))
+                                            .clickable {
+                                                val act = context as? MainActivity
+                                                if (act != null) {
+                                                    act.requestNotificationPermissionOrOpenSettings()
+                                                } else {
+                                                    onOpenSystemNotificationSettings()
+                                                }
+                                            },
+                                    ) {
+                                        Text(
+                                            "去开启",
+                                            fontSize = 12.5.sp,
+                                            fontWeight = FontWeight.Medium,
+                                            color = Color.White,
+                                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    item(key = "sub-notif-master") {
+                        SettingsCard {
+                            SettingSwitchRow(
+                                title = "启用手机系统通知",
+                                subtitle = "点击通知可直接跳转回对应的远程会话",
+                                checked = notificationPrefs.enabled,
+                                onCheckedChange = { checked ->
+                                    onUpdateNotificationPrefs { it.copy(enabled = checked) }
+                                },
+                            )
+                        }
+                    }
+
+                    item(key = "sub-notif-events") {
+                        SettingsGroupHeader("通知场景")
+                        Spacer(Modifier.height(6.dp))
+                        SettingsCard {
+                            SettingSwitchRow(
+                                title = "任务完成",
+                                subtitle = "AI 完整完成一轮任务后发送通知",
+                                checked = notificationPrefs.notifyCompleted,
+                                enabled = notificationPrefs.enabled,
+                                onCheckedChange = { checked ->
+                                    onUpdateNotificationPrefs { it.copy(notifyCompleted = checked) }
+                                },
+                            )
+                            HorizontalDivider(Modifier.padding(vertical = 10.dp), color = BorderLight.copy(alpha = 0.6f))
+                            SettingSwitchRow(
+                                title = "任务中断",
+                                subtitle = "任务被停止、阻塞或异常中断时发送通知",
+                                checked = notificationPrefs.notifyInterrupted,
+                                enabled = notificationPrefs.enabled,
+                                onCheckedChange = { checked ->
+                                    onUpdateNotificationPrefs { it.copy(notifyInterrupted = checked) }
+                                },
+                            )
+                            HorizontalDivider(Modifier.padding(vertical = 10.dp), color = BorderLight.copy(alpha = 0.6f))
+                            SettingSwitchRow(
+                                title = "任务报错",
+                                subtitle = "本轮运行失败、认证或额度错误时发送高优通知",
+                                checked = notificationPrefs.notifyError,
+                                enabled = notificationPrefs.enabled,
+                                onCheckedChange = { checked ->
+                                    onUpdateNotificationPrefs { it.copy(notifyError = checked) }
+                                },
+                            )
+                            HorizontalDivider(Modifier.padding(vertical = 10.dp), color = BorderLight.copy(alpha = 0.6f))
+                            SettingSwitchRow(
+                                title = "需要审批",
+                                subtitle = "工具越权审批、行动确认或计划审查等待你处理时发送高优通知",
+                                checked = notificationPrefs.notifyApproval,
+                                enabled = notificationPrefs.enabled,
+                                onCheckedChange = { checked ->
+                                    onUpdateNotificationPrefs { it.copy(notifyApproval = checked) }
+                                },
+                            )
+                            HorizontalDivider(Modifier.padding(vertical = 10.dp), color = BorderLight.copy(alpha = 0.6f))
+                            SettingSwitchRow(
+                                title = "提问问题",
+                                subtitle = "AI 发起提问卡片等待你的回复时发送高优通知",
+                                checked = notificationPrefs.notifyQuestion,
+                                enabled = notificationPrefs.enabled,
+                                onCheckedChange = { checked ->
+                                    onUpdateNotificationPrefs { it.copy(notifyQuestion = checked) }
+                                },
+                            )
+                            HorizontalDivider(Modifier.padding(vertical = 10.dp), color = BorderLight.copy(alpha = 0.6f))
+                            SettingSwitchRow(
+                                title = "网关连接状态",
+                                subtitle = "远程网关断线重连及恢复连接时发送状态通知",
+                                checked = notificationPrefs.notifyGatewayStatus,
+                                enabled = notificationPrefs.enabled,
+                                onCheckedChange = { checked ->
+                                    onUpdateNotificationPrefs { it.copy(notifyGatewayStatus = checked) }
+                                },
+                            )
+                        }
+                    }
+
+                    item(key = "sub-notif-behavior") {
+                        SettingsGroupHeader("提醒与保活")
+                        Spacer(Modifier.height(6.dp))
+                        SettingsCard {
+                            SettingSwitchRow(
+                                title = "后台连接保活",
+                                subtitle = "切出 App 或锁屏时挂载静默前台服务，防止系统断网漏收通知",
+                                checked = notificationPrefs.backgroundKeepAlive,
+                                enabled = notificationPrefs.enabled,
+                                onCheckedChange = { checked ->
+                                    onUpdateNotificationPrefs { it.copy(backgroundKeepAlive = checked) }
+                                },
+                            )
+                            HorizontalDivider(Modifier.padding(vertical = 10.dp), color = BorderLight.copy(alpha = 0.6f))
+                            SettingSwitchRow(
+                                title = "前台当前会话也弹窗提醒",
+                                subtitle = "关闭时仅在后台、锁屏或其他会话触发时推送，避免打扰当前阅读",
+                                checked = notificationPrefs.notifyInForeground,
+                                enabled = notificationPrefs.enabled,
+                                onCheckedChange = { checked ->
+                                    onUpdateNotificationPrefs { it.copy(notifyInForeground = checked) }
+                                },
+                            )
+                            Row(
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                modifier = Modifier.padding(top = 12.dp),
+                            ) {
+                                Surface(
+                                    shape = RoundedCornerShape(10.dp),
+                                    color = LinkBlue,
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(10.dp))
+                                        .clickable(onClick = onSendTestNotification),
+                                ) {
+                                    Text(
+                                        "发送测试通知",
+                                        fontSize = 13.sp,
+                                        fontWeight = FontWeight.Medium,
+                                        color = Color.White,
+                                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
+                                    )
+                                }
+                                Surface(
+                                    shape = RoundedCornerShape(10.dp),
+                                    color = ChipBg,
+                                    border = BorderStroke(1.dp, BorderLight),
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(10.dp))
+                                        .clickable(onClick = onOpenSystemNotificationSettings),
+                                ) {
+                                    Text(
+                                        "系统通知渠道设置",
+                                        fontSize = 13.sp,
+                                        color = TextWhite,
+                                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                                    )
                                 }
                             }
                         }

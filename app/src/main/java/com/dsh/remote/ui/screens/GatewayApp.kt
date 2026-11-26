@@ -54,6 +54,8 @@ import com.dsh.remote.gateway.parseSshHostParts
 import com.dsh.remote.ui.GatewayViewModel
 import com.dsh.remote.ui.screens.chat.BgBlack
 import com.dsh.remote.ui.screens.chat.BorderLight
+import com.dsh.remote.ui.screens.chat.BotAvatarModuleReservedHeight
+import com.dsh.remote.ui.screens.chat.BotAvatarSignals
 import com.dsh.remote.ui.screens.chat.ChatMode
 import com.dsh.remote.ui.screens.chat.ChatReplicaActions
 import com.dsh.remote.ui.screens.chat.ChatReplicaUiState
@@ -176,6 +178,7 @@ fun GatewayApp(vm: GatewayViewModel = viewModel()) {
         val permission by live.permissionFlow.collectAsState()
         val permissionCatalog by live.permissionCatalogFlow.collectAsState()
         val slashCommands by live.commandsFlow.collectAsState()
+        val slashSkills by live.skillsFlow.collectAsState()
         val liveCatalog by live.modelCatalog.collectAsState()
         val vmCatalog by vm.modelCatalog.collectAsState()
         val modelCatalog = liveCatalog ?: vmCatalog
@@ -189,6 +192,15 @@ fun GatewayApp(vm: GatewayViewModel = viewModel()) {
         val liveStatus by live.status.collectAsState()
         val sessionId by live.sessionIdFlow.collectAsState()
         var input by remember(live) { mutableStateOf("") }
+        // 指令因缺参数失败时，VM 回填 `/名称 ` 到输入框（浮层点选 → 补参 → 回车即可发送）
+        LaunchedEffect(Unit) {
+            vm.composerDraft.collect { draft ->
+                if (draft != null) {
+                    input = draft
+                    vm.clearComposerDraft()
+                }
+            }
+        }
         var selectedMode by remember(live) { mutableStateOf(ChatMode.BOT) }
         var selectedAccount by remember(live) {
             mutableStateOf(
@@ -409,6 +421,7 @@ fun GatewayApp(vm: GatewayViewModel = viewModel()) {
                 override fun onRetryAttachment(id: String) { vm.retryPendingAttachment(id) }
                 override fun onSelectPermission(preset: String) { vm.setPermission(preset) }
                 override fun onExecuteSlashCommand(line: String) { vm.executeSlashCommand(line) }
+                override fun onSlashMenuOpen() { vm.refreshSlashCatalog() }
                 override fun onOpenFeedback() { showFeedbackDialog = true }
                 override fun onCancel() { vm.cancelRun() }
                 override fun onModelClick() {
@@ -523,6 +536,25 @@ fun GatewayApp(vm: GatewayViewModel = viewModel()) {
             }
         }
         val chatScrollAnchor = remember(live, sessionId) { ChatScrollAnchorHolder() }
+        // Bot 形象动作信号：完全由 agent 回复轨迹的实时投影推导（不编造）
+        val botAvatarSignals = BotAvatarSignals(
+            running = running,
+            working = runningCommands.isNotEmpty() || todos.any { it.inProgress },
+            blocked = approvals.isNotEmpty() || cards.any {
+                !it.settled && (
+                    it.kind == com.dsh.remote.gateway.DshCards.Kind.QUESTION ||
+                        it.kind == com.dsh.remote.gateway.DshCards.Kind.PLAN_REVIEW ||
+                        it.kind == com.dsh.remote.gateway.DshCards.Kind.APPROVAL ||
+                        it.kind == com.dsh.remote.gateway.DshCards.Kind.ACTION_CARD
+                    )
+            },
+            waiting = !running && (queuedItems.isNotEmpty() || vm.connectionBannerBusy),
+            error = vm.connectionBannerError,
+            detail = runningCommands.firstOrNull()?.label
+                ?: todos.firstOrNull { it.inProgress }?.content
+                ?: "",
+            toolActive = runningCommands.isNotEmpty(),
+        )
         val activeContextWindow = remember(currentModel, modelCatalog) {
             currentModel?.let { cm ->
                 modelCatalog?.firstOrNull { it.provider == cm.provider && it.modelId == cm.model }?.contextWindow
@@ -556,6 +588,7 @@ fun GatewayApp(vm: GatewayViewModel = viewModel()) {
             leftSidebarSettingsOpen = showSettings,
             pendingAttachments = vm.pendingAttachments,
             slashCommands = slashCommands,
+            slashSkills = slashSkills,
             permissionOptions = permissionCatalog,
             permissionValue = permission.orEmpty(),
             promptMode = vm.promptMode,
@@ -571,6 +604,7 @@ fun GatewayApp(vm: GatewayViewModel = viewModel()) {
             hostDirectoryError = vm.hostDirectoryError,
             todos = todos,
             runningCommands = runningCommands,
+            botAvatarSignals = botAvatarSignals,
         )
         // 消息区与轨迹侧栏分别按需订阅 live.itemsFlow 与 live.usageFlow：流式吐字期间不再牵动顶栏/左栏/输入栏重组
         ChatReplicaScreen(
@@ -670,7 +704,7 @@ fun GatewayApp(vm: GatewayViewModel = viewModel()) {
                 live = live,
                 listState = listState,
                 modifier = Modifier.fillMaxSize(),
-                contentPadding = PaddingValues(top = 88.dp, bottom = bottomPadding),
+                contentPadding = PaddingValues(top = 88.dp + BotAvatarModuleReservedHeight, bottom = bottomPadding),
                 light = com.dsh.remote.ui.screens.chat.DshTheme.isLight,
                 cards = cards,
                 todos = todos,
@@ -858,6 +892,10 @@ fun GatewayApp(vm: GatewayViewModel = viewModel()) {
         connectionBannerError = vm.connectionBannerError,
         leftSidebarSettingsOpen = showListSettings,
         pendingAttachments = vm.pendingAttachments,
+        botAvatarSignals = BotAvatarSignals(
+            waiting = vm.connectionBannerBusy,
+            error = vm.connectionBannerError,
+        ),
     )
     val offlinePermission by vm.permission.collectAsState()
     com.dsh.remote.ui.screens.ChatReplicaScreen(
@@ -2083,10 +2121,17 @@ private fun EmbeddedSidebarSettings(
         onClose = onClose,
         onDisconnect = onDisconnect,
         onRefresh = { vm.refreshDshSettings(); vm.refreshDshAccount() },
+        onSilentRefresh = { vm.refreshDshSettings(announceChange = false, silent = true) },
         onAcknowledgeChange = { vm.clearSettingsChangeNotice() },
         onOpenDocument = { vm.openDshSettingsDocument() },
         onMutateSetting = { ns, path, v, unset -> vm.mutateDshSetting(ns, path, v, unset) },
         onMutateSettingBatch = { ns, ops -> vm.mutateDshSettingsBatch(ns, ops) },
+        onSaveProviderConfig = { ns, ops, credRef, newKey, clearKey ->
+            vm.saveProviderConfig(ns, ops, credRef, newKey, clearKey)
+        },
+        onRemoveProviderConfig = { provider, ns, path, credRef ->
+            vm.removeProviderConfig(provider, ns, path, credRef)
+        },
         onSetPromptMode = { mode -> vm.setPromptMode(mode) },
         onSelectModel = { p, m, effort -> vm.selectModel(p, m, effort) },
         onSetPermission = { vm.setPermission(it) },
@@ -2111,5 +2156,10 @@ private fun EmbeddedSidebarSettings(
         onUninstallUserPlugin = { id -> vm.uninstallUserPlugin(id) },
         onSearchMarketPlugins = { q -> vm.searchMarketPlugins(q) },
         onLoadPluginDetail = { name, fromNpm -> vm.loadPluginBundleDetail(name, fromNpm) },
+        notificationPrefs = vm.notificationPrefs,
+        hasNotificationPermission = vm.hasNotificationPermission,
+        onUpdateNotificationPrefs = { transform -> vm.updateNotificationPrefs(transform) },
+        onSendTestNotification = { vm.sendTestNotification() },
+        onOpenSystemNotificationSettings = { vm.openSystemNotificationSettings() },
     )
 }

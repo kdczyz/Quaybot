@@ -3,6 +3,7 @@ package com.dsh.remote.net
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
@@ -270,6 +271,231 @@ class DshRpc(
         timeoutMs: Long = 30_000,
         retryOnTransportError: Boolean = true,
     ): JsonObject = callRaw(endpoint, args, timeoutMs, retryOnTransportError) as? JsonObject ?: JsonObject(emptyMap())
+
+    /**
+     * 二进制附件型 Typert Remote 调用（如 `workspaceFiles/readBytes`）。
+     * 对齐 DSH `dsh-client-connection` `parseBinaryResponse`：
+     * - 成功时 Host 返回 `multipart/form-data`，包含 `metadata` JSON part 与 `attachments[].part` 二进制字节流；
+     * - 失败或纯 JSON 响应时自动解析 `server-response` 错误并抛出 [RpcError]。
+     * @return Pair(result.value 对象, partName -> 原始二进制字节)
+     */
+    suspend fun callBinary(
+        endpoint: String,
+        args: JsonObject,
+        timeoutMs: Long = 30_000,
+        retryOnTransportError: Boolean = true,
+    ): Pair<JsonObject, Map<String, ByteArray>> = withContext(Dispatchers.IO) {
+        val effectiveTimeout = timeoutMs.coerceAtLeast(1_000L)
+        val callClient = client.newBuilder()
+            .callTimeout(effectiveTimeout, TimeUnit.MILLISECONDS)
+            .readTimeout(effectiveTimeout, TimeUnit.MILLISECONDS)
+            .writeTimeout(effectiveTimeout, TimeUnit.MILLISECONDS)
+            .build()
+        val rpcId = UUID.randomUUID().toString()
+        val bodyStr = buildJsonObject {
+            put("type", "client-request")
+            put("rpcId", rpcId)
+            put("method", endpoint)
+            put("payload", buildJsonObject { put("args", args) })
+        }.toString()
+
+        suspend fun attempt(allowRetry: Boolean): Pair<JsonObject, Map<String, ByteArray>> {
+            val req = Request.Builder()
+                .url(httpUrl("/api/$endpoint"))
+                .auth()
+                .post(bodyStr.toRequestBody("application/json".toMediaType()))
+                .build()
+            val resp = try {
+                callClient.newCall(req).execute()
+            } catch (e: java.io.IOException) {
+                if (allowRetry && retryOnTransportError && onRecoverLink != null && onRecoverLink.invoke()) {
+                    return attempt(allowRetry = false)
+                }
+                throw ProtocolException("RPC /api/$endpoint 连接失败/超时: ${e.message}")
+            }
+            return resp.use { r ->
+                val isAuthErr = r.code == 401 || r.code == 403
+                val isGatewayErr = r.code == 502 || r.code == 504
+                if ((isAuthErr || (isGatewayErr && retryOnTransportError)) &&
+                    allowRetry && onRecoverLink != null
+                ) {
+                    r.close()
+                    if (onRecoverLink.invoke()) {
+                        return@use attempt(allowRetry = false)
+                    }
+                }
+                val contentType = r.header("Content-Type").orEmpty()
+                val rawBytes = r.body?.bytes() ?: ByteArray(0)
+                if (r.code != 200) {
+                    val preview = String(rawBytes, Charsets.UTF_8).take(200)
+                    throw ProtocolException("HTTP ${r.code} from /api/$endpoint: $preview")
+                }
+                if (contentType.substringBefore(';').trim().equals("multipart/form-data", ignoreCase = true)) {
+                    val boundary = extractMultipartBoundary(contentType)
+                        ?: throw ProtocolException("multipart response missing boundary")
+                    val parts = parseMultipartFormData(rawBytes, boundary)
+                    val metaBytes = parts["metadata"]
+                        ?: throw ProtocolException("binary response missing metadata part")
+                    val envelope = runCatching {
+                        json.parseToJsonElement(String(metaBytes, Charsets.UTF_8)).jsonObject
+                    }.getOrNull() ?: throw ProtocolException("invalid binary response metadata")
+                    val result = envelope["result"] as? JsonObject
+                        ?: throw ProtocolException("binary server-response without result")
+                    val ok = result["ok"]?.jsonPrimitive?.content == "true"
+                    if (!ok) {
+                        val err = result["error"] as? JsonObject
+                        throw RpcError(
+                            err?.get("code")?.jsonPrimitive?.content ?: "unknown",
+                            err?.get("message")?.jsonPrimitive?.content ?: "unknown error",
+                            err?.get("details") as? JsonObject ?: JsonObject(emptyMap()),
+                        )
+                    }
+                    val valueObj = result["value"] as? JsonObject ?: JsonObject(emptyMap())
+                    val attachments = LinkedHashMap<String, ByteArray>()
+                    val attList = envelope["attachments"] as? JsonArray
+                    if (attList != null) {
+                        for (el in attList) {
+                            val ao = el as? JsonObject ?: continue
+                            val partName = ao["part"]?.jsonPrimitive?.content ?: continue
+                            val bin = parts[partName] ?: continue
+                            attachments[partName] = bin
+                        }
+                    } else {
+                        for ((k, v) in parts) {
+                            if (k != "metadata") attachments[k] = v
+                        }
+                    }
+                    valueObj to attachments
+                } else {
+                    val text = String(rawBytes, Charsets.UTF_8)
+                    val decoded = runCatching { json.parseToJsonElement(text).jsonObject }.getOrNull()
+                        ?: throw ProtocolException("invalid server-response envelope")
+                    val result = decoded["result"] as? JsonObject
+                        ?: throw ProtocolException("server-response without result")
+                    val ok = result["ok"]?.jsonPrimitive?.content == "true"
+                    if (ok) {
+                        (result["value"] as? JsonObject ?: JsonObject(emptyMap())) to emptyMap()
+                    } else {
+                        val err = result["error"] as? JsonObject
+                        throw RpcError(
+                            err?.get("code")?.jsonPrimitive?.content ?: "unknown",
+                            err?.get("message")?.jsonPrimitive?.content ?: "unknown error",
+                            err?.get("details") as? JsonObject ?: JsonObject(emptyMap()),
+                        )
+                    }
+                }
+            }
+        }
+
+        attempt(allowRetry = true)
+    }
+
+    /** 下载外部 HTTP(S) 图片字节（不携带 DSH 网关 Cookie，带大小上限防 OOM）。 */
+    suspend fun fetchExternalBytes(
+        url: String,
+        timeoutMs: Long = 20_000,
+        maxBytes: Int = 12 * 1024 * 1024,
+    ): ByteArray = withContext(Dispatchers.IO) {
+        val extClient = client.newBuilder()
+            .callTimeout(timeoutMs, TimeUnit.MILLISECONDS)
+            .readTimeout(timeoutMs, TimeUnit.MILLISECONDS)
+            .followRedirects(true)
+            .build()
+        val req = Request.Builder().url(url).get().build()
+        extClient.newCall(req).execute().use { r ->
+            if (!r.isSuccessful) throw ProtocolException("HTTP ${r.code} fetching image")
+            val body = r.body ?: throw ProtocolException("empty image body")
+            val contentLen = body.contentLength()
+            if (contentLen > maxBytes) throw ProtocolException("图片过大（超过 ${maxBytes / 1024 / 1024}MB）")
+            body.byteStream().use { input ->
+                val out = java.io.ByteArrayOutputStream()
+                val buf = ByteArray(16 * 1024)
+                var total = 0
+                while (true) {
+                    val n = input.read(buf)
+                    if (n <= 0) break
+                    total += n
+                    if (total > maxBytes) throw ProtocolException("图片过大（超过 ${maxBytes / 1024 / 1024}MB）")
+                    out.write(buf, 0, n)
+                }
+                out.toByteArray()
+            }
+        }
+    }
+
+    private fun extractMultipartBoundary(contentType: String): String? {
+        val match = Regex("boundary=(\"([^\"]+)\"|([^;\\s]+))", RegexOption.IGNORE_CASE).find(contentType)
+        return match?.groups?.get(2)?.value ?: match?.groups?.get(3)?.value
+    }
+
+    /** 字节级 multipart/form-data 解析器，保证二进制图片数据逐字节原样无损。 */
+    private fun parseMultipartFormData(data: ByteArray, boundary: String): Map<String, ByteArray> {
+        val delim = "--$boundary".toByteArray(Charsets.ISO_8859_1)
+        val out = LinkedHashMap<String, ByteArray>()
+        var pos = indexOfBytes(data, delim, 0)
+        if (pos < 0) return out
+        while (pos >= 0) {
+            var partStart = pos + delim.size
+            // 结束标记 "--"
+            if (partStart + 1 < data.size && data[partStart] == '-'.code.toByte() && data[partStart + 1] == '-'.code.toByte()) {
+                break
+            }
+            // 跳过边界后的 CRLF 或 LF
+            if (partStart + 1 < data.size && data[partStart] == '\r'.code.toByte() && data[partStart + 1] == '\n'.code.toByte()) {
+                partStart += 2
+            } else if (partStart < data.size && data[partStart] == '\n'.code.toByte()) {
+                partStart += 1
+            }
+            val nextDelim = indexOfBytes(data, delim, partStart)
+            if (nextDelim < 0) break
+            // 去掉下一个边界前的 CRLF 或 LF
+            var partEnd = nextDelim
+            if (partEnd >= partStart + 2 && data[partEnd - 2] == '\r'.code.toByte() && data[partEnd - 1] == '\n'.code.toByte()) {
+                partEnd -= 2
+            } else if (partEnd >= partStart + 1 && data[partEnd - 1] == '\n'.code.toByte()) {
+                partEnd -= 1
+            }
+            // 切分 header 与 body
+            val crlfSep = indexOfBytes(data, byteArrayOf(13, 10, 13, 10), partStart, partEnd)
+            val lfSep = if (crlfSep < 0) indexOfBytes(data, byteArrayOf(10, 10), partStart, partEnd) else -1
+            val (headerEnd, bodyStart) = when {
+                crlfSep >= 0 -> crlfSep to (crlfSep + 4)
+                lfSep >= 0 -> lfSep to (lfSep + 2)
+                else -> -1 to -1
+            }
+            if (headerEnd >= partStart && bodyStart in partStart..partEnd) {
+                val headers = String(data, partStart, headerEnd - partStart, Charsets.UTF_8)
+                val nameMatch = Regex("name=\"([^\"]+)\"", RegexOption.IGNORE_CASE).find(headers)
+                val partName = nameMatch?.groupValues?.get(1)
+                if (!partName.isNullOrBlank()) {
+                    out[partName] = data.copyOfRange(bodyStart, partEnd)
+                }
+            }
+            pos = nextDelim
+        }
+        return out
+    }
+
+    private fun indexOfBytes(haystack: ByteArray, needle: ByteArray, from: Int, to: Int = haystack.size): Int {
+        if (needle.isEmpty() || from < 0 || to > haystack.size || to - from < needle.size) return -1
+        val limit = to - needle.size
+        val first = needle[0]
+        var i = from
+        while (i <= limit) {
+            if (haystack[i] == first) {
+                var matched = true
+                for (j in 1 until needle.size) {
+                    if (haystack[i + j] != needle[j]) {
+                        matched = false
+                        break
+                    }
+                }
+                if (matched) return i
+            }
+            i++
+        }
+        return -1
+    }
 
     /** webServer 普通路由 GET：成功返回 body，其它情况返回 null。 */
     suspend fun httpGet(path: String, accept: String = "application/json"): String? = withContext(Dispatchers.IO) {

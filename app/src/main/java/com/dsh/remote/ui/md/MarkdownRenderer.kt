@@ -337,7 +337,9 @@ object MdBlocks {
 /** 会话内容正文字号与代码字号（由通用设置实时驱动，默认值兼容独立预览与测试）。 */
 val LocalDshTextFontSizeSp = compositionLocalOf { 14f }
 val LocalDshCodeFontSizeSp = compositionLocalOf { 12f }
-val LocalDshFontFamily = compositionLocalOf<FontFamily> { FontFamily.Default }
+val LocalDshFontFamily = compositionLocalOf<FontFamily> { FontFamily.SansSerif }
+val LocalDshLetterSpacingSp = compositionLocalOf { 0f }
+val LocalDshLineHeightMult = compositionLocalOf { 1.62f }
 
 /** 行内 Markdown → AnnotatedString。 */
 fun inlineMarkdown(
@@ -458,8 +460,9 @@ fun MarkdownBody(
     val linkColor = if (lightBg) Color(0xFF0A7CFF) else MaterialTheme.colorScheme.primary
     val muted = MaterialTheme.colorScheme.onSurfaceVariant
     val bodySp = LocalDshTextFontSizeSp.current
-    val inlineCodeSp = (LocalDshCodeFontSizeSp.current + 1f).coerceIn(10f, 18f)
-    val bodyLineSp = (bodySp * 1.62f).coerceAtLeast(bodySp + 6f)
+    val inlineCodeSp = LocalDshCodeFontSizeSp.current.coerceIn(10f, 20f)
+    val letterSp = LocalDshLetterSpacingSp.current
+    val bodyLineSp = (bodySp * LocalDshLineHeightMult.current).coerceAtLeast(bodySp + 6f)
     val fontFam = LocalDshFontFamily.current
 
     Column(modifier.fillMaxWidth()) {
@@ -481,6 +484,7 @@ fun MarkdownBody(
                         fontWeight = FontWeight.Bold,
                         fontFamily = fontFam,
                         fontSize = hSp.sp,
+                        letterSpacing = letterSp.sp,
                         lineHeight = (hSp * 1.38f).sp,
                         modifier = Modifier.padding(bottom = 4.dp),
                     )
@@ -493,6 +497,7 @@ fun MarkdownBody(
                         text = rendered,
                         fontFamily = fontFam,
                         fontSize = bodySp.sp,
+                        letterSpacing = letterSp.sp,
                         lineHeight = bodyLineSp.sp,
                         modifier = Modifier.padding(vertical = 4.dp),
                     )
@@ -511,6 +516,7 @@ fun MarkdownBody(
                                 rendered,
                                 fontFamily = fontFam,
                                 fontSize = bodySp.sp,
+                                letterSpacing = letterSp.sp,
                                 lineHeight = bodyLineSp.sp,
                             )
                         }
@@ -524,7 +530,13 @@ fun MarkdownBody(
                         Row(Modifier.padding(bottom = 3.dp)) {
                             Text("${n + 1}.", fontFamily = fontFam, fontSize = bodySp.sp, lineHeight = bodyLineSp.sp,
                                 color = muted, modifier = Modifier.padding(end = 8.dp))
-                            Text(rendered, fontFamily = fontFam, fontSize = bodySp.sp, lineHeight = bodyLineSp.sp)
+                            Text(
+                                rendered,
+                                fontFamily = fontFam,
+                                fontSize = bodySp.sp,
+                                letterSpacing = letterSp.sp,
+                                lineHeight = bodyLineSp.sp,
+                            )
                         }
                     }
                 }
@@ -545,7 +557,8 @@ fun MarkdownBody(
                         rendered,
                         fontFamily = fontFam,
                         fontSize = (bodySp - 1f).coerceAtLeast(10f).sp,
-                        lineHeight = ((bodySp - 1f).coerceAtLeast(10f) * 1.5f).sp,
+                        letterSpacing = letterSp.sp,
+                        lineHeight = ((bodySp - 1f).coerceAtLeast(10f) * LocalDshLineHeightMult.current).sp,
                         color = muted,
                     )
                 }
@@ -908,17 +921,21 @@ private fun TableView(
 
     val measurer = androidx.compose.ui.text.rememberTextMeasurer()
     val density = androidx.compose.ui.platform.LocalDensity.current
-    val cellStyle = androidx.compose.ui.text.TextStyle(fontSize = 13.sp)
+    val tableFontFam = LocalDshFontFamily.current
+    val tableSp = (LocalDshTextFontSizeSp.current - 1f).coerceIn(10f, 20f)
+    val tableCodeSp = LocalDshCodeFontSizeSp.current.coerceIn(10f, 20f)
+    val tableLetterSp = LocalDshLetterSpacingSp.current
+    val cellStyle = androidx.compose.ui.text.TextStyle(fontSize = tableSp.sp, fontFamily = tableFontFam)
     val hPadDp = 10.dp
     val hPad = with(density) { (hPadDp * 2).toPx() }
     val minW = with(density) { 76.dp.toPx() }
     val maxW = with(density) { 340.dp.toPx() }
 
-    val colWidths = androidx.compose.runtime.remember(header, body) {
+    val colWidths = androidx.compose.runtime.remember(header, body, tableSp, tableFontFam) {
         IntArray(cols) { c ->
             val widest = allRows.maxOfOrNull { row ->
                 val txt = (row.getOrNull(c) ?: "").ifBlank { " " }
-                runCatching { measurer.measure(txt, cellStyle).size.width }.getOrDefault(txt.length * 13)
+                runCatching { measurer.measure(txt, cellStyle).size.width }.getOrDefault(txt.length * tableSp.toInt())
             } ?: 0
             (widest + hPad).toInt().coerceIn(minW.toInt(), maxW.toInt())
         }
@@ -971,9 +988,11 @@ private fun TableView(
                         val cell = row.getOrNull(c) ?: ""
                         val align = aligns.getOrNull(c) ?: MdBlocks.Align.Start
                         Text(
-                            text = inlineMarkdown(cell, MaterialTheme.colorScheme.surface, linkColor),
-                            fontSize = 13.sp,
-                            lineHeight = 19.sp,
+                            text = inlineMarkdown(cell, MaterialTheme.colorScheme.surface, linkColor, MaterialTheme.colorScheme.onSurface, tableCodeSp),
+                            fontFamily = tableFontFam,
+                            fontSize = tableSp.sp,
+                            letterSpacing = tableLetterSp.sp,
+                            lineHeight = (tableSp * 1.48f).sp,
                             fontWeight = if (isHeader) FontWeight.SemiBold else FontWeight.Normal,
                             color = if (isHeader) MaterialTheme.colorScheme.onSurface
                             else MaterialTheme.colorScheme.onSurfaceVariant,
@@ -1056,13 +1075,20 @@ private fun CalloutView(kind: MdBlocks.CalloutKind, body: String, codeBg: Color,
     ) {
         // 左侧色条
         Box(Modifier.width(3.dp).fillMaxHeight().background(style.color))
+        val fontFam = LocalDshFontFamily.current
+        val bodySp = LocalDshTextFontSizeSp.current
+        val inlineCodeSp = LocalDshCodeFontSizeSp.current.coerceIn(10f, 20f)
+        val letterSp = LocalDshLetterSpacingSp.current
+        val bodyLineSp = (bodySp * LocalDshLineHeightMult.current).coerceAtLeast(bodySp + 5f)
         Column(Modifier.padding(start = 10.dp, end = 10.dp, top = 8.dp, bottom = 8.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                Text(style.icon, fontSize = 13.sp)
+                Text(style.icon, fontSize = (bodySp - 1f).coerceAtLeast(11f).sp)
                 Spacer(Modifier.width(5.dp))
                 Text(
                     style.label,
-                    fontSize = 13.sp,
+                    fontFamily = fontFam,
+                    fontSize = (bodySp - 1f).coerceAtLeast(11f).sp,
+                    letterSpacing = letterSp.sp,
                     fontWeight = FontWeight.SemiBold,
                     color = style.color,
                 )
@@ -1077,19 +1103,27 @@ private fun CalloutView(kind: MdBlocks.CalloutKind, body: String, codeBg: Color,
                             MdBlocks.Kind.BulletList -> Column {
                                 b.items.forEach { item ->
                                     Row(Modifier.padding(bottom = 2.dp)) {
-                                        Text("•", fontSize = 13.5.sp, lineHeight = 21.sp,
+                                        Text("•", fontFamily = fontFam, fontSize = bodySp.sp, lineHeight = bodyLineSp.sp,
                                             color = scheme.onSurfaceVariant,
                                             modifier = Modifier.padding(end = 8.dp))
-                                        Text(inlineMarkdown(item.trim(), codeBg, linkColor),
-                                            fontSize = 13.5.sp, lineHeight = 21.sp)
+                                        Text(
+                                            inlineMarkdown(item.trim(), codeBg, linkColor, scheme.onSurface, inlineCodeSp),
+                                            fontFamily = fontFam,
+                                            fontSize = bodySp.sp,
+                                            letterSpacing = letterSp.sp,
+                                            lineHeight = bodyLineSp.sp,
+                                        )
                                     }
                                 }
                             }
                             MdBlocks.Kind.Code -> CodeCard(b.lang, b.text)
                             MdBlocks.Kind.Blank -> {}
                             else -> Text(
-                                inlineMarkdown(b.text, codeBg, linkColor),
-                                fontSize = 13.5.sp, lineHeight = 21.sp,
+                                inlineMarkdown(b.text, codeBg, linkColor, scheme.onSurface, inlineCodeSp),
+                                fontFamily = fontFam,
+                                fontSize = bodySp.sp,
+                                letterSpacing = letterSp.sp,
+                                lineHeight = bodyLineSp.sp,
                                 modifier = Modifier.padding(vertical = 1.dp),
                             )
                         }
@@ -1111,6 +1145,11 @@ private fun AccordionView(summary: String, body: String, defaultOpen: Boolean) {
             .clip(RoundedCornerShape(8.dp))
             .background(scheme.surfaceVariant.copy(alpha = 0.35f))
     ) {
+        val accFont = LocalDshFontFamily.current
+        val accBodySp = LocalDshTextFontSizeSp.current
+        val accCodeSp = LocalDshCodeFontSizeSp.current.coerceIn(10f, 20f)
+        val accLetterSp = LocalDshLetterSpacingSp.current
+        val accLineSp = (accBodySp * LocalDshLineHeightMult.current).coerceAtLeast(accBodySp + 5f)
         Row(
             Modifier.fillMaxWidth().clickable { open = !open }.padding(horizontal = 10.dp, vertical = 9.dp),
             verticalAlignment = Alignment.CenterVertically,
@@ -1123,7 +1162,9 @@ private fun AccordionView(summary: String, body: String, defaultOpen: Boolean) {
             )
             Text(
                 summary,
-                fontSize = 13.5.sp,
+                fontFamily = accFont,
+                fontSize = accBodySp.sp,
+                letterSpacing = accLetterSp.sp,
                 fontWeight = FontWeight.Medium,
                 color = scheme.onSurface,
                 modifier = Modifier.weight(1f),
@@ -1145,8 +1186,11 @@ private fun AccordionView(summary: String, body: String, defaultOpen: Boolean) {
                             MdBlocks.Kind.Blank -> Spacer(Modifier.height(4.dp))
                             MdBlocks.Kind.Code -> CodeCard(b.lang, b.text)
                             else -> Text(
-                                inlineMarkdown(b.text, scheme.surface, scheme.primary),
-                                fontSize = 13.sp, lineHeight = 20.sp,
+                                inlineMarkdown(b.text, scheme.surface, scheme.primary, scheme.onSurface, accCodeSp),
+                                fontFamily = accFont,
+                                fontSize = accBodySp.sp,
+                                letterSpacing = accLetterSp.sp,
+                                lineHeight = accLineSp.sp,
                                 modifier = Modifier.padding(vertical = 2.dp),
                             )
                         }

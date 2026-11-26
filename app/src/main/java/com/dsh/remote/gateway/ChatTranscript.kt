@@ -3,6 +3,7 @@ package com.dsh.remote.gateway
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonPrimitive
 
 /**
@@ -45,6 +46,39 @@ private fun mdImages(o: JsonObject?): Int {
     return arr.count { jstr(it as? JsonObject, "type") == "image" }
 }
 
+private fun mdImageRefs(o: JsonObject?): List<String> {
+    if (o == null) return emptyList()
+    val arr = o["content"] as? JsonArray ?: o["blocks"] as? JsonArray ?: return emptyList()
+    val out = mutableListOf<String>()
+    for (el in arr) {
+        val bo = el as? JsonObject ?: continue
+        if (jstr(bo, "type") != "image") continue
+        val direct = jstr(bo, "url")
+            ?: jstr(bo, "src")
+            ?: jstr(bo, "path")
+            ?: jstr(bo, "filePath")
+            ?: (bo["source"] as? JsonObject)?.let { s -> jstr(s, "url") ?: jstr(s, "path") }
+            ?: (bo["attachment"] as? JsonObject)?.let { a -> jstr(a, "url") ?: jstr(a, "path") }
+        if (!direct.isNullOrBlank()) {
+            out += direct
+            continue
+        }
+        val data = jstr(bo, "data") ?: (bo["source"] as? JsonObject)?.let { jstr(it, "data") }
+        if (!data.isNullOrBlank()) {
+            if (data.startsWith("data:image/", ignoreCase = true)) {
+                out += data
+            } else {
+                val mime = jstr(bo, "mediaType")
+                    ?: jstr(bo, "mimeType")
+                    ?: (bo["source"] as? JsonObject)?.let { jstr(it, "media_type") ?: jstr(it, "mediaType") }
+                    ?: "image/png"
+                out += "data:$mime;base64,$data"
+            }
+        }
+    }
+    return out
+}
+
 private fun mdFiles(o: JsonObject?): Int {
     if (o == null) return 0
     val arr = o["content"] as? JsonArray ?: o["blocks"] as? JsonArray ?: return 0
@@ -64,6 +98,27 @@ private fun mdToolResultText(o: JsonObject?): String {
         }
     }
     return parts.joinToString("\n")
+}
+
+/**
+ * 把 `ContentBlock[]`（compaction/summary 的 summary 字段）拍平成文本：
+ * 文本块拼接，图片块记 `[图片]`，其余块保留原 JSON 便于排查。
+ */
+private fun contentText(el: kotlinx.serialization.json.JsonElement?): String {
+    val arr = el as? JsonArray ?: run {
+        // 兼容早期网关把 summary 直接给成字符串
+        return (el as? JsonPrimitive)?.contentOrNull.orEmpty()
+    }
+    val parts = mutableListOf<String>()
+    for (b in arr) {
+        val bo = b as? JsonObject ?: continue
+        when (jstr(bo, "type")) {
+            "text" -> jstr(bo, "text")?.let { parts += it }
+            "image" -> parts += "[图片]"
+            else -> Unit
+        }
+    }
+    return parts.joinToString("\n\n").trim()
 }
 
 private fun jstr(o: JsonObject?, key: String): String? =
@@ -102,7 +157,9 @@ class ChatTranscript(private val showSynthetic: Boolean = false) {
         val itemsCount: Int = 0,
         val tokens: Int = 0,
         val summary: String = "",
-    )
+        /** `compaction/end.error`：DSH 拒绝应用时的原因（如“摘要没有比原文更短”）。 */
+        val error: String = "",
+    ) { val failed: Boolean get() = error.isNotBlank() }
 
     data class ChatItem(
         val kind: Kind,
@@ -128,6 +185,7 @@ class ChatTranscript(private val showSynthetic: Boolean = false) {
         val images: Int = 0,
         val files: Int = 0,
         val assistantImages: Int = 0,
+        val inlineImageRefs: List<String> = emptyList(),
         // context injection（user/message 的 source.kind，如 time-context / skill-catalog / session-reference）
         val contextKind: String = "",
         val contextDetail: String = "",
@@ -139,6 +197,8 @@ class ChatTranscript(private val showSynthetic: Boolean = false) {
         val optimistic: Boolean = false,
         val localKey: String = "",
         val sendFailed: Boolean = false,
+        /** 真实 user/message 对应客户端 session/prompt 的 requestId（来自 source.rpcId），用于与乐观项精确配对。 */
+        val rpcId: String = "",
     )
 
     enum class Kind { User, Assistant, Tool, Notice, Thinking, Context, Retry, Compaction }
@@ -426,7 +486,7 @@ class ChatTranscript(private val showSynthetic: Boolean = false) {
         "tool/call", "tool/result",
         "tool/ptc-dispatch-start", "tool/ptc-dispatch",
         "llm/retry", "llm/retry-started",
-        "compaction/start", "compaction/summary", "compaction/end",
+        "compaction/start", "compaction/summary", "compaction/end", "compaction/prune",
         "turn/start", "turn/end" -> true
         else -> false
     }
@@ -689,18 +749,22 @@ class ChatTranscript(private val showSynthetic: Boolean = false) {
         var itemsCount = 0
         var tokens = 0
         var summary = ""
+        var error = ""
+        var turn = 0
 
         fun build(): ChatItem = ChatItem(
             kind = Kind.Compaction,
             seq = seq,
             key = "cmp:$compactionId",
             time = time,
+            turn = turn,
             compactionInfo = CompactionInfo(
                 compactionId = compactionId,
                 running = running,
                 itemsCount = itemsCount,
                 tokens = tokens,
                 summary = summary,
+                error = error,
             ),
         )
     }
@@ -708,6 +772,9 @@ class ChatTranscript(private val showSynthetic: Boolean = false) {
     private class DurableFold(val showSynthetic: Boolean) {
         val items = mutableListOf<Any>() // ChatItem | ToolPlaceholder | RetryBuilder | CompactionBuilder
         val messageKeys = HashSet<String>()
+        // 同一 requestId 的用户消息只折叠一次：网关卡顿重连时 snapshot 窗口可能
+        // 以不同 seq 重放同一条 user/message，这里的幂等集合保证 UI 上不出现双份。
+        val userRpcIds = HashSet<String>()
         val tools = LinkedHashMap<String, ToolBuilder>()
         val retries = LinkedHashMap<String, RetryBuilder>()
         val compactions = LinkedHashMap<String, CompactionBuilder>()
@@ -749,17 +816,26 @@ class ChatTranscript(private val showSynthetic: Boolean = false) {
                     }
                     val imgs = mdImages(data)
                     val fls = mdFiles(data)
-                    if (text.isNotBlank() || imgs > 0 || fls > 0) {
+                    val rpcId = jstr(src, "rpcId") ?: ""
+                    // 同一 requestId 重放只保留首次出现的那条（seq 最小）。
+                    // 空内容行（如被折叠的空 prompt）不登记，避免抢占后续真实行的 rpcId。
+                    val hasContent = text.isNotBlank() || imgs > 0 || fls > 0
+                    if (rpcId.isNotBlank() && hasContent && !userRpcIds.add(rpcId)) return
+                    if (hasContent) {
                         items.add(
                             ChatItem(
                                 kind = Kind.User,
                                 seq = e.seq,
-                                key = "u${e.seq}",
+                                // 优先用 rpcId 作为稳定 key：重连/resync 时同一 requestId 的
+                                // 用户消息在 snapshot 与增量事件里可能以不同 seq 出现，
+                                // 用 rpcId 做 key 可让 mergeById/items() 稳定折叠为一行。
+                                key = if (rpcId.isNotBlank()) "u:$rpcId" else "u${e.seq}",
                                 text = text,
                                 turn = turn,
                                 time = e.time,
                                 images = imgs,
                                 files = fls,
+                                rpcId = rpcId,
                             )
                         )
                     }
@@ -793,6 +869,7 @@ class ChatTranscript(private val showSynthetic: Boolean = false) {
                     val text = mdBlocksText(msg)
                     val reasoning = mdReasoning(msg)
                     val imgs = mdImages(msg)
+                    val imgRefs = mdImageRefs(msg)
                     val turn = data.int("turn") ?: currentTurn
                     val step = data.int("step") ?: 0
                     val rowKey = "m$turn.$step"
@@ -823,6 +900,7 @@ class ChatTranscript(private val showSynthetic: Boolean = false) {
                                 step = step,
                                 time = e.time,
                                 assistantImages = imgs,
+                                inlineImageRefs = imgRefs,
                             )
                         )
                     }
@@ -903,26 +981,45 @@ class ChatTranscript(private val showSynthetic: Boolean = false) {
                     val retryId = jstr(data, "retryId") ?: return
                     retries[retryId]?.let { it.state = "started" }
                 }
+                // 上下文压缩也进聊天轨迹（与工具调用同一行式），手动 /compact 与自动压缩都要显示。
                 "compaction/start" -> {
                     val cid = jstr(data, "compactionId") ?: "cmp${e.seq}"
-                    if (jstr(data, "sourceCommandId") != null) return
                     val cb = compactions.getOrPut(cid) {
                         val created = CompactionBuilder(cid, e.seq, e.time)
                         items.add(created)
                         created
                     }
                     cb.running = true
+                    cb.error = ""
+                    data.int("turn")?.let { cb.turn = it }
                 }
                 "compaction/summary" -> {
+                    // 真实字段：summary: ContentBlock[]、shadowedSeqs、shadowedTokenCount
                     val cid = jstr(data, "compactionId") ?: return
                     val cb = compactions[cid] ?: return
-                    cb.summary = jstr(data, "summary") ?: ""
-                    cb.itemsCount = data.int("compactedCount") ?: data.int("items") ?: 0
-                    cb.tokens = data.int("estimatedTokens") ?: data.int("tokens") ?: 0
+                    cb.summary = contentText(data["summary"])
+                    cb.itemsCount = (data["shadowedSeqs"] as? JsonArray)?.size
+                        ?: data.int("shadowedItemCount") ?: data.int("compactedCount")
+                        ?: data.int("items") ?: 0
+                    cb.tokens = data.int("shadowedTokenCount")
+                        ?: data.int("estimatedTokens") ?: data.int("tokens") ?: 0
                 }
                 "compaction/end" -> {
                     val cid = jstr(data, "compactionId") ?: return
-                    compactions[cid]?.let { it.running = false }
+                    compactions[cid]?.let {
+                        it.running = false
+                        it.error = jstr(data, "error") ?: ""
+                    }
+                }
+                // 工具结果剪枝也是一种压缩：保留阴影区间信息，卡片只提示不含摘要
+                "compaction/prune" -> {
+                    val cid = "prune${e.seq}"
+                    val cb = CompactionBuilder(cid, e.seq, e.time)
+                    cb.running = false
+                    cb.itemsCount = (data["shadowedSeqs"] as? JsonArray)?.size ?: 0
+                    cb.tokens = data.int("shadowedTokenCount") ?: 0
+                    items.add(cb)
+                    compactions[cid] = cb
                 }
                 "turn/end" -> {
                     for (b in unresolved) b.turnEnded = true

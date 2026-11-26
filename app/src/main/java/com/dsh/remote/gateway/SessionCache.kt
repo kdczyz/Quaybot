@@ -147,6 +147,7 @@ class SessionCache(private val context: Context) {
                 put("itemsCount", JsonPrimitive(c.itemsCount))
                 put("tokens", JsonPrimitive(c.tokens))
                 if (c.summary.isNotEmpty()) put("summary", JsonPrimitive(c.summary))
+                if (c.error.isNotEmpty()) put("error", JsonPrimitive(c.error))
             })
         }
     }
@@ -337,6 +338,7 @@ class SessionCache(private val context: Context) {
                     itemsCount = it["itemsCount"]?.jsonPrimitive?.intOrNull ?: 0,
                     tokens = it["tokens"]?.jsonPrimitive?.intOrNull ?: 0,
                     summary = it["summary"]?.jsonPrimitive?.content ?: "",
+                    error = it["error"]?.jsonPrimitive?.content ?: "",
                 )
             },
         )

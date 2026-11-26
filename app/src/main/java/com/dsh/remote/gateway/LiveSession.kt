@@ -3,6 +3,8 @@ package com.dsh.remote.gateway
 import com.dsh.remote.net.DshMux
 import com.dsh.remote.net.DshRpc
 import com.dsh.remote.net.MemoryCookieJar
+import com.dsh.remote.notify.DshNotificationEvent
+import com.dsh.remote.notify.NotificationEventKind
 import com.dsh.remote.ssh.SshTunnelConnector
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
@@ -85,6 +87,65 @@ class LiveSession(
 
     private val _status = MutableStateFlow("connecting")
     val status: StateFlow<String> = _status
+
+    /** 系统通知事件流：覆盖任务完成、任务中断、任务报错、需要审批、提问问题 5 类场景。 */
+    private val _notificationEvents = MutableSharedFlow<DshNotificationEvent>(extraBufferCapacity = 64)
+    val notificationEvents: SharedFlow<DshNotificationEvent> = _notificationEvents
+
+    /** 记录各会话最近一次通过 turn/end 或 api-session/error 发出的通知时间，避免与 api-session/status 重复触发。 */
+    private val lastTurnOutcomeNotifiedAt = java.util.concurrent.ConcurrentHashMap<String, Long>()
+    /** 已通知过（或打开历史快照时已存在）的卡片 callId，防止轮询或切换会话重复弹通知。 */
+    private val notifiedCardIds = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+
+    private fun resolveSessionTitle(sid: String): String {
+        if (sid.isBlank()) return ""
+        return _sessionsFlow.value.firstOrNull { it.sessionId == sid }?.title
+            ?.takeIf { it.isNotBlank() }
+            ?: ""
+    }
+
+    private fun emitNotification(
+        kind: NotificationEventKind,
+        sid: String,
+        title: String,
+        body: String,
+        dedupKey: String,
+    ) {
+        _notificationEvents.tryEmit(
+            DshNotificationEvent(
+                kind = kind,
+                sessionId = sid,
+                sessionTitle = resolveSessionTitle(sid),
+                title = title,
+                body = body.trim().take(240),
+                dedupKey = dedupKey,
+                entryId = entryId,
+            ),
+        )
+    }
+
+    private fun notifyCardIfNew(sid: String, card: DshCards.Card) {
+        if (card.settled || card.callId.isBlank()) return
+        if (!notifiedCardIds.add(card.callId)) return
+        val isApproval = card.kind == DshCards.Kind.APPROVAL ||
+            card.kind == DshCards.Kind.ACTION_CARD ||
+            card.kind == DshCards.Kind.PLAN_REVIEW
+        val kind = if (isApproval) NotificationEventKind.APPROVAL else NotificationEventKind.QUESTION
+        val title = when (card.kind) {
+            DshCards.Kind.PLAN_REVIEW -> "需要审查计划"
+            DshCards.Kind.APPROVAL, DshCards.Kind.ACTION_CARD -> "需要你的审批确认"
+            else -> "AI 向你提出了问题"
+        }
+        val firstQuestion = card.questions.firstOrNull()?.question.orEmpty()
+        val body = firstQuestion.ifBlank { card.body }.ifBlank { card.title }
+        emitNotification(
+            kind = kind,
+            sid = sid,
+            title = title,
+            body = body,
+            dedupKey = "card:${card.callId}",
+        )
+    }
 
     /** Whole-session stats from DSH projections (session/projections RPC).
      *  Formulas mirror the DSH web StatsPills: speed = decodeTokens/(decodeMs/1000);
@@ -236,6 +297,8 @@ class LiveSession(
         val images: Int,
         val files: Int = 0,
         var failed: String? = null,
+        /** session/prompt 的 requestId；服务端以 source.rpcId 原样回灌，用于精确配对。 */
+        val requestId: String = "",
     )
     private val optimistic = java.util.concurrent.CopyOnWriteArrayList<Optimistic>()
 
@@ -244,8 +307,15 @@ class LiveSession(
         val base = transcript.items()
         if (optimistic.isEmpty()) return base
         val out = base.toMutableList()
+        // 兜底去重：真实行里已回灌的 requestId（snapshot 或增量事件）绝不再显示乐观副本。
+        // 卡顿重连时同一条消息可能先以乐观项存在、再由 snapshot 回灌成真实行；
+        // 即便配对清理因时序漏掉，这里也能保证 UI 上只出现一条。
+        val confirmedRpcIds = base.mapNotNull { it.rpcId.takeIf(String::isNotBlank) }.toSet()
         // 乐观 User 气泡：紧跟在最后一条真实 User 之后（视觉上就是“刚发出去的最后一句”）
-        val extra = optimistic.map { o ->
+        val extra = optimistic.mapNotNull { o ->
+            if (shouldSuppressOptimistic(o.failed, o.requestId, confirmedRpcIds)) {
+                return@mapNotNull null
+            }
             if (o.failed != null) {
                 ChatTranscript.ChatItem(
                     kind = ChatTranscript.Kind.Notice, seq = Int.MAX_VALUE,
@@ -256,7 +326,7 @@ class LiveSession(
                 ChatTranscript.ChatItem(
                     kind = ChatTranscript.Kind.User, seq = Int.MAX_VALUE,
                     key = o.localKey, text = o.text, images = o.images, files = o.files,
-                    optimistic = true, localKey = o.localKey,
+                    optimistic = true, localKey = o.localKey, rpcId = o.requestId,
                 )
             }
         }
@@ -284,14 +354,45 @@ class LiveSession(
         return arr.count { b -> (b as? JsonObject)?.str("type") == "file" }
     }
 
-    /** follow 回灌真实 user/message：配对移除一条同内容的乐观项。 */
-    private fun confirmOptimistic(text: String, images: Int, files: Int = 0) {
-        val match = optimistic.firstOrNull {
-            it.failed == null && it.text == text && it.images == images && it.files == files
-        } ?: optimistic.firstOrNull { it.failed == null && it.text == text && it.images == images }
-            ?: return
+    /**
+     * follow 回灌真实 user/message：优先按 requestId 精确配对移除乐观项；
+     * 无 requestId（老网关/合成消息）时退回按内容配对。
+     * @return 是否移除了乐观项
+     */
+    private fun confirmOptimistic(text: String, images: Int, files: Int = 0, rpcId: String = ""): Boolean {
+        val match = (if (rpcId.isNotBlank()) {
+            optimistic.firstOrNull { it.failed == null && it.requestId == rpcId }
+        } else null)
+            ?: optimistic.firstOrNull {
+                it.failed == null && it.text == text && it.images == images && it.files == files
+            }
+            ?: optimistic.firstOrNull { it.failed == null && it.text == text && it.images == images }
+            ?: return false
         optimistic.remove(match)
-        emitItemsChanged(force = true)
+        return true
+    }
+
+    /**
+     * snapshot 首帧回灌（重连/resync/切会话）时，按真实 user 行的 rpcId 批量清理乐观项。
+     * 卡顿场景下 follow 断开后 user 事件随 snapshot 一次性重放，走不到增量分支的
+     * confirmOptimistic，若不清理，乐观气泡会与真实行叠加成“连发两条”。
+     */
+    private fun reconcileOptimisticFromSnapshot(events: List<ChatTranscript.Event>) {
+        if (optimistic.isEmpty()) return
+        var changed = false
+        for (e in events) {
+            if (e.type != "user/message") continue
+            val src = e.data["source"] as? JsonObject ?: continue
+            if (src.str("kind") != "user") continue
+            val rpcId = src.str("rpcId").orEmpty()
+            if (rpcId.isBlank()) continue
+            if (optimistic.any { it.failed == null && it.requestId == rpcId }) {
+                // 直接删，统一在末尾刷一次 UI
+                optimistic.removeAll { it.failed == null && it.requestId == rpcId }
+                changed = true
+            }
+        }
+        if (changed) emitItemsChanged(force = true)
     }
 
     // 兼容旧 UI 的流（reducer 切换完成后可删）：只发一个轻量信号
@@ -466,6 +567,7 @@ class LiveSession(
         val card = DshCards.cardOfToolCall(callId, name, e.data.str("arguments")) ?: return
         toolCards[callId] = card
         _cardsFlow.value = mergeCards()
+        notifyCardIfNew(sessionId, card)
     }
 
     /** 从当前 transcript 扫描尚未收到 tool/result 的 ask_user_question / propose_action，防止重启或 snapshot 重建丢失卡片。 */
@@ -511,7 +613,11 @@ class LiveSession(
     @Volatile private var projectedCards: List<DshCards.Card> = emptyList()
 
     /** 应用服务端投影值字典（来自 `session/projections`、`session/follow` snapshot 或 `session/control` 增量推送）。 */
-    private fun applyProjectionValues(values: JsonObject, partial: Boolean = false) {
+    private fun applyProjectionValues(
+        values: JsonObject,
+        partial: Boolean = false,
+        fromSnapshot: Boolean = false,
+    ) {
         if (!partial || values.containsKey("userQuestions") || values.containsKey("actionCards")) {
             val uq = values["userQuestions"] as? JsonObject
             val ac = values["actionCards"] as? JsonObject
@@ -522,7 +628,16 @@ class LiveSession(
                 latestProjectedActions = DshCards.parseActionCards(ac)
             }
             projectedCards = latestProjectedQuestions + latestProjectedActions
-            for (c in projectedCards) if (c.settled) toolCards.remove(c.callId)
+            for (c in projectedCards) {
+                if (c.settled) {
+                    toolCards.remove(c.callId)
+                } else if (fromSnapshot) {
+                    // 切换/首次加载历史会话快照时，将既有卡片标记为已见，避免打开旧会话连弹历史通知
+                    notifiedCardIds.add(c.callId)
+                } else {
+                    notifyCardIfNew(sessionId, c)
+                }
+            }
             _cardsFlow.value = mergeCards()
         }
         if (!partial || values.containsKey("todos")) {
@@ -1136,6 +1251,25 @@ class LiveSession(
                                         if (wasRunning && sid != sessionId) {
                                             unreadCompletedSessionIds.add(sid)
                                         }
+                                        if (wasRunning) {
+                                            // 后台会话（或未走 turn/end 的会话）结束：短延迟等待同刻 api-session/error 或 turn/end 归因，避免误报完成或重复通知
+                                            val endedAt = System.currentTimeMillis()
+                                            scope.launch {
+                                                delay(450)
+                                                val alreadyNotified = (lastTurnOutcomeNotifiedAt[sid] ?: 0L) >= endedAt - 2_500L
+                                                if (!alreadyNotified && sid !in erroredSessionIds && sid !in previousRunningSessionIds) {
+                                                    lastTurnOutcomeNotifiedAt[sid] = System.currentTimeMillis()
+                                                    val sTitle = resolveSessionTitle(sid)
+                                                    emitNotification(
+                                                        kind = NotificationEventKind.COMPLETED,
+                                                        sid = sid,
+                                                        title = "任务已完成",
+                                                        body = if (sTitle.isNotBlank()) "会话「$sTitle」已完成本轮任务" else "AI 已完成本轮任务，点击查看结果",
+                                                        dedupKey = "done:$sid:${endedAt / 3000}",
+                                                    )
+                                                }
+                                            }
+                                        }
                                     }
                                     if (sid == sessionId) {
                                         transcript.applyStatus(isRun)
@@ -1149,10 +1283,29 @@ class LiveSession(
                             if (name == "api-session/error") {
                                 val args = ev["args"] as? JsonArray
                                 val sid = args?.getOrNull(0)?.let { runCatching { it.jsonPrimitive.content }.getOrNull() }
+                                val errDetail = args?.getOrNull(1)?.let { el ->
+                                    when (el) {
+                                        is JsonObject -> el.str("message") ?: el.str("error") ?: el.toString()
+                                        is JsonPrimitive -> el.content
+                                        else -> el.toString()
+                                    }
+                                }.orEmpty()
                                 if (!sid.isNullOrBlank()) {
                                     erroredSessionIds.add(sid)
                                     lastEndedAtBySession[sid] = System.currentTimeMillis()
                                     _catalogDirty.tryEmit(Unit)
+                                    val nowErr = System.currentTimeMillis()
+                                    val prevErr = lastTurnOutcomeNotifiedAt[sid] ?: 0L
+                                    if (nowErr - prevErr >= 2_500L) {
+                                        lastTurnOutcomeNotifiedAt[sid] = nowErr
+                                        emitNotification(
+                                            kind = NotificationEventKind.ERROR,
+                                            sid = sid,
+                                            title = "任务运行报错",
+                                            body = errDetail.ifBlank { "本轮任务运行出错，请点击查看详情" },
+                                            dedupKey = "err:$sid:${nowErr / 3000}",
+                                        )
+                                    }
                                 }
                             }
                         }
@@ -1169,12 +1322,20 @@ class LiveSession(
                                     pendingApprovalsById[eventId] = pa
                                     publishApprovals()
                                     _catalogDirty.tryEmit(Unit)
+                                    emitNotification(
+                                        kind = NotificationEventKind.APPROVAL,
+                                        sid = agentId.ifBlank { sessionId },
+                                        title = "需要审批：$toolName",
+                                        body = reason,
+                                        dedupKey = "approval:${callId.ifBlank { eventId }}",
+                                    )
                                 }
                                 "user-questions/request" -> {
                                     DshCards.parseWaterfallQuestion(eventId, req)?.let { card ->
                                         pendingQuestionWaterfalls[eventId] = PendingQuestionWaterfall(eventId, agentId, card)
                                         _cardsFlow.value = mergeCards()
                                         _catalogDirty.tryEmit(Unit)
+                                        notifyCardIfNew(agentId.ifBlank { sessionId }, card)
                                     }
                                 }
                             }
@@ -1215,9 +1376,54 @@ class LiveSession(
         startRenderPump()
         if (!watchingReconnect) {
             watchingReconnect = true
+            var disconnectAlertJob: Job? = null
+            var hadDisconnectAlert = false
+            scope.launch {
+                mux.state.collect { st ->
+                    when (st) {
+                        DshMux.State.RECONNECTING -> {
+                            disconnectAlertJob?.cancel()
+                            disconnectAlertJob = scope.launch {
+                                // 持续 6 秒未恢复才发送断开通知，过滤掉 0.5s 瞬时闪断
+                                delay(6_000)
+                                if (mux.state.value == DshMux.State.RECONNECTING && !sessionClosed) {
+                                    hadDisconnectAlert = true
+                                    emitNotification(
+                                        kind = NotificationEventKind.GATEWAY_STATUS,
+                                        sid = sessionId,
+                                        title = "网关连接已断开",
+                                        body = "与远程主机的连接中断，正在后台自动重连…",
+                                        dedupKey = "gw-down:$entryId:${System.currentTimeMillis() / 15_000}",
+                                    )
+                                }
+                            }
+                        }
+                        DshMux.State.READY, DshMux.State.CLOSED -> {
+                            disconnectAlertJob?.cancel()
+                            disconnectAlertJob = null
+                        }
+                        else -> Unit
+                    }
+                }
+            }
             scope.launch {
                 mux.onReconnected.collect {
                     android.util.Log.i("DshLive", "mux reconnected → resync follow")
+                    disconnectAlertJob?.cancel()
+                    disconnectAlertJob = null
+                    val recoveredFromLongOutage = hadDisconnectAlert
+                    hadDisconnectAlert = false
+                    emitNotification(
+                        kind = NotificationEventKind.GATEWAY_STATUS,
+                        sid = sessionId,
+                        title = "网关已恢复连接",
+                        body = if (recoveredFromLongOutage) {
+                            "已重新连上远程主机，正在同步最新会话与任务状态"
+                        } else {
+                            "远程网关连接已恢复在线，可正常接收任务与回复"
+                        },
+                        dedupKey = "gw-up:$entryId:${System.currentTimeMillis() / 5_000}",
+                    )
                     runCatching { resyncFollow() }
                 }
             }
@@ -1629,7 +1835,7 @@ class LiveSession(
             startUsageLoop()
             startJobsWatcher(sessionId)
             scope.launch {
-                fetchSlashCommands()
+                refreshSlashCatalog(force = true)
                 fetchHostDesktopInfo()
             }
             return true
@@ -2259,12 +2465,13 @@ class LiveSession(
         }
     }
 
-    /** 拉取模型提供商目录（`llm/listProviders` + `llm/listConfigurableProviders`）。 */
-    suspend fun fetchProviderDirectory(): List<ProviderDirectoryItem> {
-        if (!::rpc.isInitialized) return emptyList()
+    /** 拉取模型提供商目录（`llm/listProviders` + `llm/listConfigurableProviders`）；失败返回 null 以便区分空列表。 */
+    suspend fun fetchProviderDirectory(): List<ProviderDirectoryItem>? {
+        if (!::rpc.isInitialized) return null
         return runCatching {
             val activeRaw = runCatching { rpc.callRaw("llm/listProviders", JsonObject(emptyMap())) as? JsonArray }.getOrNull()
             val configRaw = runCatching { rpc.callRaw("llm/listConfigurableProviders", JsonObject(emptyMap())) as? JsonArray }.getOrNull()
+            if (activeRaw == null && configRaw == null) return@runCatching null
             val activeIds = LinkedHashMap<String, String>()
             activeRaw.orEmpty().forEach { el ->
                 val o = el as? JsonObject ?: return@forEach
@@ -2312,7 +2519,7 @@ class LiveSession(
                     else -> 2
                 }
             }
-        }.getOrDefault(emptyList())
+        }.getOrNull()
     }
 
     /** 拉取内置插件清单（`pluginInventory/list`）。 */
@@ -2411,7 +2618,8 @@ class LiveSession(
             if (targetSessionId == sessionId) {
                 _agentPresetFlow.value = presetId
                 scope.launch {
-                    runCatching { fetchSlashCommands() }
+                    invalidateSlashCatalog()
+                    runCatching { refreshSlashCatalog(force = true) }
                     runCatching { refreshProjections() }
                 }
             }
@@ -3205,12 +3413,25 @@ class LiveSession(
     /** 一个已暂存上传的文件回执（`fileUploads/upload` → `{ type: "file", receiptId }`）。 */
     data class OutFile(val receiptId: String, val name: String, val bytes: Long)
 
+    /**
+     * 斜杠指令执行端点的可用性开关。
+     *
+     * DSH 0.2.x 把指令执行拆进独立 `commands` 插件：目录是 `commands/list`，
+     * 执行是 `commands/execute`（扁平参数 `{agentId, line, submittedAttachments}`）。
+     * 更老的内核只有 `session/command`（`{request:{sessionId, line, attachments}}`），
+     * 打过去会得到 `HTTP 404 … not found`（Typert 未注册端点），正是“指令失败：HTTP404 from /api/session/command”。
+     * 这里按实测可用性自适应，并在目录能拉通时直接锁定新端点。
+     */
+    @Volatile private var useCommandsExecute: Boolean = true
+
     /** 拉取服务端斜杠命令目录（`commands/list`）。 */
     suspend fun fetchSlashCommands(): List<SlashCommandOption> {
         val sid = sessionId
         if (sid.isBlank() || !::rpc.isInitialized) return emptyList()
         return runCatching {
             val raw = rpc.callRaw("commands/list", buildJsonObject { put("agentId", sid) }, timeoutMs = 10_000)
+            // 能列出目录 ⇒ 同一插件的执行端点也在这个内核里。
+            if (raw is JsonArray) useCommandsExecute = true
             val arr = raw as? JsonArray ?: return emptyList()
             val list = arr.mapNotNull { el ->
                 val o = el as? JsonObject ?: return@mapNotNull null
@@ -3231,6 +3452,117 @@ class LiveSession(
             _commandsFlow.value = list
             list
         }.getOrDefault(emptyList())
+    }
+
+    /**
+     * 用户可调用的 Skill（`skills/list`）。
+     *
+     * 官方 Web 的 `/` 浮层是**两个来源**合并的：`commands`（order=1）与 `skill`（order=2）。
+     * Skill 的选中语义也不同：它不执行指令，而是把 `/名称 ` 填进输入框，发送时作为普通用户消息
+     * （服务端 userText 规则把 `/名称` 识别为 skill 引用并注入正文），所以 skills 必须单独列出来、
+     * 且发送时必须走 `session/prompt` 而不是 `commands/execute`。
+     */
+    data class SkillOption(
+        val name: String,
+        val description: String,
+        val whenToUse: String? = null,
+        val modelInvocable: Boolean = true,
+        val path: String? = null,
+    )
+
+    private val _skillsFlow = MutableStateFlow<List<SkillOption>>(emptyList())
+    val skillsFlow: StateFlow<List<SkillOption>> = _skillsFlow
+
+    /** 目录最近一次成功刷新的时间；浮层每次打开按节流额度刷新，保证新装的 skill / 插件命令立刻可见。 */
+    @Volatile private var catalogFetchedAt: Long = 0L
+
+    /** 拉取用户可调用 Skill 目录（`skills/list` → `{ skills: [...] }`）。 */
+    suspend fun fetchSkills(): List<SkillOption> {
+        val sid = sessionId
+        if (sid.isBlank() || !::rpc.isInitialized) return emptyList()
+        return runCatching {
+            val v = rpc.call(
+                "skills/list",
+                buildJsonObject { put("request", buildJsonObject { put("sessionId", sid) }) },
+                timeoutMs = 10_000,
+            )
+            val arr = v["skills"] as? JsonArray ?: return emptyList()
+            val list = arr.mapNotNull { el ->
+                val o = el as? JsonObject ?: return@mapNotNull null
+                val name = o.str("name") ?: return@mapNotNull null
+                SkillOption(
+                    name = name,
+                    description = o.str("description") ?: "",
+                    whenToUse = o.str("whenToUse"),
+                    modelInvocable = (o["modelInvocable"] as? JsonPrimitive)?.booleanOrNull != false,
+                    path = o.str("path"),
+                )
+            }
+            _skillsFlow.value = list
+            list
+        }.getOrDefault(emptyList())
+    }
+
+    /**
+     * 刷新 `/` 浮层目录（命令 + skills），带 1.2s 节流；`force` 用于显式刷新（如执行了 `/skills import`）。
+     * 浮层每次打开都会调用它，所以新装 skill、新启用插件命令无需重连即可出现在列表里。
+     */
+    suspend fun refreshSlashCatalog(force: Boolean = false) {
+        val now = System.currentTimeMillis()
+        if (!force && now - catalogFetchedAt < 1_200L) return
+        catalogFetchedAt = now
+        runCatching { fetchSlashCommands() }
+        runCatching { fetchSkills() }
+    }
+
+    /** 让下一次 [refreshSlashCatalog] 一定重新拉取（`commands/change`、插件/预设变更后调用）。 */
+    fun invalidateSlashCatalog() {
+        catalogFetchedAt = 0L
+    }
+
+    /** 命令名集合（供输入分派判断“这是真指令还是应当按普通消息发送”）。 */
+    fun commandNames(): Set<String> = _commandsFlow.value.mapTo(HashSet()) { it.name }
+
+    /** Skill 名集合（`/名称` 属于 skill 引用时按普通消息发送）。 */
+    fun skillNames(): Set<String> = _skillsFlow.value.mapTo(HashSet()) { it.name }
+
+    /** 是否是「网关没注册这个 Typert 端点」的版本差异错误（404 / not found）；只有这种才切换端点。 */
+    private fun isEndpointMissing(t: Throwable): Boolean =
+        CommandRpc.isEndpointMissing(
+            httpStatus = CommandRpc.parseHttpStatus(t.message),
+            errorCode = (t as? DshRpc.RpcError)?.code,
+            message = t.message,
+        )
+
+    /**
+     * 执行一条斜杠指令行（含 `/permission` 等内置指令），返回 Host 的 `value` 负载。
+     * 端点缺失时在 `commands/execute` ↔ `session/command` 之间自适应切换并重试一次。
+     */
+    private suspend fun callCommandEndpoint(sid: String, line: String, files: List<OutFile>): JsonObject {
+        val receipts = files.map { it.receiptId }
+        suspend fun invoke(useNew: Boolean): JsonObject =
+            if (useNew) {
+                rpc.call(CommandRpc.ENDPOINT_NEW, CommandRpc.newArgs(sid, line, receipts), timeoutMs = 45_000)
+            } else {
+                rpc.call(CommandRpc.ENDPOINT_OLD, CommandRpc.legacyArgs(sid, line, receipts), timeoutMs = 45_000)
+            }
+        val first = useCommandsExecute
+        return try {
+            invoke(first).also { useCommandsExecute = first }
+        } catch (t: Throwable) {
+            if (!isEndpointMissing(t)) throw t
+            try {
+                invoke(!first).also { useCommandsExecute = !first }
+            } catch (legacy: Throwable) {
+                // 两个端点都没注册：网关太旧或 commands 插件没启用，给出可执行的结论而不是裸 404。
+                if (isEndpointMissing(legacy)) {
+                    throw IllegalStateException(
+                        "网关不支持斜杠指令：${CommandRpc.ENDPOINT_NEW} 与 ${CommandRpc.ENDPOINT_OLD} 都不存在（DSH 版本过旧或 commands 插件未启用）"
+                    )
+                }
+                throw legacy
+            }
+        }
     }
 
     /** 上传任意文件到服务端暂存区并返回回执（`fileUploads/upload`）。 */
@@ -4021,7 +4353,9 @@ class LiveSession(
             )
             publishQueue()
         } else {
-            optimistic.add(Optimistic(localKey, text, images.size, files.size))
+            // 携带 requestId：服务端以 source.rpcId 原样回灌，快照/增量两条路径都能精确配对，
+            // 避免网关卡顿重连时乐观气泡与真实消息重叠成双份。
+            optimistic.add(Optimistic(localKey, text, images.size, files.size, requestId = id))
             emitItemsChanged(force = true)
         }
 
@@ -4190,7 +4524,18 @@ class LiveSession(
         emitItemsChanged(force = true)
     }
 
-    /** 执行 DSH 斜杠指令（`session/command`），并返回服务端结果摘要。 */
+    /**
+     * 指令已投递、handler 已执行，但它自己返回了 `kind:"error"`。
+     * 与传输层失败（RpcError / ProtocolException）区分开：界面上前者是「指令结果」，
+     * 后者才是「指令发送失败」。
+     */
+    class CommandRejected(val text: String) : Exception(text)
+
+    /**
+     * 执行 DSH 斜杠指令（新内核 `commands/execute`，旧内核回退 `session/command`），返回服务端结果摘要。
+     * 返回值形状：`{commandId, result:{kind, text, sourceEventSeq}}`，旧端点可能直接 `{kind, text}`；
+     * 端点返回 `undefined`（指令名/语法没命中）时给明确的“未知指令”，不再伪装成“已执行”。
+     */
     suspend fun executeCommand(line: String, files: List<OutFile> = emptyList()): Result<String> = withContext(Dispatchers.IO) {
         runCatching {
             if (sessionId.isBlank()) {
@@ -4198,30 +4543,17 @@ class LiveSession(
                 if (!opened || sessionId.isBlank()) throw IllegalStateException("未打开会话")
             }
             if (!::rpc.isInitialized) throw IllegalStateException("RPC 通道尚未初始化")
-            val v = rpc.call("session/command", buildJsonObject {
-                put("request", buildJsonObject {
-                    put("sessionId", sessionId)
-                    put("line", line)
-                    if (files.isNotEmpty()) {
-                        put("attachments", buildJsonArray {
-                            files.forEach { f ->
-                                add(buildJsonObject {
-                                    put("type", "file")
-                                    put("receiptId", f.receiptId)
-                                })
-                            }
-                        })
-                    }
-                })
-            }, timeoutMs = 45_000)
+            val v = callCommandEndpoint(sessionId, line, files)
             refreshProjections()
-            val resultObj = v["result"] as? JsonObject ?: v
-            val kind = resultObj.str("kind")
-            val text = resultObj.str("text") ?: v.str("message") ?: ""
-            if (kind == "error") {
-                throw IllegalStateException(text.ifBlank { "指令执行失败" })
+            val outcome = CommandRpc.parse(v)
+            if (!outcome.resolved) {
+                val name = line.trim().removePrefix("/").substringBefore(' ').trim()
+                throw IllegalStateException("未知指令：/${name.ifBlank { line.trim() }}（网关的命令目录里没有它）")
             }
-            text.ifBlank { "指令已执行" }
+            if (outcome.kind == "error") {
+                throw CommandRejected(outcome.text.ifBlank { "指令执行失败" })
+            }
+            outcome.text.ifBlank { "指令已执行" }
         }
     }
 
@@ -4307,6 +4639,159 @@ class LiveSession(
         }
     }
 
+    /** 已加载的引用图片字节缓存（最多 16MB，按字节大小 LRU 淘汰，切换与滑动零重复请求）。 */
+    private val imageBytesCache = object : android.util.LruCache<String, ByteArray>(16 * 1024 * 1024) {
+        override fun sizeOf(key: String, value: ByteArray): Int = value.size
+    }
+
+    /** 将 `file://`、`dsh-resource://file/...`、URL 编码路径等规整为 `workspaceFiles/readBytes` 可识别的路径。 */
+    private fun normalizeHostImagePath(rawSource: String): String {
+        var s = rawSource.trim()
+        if (s.startsWith("dsh-resource://file/absolute/", ignoreCase = true)) {
+            s = s.removePrefix("dsh-resource://file/absolute/")
+            if (!s.startsWith("/") && !(s.length >= 2 && s[1] == ':')) s = "/$s"
+        } else if (s.startsWith("dsh-resource://file/session/", ignoreCase = true)) {
+            val rest = s.removePrefix("dsh-resource://file/session/")
+            val slash = rest.indexOf('/')
+            if (slash >= 0) s = rest.substring(slash + 1)
+        } else if (s.startsWith("file://", ignoreCase = true)) {
+            s = s.removePrefix("file://")
+            if (s.startsWith("localhost/")) s = s.removePrefix("localhost")
+            if (s.length >= 3 && s[0] == '/' && s[1].isLetter() && s[2] == ':') {
+                s = s.substring(1)
+            }
+        }
+        // 去掉 URL 查询串/锚点（如 photo.png?v=1#top）
+        val qIdx = s.indexOfAny(charArrayOf('?', '#'))
+        if (qIdx > 0) s = s.substring(0, qIdx)
+        // 解码 %20 等路径转义
+        if (s.contains('%')) {
+            s = runCatching { java.net.URLDecoder.decode(s, "UTF-8") }.getOrDefault(s)
+        }
+        if (s.startsWith("~/") && hostHome.isNotBlank()) {
+            s = hostHome.trimEnd('/') + s.substring(1)
+        }
+        return s.trim()
+    }
+
+    /**
+     * 读取会话中引用的图片字节（供回复底部堆叠图片卡片展示）：
+     * 1. `data:image/...;base64,...` 直接解码；
+     * 2. `http://` / `https://` 直接拉取外部图片；
+     * 3. 宿主机路径 / 工作区相对路径 / `file://` / `dsh-resource://` 首选 `workspaceFiles/readBytes`（官方二进制 RPC），
+     *    若失败且存在 SSH 隧道则回退 SSH base64 读取。
+     */
+    suspend fun loadReferencedImageBytes(rawSource: String): Result<ByteArray> = withContext(Dispatchers.IO) {
+        runCatching {
+            val key = "${sessionId}|$rawSource"
+            imageBytesCache.get(key)?.let { return@runCatching it }
+            val trimmed = rawSource.trim()
+            val bytes: ByteArray = when {
+                trimmed.startsWith("data:image/", ignoreCase = true) -> {
+                    val comma = trimmed.indexOf(',')
+                    if (comma < 0) throw IllegalArgumentException("无效的 data URI 图片")
+                    android.util.Base64.decode(trimmed.substring(comma + 1), android.util.Base64.DEFAULT)
+                }
+                trimmed.startsWith("http://", ignoreCase = true) ||
+                    trimmed.startsWith("https://", ignoreCase = true) -> {
+                    if (!::rpc.isInitialized) throw IllegalStateException("网络连接未就绪")
+                    rpc.fetchExternalBytes(trimmed)
+                }
+                else -> {
+                    val sid = sessionId
+                    if (sid.isBlank() || !::rpc.isInitialized) throw IllegalStateException("会话未就绪")
+                    val normalizedPath = normalizeHostImagePath(trimmed)
+                    if (normalizedPath.isBlank()) throw IllegalArgumentException("图片路径为空")
+                    val rpcRes = runCatching {
+                        val (_, attachments) = rpc.callBinary(
+                            "workspaceFiles/readBytes",
+                            buildJsonObject {
+                                put("workspaceFileScopeId", sid)
+                                put("path", normalizedPath)
+                                put("options", buildJsonObject {})
+                            },
+                            timeoutMs = 20_000,
+                        )
+                        attachments.values.firstOrNull()
+                            ?: throw IllegalStateException("未返回图片二进制数据")
+                    }
+                    if (rpcRes.isSuccess) {
+                        rpcRes.getOrThrow()
+                    } else {
+                        // 兜底：若存在 SSH 隧道且工作区外/特殊路径 readBytes 失败，尝试 SSH 读取
+                        val ssh = tunnel
+                        if (ssh != null) {
+                            val absPath = if (normalizedPath.startsWith("/") || (normalizedPath.length >= 2 && normalizedPath[1] == ':')) {
+                                normalizedPath
+                            } else if (sessionCwd.isNotBlank()) {
+                                "${sessionCwd.trimEnd('/')}/${normalizedPath.trimStart('/', '.')}"
+                            } else {
+                                normalizedPath
+                            }
+                            val script = "sh -c 'if [ -f \"\$1\" ]; then base64 < \"\$1\" | tr -d \"\\r\\n\"; else exit 2; fi' _ ${shSingleQuote(absPath)}"
+                            val b64 = ssh.runHostScript(script, timeoutMs = 15_000).getOrThrow()
+                            val clean = b64.replace(Regex("[^A-Za-z0-9+/=]"), "")
+                            if (clean.isEmpty()) throw rpcRes.exceptionOrNull()!!
+                            android.util.Base64.decode(clean, android.util.Base64.DEFAULT)
+                        } else {
+                            throw rpcRes.exceptionOrNull()!!
+                        }
+                    }
+                }
+            }
+            if (bytes.isEmpty()) throw IllegalStateException("图片内容为空")
+            if (bytes.size <= 8 * 1024 * 1024) {
+                imageBytesCache.put(key, bytes)
+            }
+            bytes
+        }
+    }
+
+    /**
+     * 远程下载交付产物文件的完整原始字节（支持代码/文档/压缩包/图片等任意文件）：
+     * 首选官方 `workspaceFiles/readBytes` 二进制 RPC；失败且存在 SSH 隧道时自动降级为 SSH 读取。
+     */
+    suspend fun downloadDeliverableBytes(path: String): Result<ByteArray> = withContext(Dispatchers.IO) {
+        runCatching {
+            val sid = sessionId
+            if (sid.isBlank() || !::rpc.isInitialized) throw IllegalStateException("会话未就绪")
+            val normalizedPath = normalizeHostImagePath(path)
+            if (normalizedPath.isBlank()) throw IllegalArgumentException("文件路径为空")
+            val rpcRes = runCatching {
+                val (_, attachments) = rpc.callBinary(
+                    "workspaceFiles/readBytes",
+                    buildJsonObject {
+                        put("workspaceFileScopeId", sid)
+                        put("path", normalizedPath)
+                        put("options", buildJsonObject {})
+                    },
+                    timeoutMs = 60_000,
+                )
+                attachments.values.firstOrNull()
+                    ?: throw IllegalStateException("服务端未返回文件内容")
+            }
+            if (rpcRes.isSuccess) {
+                return@runCatching rpcRes.getOrThrow()
+            }
+            val ssh = tunnel
+            if (ssh != null) {
+                val absPath = if (normalizedPath.startsWith("/") || (normalizedPath.length >= 2 && normalizedPath[1] == ':')) {
+                    normalizedPath
+                } else if (sessionCwd.isNotBlank()) {
+                    "${sessionCwd.trimEnd('/')}/${normalizedPath.trimStart('/', '.')}"
+                } else {
+                    normalizedPath
+                }
+                val script = "sh -c 'if [ -f \"\$1\" ]; then base64 < \"\$1\" | tr -d \"\\r\\n\"; else exit 2; fi' _ ${shSingleQuote(absPath)}"
+                val b64 = ssh.runHostScript(script, timeoutMs = 45_000).getOrThrow()
+                val clean = b64.replace(Regex("[^A-Za-z0-9+/=]"), "")
+                if (clean.isEmpty()) throw rpcRes.exceptionOrNull()!!
+                return@runCatching android.util.Base64.decode(clean, android.util.Base64.DEFAULT)
+            }
+            throw rpcRes.exceptionOrNull()!!
+        }
+    }
+
     /** 在宿主机桌面打开交付物（`POST /api/present.open` 或回退 `session/openWorkspacePath`）。 */
     suspend fun openPresentedFile(seq: Int, index: Int, path: String, action: String = "open"): ActionResult = rpcAction {
         val sid = sessionId
@@ -4341,12 +4826,7 @@ class LiveSession(
             return false
         }
         val ok = runCatching {
-            rpc.call("session/command", buildJsonObject {
-                put("request", buildJsonObject {
-                    put("sessionId", sessionId)
-                    put("line", "/permission $preset")
-                })
-            })
+            callCommandEndpoint(sessionId, "/permission $preset", emptyList())
         }.isSuccess
         settledPermGen = maxOf(settledPermGen, gen)
         if (ok && gen >= permMutationGen.get()) refreshProjections()
@@ -4580,6 +5060,9 @@ class LiveSession(
                     activeStep = active.int("step") ?: 0,
                     activeChunks = chunks,
                 )
+                // 重连/resync 首帧会把刚发出去的 user/message 随 snapshot 重放，
+                // 必须同步清掉对应的乐观气泡，否则同一条消息会显示两遍。
+                reconcileOptimisticFromSnapshot(evs)
                 // 增量合并时自动检测并补齐断线期间可能超出 follow 窗口的缺口（Gap Filling）
                 val minSnapSeq = evs.minOfOrNull { it.seq } ?: -1
                 if (effectiveMerge && prevSeedCursor > 0 && minSnapSeq > prevSeedCursor + 1) {
@@ -4592,9 +5075,11 @@ class LiveSession(
                 // 首帧 snapshot 自带 projections 基线：立刻同步卡片/todos/统计/权限，
                 // 并从 snapshot 中的未结束 ask_user_question / propose_action 工具调用重建阻塞式交互卡片
                 ((item["projections"] as? JsonObject)?.get("values") as? JsonObject)?.let { values ->
-                    applyProjectionValues(values, partial = false)
+                    applyProjectionValues(values, partial = false, fromSnapshot = true)
                 }
                 rebuildUnresolvedToolCardsFromTranscript()
+                // 将快照中已有的阻塞式工具卡片记为已见，避免切回历史会话时反复触发旧卡片通知
+                for (cid in toolCards.keys) notifiedCardIds.add(cid)
                 publishApprovals()
                 emitItemsChanged(force = true)
                 saveCache()
@@ -4617,15 +5102,82 @@ class LiveSession(
                 }
                 if (e.type == "turn/end") {
                     activeTurnEpoch += 1
-                    val kind = (e.data["reason"] as? JsonObject).str("kind") ?: "completed"
+                    val reason = e.data["reason"] as? JsonObject
+                    val kind = reason.str("kind") ?: "completed"
                     if (sessionId.isNotBlank()) {
                         lastEndedAtBySession[sessionId] = if (e.time > 0L) e.time else System.currentTimeMillis()
-                        if (kind == "error" || kind == "aborted") {
+                        if (kind == "error" || kind == "aborted" || kind == "interrupted") {
                             erroredSessionIds.add(sessionId)
                         } else {
                             erroredSessionIds.remove(sessionId)
                         }
                         _catalogDirty.tryEmit(Unit)
+                        val nowTurn = System.currentTimeMillis()
+                        lastTurnOutcomeNotifiedAt[sessionId] = nowTurn
+                        when (kind) {
+                            "completed" -> {
+                                val preview = transcript.items()
+                                    .lastOrNull { it.kind == ChatTranscript.Kind.Assistant && it.text.isNotBlank() }
+                                    ?.text?.replace(Regex("\\s+"), " ")?.trim()?.take(90)
+                                    .orEmpty()
+                                emitNotification(
+                                    kind = NotificationEventKind.COMPLETED,
+                                    sid = sessionId,
+                                    title = "任务已完成",
+                                    body = preview.ifBlank { "AI 已完成本轮回复，点击查看详情" },
+                                    dedupKey = "turn:$sessionId:${e.seq}",
+                                )
+                            }
+                            "max-tokens" -> {
+                                emitNotification(
+                                    kind = NotificationEventKind.COMPLETED,
+                                    sid = sessionId,
+                                    title = "任务完成（输出达上限）",
+                                    body = "回答已达到最大输出上限，发送「继续」可接着输出。",
+                                    dedupKey = "turn:$sessionId:${e.seq}",
+                                )
+                            }
+                            "aborted", "interrupted", "blocked" -> {
+                                val inner = reason?.get("reason") as? JsonObject
+                                val body = when {
+                                    kind == "aborted" && inner.str("kind") == "hook" &&
+                                        inner.str("reason") == "deepseek-account/signed-out" ->
+                                        "任务因退出 DeepSeek 登录而中断。"
+                                    kind == "interrupted" ->
+                                        "任务已中断（DSH 进程在完成前退出，请检查执行状态）"
+                                    kind == "blocked" ->
+                                        "本轮任务已被阻塞，请查看会话详情"
+                                    else ->
+                                        "任务已停止/中断"
+                                }
+                                emitNotification(
+                                    kind = NotificationEventKind.INTERRUPTED,
+                                    sid = sessionId,
+                                    title = "任务已中断",
+                                    body = body,
+                                    dedupKey = "turn:$sessionId:${e.seq}",
+                                )
+                            }
+                            "error" -> {
+                                val err = reason?.get("error") as? JsonObject
+                                val code = err.str("code").orEmpty()
+                                val msg = when (code) {
+                                    "AUTH" -> "API 密钥无效"
+                                    "QUOTA", "ACCOUNT_QUOTA" -> "当前请求的额度已用尽"
+                                    "ACCOUNT_SIGN_IN_REQUIRED" -> "请先登录 DeepSeek，并确认请求地址支持账号认证。"
+                                    "ACCOUNT_SIGNED_OUT" -> "任务已因退出 DeepSeek 登录而停止。"
+                                    else -> err.str("message") ?: err?.toString() ?: "未知错误"
+                                }
+                                val body = if (code.isNotBlank() && code != "AUTH") "$msg（$code）" else msg
+                                emitNotification(
+                                    kind = NotificationEventKind.ERROR,
+                                    sid = sessionId,
+                                    title = "任务运行报错",
+                                    body = body,
+                                    dedupKey = "turn:$sessionId:${e.seq}",
+                                )
+                            }
+                        }
                     }
                 }
                 // follow 回灌真实用户消息 → 移除对应的乐观项与本地队列占位（避免同一句显示两遍）
@@ -4635,8 +5187,9 @@ class LiveSession(
                     val mText = mdTextOf(e.data)
                     val mImgs = mdImageCountOf(e.data)
                     val mFiles = mdFileCountOf(e.data)
-                    confirmOptimistic(mText, mImgs, mFiles)
                     val mRpcId = (e.data["source"] as? JsonObject)?.str("rpcId")
+                    val removedOptimistic = confirmOptimistic(mText, mImgs, mFiles, mRpcId.orEmpty())
+                    if (removedOptimistic) emitItemsChanged(force = true)
                     val removedPending = pendingQueueSubmissions.removeAll { p ->
                         (mRpcId != null && p.requestId == mRpcId) ||
                             (p.text == mText && p.imageCount == mImgs && p.fileCount == mFiles)
@@ -4667,8 +5220,13 @@ class LiveSession(
                 ) {
                     runCatching { refreshCards() }
                 }
-                if (e.type == "agent-preset/selected") {
-                    scope.launch { fetchSlashCommands() }
+                // 命令/skill 目录变更事件：/skills import、插件启用、预设切换后立刻让浮层数据失效，
+                // 下一次打开 `/` 浮层（或下一次发送分派）就拿到最新目录，不用重连。
+                if (e.type == "agent-preset/selected" || e.type == "commands/change" ||
+                    e.type == "plugin-manager/changed" || e.type == "skills/changed"
+                ) {
+                    invalidateSlashCatalog()
+                    scope.launch { runCatching { refreshSlashCatalog(force = true) } }
                 }
                 emitItemsChanged(force = e.type == "deliverables/presented" || e.type == "workspace/changes")
                 // 增量事件到达即落盘：下次打开会话时 cursor 已经追上，可直接跳过同步。
@@ -4769,6 +5327,17 @@ class LiveSession(
     }
 
     companion object {
+        /**
+         * 渲染兜底去重：当真实 user 行（来自 follow snapshot/增量）已携带某 requestId 时，
+         * 抑制同 requestId 的乐观气泡，避免网关卡顿重连时同一条消息显示成两条。
+         * 发送失败提示（failed != null）始终保留，方便用户重试。
+         */
+        internal fun shouldSuppressOptimistic(
+            failed: String?,
+            requestId: String,
+            confirmedRpcIds: Set<String>,
+        ): Boolean = failed == null && requestId.isNotBlank() && requestId in confirmedRpcIds
+
         /** 工作区三种默认权限预设（简体中文）。 */
         val defaultPermissionOptions: List<PermissionOption> = listOf(
             PermissionOption("read-only", "只读访问", "只能读取工作区文件，不能修改文件或执行命令"),

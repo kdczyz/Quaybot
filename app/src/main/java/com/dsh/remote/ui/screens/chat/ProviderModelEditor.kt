@@ -34,12 +34,16 @@ import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.ArrowDownward
 import androidx.compose.material.icons.filled.ArrowUpward
+import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.DragHandle
 import androidx.compose.material.icons.filled.KeyboardArrowDown
+import androidx.compose.material.icons.filled.Psychology
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -266,12 +270,13 @@ internal fun mergeDiscoveredCandidates(
     currentRows: List<ModelDraftRow>,
     candidates: List<LiveSession.DiscoveredModel>,
     selectedIds: Set<String>,
+    replaceUnlisted: Boolean = false,
     seedKeyStart: Int = 1000,
 ): List<ModelDraftRow> {
     val listedIds = candidates.mapTo(HashSet()) { it.id }
     val kept = currentRows.filter { row ->
         val id = row.id.trim()
-        id.isEmpty() || id !in listedIds || id in selectedIds
+        id.isNotEmpty() && (if (replaceUnlisted) id in selectedIds else (id !in listedIds || id in selectedIds))
     }
     val keptIds = kept.mapTo(HashSet()) { it.id.trim() }
     var nextKey = (currentRows.maxOfOrNull { it.key } ?: seedKeyStart) + 1
@@ -290,6 +295,66 @@ internal fun mergeDiscoveredCandidates(
             )
         }
     return kept + added
+}
+
+internal fun inferProtocolFromProvider(
+    provider: String,
+    baseUrl: String,
+    fallback: String = "openai-completions",
+): String {
+    val p = provider.lowercase()
+    val u = baseUrl.lowercase()
+    return when {
+        "anthropic" in p || "claude" in p || "anthropic" in u -> "anthropic-messages"
+        "google" in p || "gemini" in p || "generativelanguage" in u -> "google-generative-ai"
+        else -> fallback.ifBlank { "openai-completions" }
+    }
+}
+
+/**
+ * 同步上游模型发现策略：
+ * - 对于 `dsh-llm-pi-ai` 内置目录提供商（如 openai/anthropic/google），宿主 `llm/discoverModels` 在收到 `provider`
+ *   后会直接返回静态 npm 内置列表而忽略 `baseURL`；因此点击「同步上游模型」或填写自定义地址时，必须剥离 `provider`
+ *   直接探测 `effectiveUrl`（`<baseURL>/models`），以拉取最新真实上游模型，避免返回过时内置表。
+ * - 若官方渠道未填代理地址且未填新密钥，直连返回 401 时可回退到宿主目录；若填了自定义地址则直接提示明确错误，不拿旧目录糊弄。
+ */
+internal suspend fun discoverModelsSmart(
+    onDiscoverModels: suspend (settingsNs: String, provider: String?, baseUrl: String?, api: String?, apiKey: String?) -> Result<List<LiveSession.DiscoveredModel>>,
+    settingsNs: String,
+    provider: String?,
+    isDeepSeek: Boolean,
+    isDeclaredCustom: Boolean,
+    customBaseUrl: String,
+    defaultBaseUrl: String,
+    protocol: String?,
+    apiKey: String,
+    forceLiveUpstream: Boolean,
+): Result<List<LiveSession.DiscoveredModel>> {
+    val cleanBase = customBaseUrl.trim()
+    val cleanKey = apiKey.trim().ifBlank { null }
+    val cleanProv = provider?.trim()?.ifBlank { null }
+    if (isDeepSeek) {
+        return onDiscoverModels(settingsNs, cleanProv, cleanBase.ifBlank { null }, null, cleanKey)
+    }
+    val effectiveUrl = cleanBase.ifBlank { defaultBaseUrl.trim() }
+    val inferredApi = inferProtocolFromProvider(cleanProv.orEmpty(), effectiveUrl, protocol.orEmpty())
+
+    if (isDeclaredCustom || cleanProv == null) {
+        return onDiscoverModels(settingsNs, cleanProv, effectiveUrl.ifBlank { null }, inferredApi, cleanKey)
+    }
+
+    val shouldProbeUrl = effectiveUrl.isNotBlank() && (forceLiveUpstream || cleanBase.isNotBlank() || cleanKey != null)
+    if (shouldProbeUrl) {
+        val liveRes = onDiscoverModels(settingsNs, null, effectiveUrl, inferredApi, cleanKey)
+        if (liveRes.isSuccess) return liveRes
+        // 仅当用户既没填自定义地址、又没重新输入 API Key 时（依赖服务端已存密钥），回退到宿主内置目录
+        if (cleanBase.isBlank() && cleanKey == null) {
+            val fallbackRes = onDiscoverModels(settingsNs, cleanProv, null, null, null)
+            if (fallbackRes.isSuccess) return fallbackRes
+        }
+        return liveRes
+    }
+    return onDiscoverModels(settingsNs, cleanProv, null, null, cleanKey)
 }
 
 internal fun resolveJsonObject(root: JsonObject?, path: List<String>): JsonObject? {
@@ -364,53 +429,84 @@ internal fun ProviderEditorPage(
     val initialUserModels = userProfile?.get("models") as? JsonArray
     val initialEffectiveModels = valProfile?.get("models") as? JsonArray
     val modelsOverriddenInitially = initialUserModels != null
+    val effectiveModelsJson = initialUserModels ?: initialEffectiveModels
+    val effectiveModelsFingerprint = remember(effectiveModelsJson) { effectiveModelsJson?.toString() }
 
     val modelRows = remember(provider.provider) {
         mutableStateListOf<ModelDraftRow>().apply {
-            addAll(parseModelDraftsFromJson(initialUserModels ?: initialEffectiveModels, isDeepSeek))
+            addAll(parseModelDraftsFromJson(effectiveModelsJson, isDeepSeek))
         }
     }
+    var syncedFingerprint by remember(provider.provider) { mutableStateOf(effectiveModelsFingerprint) }
     var modelsTouched by remember(provider.provider) { mutableStateOf(false) }
     var resetModelsRequested by remember(provider.provider) { mutableStateOf(false) }
     var confirmRemove by remember { mutableStateOf(false) }
+    var initialPrefilling by remember(provider.provider) { mutableStateOf(false) }
 
-    // 针对尚未自定义 models 的适配器，按需静默拉取适配器内置模型列表以便用户直接查看和点开编辑
-    LaunchedEffect(provider.provider) {
-        if (modelRows.isEmpty() && dsh.connected && provider.settingsNs.isNotBlank()) {
-            onDiscoverModels(provider.settingsNs, provider.provider, baseUrl.ifBlank { null }, null, null)
-                .onSuccess { list ->
-                    if (modelRows.isEmpty() && list.isNotEmpty() && !modelsTouched) {
-                        var nextKey = 1
-                        modelRows.addAll(
-                            list.map { m ->
-                                val mods = m.inputModalities.orEmpty()
-                                ModelDraftRow(
-                                    key = nextKey++,
-                                    id = m.id,
-                                    name = m.name,
-                                    contextText = m.contextWindow?.toString() ?: "",
-                                    maxTokensText = formatCapacityText(m.maxTokens),
-                                    supportsText = mods.isEmpty() || "text" in mods,
-                                    supportsImage = "image" in mods,
-                                )
-                            },
-                        )
-                    }
+    // 无感后台同步：远端配置推送更新且用户尚未手动改动模型目录时，平滑合并最新配置
+    LaunchedEffect(effectiveModelsFingerprint) {
+        if (!modelsTouched && !resetModelsRequested && effectiveModelsFingerprint != syncedFingerprint) {
+            syncedFingerprint = effectiveModelsFingerprint
+            val fresh = parseModelDraftsFromJson(effectiveModelsJson, isDeepSeek)
+            modelRows.clear()
+            modelRows.addAll(fresh)
+        }
+    }
+
+    // 针对尚未自定义 models 的适配器，按需静默拉取可用模型列表以便用户直接查看和点开编辑
+    LaunchedEffect(provider.provider, dsh.connected) {
+        if (modelRows.isEmpty() && dsh.connected && provider.settingsNs.isNotBlank() && !modelsTouched) {
+            initialPrefilling = true
+            discoverModelsSmart(
+                onDiscoverModels = onDiscoverModels,
+                settingsNs = provider.settingsNs,
+                provider = provider.provider,
+                isDeepSeek = isDeepSeek,
+                isDeclaredCustom = isDeclaredCustom,
+                customBaseUrl = baseUrl,
+                defaultBaseUrl = provider.defaultBaseUrl,
+                protocol = protocol,
+                apiKey = apiKey,
+                forceLiveUpstream = false,
+            ).onSuccess { list ->
+                if (modelRows.isEmpty() && list.isNotEmpty() && !modelsTouched) {
+                    var nextKey = 1
+                    modelRows.addAll(
+                        list.map { m ->
+                            val mods = m.inputModalities.orEmpty()
+                            ModelDraftRow(
+                                key = nextKey++,
+                                id = m.id,
+                                name = m.name,
+                                contextText = m.contextWindow?.toString() ?: "",
+                                maxTokensText = formatCapacityText(m.maxTokens),
+                                supportsText = mods.isEmpty() || "text" in mods,
+                                supportsImage = "image" in mods,
+                            )
+                        },
+                    )
                 }
+            }
+            initialPrefilling = false
         }
     }
 
     val scope = rememberCoroutineScope()
-    var discovering by remember { mutableStateOf(false) }
-    var discoverError by remember { mutableStateOf<String?>(null) }
-    var discoveredCandidates by remember { mutableStateOf<List<LiveSession.DiscoveredModel>?>(null) }
+    var discovering by remember(provider.provider) { mutableStateOf(false) }
+    var discoverError by remember(provider.provider) { mutableStateOf<String?>(null) }
+    var discoveredCandidates by remember(provider.provider) { mutableStateOf<List<LiveSession.DiscoveredModel>?>(null) }
 
     discoveredCandidates?.let { candidates ->
         DiscoverModelsPickerDialog(
             candidates = candidates,
             existingRows = modelRows,
-            onConfirm = { selectedIds ->
-                val merged = mergeDiscoveredCandidates(modelRows.toList(), candidates, selectedIds)
+            onConfirm = { selectedIds, replaceUnlisted ->
+                val merged = mergeDiscoveredCandidates(
+                    currentRows = modelRows.toList(),
+                    candidates = candidates,
+                    selectedIds = selectedIds,
+                    replaceUnlisted = replaceUnlisted,
+                )
                 modelRows.clear()
                 modelRows.addAll(merged)
                 modelsTouched = true
@@ -650,20 +746,25 @@ internal fun ProviderEditorPage(
                     isDeepSeek = isDeepSeek,
                     allowPerModelReasoning = !isDeepSeek,
                     overridden = (modelsOverriddenInitially || modelsTouched) && !resetModelsRequested,
-                    discovering = discovering,
+                    discovering = discovering || initialPrefilling,
                     discoverError = discoverError,
                     validationError = validationError,
-                    canFetchUpstream = dsh.connected && (isDeepSeek || provider.provider.isNotBlank() || baseUrl.isNotBlank()),
+                    canFetchUpstream = dsh.connected && (isDeepSeek || provider.provider.isNotBlank() || baseUrl.isNotBlank() || provider.defaultBaseUrl.isNotBlank()),
                     onFetchUpstream = {
                         scope.launch {
                             discovering = true
                             discoverError = null
-                            onDiscoverModels(
-                                provider.settingsNs,
-                                provider.provider.ifBlank { null },
-                                baseUrl.ifBlank { null },
-                                if (isDeclaredCustom) protocol else null,
-                                apiKey.trim().ifBlank { null },
+                            discoverModelsSmart(
+                                onDiscoverModels = onDiscoverModels,
+                                settingsNs = provider.settingsNs,
+                                provider = provider.provider,
+                                isDeepSeek = isDeepSeek,
+                                isDeclaredCustom = isDeclaredCustom,
+                                customBaseUrl = baseUrl,
+                                defaultBaseUrl = provider.defaultBaseUrl,
+                                protocol = protocol,
+                                apiKey = apiKey,
+                                forceLiveUpstream = true,
                             ).onSuccess { list ->
                                 if (list.isEmpty()) {
                                     discoverError = "该提供商未返回任何可用模型，请手动添加"
@@ -671,7 +772,7 @@ internal fun ProviderEditorPage(
                                     discoveredCandidates = list
                                 }
                             }.onFailure { err ->
-                                discoverError = "获取失败：${err.message ?: "请检查地址与密钥"}"
+                                discoverError = "同步失败：${err.message ?: "请检查地址与密钥"}"
                             }
                             discovering = false
                         }
@@ -683,6 +784,10 @@ internal fun ProviderEditorPage(
                         modelRows.clear()
                         modelRows.addAll(parseModelDraftsFromJson(fallback, isDeepSeek))
                     },
+                    onBatchDeepSeekThinking = if (isDeepSeek) { enabled, effort ->
+                        dsThinkingEnabled = enabled
+                        if (enabled && effort.isNotBlank()) dsEffort = effort
+                    } else null,
                     onChanged = {
                         modelsTouched = true
                         resetModelsRequested = false
@@ -731,8 +836,22 @@ internal fun AddProviderPage(
     ) -> Unit,
     onBack: () -> Unit,
 ) {
-    var isCustomMode by remember(catalogOptions) { mutableStateOf(catalogOptions.isEmpty()) }
-    var selectedCatalog by remember(catalogOptions) { mutableStateOf(catalogOptions.firstOrNull()) }
+    var isCustomMode by remember { mutableStateOf(catalogOptions.isEmpty()) }
+    var selectedCatalog by remember { mutableStateOf(catalogOptions.firstOrNull()) }
+    LaunchedEffect(catalogOptions) {
+        if (catalogOptions.isEmpty()) {
+            selectedCatalog = null
+            if (!isCustomMode) isCustomMode = true
+        } else {
+            val curId = selectedCatalog?.provider
+            val matched = curId?.let { id -> catalogOptions.firstOrNull { it.provider == id } }
+            if (matched != null) {
+                selectedCatalog = matched
+            } else if (selectedCatalog == null || catalogOptions.none { it.provider == curId }) {
+                selectedCatalog = catalogOptions.firstOrNull()
+            }
+        }
+    }
     var catalogKey by remember { mutableStateOf("") }
     var catalogUrl by remember { mutableStateOf("") }
 
@@ -758,34 +877,49 @@ internal fun AddProviderPage(
     val activeRows = if (isCustomMode) customRows else catalogRows
     val scope = rememberCoroutineScope()
     var discovering by remember { mutableStateOf(false) }
+    var initialCatalogLoading by remember { mutableStateOf(false) }
     var discoverError by remember { mutableStateOf<String?>(null) }
     var discoveredCandidates by remember { mutableStateOf<List<LiveSession.DiscoveredModel>?>(null) }
 
-    // 切换内置提供商时自动带出其内置目录（只在不冲突时预填）
-    LaunchedEffect(selectedCatalog?.provider, isCustomMode) {
+    // 切换内置提供商或模式时，清理旧通道的弹窗/报错状态，并按需静默预填全部可用模型
+    LaunchedEffect(selectedCatalog?.provider, isCustomMode, connected) {
+        discoverError = null
+        discoveredCandidates = null
         if (!isCustomMode && selectedCatalog != null && !catalogModelsEdited && connected) {
             val cat = selectedCatalog!!
-            onDiscoverModels(cat.settingsNs, cat.provider, null, null, null)
-                .onSuccess { list ->
-                    if (!catalogModelsEdited && list.isNotEmpty()) {
-                        catalogRows.clear()
-                        var nextKey = 1
-                        catalogRows.addAll(
-                            list.take(12).map { m ->
-                                val mods = m.inputModalities.orEmpty()
-                                ModelDraftRow(
-                                    key = nextKey++,
-                                    id = m.id,
-                                    name = m.name,
-                                    contextText = m.contextWindow?.toString() ?: "",
-                                    maxTokensText = formatCapacityText(m.maxTokens),
-                                    supportsText = mods.isEmpty() || "text" in mods,
-                                    supportsImage = "image" in mods,
-                                )
-                            },
-                        )
-                    }
+            initialCatalogLoading = true
+            discoverModelsSmart(
+                onDiscoverModels = onDiscoverModels,
+                settingsNs = cat.settingsNs,
+                provider = cat.provider,
+                isDeepSeek = cat.settingsNs == "llm-deepseek",
+                isDeclaredCustom = cat.declared,
+                customBaseUrl = catalogUrl,
+                defaultBaseUrl = cat.defaultBaseUrl,
+                protocol = null,
+                apiKey = catalogKey,
+                forceLiveUpstream = false,
+            ).onSuccess { list ->
+                if (!catalogModelsEdited && selectedCatalog?.provider == cat.provider && list.isNotEmpty()) {
+                    catalogRows.clear()
+                    var nextKey = 1
+                    catalogRows.addAll(
+                        list.map { m ->
+                            val mods = m.inputModalities.orEmpty()
+                            ModelDraftRow(
+                                key = nextKey++,
+                                id = m.id,
+                                name = m.name,
+                                contextText = m.contextWindow?.toString() ?: "",
+                                maxTokensText = formatCapacityText(m.maxTokens),
+                                supportsText = mods.isEmpty() || "text" in mods,
+                                supportsImage = "image" in mods,
+                            )
+                        },
+                    )
                 }
+            }
+            initialCatalogLoading = false
         }
     }
 
@@ -793,8 +927,13 @@ internal fun AddProviderPage(
         DiscoverModelsPickerDialog(
             candidates = candidates,
             existingRows = activeRows,
-            onConfirm = { selectedIds ->
-                val merged = mergeDiscoveredCandidates(activeRows.toList(), candidates, selectedIds)
+            onConfirm = { selectedIds, replaceUnlisted ->
+                val merged = mergeDiscoveredCandidates(
+                    currentRows = activeRows.toList(),
+                    candidates = candidates,
+                    selectedIds = selectedIds,
+                    replaceUnlisted = replaceUnlisted,
+                )
                 activeRows.clear()
                 activeRows.addAll(merged)
                 if (!isCustomMode) catalogModelsEdited = true
@@ -964,7 +1103,7 @@ internal fun AddProviderPage(
                     isDeepSeek = selectedCatalog?.settingsNs == "llm-deepseek",
                     allowPerModelReasoning = selectedCatalog?.settingsNs != "llm-deepseek",
                     overridden = catalogModelsEdited,
-                    discovering = discovering,
+                    discovering = discovering || initialCatalogLoading,
                     discoverError = discoverError,
                     validationError = if (catalogModelsEdited) validateModelDrafts(catalogRows) else null,
                     canFetchUpstream = connected && selectedCatalog != null,
@@ -973,17 +1112,22 @@ internal fun AddProviderPage(
                         scope.launch {
                             discovering = true
                             discoverError = null
-                            onDiscoverModels(
-                                cat.settingsNs,
-                                cat.provider,
-                                catalogUrl.trim().ifBlank { null },
-                                null,
-                                catalogKey.trim().ifBlank { null },
+                            discoverModelsSmart(
+                                onDiscoverModels = onDiscoverModels,
+                                settingsNs = cat.settingsNs,
+                                provider = cat.provider,
+                                isDeepSeek = cat.settingsNs == "llm-deepseek",
+                                isDeclaredCustom = cat.declared,
+                                customBaseUrl = catalogUrl,
+                                defaultBaseUrl = cat.defaultBaseUrl,
+                                protocol = null,
+                                apiKey = catalogKey,
+                                forceLiveUpstream = true,
                             ).onSuccess { list ->
                                 if (list.isEmpty()) discoverError = "未获取到模型列表，可点击下方手动添加"
                                 else discoveredCandidates = list
                             }.onFailure { err ->
-                                discoverError = "获取失败：${err.message ?: "请检查地址与密钥"}"
+                                discoverError = "同步失败：${err.message ?: "请检查地址与密钥"}"
                             }
                             discovering = false
                         }
@@ -1062,17 +1206,22 @@ internal fun AddProviderPage(
                         scope.launch {
                             discovering = true
                             discoverError = null
-                            onDiscoverModels(
-                                "llm-pi-ai",
-                                null,
-                                customBaseUrl.trim(),
-                                customProtocol,
-                                customKey.trim().ifBlank { null },
+                            discoverModelsSmart(
+                                onDiscoverModels = onDiscoverModels,
+                                settingsNs = "llm-pi-ai",
+                                provider = null,
+                                isDeepSeek = false,
+                                isDeclaredCustom = true,
+                                customBaseUrl = customBaseUrl,
+                                defaultBaseUrl = "",
+                                protocol = customProtocol,
+                                apiKey = customKey,
+                                forceLiveUpstream = true,
                             ).onSuccess { list ->
                                 if (list.isEmpty()) discoverError = "上游未列出可用模型，请手动添加"
                                 else discoveredCandidates = list
                             }.onFailure { err ->
-                                discoverError = "获取失败：${err.message ?: "请检查地址与密钥"}"
+                                discoverError = "同步失败：${err.message ?: "请检查地址与密钥"}"
                             }
                             discovering = false
                         }
@@ -1098,14 +1247,110 @@ private fun ModelCatalogSection(
     canFetchUpstream: Boolean,
     onFetchUpstream: () -> Unit,
     onResetDefaults: (() -> Unit)?,
+    onBatchDeepSeekThinking: ((enabled: Boolean, effort: String) -> Unit)? = null,
     onChanged: () -> Unit,
 ) {
     val expandedKeys = remember { mutableStateMapOf<Int, Boolean>() }
+    var showBatchConfigDialog by remember { mutableStateOf(false) }
+    var showDeleteAllConfirm by remember { mutableStateOf(false) }
+
+    if (showDeleteAllConfirm) {
+        AlertDialog(
+            onDismissRequest = { showDeleteAllConfirm = false },
+            containerColor = SurfaceWhite,
+            titleContentColor = TextWhite,
+            textContentColor = TextWhite,
+            title = { Text("一键删除所有模型？", color = TextWhite, fontSize = 16.5.sp, fontWeight = FontWeight.SemiBold) },
+            text = {
+                Text(
+                    "将清空当前列表中的全部 ${rows.size} 个模型。清空后可重新点击「同步上游模型」或「添加模型」，点击右上角保存后生效。",
+                    fontSize = 13.sp,
+                    color = TextGray,
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        showDeleteAllConfirm = false
+                        rows.clear()
+                        expandedKeys.clear()
+                        onChanged()
+                    },
+                ) {
+                    Text("确认删除全部", color = Color(0xFFEF4444), fontWeight = FontWeight.SemiBold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showDeleteAllConfirm = false }) { Text("取消", color = LinkBlue) }
+            },
+        )
+    }
+
+    if (showBatchConfigDialog) {
+        BatchConfigureModelsDialog(
+            modelCount = rows.size,
+            isDeepSeek = isDeepSeek,
+            allowPerModelReasoning = allowPerModelReasoning,
+            canConfigureDeepSeekThinking = onBatchDeepSeekThinking != null,
+            onApply = { thinkingMode, selectedEfforts, dsEffortPick, visionMode ->
+                if (isDeepSeek && onBatchDeepSeekThinking != null && thinkingMode != BatchToggleChoice.KEEP) {
+                    onBatchDeepSeekThinking(thinkingMode == BatchToggleChoice.ENABLE, dsEffortPick)
+                }
+                val effortsOrdered = REASONING_LEVEL_OPTIONS.mapNotNull { (k, _) ->
+                    if (k in selectedEfforts) k to (if (k == "off") "" else k) else null
+                }
+                val updated = rows.map { row ->
+                    var next = row
+                    if (!isDeepSeek && allowPerModelReasoning && thinkingMode != BatchToggleChoice.KEEP) {
+                        next = if (thinkingMode == BatchToggleChoice.ENABLE) {
+                            next.copy(
+                                reasoningEnabled = true,
+                                reasoningEfforts = effortsOrdered.ifEmpty {
+                                    listOf("off" to "", "low" to "low", "medium" to "medium", "high" to "high")
+                                },
+                            )
+                        } else {
+                            next.copy(reasoningEnabled = false)
+                        }
+                    }
+                    when (visionMode) {
+                        BatchToggleChoice.ENABLE -> next = next.copy(supportsText = true, supportsImage = true)
+                        BatchToggleChoice.DISABLE -> next = next.copy(supportsText = true, supportsImage = false)
+                        BatchToggleChoice.KEEP -> Unit
+                    }
+                    next
+                }
+                rows.clear()
+                rows.addAll(updated)
+                onChanged()
+                showBatchConfigDialog = false
+            },
+            onDismiss = { showBatchConfigDialog = false },
+        )
+    }
 
     SettingsCard {
         Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
             Column(Modifier.weight(1f)) {
-                Text("模型目录", fontSize = 15.sp, fontWeight = FontWeight.SemiBold, color = TextWhite)
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text("模型目录", fontSize = 15.sp, fontWeight = FontWeight.SemiBold, color = TextWhite)
+                    if (rows.isNotEmpty()) {
+                        Spacer(Modifier.width(6.dp))
+                        Surface(
+                            shape = RoundedCornerShape(99.dp),
+                            color = ChipBg,
+                            border = BorderStroke(1.dp, BorderLight.copy(alpha = 0.7f)),
+                        ) {
+                            Text(
+                                "${rows.size}",
+                                fontSize = 11.sp,
+                                color = TextGray,
+                                fontWeight = FontWeight.Medium,
+                                modifier = Modifier.padding(horizontal = 7.dp, vertical = 1.dp),
+                            )
+                        }
+                    }
+                }
                 Text(
                     text = if (overridden) "已自定义模型目录" else "正在使用适配器默认模型",
                     fontSize = 12.sp,
@@ -1132,12 +1377,84 @@ private fun ModelCatalogSection(
                     if (discovering) {
                         CircularProgressIndicator(modifier = Modifier.size(13.dp), strokeWidth = 1.6.dp, color = LinkBlue)
                         Spacer(Modifier.width(6.dp))
-                        Text("获取中…", fontSize = 12.sp, color = LinkBlue, fontWeight = FontWeight.Medium)
+                        Text("同步中…", fontSize = 12.sp, color = LinkBlue, fontWeight = FontWeight.Medium)
                     } else {
                         Icon(Icons.Filled.Refresh, contentDescription = null, tint = if (canFetchUpstream) LinkBlue else TextGray, modifier = Modifier.size(14.dp))
                         Spacer(Modifier.width(4.dp))
-                        Text("获取可用模型", fontSize = 12.sp, color = if (canFetchUpstream) LinkBlue else TextGray, fontWeight = FontWeight.Medium)
+                        Text("同步上游模型", fontSize = 12.sp, color = if (canFetchUpstream) LinkBlue else TextGray, fontWeight = FontWeight.Medium)
                     }
+                }
+            }
+        }
+
+        // 一键配置 / 一键删除工具栏
+        Spacer(Modifier.height(10.dp))
+        Row(
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            val hasRows = rows.isNotEmpty()
+            Surface(
+                shape = RoundedCornerShape(10.dp),
+                color = if (hasRows) LinkBlue.copy(alpha = 0.10f) else ChipBg.copy(alpha = 0.6f),
+                border = BorderStroke(1.dp, if (hasRows) LinkBlue.copy(alpha = 0.36f) else BorderLight.copy(alpha = 0.6f)),
+                modifier = Modifier
+                    .weight(1f)
+                    .clip(RoundedCornerShape(10.dp))
+                    .clickable(enabled = hasRows) { showBatchConfigDialog = true },
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.Center,
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                ) {
+                    Icon(
+                        Icons.Filled.AutoAwesome,
+                        contentDescription = null,
+                        tint = if (hasRows) LinkBlue else TextGray,
+                        modifier = Modifier.size(14.dp),
+                    )
+                    Spacer(Modifier.width(5.dp))
+                    Text(
+                        "一键配置全部",
+                        fontSize = 12.5.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = if (hasRows) LinkBlue else TextGray,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+
+            Surface(
+                shape = RoundedCornerShape(10.dp),
+                color = if (hasRows) Color(0xFFDC2626).copy(alpha = 0.08f) else ChipBg.copy(alpha = 0.6f),
+                border = BorderStroke(1.dp, if (hasRows) Color(0xFFDC2626).copy(alpha = 0.30f) else BorderLight.copy(alpha = 0.6f)),
+                modifier = Modifier
+                    .weight(1f)
+                    .clip(RoundedCornerShape(10.dp))
+                    .clickable(enabled = hasRows) { showDeleteAllConfirm = true },
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.Center,
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                ) {
+                    Icon(
+                        Icons.Filled.DeleteOutline,
+                        contentDescription = null,
+                        tint = if (hasRows) Color(0xFFEF4444) else TextGray,
+                        modifier = Modifier.size(14.dp),
+                    )
+                    Spacer(Modifier.width(5.dp))
+                    Text(
+                        "一键删除全部",
+                        fontSize = 12.5.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = if (hasRows) Color(0xFFEF4444) else TextGray,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
                 }
             }
         }
@@ -1162,7 +1479,11 @@ private fun ModelCatalogSection(
                     .padding(14.dp),
             ) {
                 Text(
-                    "暂无显式配置模型，可点击右上角“获取可用模型”或下方“+ 添加模型”。",
+                    if (discovering) {
+                        "正在无感同步模型列表…"
+                    } else {
+                        "暂无显式配置模型，可点击右上角“同步上游模型”或下方“+ 添加模型”。"
+                    },
                     fontSize = 12.5.sp,
                     color = TextGray,
                 )
@@ -1303,6 +1624,86 @@ private fun ModelCatalogRowCard(
                 }
                 IconButton(onClick = onRemove, modifier = Modifier.size(32.dp)) {
                     Icon(Icons.Filled.DeleteOutline, contentDescription = "删除模型", tint = TextGray, modifier = Modifier.size(18.dp))
+                }
+            }
+
+            // 收起态精简摘要与快捷能力开关条（显示名称/容量 + 可点击的思考与视图能力胶囊）
+            if (!expanded) {
+                Spacer(Modifier.height(7.dp))
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(start = 34.dp),
+                ) {
+                    val metaParts = buildList {
+                        val trimmedName = row.name.trim()
+                        if (trimmedName.isNotEmpty() && trimmedName != row.id.trim()) add(trimmedName)
+                        val ctx = row.contextText.trim()
+                        val maxT = row.maxTokensText.trim()
+                        if (ctx.isNotEmpty() || maxT.isNotEmpty()) {
+                            add(listOfNotNull(ctx.ifEmpty { null }, maxT.ifEmpty { null }).joinToString(" / "))
+                        }
+                    }.joinToString(" · ")
+                    if (metaParts.isNotEmpty()) {
+                        Text(
+                            metaParts,
+                            fontSize = 11.5.sp,
+                            color = TextGray,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f, fill = false),
+                        )
+                    } else {
+                        Spacer(Modifier.weight(1f))
+                    }
+                    if (metaParts.isNotEmpty()) {
+                        Spacer(Modifier.weight(1f))
+                    }
+                    if (allowReasoning) {
+                        Surface(
+                            shape = RoundedCornerShape(99.dp),
+                            color = if (row.reasoningEnabled) LinkBlue.copy(alpha = 0.14f) else SurfaceWhite,
+                            border = BorderStroke(
+                                1.dp,
+                                if (row.reasoningEnabled) LinkBlue.copy(alpha = 0.55f) else BorderLight.copy(alpha = 0.8f),
+                            ),
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(99.dp))
+                                .clickable { onUpdate(row.copy(reasoningEnabled = !row.reasoningEnabled)) },
+                        ) {
+                            Text(
+                                text = if (row.reasoningEnabled) "思考 开" else "思考 关",
+                                fontSize = 11.sp,
+                                fontWeight = if (row.reasoningEnabled) FontWeight.SemiBold else FontWeight.Normal,
+                                color = if (row.reasoningEnabled) LinkBlue else TextGray,
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
+                            )
+                        }
+                    }
+                    Surface(
+                        shape = RoundedCornerShape(99.dp),
+                        color = if (row.supportsImage) Color(0xFF10B981).copy(alpha = 0.14f) else SurfaceWhite,
+                        border = BorderStroke(
+                            1.dp,
+                            if (row.supportsImage) Color(0xFF10B981).copy(alpha = 0.55f) else BorderLight.copy(alpha = 0.8f),
+                        ),
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(99.dp))
+                            .clickable {
+                                val nextImg = !row.supportsImage
+                                onUpdate(row.copy(supportsImage = nextImg, supportsText = true))
+                            },
+                    ) {
+                        Text(
+                            text = if (row.supportsImage) "视图 开" else "视图 关",
+                            fontSize = 11.sp,
+                            fontWeight = if (row.supportsImage) FontWeight.SemiBold else FontWeight.Normal,
+                            color = if (row.supportsImage) Color(0xFF10B981) else TextGray,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
+                        )
+                    }
                 }
             }
 
@@ -1487,21 +1888,215 @@ private fun CompactDarkInput(
     }
 }
 
+private enum class BatchToggleChoice(val label: String) {
+    KEEP("保持不变"),
+    ENABLE("全部开启"),
+    DISABLE("全部关闭"),
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun BatchConfigureModelsDialog(
+    modelCount: Int,
+    isDeepSeek: Boolean,
+    allowPerModelReasoning: Boolean,
+    canConfigureDeepSeekThinking: Boolean,
+    onApply: (
+        thinkingMode: BatchToggleChoice,
+        selectedEfforts: Set<String>,
+        dsEffort: String,
+        visionMode: BatchToggleChoice,
+    ) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val showThinkingSection = (!isDeepSeek && allowPerModelReasoning) || canConfigureDeepSeekThinking
+    var thinkingMode by remember { mutableStateOf(BatchToggleChoice.KEEP) }
+    var selectedEfforts by remember {
+        mutableStateOf(setOf("off", "low", "medium", "high"))
+    }
+    var dsEffort by remember { mutableStateOf("high") }
+    var visionMode by remember { mutableStateOf(BatchToggleChoice.KEEP) }
+
+    val hasAnyChange = (showThinkingSection && thinkingMode != BatchToggleChoice.KEEP) ||
+        visionMode != BatchToggleChoice.KEEP
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = SurfaceWhite,
+        titleContentColor = TextWhite,
+        textContentColor = TextWhite,
+        title = {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Icon(Icons.Filled.AutoAwesome, contentDescription = null, tint = LinkBlue, modifier = Modifier.size(20.dp))
+                Spacer(Modifier.width(8.dp))
+                Text("一键配置所有模型 ($modelCount)", color = TextWhite, fontSize = 16.5.sp, fontWeight = FontWeight.SemiBold)
+            }
+        },
+        text = {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                if (showThinkingSection) {
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text(
+                            text = if (isDeepSeek) "思考能力（DeepSeek 提供商级深度思考）" else "思考能力（全部模型推理开关与档位）",
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = TextWhite,
+                        )
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
+                            BatchToggleChoice.entries.forEach { choice ->
+                                val picked = thinkingMode == choice
+                                Surface(
+                                    shape = RoundedCornerShape(9.dp),
+                                    color = if (picked) LinkBlue.copy(alpha = 0.14f) else ChipBg,
+                                    border = BorderStroke(1.dp, if (picked) LinkBlue else BorderLight),
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .clip(RoundedCornerShape(9.dp))
+                                        .clickable { thinkingMode = choice },
+                                ) {
+                                    Box(contentAlignment = Alignment.Center, modifier = Modifier.padding(vertical = 8.dp)) {
+                                        Text(
+                                            choice.label,
+                                            fontSize = 12.sp,
+                                            fontWeight = if (picked) FontWeight.SemiBold else FontWeight.Normal,
+                                            color = if (picked) LinkBlue else TextWhite,
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                        if (thinkingMode == BatchToggleChoice.ENABLE) {
+                            if (isDeepSeek) {
+                                Text("默认推理强度", fontSize = 12.sp, color = TextGray)
+                                Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
+                                    listOf("low" to "低", "high" to "高", "max" to "极高").forEach { (id, lbl) ->
+                                        val picked = dsEffort == id
+                                        Surface(
+                                            shape = RoundedCornerShape(8.dp),
+                                            color = if (picked) LinkBlue.copy(alpha = 0.14f) else ChipBg,
+                                            border = BorderStroke(1.dp, if (picked) LinkBlue else BorderLight),
+                                            modifier = Modifier
+                                                .weight(1f)
+                                                .clip(RoundedCornerShape(8.dp))
+                                                .clickable { dsEffort = id },
+                                        ) {
+                                            Box(contentAlignment = Alignment.Center, modifier = Modifier.padding(vertical = 6.dp)) {
+                                                Text(lbl, fontSize = 12.sp, color = if (picked) LinkBlue else TextGray)
+                                            }
+                                        }
+                                    }
+                                }
+                            } else {
+                                Text("启用推理档位", fontSize = 12.sp, color = TextGray)
+                                FlowRow(
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                                ) {
+                                    REASONING_LEVEL_OPTIONS.forEach { (lvlId, lvlLabel) ->
+                                        val picked = lvlId in selectedEfforts
+                                        Surface(
+                                            shape = RoundedCornerShape(8.dp),
+                                            color = if (picked) LinkBlue.copy(alpha = 0.14f) else ChipBg,
+                                            border = BorderStroke(1.dp, if (picked) LinkBlue else BorderLight),
+                                            modifier = Modifier
+                                                .clip(RoundedCornerShape(8.dp))
+                                                .clickable {
+                                                    val next = HashSet(selectedEfforts)
+                                                    if (picked) {
+                                                        val after = next - lvlId
+                                                        if (after.any { it != "off" }) selectedEfforts = after
+                                                    } else {
+                                                        next.add(lvlId)
+                                                        selectedEfforts = next
+                                                    }
+                                                },
+                                        ) {
+                                            Text(
+                                                lvlLabel,
+                                                fontSize = 12.sp,
+                                                color = if (picked) LinkBlue else TextGray,
+                                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    HorizontalDivider(color = BorderLight.copy(alpha = 0.6f))
+                }
+
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text("视图能力（多模态图片输入）", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = TextWhite)
+                    Text("开启后全部模型同时支持文本与图片输入；关闭后仅保留文本输入。", fontSize = 11.5.sp, color = TextGray)
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
+                        BatchToggleChoice.entries.forEach { choice ->
+                            val picked = visionMode == choice
+                            val accent = if (choice == BatchToggleChoice.ENABLE) Color(0xFF10B981) else LinkBlue
+                            Surface(
+                                shape = RoundedCornerShape(9.dp),
+                                color = if (picked) accent.copy(alpha = 0.14f) else ChipBg,
+                                border = BorderStroke(1.dp, if (picked) accent else BorderLight),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .clip(RoundedCornerShape(9.dp))
+                                    .clickable { visionMode = choice },
+                            ) {
+                                Box(contentAlignment = Alignment.Center, modifier = Modifier.padding(vertical = 8.dp)) {
+                                    Text(
+                                        choice.label,
+                                        fontSize = 12.sp,
+                                        fontWeight = if (picked) FontWeight.SemiBold else FontWeight.Normal,
+                                        color = if (picked) accent else TextWhite,
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = { onApply(thinkingMode, selectedEfforts, dsEffort, visionMode) },
+                enabled = hasAnyChange,
+                colors = ButtonDefaults.buttonColors(containerColor = LinkBlue),
+            ) {
+                Text("应用到全部")
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("取消", color = TextGray) }
+        },
+    )
+}
+
 @Composable
 private fun DiscoverModelsPickerDialog(
     candidates: List<LiveSession.DiscoveredModel>,
     existingRows: List<ModelDraftRow>,
-    onConfirm: (selectedIds: Set<String>) -> Unit,
+    onConfirm: (selectedIds: Set<String>, replaceUnlisted: Boolean) -> Unit,
     onDismiss: () -> Unit,
 ) {
+    val listedIds = remember(candidates) { candidates.mapTo(HashSet()) { it.id } }
     val configuredIds = remember(existingRows) {
         existingRows.mapNotNull { it.id.trim().takeIf(String::isNotEmpty) }.toSet()
     }
+    val staleOldCount = remember(configuredIds, listedIds) {
+        configuredIds.count { it !in listedIds }
+    }
     val initialChecked = remember(candidates, configuredIds) {
-        if (configuredIds.isEmpty()) candidates.mapTo(HashSet()) { it.id }
-        else candidates.filter { it.id in configuredIds }.mapTo(HashSet()) { it.id }
+        val overlap = candidates.filter { it.id in configuredIds }.mapTo(HashSet()) { it.id }
+        if (configuredIds.isEmpty() || overlap.isEmpty()) candidates.mapTo(HashSet()) { it.id }
+        else overlap
     }
     var selectedIds by remember(candidates) { mutableStateOf(initialChecked) }
+    var replaceUnlisted by remember(candidates, staleOldCount) { mutableStateOf(staleOldCount > 0) }
     var query by remember { mutableStateOf("") }
 
     val filtered = remember(candidates, query) {
@@ -1518,10 +2113,37 @@ private fun DiscoverModelsPickerDialog(
         containerColor = SurfaceWhite,
         titleContentColor = TextWhite,
         textContentColor = TextWhite,
-        title = { Text("选择模型", color = TextWhite, fontSize = 16.5.sp, fontWeight = FontWeight.SemiBold) },
+        title = {
+            Text("同步上游模型 (${candidates.size})", color = TextWhite, fontSize = 16.5.sp, fontWeight = FontWeight.SemiBold)
+        },
         text = {
             Column(modifier = Modifier.fillMaxWidth()) {
-                Text("以下是该提供商返回的可用模型，勾选的模型将进入模型目录：", fontSize = 12.5.sp, color = TextGray)
+                Text("已从上游获取最新可用模型，勾选需要保留或加入目录的模型：", fontSize = 12.5.sp, color = TextGray)
+                if (staleOldCount > 0) {
+                    Spacer(Modifier.height(6.dp))
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(ChipBg)
+                            .clickable { replaceUnlisted = !replaceUnlisted }
+                            .padding(horizontal = 8.dp, vertical = 6.dp),
+                    ) {
+                        Checkbox(
+                            checked = replaceUnlisted,
+                            onCheckedChange = { replaceUnlisted = it },
+                            colors = CheckboxDefaults.colors(checkedColor = LinkBlue, checkmarkColor = Color.White),
+                            modifier = Modifier.size(18.dp),
+                        )
+                        Spacer(Modifier.width(6.dp))
+                        Text(
+                            "移除 $staleOldCount 个不在本次上游列表中的旧模型",
+                            fontSize = 12.sp,
+                            color = TextWhite,
+                        )
+                    }
+                }
                 Spacer(Modifier.height(8.dp))
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     CompactDarkInput(
@@ -1581,8 +2203,13 @@ private fun DiscoverModelsPickerDialog(
                                 Spacer(Modifier.width(8.dp))
                                 Column(Modifier.weight(1f)) {
                                     Text(cand.id, fontSize = 13.sp, fontFamily = FontFamily.Monospace, color = TextWhite, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                    if (cand.name.isNotBlank() && cand.name != cand.id) {
-                                        Text(cand.name, fontSize = 11.5.sp, color = TextGray, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    val sub = buildList {
+                                        if (cand.name.isNotBlank() && cand.name != cand.id) add(cand.name)
+                                        cand.contextWindow?.takeIf { it > 0L }?.let { add(formatCapacityText(it)) }
+                                        if (cand.inputModalities?.contains("image") == true) add("视觉")
+                                    }.joinToString(" · ")
+                                    if (sub.isNotBlank()) {
+                                        Text(sub, fontSize = 11.5.sp, color = TextGray, maxLines = 1, overflow = TextOverflow.Ellipsis)
                                     }
                                 }
                             }
@@ -1593,11 +2220,11 @@ private fun DiscoverModelsPickerDialog(
         },
         confirmButton = {
             Button(
-                onClick = { onConfirm(selectedIds) },
-                enabled = selectedIds.isNotEmpty() || existingRows.isEmpty(),
+                onClick = { onConfirm(selectedIds, replaceUnlisted) },
+                enabled = selectedIds.isNotEmpty() || existingRows.isEmpty() || replaceUnlisted,
                 colors = ButtonDefaults.buttonColors(containerColor = LinkBlue),
             ) {
-                Text("更新列表 (${selectedIds.size})")
+                Text("同步列表 (${selectedIds.size})")
             }
         },
         dismissButton = {

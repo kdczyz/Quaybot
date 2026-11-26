@@ -1,6 +1,7 @@
 package com.dsh.remote.ui
 
 import android.app.Application
+import android.content.Intent
 import android.graphics.BitmapFactory
 import android.net.Uri
 import android.provider.OpenableColumns
@@ -23,14 +24,20 @@ import com.dsh.remote.gateway.gatewayAuthority
 import com.dsh.remote.gateway.normalizeGatewayUrlAndToken
 import com.dsh.remote.net.GatewayHttpClient
 import com.dsh.remote.net.MemoryCookieJar
+import com.dsh.remote.notify.DshKeepAliveService
+import com.dsh.remote.notify.DshNotificationManager
+import com.dsh.remote.notify.NotificationPreferences
 import com.dsh.remote.ssh.KnownHostsStore
 import com.dsh.remote.ssh.SshTunnelConnector
 import com.dsh.remote.store.SecureGatewayStore
 import com.dsh.remote.ui.screens.chat.AttachmentUploadStatus
 import com.dsh.remote.ui.screens.chat.PendingComposerAttachment
-import com.dsh.remote.ui.screens.chat.resolveCanonicalSlashCommand
+import com.dsh.remote.ui.screens.chat.SlashDispatch
+import com.dsh.remote.ui.screens.chat.SlashRoute
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
@@ -58,6 +65,90 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
      */
     var lanBridgeEnabled by mutableStateOf(prefs.getBoolean("lan_bridge_enabled", false))
         private set
+
+    /** 手机原生系统通知偏好设置（默认全开，实时持久化）。 */
+    var notificationPrefs by mutableStateOf(DshNotificationManager.loadPrefs(app))
+        private set
+
+    /** 当前系统是否已授予本应用通知权限。 */
+    var hasNotificationPermission by mutableStateOf(DshNotificationManager.hasNotificationPermission(app))
+        private set
+
+    private var notificationCollectJob: Job? = null
+    private var sessionTrackJob: Job? = null
+    @Volatile private var pendingNotificationSessionId: String? = null
+
+    init {
+        DshNotificationManager.ensureChannels(app)
+    }
+
+    fun refreshNotificationPermission() {
+        hasNotificationPermission = DshNotificationManager.hasNotificationPermission(getApplication())
+    }
+
+    fun updateNotificationPrefs(transform: (NotificationPreferences) -> NotificationPreferences) {
+        val next = transform(notificationPrefs)
+        notificationPrefs = next
+        DshNotificationManager.savePrefs(getApplication(), next)
+        if (!next.enabled || !next.backgroundKeepAlive) {
+            DshKeepAliveService.stop(getApplication())
+        }
+    }
+
+    fun sendTestNotification() {
+        val app = getApplication<Application>()
+        refreshNotificationPermission()
+        if (!hasNotificationPermission) {
+            actionMessage = "尚未开启系统通知权限，请先点击上方按钮授权"
+            actionUndo = null
+            return
+        }
+        val sid = activeLive?.sessionId.orEmpty()
+        val host = _lastEntry?.name.orEmpty()
+        val ok = DshNotificationManager.sendTestNotification(app, sessionId = sid, hostName = host)
+        actionMessage = if (ok) "已发送测试通知，请查看手机通知栏" else "测试通知发送失败，请检查系统通知设置"
+        actionUndo = null
+    }
+
+    fun openSystemNotificationSettings() {
+        DshNotificationManager.openSystemNotificationSettings(getApplication())
+    }
+
+    /** 处理点击系统通知栏跳转回 App 的 Intent，直达对应会话并清理该会话通知。 */
+    fun handleNotificationIntent(intent: Intent?) {
+        val sid = intent?.getStringExtra(DshNotificationManager.EXTRA_SESSION_ID)
+            ?.takeIf { it.isNotBlank() } ?: return
+        DshNotificationManager.clearSessionNotifications(getApplication(), sid)
+        val live = activeLive
+        if (live != null) {
+            pendingNotificationSessionId = null
+            openHistorical(sid)
+        } else {
+            pendingNotificationSessionId = sid
+        }
+    }
+
+    private fun bindLiveNotifications(live: LiveSession, hostName: String) {
+        notificationCollectJob?.cancel()
+        sessionTrackJob?.cancel()
+        val app = getApplication<Application>()
+        notificationCollectJob = viewModelScope.launch(Dispatchers.IO) {
+            live.notificationEvents.collect { ev ->
+                DshNotificationManager.postEvent(
+                    context = app,
+                    event = ev.copy(hostName = ev.hostName.ifBlank { hostName }),
+                )
+            }
+        }
+        sessionTrackJob = viewModelScope.launch(Dispatchers.IO) {
+            live.sessionIdFlow.collect { sid ->
+                DshNotificationManager.activeSessionId = sid
+                if (DshNotificationManager.isAppInForeground && sid.isNotBlank()) {
+                    DshNotificationManager.clearSessionNotifications(app, sid)
+                }
+            }
+        }
+    }
 
     fun updateLanBridgeEnabled(enabled: Boolean) {
         if (lanBridgeEnabled == enabled) return
@@ -492,10 +583,24 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
                     return@launch
                 }
                 activeLive = live
+                bindLiveNotifications(live, entry.name)
                 prefs.edit().putString("lastEntryId", entry.id).apply()
                 _lastEntry = entry
                 showPicker = false
                 showConnectedBanner(entry.name)
+
+                val notifSid = pendingNotificationSessionId?.takeIf { it.isNotBlank() }
+                if (notifSid != null) {
+                    pendingNotificationSessionId = null
+                    val openedTarget = withTimeoutOrNull(45_000) {
+                        live.openSession(notifSid, onLocalReady = { connectingStatus = null })
+                    } ?: false
+                    if (openedTarget && live.sessionId.isNotBlank()) {
+                        prefs.edit().putString("lastSessionId_${entry.id}", live.sessionId).apply()
+                        refreshPermission()
+                        return@launch
+                    }
+                }
 
                 val savedSid = prefs.getString("lastSessionId_${entry.id}", null)
                 if (freshSession) {
@@ -750,6 +855,12 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
         accountAuthStatus = null
         val prev = activeLive
         activeLive = null
+        notificationCollectJob?.cancel()
+        notificationCollectJob = null
+        sessionTrackJob?.cancel()
+        sessionTrackJob = null
+        DshNotificationManager.activeSessionId = ""
+        DshKeepAliveService.stop(getApplication())
         prev?.close()
         runtimeLaunchToken = null
         modelCatalog.value = null
@@ -825,7 +936,15 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
      */
     private var resumeJob: kotlinx.coroutines.Job? = null
     fun onAppResumed() {
+        val app = getApplication<Application>()
+        DshNotificationManager.isAppInForeground = true
+        refreshNotificationPermission()
+        DshKeepAliveService.stop(app)
         val live = activeLive ?: return
+        if (live.sessionId.isNotBlank()) {
+            DshNotificationManager.activeSessionId = live.sessionId
+            DshNotificationManager.clearSessionNotifications(app, live.sessionId)
+        }
         if (!inChat) return
         // 合并短时间内多次 resume，避免重复自愈
         resumeJob?.cancel()
@@ -834,9 +953,18 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    /** 退后台或系统准备回收前，立刻把当前未结算交互卡片、待办清单与会话消息落盘。 */
+    /** 退后台或系统准备回收前，立刻把当前未结算交互卡片、待办清单与会话消息落盘，并按需挂载后台连接保活服务。 */
     fun onAppBackgrounded() {
+        val app = getApplication<Application>()
+        DshNotificationManager.isAppInForeground = false
         val live = activeLive ?: return
+        val runningCount = live.sessionsFlow.value.count { it.running }
+            .coerceAtLeast(if (live.runningFlow.value) 1 else 0)
+        DshKeepAliveService.startOrUpdate(
+            context = app,
+            hostName = _lastEntry?.name.orEmpty(),
+            runningCount = runningCount,
+        )
         viewModelScope.launch(kotlinx.coroutines.Dispatchers.IO) {
             runCatching { live.saveCache() }
         }
@@ -1059,27 +1187,37 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
     var settingsChangedElsewhere by mutableStateOf(false)
         private set
     private var settingsWatchDispose: (() -> Unit)? = null
+    private var settingsWatchDebounceJob: Job? = null
     private var settingsFetchJob: Job? = null
     @Volatile private var settingsFetchGeneration = 0
 
-    /** 进入设置页：拉一次 + 订阅 settings/document-updated 等事件；重复进入不会叠加订阅。 */
+    /** 进入设置页：静默保活同步 + 防抖订阅 `settings/document-updated` 等事件，避免刷新闪烁。 */
     fun startSettingsSync() {
         val live = activeLive ?: run {
             settingsSyncStatus = "离线（显示本地快照，可能过期）"
             return
         }
         settingsWatchDispose?.invoke()
+        settingsWatchDebounceJob?.cancel()
         settingsWatchDispose = live.watchSettingsChanges {
-            settingsChangedElsewhere = true
-            refreshDshSettings(announceChange = false)
-            refreshDshAccount()
+            // 远端事件常成批到达（settings/document-updated + credentials + adapters），合并防抖且无感刷新
+            settingsWatchDebounceJob?.cancel()
+            settingsWatchDebounceJob = viewModelScope.launch(kotlinx.coroutines.Dispatchers.IO) {
+                kotlinx.coroutines.delay(90)
+                settingsChangedElsewhere = false
+                refreshDshSettings(announceChange = false, silent = dshSettings != null)
+                refreshDshAccount()
+                loadModelCatalog()
+            }
         }
-        refreshDshSettings()
+        refreshDshSettings(announceChange = true, silent = dshSettings != null)
         refreshDshAccount()
     }
 
     fun stopSettingsSync() {
         flushPendingSettingsNow()
+        settingsWatchDebounceJob?.cancel()
+        settingsWatchDebounceJob = null
         settingsWatchDispose?.invoke()
         settingsWatchDispose = null
     }
@@ -1113,7 +1251,7 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
     private fun loadSavedUiPrefs() = DshSettingsSnapshot.UiPreferences(
         appearance = prefs.getString("ui_appearance", "light") ?: "light",
         fontSize = prefs.getInt("ui_font_size", 14).coerceIn(10, 22),
-        codeFontSize = prefs.getInt("ui_code_font_size", 12).coerceIn(10, 16),
+        codeFontSize = prefs.getInt("ui_code_font_size", 12).coerceIn(10, 20),
         terminalFontSize = prefs.getInt("ui_terminal_font_size", 13).coerceIn(10, 20),
         textFontFamily = prefs.getString("ui_text_font_family", "").orEmpty(),
         transcriptView = prefs.getString("ui_transcript_view", "detailed") ?: "detailed",
@@ -1151,20 +1289,24 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
 
     private fun syncUiPrefsFromSnapshot(parsed: DshSettingsSnapshot.Value) {
         val server = DshSettingsSnapshot.extractUiPreferences(parsed)
-        val hasThemeNs = parsed.find("ui-theme") != null
+        val themeVal = parsed.find("ui-theme")?.value
+        val hasThemeNs = themeVal != null
         val merged = server.copy(
-            appearance = if (hasThemeNs && parsed.find("ui-theme")?.value?.containsKey("preference") == true) {
+            appearance = if (hasThemeNs && themeVal.containsKey("preference")) {
                 server.appearance
             } else uiPrefs.appearance,
-            fontSize = if (hasThemeNs && parsed.find("ui-theme")?.value?.containsKey("fontSize") == true) {
+            fontSize = if (hasThemeNs && themeVal.containsKey("fontSize")) {
                 server.fontSize
             } else uiPrefs.fontSize,
-            codeFontSize = if (hasThemeNs && parsed.find("ui-theme")?.value?.containsKey("codeFontSize") == true) {
+            codeFontSize = if (hasThemeNs && themeVal.containsKey("codeFontSize")) {
                 server.codeFontSize
             } else uiPrefs.codeFontSize,
-            terminalFontSize = if (hasThemeNs && parsed.find("ui-theme")?.value?.containsKey("terminalFontSize") == true) {
+            terminalFontSize = if (hasThemeNs && themeVal.containsKey("terminalFontSize")) {
                 server.terminalFontSize
             } else uiPrefs.terminalFontSize,
+            textFontFamily = if (hasThemeNs && themeVal.containsKey("textFontFamily")) {
+                server.textFontFamily
+            } else uiPrefs.textFontFamily,
         )
         saveUiPrefsLocal(merged)
         parsed.busyEnterMode()?.let {
@@ -1187,7 +1329,7 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
             "ui-theme" -> when (key) {
                 "preference" -> strVal?.let { p.copy(appearance = it) } ?: p
                 "fontSize" -> intVal?.let { p.copy(fontSize = it.coerceIn(10, 22)) } ?: p
-                "codeFontSize" -> intVal?.let { p.copy(codeFontSize = it.coerceIn(10, 16)) } ?: p
+                "codeFontSize" -> intVal?.let { p.copy(codeFontSize = it.coerceIn(10, 20)) } ?: p
                 "terminalFontSize" -> intVal?.let { p.copy(terminalFontSize = it.coerceIn(10, 20)) } ?: p
                 "textFontFamily" -> strVal?.let { p.copy(textFontFamily = it) } ?: p
                 else -> p
@@ -1285,7 +1427,7 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     /** 用户点横幅“重新加载”或下拉刷新：先拉主配置并按 `syncingKeys` 保护合并，再并行拉目录。 */
-    fun refreshDshSettings(announceChange: Boolean = true): Boolean {
+    fun refreshDshSettings(announceChange: Boolean = true, silent: Boolean = false): Boolean {
         val live = activeLive ?: run {
             settingsSyncStatus = "离线（显示本地快照）"
             return false
@@ -1293,12 +1435,16 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
         settingsFetchJob?.cancel()
         val gen = ++settingsFetchGeneration
         settingsFetchJob = viewModelScope.launch(kotlinx.coroutines.Dispatchers.IO) {
-            settingsSyncStatus = "同步中…"
+            if (!silent || dshSettings == null) {
+                settingsSyncStatus = "同步中…"
+            }
             val raw = withTimeoutOrNull(8_000) { live.fetchDshSettings() }
             if (gen != settingsFetchGeneration) return@launch
             val parsed = raw?.let { DshSettingsSnapshot.parse(it) }
             if (parsed == null) {
-                settingsSyncStatus = "已连接（部分配置仅本地生效）"
+                if (!silent || dshSettings == null) {
+                    settingsSyncStatus = "已连接（部分配置仅本地生效）"
+                }
             } else {
                 applyServerSettingsPreservingSyncing(parsed)
                 val hasDirty = syncingSettingMap.isNotEmpty() || synchronized(pendingDebounceLock) { pendingDebounceMap.isNotEmpty() }
@@ -1310,7 +1456,7 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
 
             // 并行拉取提供商目录、内置插件清单、插件包（带 syncingKeys 保护）、Agent 预设与凭据状态
             coroutineScope {
-                val dirDef = async { withTimeoutOrNull(6_000) { live.fetchProviderDirectory() } ?: emptyList() }
+                val dirDef = async { withTimeoutOrNull(6_000) { live.fetchProviderDirectory() } }
                 val invDef = async { withTimeoutOrNull(6_000) { live.fetchPluginInventory() } }
                 val bundlesDef = async { withTimeoutOrNull(10_000) { live.fetchPluginBundles() } }
                 val preDef = async { withTimeoutOrNull(6_000) { live.fetchAgentPresets() } ?: emptyList() }
@@ -1320,7 +1466,7 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
                 val bundles = bundlesDef.await()
                 val presets = preDef.await()
                 if (gen != settingsFetchGeneration) return@coroutineScope
-                if (dir.isNotEmpty()) providerDirectory = dir
+                if (dir != null) providerDirectory = dir
                 if (inv != null) pluginInventory = mergeInventoryPreservingSyncing(inv)
                 if (bundles != null) {
                     if (bundles.officialBundles.isNotEmpty() || officialBundles.isEmpty()) {
@@ -1331,7 +1477,7 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
                 if (presets.isNotEmpty()) agentPresets = presets
 
                 val extraRefs = buildList {
-                    dir.forEach { p ->
+                    dir.orEmpty().forEach { p ->
                         val derived = p.provider.uppercase().replace(Regex("[^A-Z0-9]+"), "_") + "_API_KEY"
                         add(derived)
                     }
@@ -1568,7 +1714,7 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
                     r.onSuccess {
                         val hasMorePending = syncingSettingMap.isNotEmpty() || synchronized(pendingDebounceLock) { pendingDebounceMap.isNotEmpty() }
                         if (!hasMorePending) {
-                            refreshDshSettings(announceChange = false)
+                            refreshDshSettings(announceChange = false, silent = true)
                             loadModelCatalog()
                         }
                         actionMessage = "配置已保存"
@@ -1590,12 +1736,221 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    /**
+     * 串行保存提供商配置与 API 凭据，防止凭据写入与 `settings/mutate` 并发竞态。
+     */
+    fun saveProviderConfig(
+        ns: String,
+        ops: List<Triple<String, List<String>, kotlinx.serialization.json.JsonElement?>>,
+        credRef: String = "",
+        newKey: String = "",
+        clearKey: Boolean = false,
+        onDone: ((Boolean) -> Unit)? = null,
+    ) {
+        val snapBefore = dshSettings
+        val preNs = if (ns.isNotBlank()) resolveSettingsNamespace(ns, snapBefore) else ""
+        val seq = settingMutationSeq.incrementAndGet()
+        dshSettingEpoch.incrementAndGet()
+
+        var optimisticSnap = snapBefore
+        val keysAndEntries = mutableListOf<Pair<SettingSyncKey, PendingSettingMutation>>()
+        if (preNs.isNotBlank() && ops.isNotEmpty()) {
+            ops.forEach { (kind, p, v) ->
+                val resolvedP = resolveSettingsPath(preNs, p, optimisticSnap)
+                val key = SettingSyncKey(preNs, resolvedP)
+                val entry = PendingSettingMutation(preNs, resolvedP, kind, v, seq)
+                keysAndEntries += key to entry
+                if (kind == "set" && v != null) {
+                    optimisticSnap = DshSettingsSnapshot.withUpdatedValue(
+                        optimisticSnap, preNs, resolvedP, v, bumpRevision = true,
+                    )
+                } else if (kind == "unset") {
+                    optimisticSnap = DshSettingsSnapshot.withUnsetValue(
+                        optimisticSnap, preNs, resolvedP, bumpRevision = true,
+                    )
+                }
+            }
+            dshSettings = optimisticSnap
+        }
+
+        val live = activeLive ?: run {
+            onDone?.invoke(false)
+            return
+        }
+        synchronized(pendingDebounceLock) {
+            for ((k, e) in keysAndEntries) {
+                syncingSettingMap[k] = e
+                pendingDebounceMap.remove(k)
+            }
+        }
+        viewModelScope.launch(kotlinx.coroutines.Dispatchers.IO) {
+            settingsSaving = true
+            try {
+                flushPendingSettingsToGateway()
+                settingsWriteMutex.withLock {
+                    if (clearKey && credRef.isNotBlank()) {
+                        live.unsetCredential(credRef).onFailure { e ->
+                            actionMessage = "凭据清除失败：${e.message}"
+                            actionUndo = null
+                        }
+                    } else if (newKey.isNotBlank() && credRef.isNotBlank()) {
+                        val credRes = live.setCredential(credRef, newKey.trim())
+                        if (credRes.isFailure) {
+                            for ((k, e) in keysAndEntries) {
+                                syncingSettingMap.entries.removeAll { it.key == k && it.value.seqGen <= e.seqGen }
+                            }
+                            actionMessage = "凭据保存失败：${credRes.exceptionOrNull()?.message}"
+                            actionUndo = null
+                            onDone?.invoke(false)
+                            return@withLock
+                        }
+                    }
+
+                    var allOk = true
+                    if (preNs.isNotBlank() && ops.isNotEmpty()) {
+                        var snap = dshSettings ?: withTimeoutOrNull(5_000) { live.fetchDshSettings() }?.let { raw ->
+                            DshSettingsSnapshot.parse(raw).also { applyServerSettingsPreservingSyncing(it) }
+                        }
+                        val resolvedNs = resolveSettingsNamespace(ns, snap)
+                        var rev = snap?.find(resolvedNs)?.revision
+                        var r = live.mutateSettings(resolvedNs, ops, rev)
+                        val errStr = r.exceptionOrNull()?.message.orEmpty()
+                        if (r.isFailure && errStr.contains("conflict", ignoreCase = true)) {
+                            val latestSnap = withTimeoutOrNull(5_000) { live.fetchDshSettings() }?.let { raw ->
+                                DshSettingsSnapshot.parse(raw)
+                            }
+                            rev = latestSnap?.find(resolvedNs)?.revision
+                            r = live.mutateSettings(resolvedNs, ops, rev)
+                        }
+                        r.onFailure { e ->
+                            allOk = false
+                            withTimeoutOrNull(5_000) { live.fetchDshSettings() }?.let { raw ->
+                                applyServerSettingsPreservingSyncing(DshSettingsSnapshot.parse(raw))
+                            }
+                            actionMessage = "保存失败：${e.message ?: e.javaClass.simpleName}"
+                            actionUndo = null
+                        }
+                    }
+
+                    for ((k, e) in keysAndEntries) {
+                        syncingSettingMap.entries.removeAll { it.key == k && it.value.seqGen <= e.seqGen }
+                    }
+                    if (credRef.isNotBlank()) {
+                        val updatedCred = withTimeoutOrNull(4_000) { live.describeCredentials(listOf(credRef)) }.orEmpty()
+                        if (updatedCred.isNotEmpty()) dshCredentials = dshCredentials + updatedCred
+                    }
+                    if (allOk) {
+                        refreshDshSettings(announceChange = false, silent = true)
+                        loadModelCatalog()
+                        actionMessage = "配置已保存"
+                        actionUndo = null
+                    }
+                    onDone?.invoke(allOk)
+                }
+            } finally {
+                val stillDirty = syncingSettingMap.isNotEmpty() || synchronized(pendingDebounceLock) { pendingDebounceMap.isNotEmpty() }
+                if (!stillDirty) settingsSaving = false
+            }
+        }
+    }
+
+    /**
+     * 串行移除模型提供商：先清除配置路由，再清除凭据，最后刷新目录与可用模型列表，避免已删渠道模型残留。
+     */
+    fun removeProviderConfig(
+        provider: String,
+        settingsNs: String,
+        settingsPath: List<String>,
+        credRef: String,
+    ) {
+        val snapBefore = dshSettings
+        val preNs = if (settingsNs.isNotBlank()) resolveSettingsNamespace(settingsNs, snapBefore) else ""
+        val seq = settingMutationSeq.incrementAndGet()
+        dshSettingEpoch.incrementAndGet()
+
+        val resolvedPath = if (preNs.isNotBlank() && settingsPath.isNotEmpty()) {
+            resolveSettingsPath(preNs, settingsPath, snapBefore)
+        } else {
+            settingsPath
+        }
+        val syncKey = if (preNs.isNotBlank() && resolvedPath.isNotEmpty()) SettingSyncKey(preNs, resolvedPath) else null
+        val pendingEntry = syncKey?.let { PendingSettingMutation(preNs, resolvedPath, "unset", null, seq) }
+
+        if (preNs.isNotBlank() && resolvedPath.isNotEmpty()) {
+            dshSettings = DshSettingsSnapshot.withUnsetValue(snapBefore, preNs, resolvedPath, bumpRevision = true)
+        }
+        if (credRef.isNotBlank()) {
+            dshCredentials = dshCredentials.toMutableMap().apply {
+                val cur = get(credRef)
+                if (cur != null) put(credRef, cur.copy(configured = false, masked = ""))
+            }
+        }
+        if (provider.isNotBlank()) {
+            providerDirectory = providerDirectory.map { item ->
+                if (item.provider == provider) item.copy(active = false) else item
+            }
+            modelCatalog.value = modelCatalog.value?.filterNot { it.provider == provider }
+        }
+
+        val live = activeLive ?: return
+        if (syncKey != null && pendingEntry != null) {
+            synchronized(pendingDebounceLock) {
+                syncingSettingMap[syncKey] = pendingEntry
+                pendingDebounceMap.remove(syncKey)
+            }
+        }
+        viewModelScope.launch(kotlinx.coroutines.Dispatchers.IO) {
+            settingsSaving = true
+            try {
+                flushPendingSettingsToGateway()
+                settingsWriteMutex.withLock {
+                    if (preNs.isNotBlank() && resolvedPath.isNotEmpty()) {
+                        var snap = dshSettings ?: withTimeoutOrNull(5_000) { live.fetchDshSettings() }?.let { raw ->
+                            DshSettingsSnapshot.parse(raw).also { applyServerSettingsPreservingSyncing(it) }
+                        }
+                        val resolvedNs = resolveSettingsNamespace(settingsNs, snap)
+                        var rev = snap?.find(resolvedNs)?.revision
+                        val unsetOps = listOf(Triple("unset", resolvedPath, null))
+                        var r = live.mutateSettings(resolvedNs, unsetOps, rev)
+                        if (r.isFailure && r.exceptionOrNull()?.message.orEmpty().contains("conflict", ignoreCase = true)) {
+                            val latestSnap = withTimeoutOrNull(5_000) { live.fetchDshSettings() }?.let { raw ->
+                                DshSettingsSnapshot.parse(raw)
+                            }
+                            rev = latestSnap?.find(resolvedNs)?.revision
+                            r = live.mutateSettings(resolvedNs, unsetOps, rev)
+                        }
+                        r.onFailure { e ->
+                            actionMessage = "删除提供商失败：${e.message ?: e.javaClass.simpleName}"
+                            actionUndo = null
+                        }
+                    }
+                    if (credRef.isNotBlank()) {
+                        live.unsetCredential(credRef)
+                        val updated = withTimeoutOrNull(4_000) { live.describeCredentials(listOf(credRef)) }.orEmpty()
+                        if (updated.isNotEmpty()) dshCredentials = dshCredentials + updated
+                    }
+                    if (syncKey != null && pendingEntry != null) {
+                        syncingSettingMap.entries.removeAll { it.key == syncKey && it.value.seqGen <= pendingEntry.seqGen }
+                    }
+                    refreshDshSettings(announceChange = false, silent = true)
+                    loadModelCatalog()
+                    actionMessage = "已移除提供商"
+                    actionUndo = null
+                }
+            } finally {
+                val stillDirty = syncingSettingMap.isNotEmpty() || synchronized(pendingDebounceLock) { pendingDebounceMap.isNotEmpty() }
+                if (!stillDirty) settingsSaving = false
+            }
+        }
+    }
+
     fun saveCredential(ref: String, secret: String) {
         val live = activeLive ?: return
         viewModelScope.launch(kotlinx.coroutines.Dispatchers.IO) {
             live.setCredential(ref, secret).onSuccess {
                 dshCredentials = dshCredentials + live.describeCredentials(listOf(ref))
-                refreshDshSettings(announceChange = false)
+                refreshDshSettings(announceChange = false, silent = true)
+                loadModelCatalog()
                 actionMessage = "凭据 $ref 已保存"
                 actionUndo = null
             }.onFailure { e ->
@@ -1610,7 +1965,8 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch(kotlinx.coroutines.Dispatchers.IO) {
             live.unsetCredential(ref).onSuccess {
                 dshCredentials = dshCredentials + live.describeCredentials(listOf(ref))
-                refreshDshSettings(announceChange = false)
+                refreshDshSettings(announceChange = false, silent = true)
+                loadModelCatalog()
                 actionMessage = "凭据 $ref 已清除"
                 actionUndo = null
             }.onFailure { e ->
@@ -1963,6 +2319,9 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
 
     override fun onCleared() {
         stopSettingsSync()
+        notificationCollectJob?.cancel()
+        sessionTrackJob?.cancel()
+        DshKeepAliveService.stop(getApplication())
         super.onCleared()
     }
 
@@ -2426,20 +2785,54 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
         }.getOrNull()
     }
 
+    /**
+     * 执行服务端斜杠指令（浮层点击「无需参数」的条目、内置快捷入口都走这里）。
+     * 失败时若报错像是「缺参数 / 用法」，把 `/名称 ` 回填到输入框，用户补完参数直接回车即可，
+     * 不用重新手打整行（浮层点击 → 回填 → 发送 的闭环）。
+     */
     fun executeSlashCommand(line: String) {
         val live = activeLive ?: return
-        val canonical = resolveCanonicalSlashCommand(line, live.commandsFlow.value)
+        val decision = SlashDispatch.classify(line, live.commandNames(), live.skillNames())
+        val canonical = decision.line
         viewModelScope.launch(Dispatchers.IO) {
             live.executeCommand(canonical)
                 .onSuccess { msg ->
                     actionMessage = msg
                     actionUndo = null
+                    // /skills import、/rules … 这类会改变目录的指令执行完立刻让浮层失效
+                    live.invalidateSlashCatalog()
+                    runCatching { live.refreshSlashCatalog(force = true) }
                 }
                 .onFailure { err ->
-                    actionMessage = "指令失败：${err.message ?: "未知错误"}"
+                    val text = err.message ?: "未知错误"
+                    actionMessage = commandFailureMessage(err)
                     actionUndo = null
+                    if (err !is LiveSession.CommandRejected && SlashDispatch.wantsArgumentCompletion(text)) {
+                        _composerDraft.value = canonical.substringBefore(' ').trimEnd() + " "
+                    }
                 }
         }
+    }
+
+    /** 输入框草稿回填（指令缺参数时用）：GatewayApp 观察后写入输入框并清空。 */
+    private val _composerDraft = MutableStateFlow<String?>(null)
+    val composerDraft: StateFlow<String?> = _composerDraft
+    fun clearComposerDraft() { _composerDraft.value = null }
+
+    /**
+     * 指令失败提示：区分「没发出去」与「服务端执行后给了失败结论」。
+     * - [LiveSession.CommandRejected]：指令已送达、handler 报错 → 只展示它的结论（已知文案汉化）；
+     * - 其它（RpcError / ProtocolException / 网络）：才是真正的发送失败。
+     */
+    private fun commandFailureMessage(err: Throwable): String = when (err) {
+        is LiveSession.CommandRejected -> com.dsh.remote.gateway.CommandResultText.humanize(err.text)
+        else -> "指令发送失败：${err.message ?: err.javaClass.simpleName}"
+    }
+
+    /** 打开 `/` 浮层时刷新服务端目录（命令 + 用户可调用 skills，1.2s 节流）。 */
+    fun refreshSlashCatalog() {
+        val live = activeLive ?: return
+        viewModelScope.launch(Dispatchers.IO) { runCatching { live.refreshSlashCatalog() } }
     }
 
     fun submitSessionFeedback(category: String, note: String) {
@@ -2472,35 +2865,96 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
         val files = stagedAttachments.mapNotNull { it.file }
 
         if (trimmed.startsWith("/")) {
-            val canonical = resolveCanonicalSlashCommand(trimmed, live.commandsFlow.value)
-            val ws = canonical.indexOfFirst { it.isWhitespace() }
-            val cmdName = if (ws < 0) canonical.substring(1) else canonical.substring(1, ws)
-            val hasArgs = ws >= 0 && canonical.substring(ws).isNotBlank()
-            when {
-                cmdName == "file" && !hasArgs -> { onPickFile(); return true }
-                cmdName == "model" && !hasArgs -> { onOpenModel(); return true }
-                cmdName == "permission" && !hasArgs -> { onOpenPermission(); return true }
-                cmdName == "feedback" && !hasArgs -> { onOpenFeedback(); return true }
+            // 分派规则对齐官方两个 `/` 来源：本地弹窗 → 服务端指令 → 其余按普通消息发送
+            // （含用户可调用 skill 与目录里没有的 token，见 SlashDispatch 文档）。
+            val decision = SlashDispatch.classify(trimmed, live.commandNames(), live.skillNames())
+            if (decision.route == SlashRoute.LOCAL_UI && !decision.hasArgs) {
+                when (decision.name) {
+                    "file" -> { onPickFile(); return true }
+                    "model" -> { onOpenModel(); return true }
+                    "permission" -> { onOpenPermission(); return true }
+                    "feedback" -> { onOpenFeedback(); return true }
+                }
             }
-            val acceptsAttachments = cmdName == "goal" || cmdName == "plan" ||
-                live.commandsFlow.value.firstOrNull { it.name == cmdName }?.supportsAttachments == true
-            if ((images.isNotEmpty() || files.isNotEmpty()) && (!acceptsAttachments || images.isNotEmpty())) {
-                actionMessage = "/$cmdName 不支持当前附件，请先移除附件"
-                actionUndo = null
-                return false
+            if (decision.route == SlashRoute.LOCAL_UI) {
+                // `/permission read-only` 这种带参数的本地指令直接执行，不弹窗
+                clearPendingAttachments()
+                viewModelScope.launch(Dispatchers.IO) {
+                    live.executeCommand(decision.line, files)
+                        .onSuccess { msg -> if (msg.isNotBlank()) { actionMessage = msg; actionUndo = null } }
+                        .onFailure { err -> actionMessage = commandFailureMessage(err); actionUndo = null }
+                }
+                return true
             }
+            if (decision.route == SlashRoute.COMMAND) {
+                val acceptsAttachments = decision.name == "goal" || decision.name == "plan" ||
+                    live.commandsFlow.value.firstOrNull { it.name == decision.name }?.supportsAttachments == true
+                if ((images.isNotEmpty() || files.isNotEmpty()) && (!acceptsAttachments || images.isNotEmpty())) {
+                    actionMessage = "/${decision.name} 不支持当前附件，请先移除附件"
+                    actionUndo = null
+                    return false
+                }
+                clearPendingAttachments()
+                viewModelScope.launch(Dispatchers.IO) {
+                    // 目录可能是空的（首次连接还没打开过浮层）：先补一次目录再重判，
+                    // 避免把真指令误当消息发出去。
+                    if (live.commandNames().isEmpty()) {
+                        runCatching { live.refreshSlashCatalog(force = true) }
+                    }
+                    val fresh = SlashDispatch.classify(trimmed, live.commandNames(), live.skillNames())
+                    if (fresh.route == SlashRoute.COMMAND) {
+                        live.executeCommand(fresh.line, files)
+                            .onSuccess { msg ->
+                                if (msg.isNotBlank()) { actionMessage = msg; actionUndo = null }
+                                live.invalidateSlashCatalog()
+                            }
+                            .onFailure { err ->
+                                actionMessage = commandFailureMessage(err)
+                                actionUndo = null
+                                if (err !is LiveSession.CommandRejected &&
+                                    SlashDispatch.wantsArgumentCompletion(err.message)
+                                ) {
+                                    _composerDraft.value = fresh.line.substringBefore(' ').trimEnd() + " "
+                                }
+                            }
+                    } else {
+                        // 补完目录发现它不是指令（skill / 普通文本）：按消息发送，而不是卡住。
+                        runCatching { live.prompt(fresh.line, images, files, modeOverride = modeOverride) }
+                            .onFailure { e ->
+                                android.util.Log.e("DshPrompt", "prompt failed", e)
+                                live.notifySendFailed(fresh.line, images, e.message ?: e.javaClass.simpleName, files)
+                            }
+                    }
+                }
+                return true
+            }
+            // route == MESSAGE：skill 引用或未知 token → 作为普通消息发送（官方语义：
+            // 服务端把用户消息里词边界的 `/name` 识别为 skill 手势并注入 <skill_content>）
             clearPendingAttachments()
             viewModelScope.launch(Dispatchers.IO) {
-                live.executeCommand(canonical, files)
-                    .onSuccess { msg ->
-                        if (msg.isNotBlank()) {
-                            actionMessage = msg
-                            actionUndo = null
-                        }
+                var line = decision.line
+                // 目录还没加载（首次连接、没开过浮层）：补一次再判，避免把真指令当消息发给模型
+                if (live.commandNames().isEmpty() && live.skillNames().isEmpty()) {
+                    runCatching { live.refreshSlashCatalog(force = true) }
+                    val fresh = SlashDispatch.classify(trimmed, live.commandNames(), live.skillNames())
+                    if (fresh.route == SlashRoute.COMMAND) {
+                        live.executeCommand(fresh.line, files)
+                            .onSuccess { msg -> if (msg.isNotBlank()) { actionMessage = msg; actionUndo = null } }
+                            .onFailure { err ->
+                                actionMessage = "指令失败：${err.message ?: "未知错误"}"
+                                actionUndo = null
+                                if (SlashDispatch.wantsArgumentCompletion(err.message)) {
+                                    _composerDraft.value = fresh.line.substringBefore(' ').trimEnd() + " "
+                                }
+                            }
+                        return@launch
                     }
-                    .onFailure { err ->
-                        actionMessage = "指令失败：${err.message ?: "未知错误"}"
-                        actionUndo = null
+                    line = fresh.line
+                }
+                runCatching { live.prompt(line, images, files, modeOverride = modeOverride) }
+                    .onFailure { e ->
+                        android.util.Log.e("DshPrompt", "prompt failed", e)
+                        live.notifySendFailed(line, images, e.message ?: e.javaClass.simpleName, files)
                     }
             }
             return true

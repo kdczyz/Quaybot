@@ -23,6 +23,53 @@ class ChatTranscriptTest {
         )
 
     @Test
+    fun `compaction events become a trajectory item with real counts and summary`() {
+        // 取自本机真实会话 session-9944e53d 的 /compact 事件（seq 40 附近）
+        val t = ChatTranscript()
+        t.applySnapshot(
+            listOf(
+                ev(1, "user/message", """{"source":{"kind":"user"},"content":[{"type":"text","text":"检查 ssh"}]}"""),
+                ev(2, "compaction/start", """{"compactionId":"4db6765e-ed80-4e94-ad03-e4f6de325af6","sourceCommandId":"cmd-1b3ced18-4","turn":null}"""),
+                ev(3, "compaction/summary", """
+                    {"compactionId":"4db6765e-ed80-4e94-ad03-e4f6de325af6",
+                     "sourceCommandId":"cmd-1b3ced18-4",
+                     "summary":[{"type":"text","text":"## Primary Request\n- ssh 检查"}],
+                     "shadowedRange":{"start":1,"end":9},
+                     "shadowedSeqs":[1,2,3,4,5,6,7,8,9],
+                     "shadowedTokenCount":6551,
+                     "provider":"custom_82088","model":"workbuddy/cn:hy4flash-free"}
+                """.trimIndent()),
+                ev(4, "compaction/end", """{"compactionId":"4db6765e-ed80-4e94-ad03-e4f6de325af6","sourceCommandId":"cmd-1b3ced18-4","turn":null}"""),
+            ),
+            newCursor = 4, hasMore = false, cwd = "/home/ubuntu", isResync = false,
+        )
+        val cmp = t.items().single { it.kind == ChatTranscript.Kind.Compaction }
+        val info = cmp.compactionInfo
+        assertNotNull(info)
+        assertEquals(9, info!!.itemsCount)
+        assertEquals(6551, info.tokens)
+        assertTrue(info.summary.startsWith("## Primary Request"))
+        assertEquals(false, info.running)
+        assertEquals(false, info.failed)
+    }
+
+    @Test
+    fun `rejected compaction keeps the error and stays expandable`() {
+        val t = ChatTranscript()
+        t.applySnapshot(
+            listOf(
+                ev(1, "compaction/start", """{"compactionId":"12b3647c","sourceCommandId":"cmd-5","turn":null}"""),
+                ev(2, "compaction/end", """{"compactionId":"12b3647c","sourceCommandId":"cmd-5","turn":null,"error":"summary is not smaller than the shadowed content (967 estimated framed tokens >= 902)"}"""),
+            ),
+            newCursor = 2, hasMore = false, cwd = "/home/ubuntu", isResync = false,
+        )
+        val info = t.items().single { it.kind == ChatTranscript.Kind.Compaction }.compactionInfo!!
+        assertTrue(info.failed)
+        assertTrue(info.error.contains("967"))
+        assertEquals(false, info.running)
+    }
+
+    @Test
     fun `synthetic context injection becomes Context item`() {
         val t = ChatTranscript()
         // 真实 DSH 数据：source.kind = time-context
@@ -255,6 +302,30 @@ class ChatTranscriptTest {
         val merged2 = DshCards.mergeCardsList(listOf(projCard), listOf(wfCard), listOf(toolCard))
         assertEquals(1, merged2.size)
         assertEquals("call_real_1", merged2[0].callId)
+    }
+
+    @Test
+    fun `user message carries rpcId and folds duplicate snapshot replay by requestId`() {
+        val t = ChatTranscript()
+        val userEvent = { seq: Int ->
+            ev(seq, "user/message", """{"source":{"kind":"user","rpcId":"req-42"},"content":[{"type":"text","text":"检查日志"}]}""")
+        }
+        t.applySnapshot(
+            listOf(userEvent(10)),
+            newCursor = 10, hasMore = false, cwd = "/home/ubuntu", isResync = false,
+        )
+        val first = t.items().first { it.kind == ChatTranscript.Kind.User }
+        assertEquals("req-42", first.rpcId)
+        assertEquals("u:req-42", first.key)
+
+        // 网关卡顿重连：同一 requestId 的消息在 snapshot 里以不同 seq 再次出现
+        t.applySnapshot(
+            listOf(userEvent(11)),
+            newCursor = 11, hasMore = false, cwd = "/home/ubuntu", isResync = true,
+        )
+        // 仍只有一条 user 行，且是折叠后的稳定 key
+        assertEquals(1, t.items().count { it.kind == ChatTranscript.Kind.User })
+        assertEquals("u:req-42", t.items().first { it.kind == ChatTranscript.Kind.User }.key)
     }
 
     @Test

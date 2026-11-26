@@ -1,8 +1,15 @@
 package com.dsh.remote.ui.screens.chat
 
+import com.dsh.remote.gateway.CommandResultText
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.scrollBy
+import androidx.compose.foundation.interaction.DragInteraction
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -47,6 +54,8 @@ import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
 import com.dsh.remote.ui.md.LocalDshCodeFontSizeSp
 import com.dsh.remote.ui.md.LocalDshFontFamily
+import com.dsh.remote.ui.md.LocalDshLetterSpacingSp
+import com.dsh.remote.ui.md.LocalDshLineHeightMult
 import com.dsh.remote.ui.md.LocalDshTextFontSizeSp
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
@@ -62,6 +71,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -118,6 +128,8 @@ internal fun RemoteMessageList(
     val textSp = DshTheme.textFontSizeSp
     val codeSp = DshTheme.codeFontSizeSp
     val fontFam = DshTheme.fontFamily
+    val letterSp = DshTheme.letterSpacingSp
+    val lineMult = DshTheme.lineHeightMultiplier
     val scheme = if (light) {
         lightColorScheme(
             primary = LinkBlue,
@@ -143,6 +155,8 @@ internal fun RemoteMessageList(
             LocalDshTextFontSizeSp provides textSp,
             LocalDshCodeFontSizeSp provides codeSp,
             LocalDshFontFamily provides fontFam,
+            LocalDshLetterSpacingSp provides letterSp,
+            LocalDshLineHeightMult provides lineMult,
         ) {
             RemoteMessageListContent(
                 live = live,
@@ -239,6 +253,29 @@ private fun RemoteMessageListContent(
         }
         map
     }
+    val turnReferencedImages = remember(flowEntries, deliverablesByTurn, changesSummaries) {
+        val assistantByTurn = LinkedHashMap<Int, MutableList<ChatTranscript.ChatItem>>()
+        for (entry in flowEntries) {
+            if (entry is DshChatModel.FlowEntry.AssistantRow && entry.item.turn >= 1) {
+                assistantByTurn.getOrPut(entry.item.turn) { mutableListOf() }.add(entry.item)
+            }
+        }
+        val allTurns = (assistantByTurn.keys + deliverablesByTurn.keys).distinct()
+        val result = HashMap<Int, List<TurnImageRef>>()
+        for (t in allTurns) {
+            val deliv = deliverablesByTurn[t]
+            val summary = deliv?.changesSeq?.let { changesSummaries[it] }
+            val imgs = extractTurnReferencedImages(
+                assistantItems = assistantByTurn[t].orEmpty(),
+                deliverables = deliv,
+                changesSummary = summary,
+            )
+            if (imgs.isNotEmpty()) {
+                result[t] = imgs
+            }
+        }
+        result
+    }
     val latestTurn = remember(flowEntries) {
         flowEntries.maxOfOrNull {
             when (it) {
@@ -257,8 +294,13 @@ private fun RemoteMessageListContent(
     val expandedTools = remember(live, activeSessionId) { mutableStateMapOf<String, Boolean>() }
     var autoFollow by remember(live) { mutableStateOf(true) }
     var rememberedCount by remember(live) { mutableIntStateOf(0) }
+    // 进会话贴底标记：切换 / 打开会话的那一下，列表状态还停在上一会话的像素位置，
+    // 而缓存快照是一次性整段抵达的。若按「新消息柔和滚动」走 animate，用户进会话会先落在
+    // 中段、再被缓慢拖到底（长历史会话尤其明显）。标记期间所有贴底滚动一律瞬时完成：
+    // 一落到最底部就清掉，恢复与新消息一致的柔和动画。
+    var enterJumpPending by remember(live) { mutableStateOf(true) }
     val density = androidx.compose.ui.platform.LocalDensity.current
-    val bottomThresholdPx = remember(density) { with(density) { 56.dp.roundToPx() } }
+    val bottomThresholdPx = remember(density) { with(density) { ChatBottomThresholdDp.roundToPx() } }
 
     // 仅在用户主动触摸/惯性滑动期间检测视口是否偏离底边，避免流式单帧暴涨导致误关 autoFollow，
     // 同时用户一旦上滑离开底边即刻关闭 autoFollow，绝不在滑动中和用户手势抢夺控制权。
@@ -273,6 +315,15 @@ private fun RemoteMessageListContent(
             } else if (nearBottom && !autoFollow) {
                 autoFollow = true
             }
+        }
+    }
+
+    // 手指真正开始拖动列表（而不是我们自己的 scrollToItem / animateScrollToItem）：
+    // 一上手就放弃「进会话瞬时贴底」，之后完全按普通 autoFollow 规则走，
+    // 绝不在用户上翻历史时把列表拽回底部。
+    LaunchedEffect(listState) {
+        listState.interactionSource.interactions.collect { interaction ->
+            if (interaction is DragInteraction.Start) enterJumpPending = false
         }
     }
 
@@ -301,7 +352,10 @@ private fun RemoteMessageListContent(
 
     LaunchedEffect(activeSessionId) {
         autoFollow = true
-        rememberedCount = flowEntries.size
+        enterJumpPending = true
+        rememberedCount = 0
+        // 这里手上可能还是上一会话的条目（itemsFlow 尚未换血），先瞬时贴一次底，
+        // 真正的落地由下面按 totalRenderCount 重跑的进会话贴底协程完成。
         if (flowEntries.isNotEmpty()) {
             safeScrollTo(listState, flowEntries.lastIndex, animate = false)
         }
@@ -320,13 +374,46 @@ private fun RemoteMessageListContent(
         approvals.size
     val tailTextLen = items.lastOrNull()?.text?.length ?: 0
 
+    // 进会话贴底（与 autoFollow 独立）：只要标记还在、用户没上手拖动，
+    // 每条新抵达的行都瞬时贴底，直到真正落在最下面才把标记交给常规柔和跟随。
+    // 加 12 帧重试是因为缓存快照 / follow 增量可能分片抵达，也可能正好撞上一段旧惯性滑动 ——
+    // 这些情况下 scrollToItem 会被跳过，必须下一帧再补，否则进会话就停在半空。
+    LaunchedEffect(activeSessionId, totalRenderCount, enterJumpPending, sidebarMoving) {
+        if (!enterJumpPending || totalRenderCount <= 0 || sidebarMoving) return@LaunchedEffect
+        var frames = 0
+        while (enterJumpPending && frames < 12) {
+            // 布局里真的排了行才可信：空 layoutInfo 的「贴底」是真空态语义（total<=0 → true），
+            // 拿它清标记会让还没测量的新列表被误判成「已经贴底」，进会话贴底就废了
+            val laidOut = listState.layoutInfo.totalItemsCount
+            if (laidOut > 0 && !listState.isScrollInProgress) {
+                autoFollow = true
+                rememberedCount = totalRenderCount
+                safeScrollTo(listState, laidOut - 1, animate = false)
+                // 只有「条目已全部排进来」且「确实落在最下面」才算完成，否则下一轮/下一帧再补
+                if (enterJumpLanded(
+                        laidOutCount = laidOut,
+                        totalRenderCount = totalRenderCount,
+                        nearBottom = isLazyListNearBottom(listState.layoutInfo, bottomThresholdPx),
+                    )
+                ) {
+                    enterJumpPending = false
+                    return@LaunchedEffect
+                }
+            }
+            frames++
+            withFrameNanos { }
+        }
+    }
+
     LaunchedEffect(totalRenderCount, tailTextLen, autoFollow, sidebarMoving) {
         if (!autoFollow || totalRenderCount <= 0 || sidebarMoving || listState.isScrollInProgress) return@LaunchedEffect
         val last = totalRenderCount - 1
         val isNewRow = totalRenderCount > rememberedCount
         rememberedCount = totalRenderCount
-        // 新增一条独立消息时柔和滚动；流式逐字变长时用 dispatchRawDelta 仅推进换行溢出像素，零打断手势
-        safeScrollTo(listState, last, animate = isNewRow && rememberedCount > 1 && !running)
+        // 新增一条独立消息时柔和滚动；流式逐字变长时用 dispatchRawDelta 仅推进换行溢出像素，零打断手势。
+        // 进会话贴底期间一律瞬时（`enterJumpPending`），且不做提前 return ——
+        // 万一进会话协程没能在窗口内落地，这里的流式跟随也不能被饿死。
+        safeScrollTo(listState, last, animate = isNewRow && rememberedCount > 1 && !running && !enterJumpPending)
     }
 
     // 追踪主聊天视口当前停留的消息轮次与 seq，供右侧轨迹侧边栏打开时自动定位（不以 flowEntries 为 key，避免流式每 50ms 重启协程）
@@ -477,6 +564,23 @@ private fun RemoteMessageListContent(
                 )
                 Spacer(Modifier.height(8.dp))
             }
+            val turnImages: List<TurnImageRef> = when {
+                entryTurn >= 1 && tailEntryIdxByTurn[entryTurn] == idx ->
+                    turnReferencedImages[entryTurn].orEmpty()
+                entryTurn <= 0 && entry is DshChatModel.FlowEntry.AssistantRow ->
+                    remember(entry.item.key, entry.item.text, entry.item.inlineImageRefs) {
+                        extractTurnReferencedImages(listOf(entry.item))
+                    }
+                else -> emptyList()
+            }
+            if (turnImages.isNotEmpty()) {
+                TurnStackedImageDeck(
+                    images = turnImages,
+                    light = light,
+                    loadBytes = { src -> live.loadReferencedImageBytes(src) },
+                )
+                Spacer(Modifier.height(8.dp))
+            }
         }
 
         if (running) {
@@ -509,6 +613,7 @@ private fun RemoteMessageListContent(
             file = file,
             hostAvailable = hostDesktop?.available == true,
             loadContent = { p -> live.readDeliverableText(p) },
+            loadBytes = { p -> live.downloadDeliverableBytes(p) },
             onOpenOnHost = {
                 msgScope.launch { live.openPresentedFile(file.seq, file.index, file.path, action = "open") }
             },
@@ -555,9 +660,65 @@ internal fun isLazyListNearBottom(
     if (total <= 0) return true
     val lastVisible = info.visibleItemsInfo.lastOrNull() ?: return true
     if (lastVisible.index < total - 1) return false
-    val itemBottom = lastVisible.offset + lastVisible.size
-    val distanceToBottom = itemBottom - info.viewportEndOffset
-    return distanceToBottom <= thresholdPx
+    return lastItemBottomOverflowPx(info, total - 1) <= thresholdPx
+}
+
+/**
+ * 末项底边超出视口底边的像素数（纯函数，便于单测）：> 0 表示底下还有内容没露出来，
+ * 0 表示末项已经整条进视口（含内容不足一屏、底下还有余量的情况，此时不该再补像素）。
+ * `lastIndex` 与视口里最后一项对不上时返回 0 —— 那说明末项还没渲染进来，
+ * 由调用方按「不在底部」另行处理，不能靠溢出量判断。
+ */
+internal fun lastItemBottomOverflowPx(
+    info: androidx.compose.foundation.lazy.LazyListLayoutInfo,
+    lastIndex: Int,
+): Int {
+    val lastVisible = info.visibleItemsInfo.lastOrNull() ?: return 0
+    if (lastVisible.index != lastIndex) return 0
+    return ((lastVisible.offset + lastVisible.size) - info.viewportEndOffset).coerceAtLeast(0)
+}
+
+/**
+ * 进会话贴底是否算完成（纯函数，便于单测）。
+ *
+ * 三个条件缺一不可：
+ * - `laidOutCount > 0`：LazyColumn 真的排过行。空 `layoutInfo` 的贴底判定是真空态语义
+ *   （`total <= 0 → true`），直接拿它清标记，会把「还没测量的新列表」误当成「已经贴底」，
+ *   进会话贴底就整个失效（这是最容易写错的一处，所以单拎出来测）。
+ * - `laidOutCount >= totalRenderCount`：本次渲染知道的条目已经全部排进布局，末项就是真末项。
+ * - `nearBottom`：视口确实落在底边容差内。
+ */
+internal fun enterJumpLanded(
+    laidOutCount: Int,
+    totalRenderCount: Int,
+    nearBottom: Boolean,
+): Boolean = laidOutCount > 0 && laidOutCount >= totalRenderCount && nearBottom
+
+/**
+ * 「回到底部」箭头的跳转实现：动画滚到末项，再补齐末项撑出视口时的溢出像素。
+ * 末项常常是几千像素的长回复，animateScrollToItem 只会把它的顶边对齐视口顶边 ——
+ * 不补最后这一步，点完箭头会停在正文中间，箭头也不会消失。
+ * 用 animateScrollToItem 而非 scrollToItem：它会取消正在跑的惯性滑动，点击永远有效。
+ */
+internal suspend fun scrollToLatest(listState: LazyListState, animate: Boolean = true) {
+    val total = listState.layoutInfo.totalItemsCount
+    if (total <= 0) return
+    val last = total - 1
+    try {
+        if (animate) listState.animateScrollToItem(last) else listState.scrollToItem(last)
+        // 末项溢出补齐：动画刚结束时 layoutInfo 已是最新布局，做两轮兜住跨帧测量；
+        // 索引每轮按当前条数重算，流式期间新行插进来也不至于补到旧末项上。
+        repeat(2) {
+            val info = listState.layoutInfo
+            val overflow = lastItemBottomOverflowPx(info, info.totalItemsCount - 1)
+            if (overflow <= 0) return
+            listState.scrollBy(overflow.toFloat())
+        }
+    } catch (e: CancellationException) {
+        throw e
+    } catch (_: Throwable) {
+        // 列表尚未完成首次布局或并发缩短时忽略滚动异常
+    }
 }
 
 private suspend fun safeScrollTo(listState: LazyListState, index: Int, animate: Boolean) {
@@ -861,13 +1022,16 @@ private fun UserBubble(text: String, light: Boolean = false, images: Int = 0, fi
             Column(Modifier.padding(horizontal = 14.dp, vertical = 10.dp)) {
                 if (text.isNotBlank()) {
                     val bodySp = DshTheme.textFontSizeSp
+                    val letterSp = DshTheme.letterSpacingSp
+                    val lineMult = DshTheme.lineHeightMultiplier
                     SelectionContainer {
                         Text(
                             text,
                             color = if (light) Color(0xFF1F2329) else Color(0xFFECEEF4),
                             fontFamily = DshTheme.fontFamily,
                             fontSize = bodySp.sp,
-                            lineHeight = (bodySp * 1.5f).sp,
+                            letterSpacing = letterSp.sp,
+                            lineHeight = (bodySp * lineMult).sp,
                         )
                     }
                 }
@@ -1014,45 +1178,91 @@ private fun DshRetryRow(item: ChatTranscript.ChatItem, light: Boolean) {
 private fun DshCompactionRow(item: ChatTranscript.ChatItem, light: Boolean) {
     val info = item.compactionInfo ?: return
     var open by remember(item.key) { mutableStateOf(false) }
-    val muted = if (light) Color(0xFF6B7280) else MaterialTheme.colorScheme.onSurfaceVariant
-    val stateColor = traceStateColor(isError = false, isRunning = info.running)
-    val title = if (info.running) "正在压缩上下文…" else buildString {
-        append("上下文已压缩")
-        if (info.itemsCount > 0) append(" · 已压缩 ${info.itemsCount} 条记录")
+    val muted = if (light) Color(0xFF8C93A1) else Color(0xFF8E95A5)
+    val accent = AgentTraceGlyph.CONTEXT_COMPACT.color
+    val stateColor = when {
+        info.failed -> TraceErrorRed
+        info.running -> accent
+        else -> muted
     }
-    val cardBg = if (info.running) stateColor.copy(alpha = if (light) 0.04f else 0.06f) else if (light) Color.White else Color(0xFF171A23)
-    Surface(
-        shape = RoundedCornerShape(10.dp),
-        color = cardBg,
-        border = BorderStroke(1.dp, stateColor.copy(alpha = 0.30f)),
+    val expandable = info.summary.isNotBlank() || info.failed
+    // 对齐官方 `message.compaction*` 文案：标题「上下文已压缩」，摘要「已压缩 N 条历史记录（约 X tokens）」
+    val title = when {
+        info.running -> "正在压缩…"
+        info.failed -> "上下文压缩未应用"
+        else -> "上下文已压缩"
+    }
+    val summary = when {
+        info.running -> "温习历史生成摘要中"
+        info.failed -> CommandResultText.humanize(info.error)
+        info.itemsCount > 0 && info.tokens > 0 -> "已压缩 ${info.itemsCount} 条历史记录（约 ${info.tokens} tokens）"
+        info.itemsCount > 0 -> "已压缩 ${info.itemsCount} 条历史记录"
+        info.summary.isNotBlank() -> "点击查看压缩摘要"
+        else -> "压缩摘要不可用"
+    }
+    val chevronRot by animateFloatAsState(
+        targetValue = if (open) 180f else 0f,
+        animationSpec = tween(200),
+        label = "compactionChevron",
+    )
+    // 与工具调用同一种行式：无卡片背板、单行标题 + 分隔点 + 摘要 + 折叠箭头，行首一个 SVG 图标
+    Column(
         modifier = Modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(10.dp))
-            .clickable(enabled = info.summary.isNotBlank()) { open = !open },
+            .clickable(enabled = expandable) { open = !open }
+            .padding(vertical = 3.dp),
     ) {
-        Column(Modifier.padding(horizontal = 8.dp, vertical = 6.dp)) {
-            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
-                AgentSvgBadge(
-                    glyph = AgentTraceGlyph.CONTEXT_COMPACT,
-                    overrideColor = stateColor,
-                    boxSize = 24.dp,
-                    iconSize = 13.dp,
-                    cornerRadius = 7.dp,
-                    activePulse = info.running,
+        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+            AgentSvgIcon(
+                glyph = AgentTraceGlyph.CONTEXT_COMPACT,
+                tint = stateColor,
+                modifier = Modifier.size(14.dp),
+            )
+            Spacer(Modifier.width(6.dp))
+            val rowSp = (DshTheme.terminalFontSizeSp - 0.5f).coerceIn(10f, 20f)
+            ShimmerSweepText(
+                text = title,
+                active = info.running,
+                baseColor = stateColor,
+                highlightColor = if (light) Color(0xFF1F2937) else Color(0xFFFFFFFF),
+                fontSize = rowSp.sp,
+                lineHeight = (rowSp * 1.44f).sp,
+                maxLines = 1,
+            )
+            Spacer(Modifier.width(6.dp))
+            Text("·", fontSize = rowSp.sp, color = muted.copy(alpha = 0.7f))
+            Spacer(Modifier.width(6.dp))
+            Text(
+                text = summary,
+                fontSize = rowSp.sp,
+                lineHeight = (rowSp * 1.44f).sp,
+                color = if (info.failed) TraceErrorRed.copy(alpha = 0.9f) else muted,
+                maxLines = if (open) 3 else 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f),
+            )
+            if (expandable) {
+                Spacer(Modifier.width(4.dp))
+                Icon(
+                    imageVector = Icons.Filled.KeyboardArrowDown,
+                    contentDescription = null,
+                    tint = muted.copy(alpha = 0.8f),
+                    modifier = Modifier
+                        .size(15.dp)
+                        .graphicsLayer { rotationZ = chevronRot },
                 )
-                Spacer(Modifier.width(8.dp))
-                Text(title, fontSize = 12.5.sp, color = if (info.running) stateColor else muted, modifier = Modifier.weight(1f))
             }
-            if (open && info.summary.isNotBlank()) {
+        }
+        AnimatedVisibility(visible = open && expandable) {
+            Column(Modifier.padding(start = 20.dp, top = 6.dp, bottom = 2.dp)) {
                 Box(
                     Modifier
                         .fillMaxWidth()
-                        .padding(start = 32.dp, top = 6.dp, bottom = 2.dp)
                         .clip(RoundedCornerShape(8.dp))
                         .background(if (light) Color(0xFFF6F7FA) else Color(0xFF1E222E))
-                        .padding(8.dp),
+                        .padding(10.dp),
                 ) {
-                    MarkdownBody(info.summary, streaming = false)
+                    MarkdownBody(info.summary.ifBlank { CommandResultText.humanize(info.error) }, streaming = false)
                 }
             }
         }

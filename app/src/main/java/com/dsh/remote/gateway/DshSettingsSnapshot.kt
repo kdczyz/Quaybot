@@ -92,7 +92,7 @@ object DshSettingsSnapshot {
         return UiPreferences(
             appearance = appearance,
             fontSize = (theme.num("fontSize")?.toInt() ?: 14).coerceIn(10, 22),
-            codeFontSize = (theme.num("codeFontSize")?.toInt() ?: 12).coerceIn(10, 16),
+            codeFontSize = (theme.num("codeFontSize")?.toInt() ?: 12).coerceIn(10, 20),
             terminalFontSize = (theme.num("terminalFontSize")?.toInt() ?: 13).coerceIn(10, 20),
             textFontFamily = theme.str("textFontFamily").orEmpty(),
             transcriptView = transcriptView,
@@ -475,6 +475,7 @@ object DshSettingsSnapshot {
             if (item.ns != ns) item
             else item.copy(
                 value = setJsonPath(item.value, path, newValue),
+                user = setJsonPath(item.user ?: JsonObject(emptyMap()), path, newValue),
                 revision = if (bumpRevision) item.revision + 1 else item.revision,
             )
         }
@@ -493,6 +494,7 @@ object DshSettingsSnapshot {
             if (item.ns != ns) item
             else item.copy(
                 value = unsetJsonPath(item.value, path),
+                user = item.user?.let { u -> unsetJsonPath(u, path).takeIf { it.isNotEmpty() } },
                 revision = if (bumpRevision) item.revision + 1 else item.revision,
             )
         }

@@ -67,6 +67,42 @@ class SlashCommandTest {
     }
 
     @Test
+    fun `buildSlashMenuEntries appends user skills after commands in a skills section`() {
+        // 真实网关：commands/list 里没有 skill，skills 走 skills/list（官方 `/` 浮层的 order=2 来源）。
+        val host = listOf(
+            LiveSession.SlashCommandOption("botmode", "Bot mode"),
+            LiveSession.SlashCommandOption("skills", "Skill admin", inputHint = "list | import <路径>"),
+        )
+        val skills = listOf(
+            LiveSession.SkillOption("leadbook", "生产中文商业短书", modelInvocable = true),
+            LiveSession.SkillOption("codex-handoff", "Roll a task", modelInvocable = false),
+        )
+        val entries = buildSlashMenuEntries(host, skills, query = "", isLeading = true)
+        val names = entries.map { it.name }
+        assertTrue(names.contains("leadbook"))
+        assertTrue(names.contains("codex-handoff"))
+        // 指令在前、技能在后，且技能带自己的分区
+        assertEquals("leadbook", names[names.lastIndex - 1])
+        assertEquals("codex-handoff", names.last())
+        assertEquals(SlashSection.SKILLS, entries.last().section)
+        assertEquals(SlashEntryKind.SKILL, entries.last().kind)
+        assertEquals(SlashEntryKind.COMMAND, entries.first { it.name == "skills" }.kind)
+        // 非模型可调用的 skill 描述按官方格式前缀「仅用户」
+        assertTrue(entries.last().description.startsWith("仅用户"))
+    }
+
+    @Test
+    fun `skills are searchable and hidden once the line already carries arguments`() {
+        val skills = listOf(LiveSession.SkillOption("leadbook", "生产中文商业短书"))
+        val byQuery = buildSlashMenuEntries(emptyList(), skills, query = "lead", isLeading = true)
+        assertEquals(listOf("leadbook"), byQuery.map { it.name })
+
+        // 行内（`/leadbook xxx` 已带参数）不再重复弹技能补全
+        val inline = buildSlashMenuEntries(emptyList(), skills, query = "leadbook", isLeading = false)
+        assertTrue(inline.isEmpty())
+    }
+
+    @Test
     fun `resolveCanonicalSlashCommand maps Chinese command aliases cleanly`() {
         assertEquals("/goal 完成单元测试", resolveCanonicalSlashCommand("/目标 完成单元测试"))
         assertEquals("/plan off", resolveCanonicalSlashCommand("/计划 off"))

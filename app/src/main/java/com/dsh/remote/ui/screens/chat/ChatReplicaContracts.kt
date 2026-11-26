@@ -162,6 +162,8 @@ data class ChatReplicaUiState(
     val leftSidebarSettingsOpen: Boolean = false,
     val pendingAttachments: List<PendingComposerAttachment> = emptyList(),
     val slashCommands: List<com.dsh.remote.gateway.LiveSession.SlashCommandOption> = emptyList(),
+    // 用户可调用 Skill（`skills/list`）：官方 `/` 浮层的第二个来源，选中后填 `/名称 ` 再作为消息发送
+    val slashSkills: List<com.dsh.remote.gateway.LiveSession.SkillOption> = emptyList(),
     val permissionOptions: List<com.dsh.remote.gateway.LiveSession.PermissionOption> = emptyList(),
     val permissionValue: String = "",
     val promptMode: String = "queue",
@@ -177,6 +179,8 @@ data class ChatReplicaUiState(
     val hostDirectoryError: String? = null,
     val todos: List<com.dsh.remote.gateway.DshCards.Todo> = emptyList(),
     val runningCommands: List<com.dsh.remote.gateway.LiveSession.RunningCommandItem> = emptyList(),
+    // Bot 形象动作信号：全部由 agent 回复轨迹（running / approvals / todos / commands / 队列）投影而来
+    val botAvatarSignals: BotAvatarSignals = BotAvatarSignals(),
 )
 
 // ---- UI 动作：各叶子组件的回调收拢到这里 ----
@@ -227,6 +231,8 @@ interface ChatReplicaActions {
     fun onRetryAttachment(id: String) {}
     fun onSelectPermission(preset: String) {}
     fun onExecuteSlashCommand(line: String) {}
+    /** `/` 浮层打开：让上层按节流刷新服务端命令 + skill 目录（实时性对齐官方客户端）。 */
+    fun onSlashMenuOpen() {}
     fun onOpenFeedback() {}
     fun onBannerClick() {}
     fun onRightSidebarTabSelect(tab: String) {}

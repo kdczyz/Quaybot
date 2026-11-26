@@ -1,0 +1,178 @@
+package com.dsh.remote.ui.screens.chat
+
+import android.content.Context
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.Stable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.platform.LocalContext
+
+/**
+ * Bot 形象（open-bot-avatar）在本地的模型层。
+ *
+ * 数据来源：agent 回复轨迹（LiveSession 的 running / approvals / todos / runningCommands /
+ * queuedItems 等实时投影）→ [BotAvatarSignals] → [deriveAvatarState] → open-bot-avatar 的
+ * 六个动作状态（idle / thinking / working / waiting / blocked / done）。
+ *
+ * 形象定义完全来自开源项目 github.com/DominikScholz/open-bot-avatar，本地只做状态映射与偏好存储。
+ */
+
+/** open-bot-avatar 的动画状态（与上游 `AvatarState` 对齐，`key` 即 wire 值）。 */
+internal enum class AvatarState(val key: String, val label: String) {
+    IDLE("idle", "待命"),
+    THINKING("thinking", "思考中"),
+    WORKING("working", "执行中"),
+    WAITING("waiting", "等待中"),
+    BLOCKED("blocked", "等待确认"),
+    DONE("done", "已完成"),
+}
+
+/** Image-bot（Avatar Forge）的 16 种表情（`key` 即上游 wire 值）。 */
+internal enum class AvatarMood(val key: String) {
+    NEUTRAL("neutral"),
+    HAPPY("happy"),
+    JOY("joy"),
+    LOVE("love"),
+    SURPRISED("surprised"),
+    CURIOUS("curious"),
+    SKEPTICAL("skeptical"),
+    WINK("wink"),
+    SLEEPY("sleepy"),
+    BORED("bored"),
+    SAD("sad"),
+    ANGRY("angry"),
+    FOCUSED("focused"),
+    CONFUSED("confused"),
+    SHY("shy"),
+    SMUG("smug"),
+}
+
+/**
+ * 驱动形象的「轨迹信号」：全部来自 agent 回复轨迹的实时状态，而非编造。
+ * - [running]   会话正在跑（回复流 / 工具链未结束）
+ * - [working]   有工具命令或待办正在执行（轨迹里的 TOOL / TODO）
+ * - [blocked]   等待用户审批 / 回答（approvals / 未结算卡片）
+ * - [waiting]   排队中或正在建连
+ * - [error]     连接/运行异常
+ */
+data class BotAvatarSignals(
+    val running: Boolean = false,
+    val working: Boolean = false,
+    val blocked: Boolean = false,
+    val waiting: Boolean = false,
+    val error: Boolean = false,
+    /** 当前轨迹细节（正在执行的命令 / 待办），用于形象下胶囊的状态说明。 */
+    val detail: String = "",
+    /** detail 是否来自工具/命令调用（true 时胶囊显示「调用工具」）。 */
+    val toolActive: Boolean = false,
+)
+
+/**
+ * 轨迹信号 → 形象状态。DONE 属于「running 由真变假」的瞬时过渡，由 UI 层计时器补上，
+ * 这里只算稳态。
+ */
+internal fun deriveAvatarState(s: BotAvatarSignals): AvatarState = when {
+    s.error || s.blocked -> AvatarState.BLOCKED
+    s.running && s.working -> AvatarState.WORKING
+    s.running -> AvatarState.THINKING
+    s.waiting -> AvatarState.WAITING
+    else -> AvatarState.IDLE
+}
+
+/** 稳态是否应该显示为「开心」（完成 / 待命且无异常）。 */
+internal fun moodFor(state: AvatarState, s: BotAvatarSignals): AvatarMood = when {
+    state == AvatarState.DONE -> AvatarMood.HAPPY
+    state == AvatarState.BLOCKED -> AvatarMood.NEUTRAL
+    state == AvatarState.IDLE && !s.error -> AvatarMood.HAPPY
+    else -> AvatarMood.NEUTRAL
+}
+
+/** 本地形象偏好（持久化在 SharedPreferences，非敏感数据明文存储）。 */
+internal data class BotAvatarPrefs(
+    val avatarId: String = BotAvatarCatalog.DEFAULT_ID,
+    /** 非空时优先生效，表示用户导入的自定义定义 JSON。 */
+    val customJson: String = "",
+    val color: String = BotAvatarCatalog.DEFAULT_COLOR,
+    val eyeColor: String = BotAvatarCatalog.DEFAULT_EYE_COLOR,
+    /** "flat" | "fluffy" */
+    val material: String = "flat",
+    val depth: Float = 6f,
+    val followPointer: Boolean = true,
+) {
+    /** 实际渲染用的定义 JSON：自定义优先，否则取内置画廊。 */
+    val definitionJson: String
+        get() = customJson.ifBlank {
+            BotAvatarCatalog.byId[avatarId]?.json ?: BotAvatarCatalog.default().json
+        }
+
+    val displayName: String
+        get() = if (customJson.isNotBlank()) "自定义形象" else BotAvatarCatalog.nameOf(avatarId)
+
+    val isCustom: Boolean get() = customJson.isNotBlank()
+}
+
+/** SharedPreferences 读写。prefs 名称固定，随应用卸载清除。 */
+internal class BotAvatarStore(context: Context) {
+    private val sp = context.applicationContext
+        .getSharedPreferences("dsh_bot_avatar", Context.MODE_PRIVATE)
+
+    fun load(): BotAvatarPrefs {
+        val id = sp.getString("avatarId", BotAvatarCatalog.DEFAULT_ID) ?: BotAvatarCatalog.DEFAULT_ID
+        return BotAvatarPrefs(
+            avatarId = if (BotAvatarCatalog.byId.containsKey(id)) id else BotAvatarCatalog.DEFAULT_ID,
+            customJson = sp.getString("customJson", "") ?: "",
+            color = sp.getString("color", BotAvatarCatalog.DEFAULT_COLOR) ?: BotAvatarCatalog.DEFAULT_COLOR,
+            eyeColor = sp.getString("eyeColor", BotAvatarCatalog.DEFAULT_EYE_COLOR) ?: BotAvatarCatalog.DEFAULT_EYE_COLOR,
+            material = sp.getString("material", "flat") ?: "flat",
+            depth = sp.getFloat("depth", 6f),
+            followPointer = sp.getBoolean("followPointer", true),
+        )
+    }
+
+    fun save(p: BotAvatarPrefs) {
+        sp.edit()
+            .putString("avatarId", p.avatarId)
+            .putString("customJson", p.customJson)
+            .putString("color", p.color)
+            .putString("eyeColor", p.eyeColor)
+            .putString("material", p.material)
+            .putFloat("depth", p.depth)
+            .putBoolean("followPointer", p.followPointer)
+            .apply()
+    }
+}
+
+/** 可观察的形象偏好持有者：改值即落盘，所有读取方自动重组。 */
+@Stable
+internal class BotAvatarPrefsState internal constructor(
+    private val store: BotAvatarStore,
+    initial: BotAvatarPrefs,
+) {
+    var prefs by mutableStateOf(initial)
+        private set
+
+    fun update(transform: (BotAvatarPrefs) -> BotAvatarPrefs) {
+        val next = transform(prefs)
+        if (next == prefs) return
+        prefs = next
+        store.save(next)
+    }
+
+    fun selectAvatar(id: String) = update { it.copy(avatarId = id, customJson = "") }
+    fun setCustomJson(json: String) = update { it.copy(customJson = json) }
+    fun setColor(hex: String) = update { it.copy(color = hex) }
+    fun setEyeColor(hex: String) = update { it.copy(eyeColor = hex) }
+    fun setMaterial(m: String) = update { it.copy(material = m) }
+    fun setDepth(d: Float) = update { it.copy(depth = d.coerceIn(0f, 14f)) }
+    fun setFollowPointer(on: Boolean) = update { it.copy(followPointer = on) }
+    fun reset() = update { BotAvatarPrefs() }
+}
+
+@Composable
+internal fun rememberBotAvatarPrefsState(): BotAvatarPrefsState {
+    val ctx = LocalContext.current
+    val store = remember(ctx) { BotAvatarStore(ctx) }
+    return remember(store) { BotAvatarPrefsState(store, store.load()) }
+}

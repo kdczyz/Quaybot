@@ -792,8 +792,21 @@ object TrajectoryModel {
                         step = item.step,
                         kind = RecordKind.COMPACTED,
                         title = "上下文压缩",
-                        summary = if (cmp != null && cmp.itemsCount > 0) "压缩 ${cmp.itemsCount} 条" else "上下文压缩",
-                        status = if (cmp?.running == true) "running" else "completed",
+                        summary = when {
+                            cmp == null -> "上下文压缩"
+                            cmp.running -> "正在压缩上下文…"
+                            cmp.failed -> "压缩未应用：${com.dsh.remote.gateway.CommandResultText.humanize(cmp.error)}"
+                            cmp.itemsCount > 0 && cmp.tokens > 0 ->
+                                "已压缩 ${cmp.itemsCount} 条历史记录（约 ${cmp.tokens} tokens）"
+                            cmp.itemsCount > 0 -> "已压缩 ${cmp.itemsCount} 条历史记录"
+                            cmp.summary.isNotBlank() -> "点击查看压缩摘要"
+                            else -> "压缩摘要不可用"
+                        },
+                        status = when {
+                            cmp?.running == true -> "running"
+                            cmp?.failed == true -> "error"
+                            else -> "completed"
+                        },
                         startedAtMs = item.time,
                         durationMs = null,
                         inputTokens = cmp?.tokens?.takeIf { it > 0 },

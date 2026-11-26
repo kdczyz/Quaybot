@@ -24,9 +24,8 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -197,7 +196,11 @@ internal fun ComposerSvgIcon(
 internal enum class SlashSection(val title: String) {
     ADD("添加"),
     COMMANDS("指令"),
+    SKILLS("技能"),
 }
+
+/** `/` 浮层条目的来源：服务端指令（执行）与用户 Skill（填入并作为消息发送）语义完全不同。 */
+internal enum class SlashEntryKind { COMMAND, SKILL }
 
 internal data class SlashCommandDescriptor(
     val name: String,
@@ -209,6 +212,7 @@ internal data class SlashCommandDescriptor(
     val inputHint: String? = null,
     val supportsAttachments: Boolean = false,
     val openClientModal: Boolean = false,
+    val kind: SlashEntryKind = SlashEntryKind.COMMAND,
 )
 
 internal data class SlashTriggerMatch(
@@ -321,6 +325,7 @@ private val BUILTIN_ZH_TO_CANONICAL = mapOf(
  */
 internal fun buildSlashMenuEntries(
     hostCommands: List<LiveSession.SlashCommandOption>,
+    skills: List<LiveSession.SkillOption> = emptyList(),
     query: String,
     isLeading: Boolean = true,
 ): List<SlashCommandDescriptor> {
@@ -353,15 +358,33 @@ internal fun buildSlashMenuEntries(
         if (name == "export" && hostCommands.isEmpty()) continue
         addItem(name, SlashSection.COMMANDS, hostByName[name])
     }
-    // 3. 服务端额外插件/技能命令全部归入「指令」末尾
+    // 3. 服务端额外插件命令全部归入「指令」末尾（保持服务端返回顺序：官方列表按名字排序）
     val known = OFFICIAL_ADD_ORDER.toSet() + OFFICIAL_COMMANDS_ORDER.toSet()
     for (cmd in hostCommands) {
         if (cmd.name !in known) {
             addItem(cmd.name, SlashSection.COMMANDS, cmd)
         }
     }
+    // 4. 「技能」分区：官方 `/` 浮层的第二个来源（dsh-client-ui-skill，order=2），
+    //    名称与描述原样来自 `skills/list`；非模型可调用的标「仅用户」。
+    for (skill in skills) {
+        if (skill.name in allMap || skill.name in known) continue
+        allMap[skill.name] = SlashCommandDescriptor(
+            name = skill.name,
+            label = skill.name,
+            description = if (skill.modelInvocable) skill.description else "仅用户 · ${skill.description}",
+            section = SlashSection.SKILLS,
+            glyph = ComposerSvgGlyph.COMMAND,
+            zhToken = skill.name,
+            inputHint = null,
+            supportsAttachments = true,
+            openClientModal = false,
+            kind = SlashEntryKind.SKILL,
+        )
+    }
 
-    val visible = allMap.values.filter { isLeading || it.inputHint == null }
+    // 非行首（`/a b` 已经带参数）时只保留不需要输入参数的条目，避免误点补全把参数打乱
+    val visible = allMap.values.filter { isLeading || (it.inputHint == null && it.kind == SlashEntryKind.COMMAND) }
     val q = query.trim().lowercase()
     if (q.isEmpty()) return visible
 
@@ -436,67 +459,70 @@ internal fun SlashCommandPopup(
                 .fillMaxWidth()
                 .shadow(elevation = if (isLight) 10.dp else 14.dp, shape = shape, ambientColor = shadowColor, spotColor = shadowColor),
         ) {
-            Column(
+            LazyColumn(
                 modifier = Modifier
                     .fillMaxWidth()
                     .heightIn(max = 316.dp)
-                    .verticalScroll(rememberScrollState())
                     .padding(horizontal = 8.dp, vertical = 10.dp),
             ) {
                 entries.forEachIndexed { idx, item ->
                     val prevSection = entries.getOrNull(idx - 1)?.section
                     if (item.section != prevSection) {
-                        if (idx > 0) Spacer(Modifier.height(6.dp))
-                        Text(
-                            text = item.section.title,
-                            fontSize = 11.5.sp,
-                            fontWeight = FontWeight.Medium,
-                            color = sectionColor,
-                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
-                        )
-                    }
-                    val highlighted = idx == 0
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(12.dp))
-                            .then(if (highlighted) Modifier.background(activeRowBg) else Modifier)
-                            .clickable { onSelect(item) }
-                            .padding(horizontal = 10.dp, vertical = 10.dp),
-                    ) {
-                        ComposerSvgIcon(
-                            glyph = item.glyph,
-                            tint = titleColor.copy(alpha = 0.88f),
-                            size = 17.dp,
-                        )
-                        Spacer(Modifier.width(10.dp))
-                        Text(
-                            text = item.label,
-                            color = titleColor,
-                            fontSize = 14.sp,
-                            fontWeight = FontWeight.Medium,
-                            maxLines = 1,
-                        )
-                        if (!item.label.equals(item.name, ignoreCase = true)) {
-                            Spacer(Modifier.width(7.dp))
+                        item(key = "section-${item.section.name}") {
+                            if (idx > 0) Spacer(Modifier.height(6.dp))
                             Text(
-                                text = item.name,
-                                color = aliasColor,
-                                fontSize = 12.5.sp,
-                                maxLines = 1,
+                                text = item.section.title,
+                                fontSize = 11.5.sp,
+                                fontWeight = FontWeight.Medium,
+                                color = sectionColor,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
                             )
                         }
-                        Spacer(Modifier.width(10.dp))
-                        if (item.description.isNotBlank()) {
-                            Box(modifier = Modifier.weight(1f), contentAlignment = Alignment.CenterEnd) {
+                    }
+                    item(key = "${item.section.name}-${item.name}") {
+                        val highlighted = idx == 0
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(12.dp))
+                                .then(if (highlighted) Modifier.background(activeRowBg) else Modifier)
+                                .clickable { onSelect(item) }
+                                .padding(horizontal = 10.dp, vertical = 10.dp),
+                        ) {
+                            ComposerSvgIcon(
+                                glyph = item.glyph,
+                                tint = titleColor.copy(alpha = 0.88f),
+                                size = 17.dp,
+                            )
+                            Spacer(Modifier.width(10.dp))
+                            Text(
+                                text = item.label,
+                                color = titleColor,
+                                fontSize = 14.sp,
+                                fontWeight = FontWeight.Medium,
+                                maxLines = 1,
+                            )
+                            if (!item.label.equals(item.name, ignoreCase = true)) {
+                                Spacer(Modifier.width(7.dp))
                                 Text(
-                                    text = item.description,
-                                    color = descColor,
-                                    fontSize = 12.sp,
+                                    text = item.name,
+                                    color = aliasColor,
+                                    fontSize = 12.5.sp,
                                     maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
                                 )
+                            }
+                            Spacer(Modifier.width(10.dp))
+                            if (item.description.isNotBlank()) {
+                                Box(modifier = Modifier.weight(1f), contentAlignment = Alignment.CenterEnd) {
+                                    Text(
+                                        text = item.description,
+                                        color = descColor,
+                                        fontSize = 12.sp,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
                             }
                         }
                     }

@@ -144,6 +144,8 @@ internal fun ReplicaInputBar(
     permissionOptions: List<LiveSession.PermissionOption> = emptyList(),
     pendingAttachments: List<PendingComposerAttachment> = emptyList(),
     slashCommands: List<LiveSession.SlashCommandOption> = emptyList(),
+    slashSkills: List<LiveSession.SkillOption> = emptyList(),
+    onSlashMenuOpen: () -> Unit = {},
     onModelClick: () -> Unit = {},
     onPermissionClick: () -> Unit = {},
     onSelectPermission: (String) -> Unit = {},
@@ -204,9 +206,16 @@ internal fun ReplicaInputBar(
         if (ignoreIme || addMenuExpanded || !isFocused) null
         else detectSlashTrigger(tfv.text, tfv.selection.end)
     }
-    val slashEntries = remember(slashTrigger, slashCommands) {
+    val slashEntries = remember(slashTrigger, slashCommands, slashSkills) {
         if (slashTrigger == null) emptyList()
-        else buildSlashMenuEntries(slashCommands, slashTrigger.query, slashTrigger.isLeading)
+        else buildSlashMenuEntries(slashCommands, slashSkills, slashTrigger.query, slashTrigger.isLeading)
+    }
+
+    // 浮层每次打开都让上层刷新一次目录（命令 + skills，1.2s 节流）：
+    // 刚 /skills import 进来的 skill、刚启用的插件命令无需重连就能出现在这里。
+    val slashMenuOpen = slashTrigger != null
+    LaunchedEffect(slashMenuOpen) {
+        if (slashMenuOpen) onSlashMenuOpen()
     }
 
     fun replaceSlashTrigger(replacement: String) {
@@ -248,22 +257,22 @@ internal fun ReplicaInputBar(
 
     val sendBgColorState = animateColorAsState(
         targetValue = when {
-            canSend && isLight -> Color(0xFF1F2329)
-            canSend && !isLight -> Color(0xFFECEEF4)
-            isLight -> Color(0xFFD9DCE2)
-            else -> Color(0xFF2C303A)
+            canSend && isLight -> Color(0xFFBCD9FF)
+            canSend && !isLight -> Color(0xFF2E4A75)
+            isLight -> Color(0xFFE3E8F0)
+            else -> Color(0xFF2A2E38)
         },
         animationSpec = colorSpec,
         label = "sendBg",
     )
     val sendIconColor = when {
-        canSend && isLight -> Color.White
-        canSend && !isLight -> Color(0xFF141519)
-        isLight -> Color(0xFF6B7280)
-        else -> Color(0xFF6E7685)
+        canSend && isLight -> Color(0xFF123E7C)
+        canSend && !isLight -> Color(0xFFBCD9FF)
+        isLight -> Color(0xFF9AA6BA)
+        else -> Color(0xFF7A8496)
     }
 
-    val cardShape = remember { RoundedCornerShape(25.dp) }
+    val cardShape = remember { RoundedCornerShape(30.dp) }
     val cardBorderColor = if (isLight) {
         Color.Black.copy(alpha = 0.05f)
     } else {
@@ -326,7 +335,12 @@ internal fun ReplicaInputBar(
             entries = slashEntries,
             isLight = isLight,
             onSelect = { item ->
-                when (item.name) {
+                if (item.kind == SlashEntryKind.SKILL) {
+                    // 官方 ui-skill `onPick` 返回 `{ text: '/名称 ' }`：技能不执行指令，
+                    // 而是把引用填进输入框，发送时作为普通消息（服务端注入 skill 正文）。
+                    replaceSlashTrigger("/${item.name} ")
+                    focusRequester.requestFocus()
+                } else when (item.name) {
                     "file" -> {
                         replaceSlashTrigger("")
                         onPickFile()
@@ -471,8 +485,8 @@ internal fun ReplicaInputBar(
                             .fillMaxWidth()
                             .focusRequester(focusRequester)
                             .heightIn(
-                                min = if (expanded) 52.dp else 32.dp,
-                                max = if (expanded) 112.dp else 32.dp,
+                                min = if (expanded) 72.dp else 32.dp,
+                                max = if (expanded) 132.dp else 32.dp,
                             )
                             .onFocusChanged { isFocused = it.isFocused }
                             .padding(vertical = 5.dp),
@@ -549,13 +563,13 @@ internal fun ReplicaInputBar(
                         isLight = isLight,
                     )
 
-                    Surface(
-                        shape = RoundedCornerShape(17.dp),
-                        color = pillBg,
-                        border = BorderStroke(1.dp, pillBorder),
+                    // 参考展开样式：无底色模型名文本，点击打开模型选择
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
                         modifier = Modifier
                             .weight(1f, fill = false)
-                            .height(34.dp)
+                            .height(40.dp)
                             .graphicsLayer {
                                 val p = expandProgress
                                 alpha = p
@@ -565,29 +579,18 @@ internal fun ReplicaInputBar(
                                 translationX = (-10).dp.toPx() * (1f - p)
                                 transformOrigin = TransformOrigin(0f, 0.5f)
                             }
-                            .clip(RoundedCornerShape(17.dp))
+                            .clip(RoundedCornerShape(12.dp))
                             .then(if (expanded) Modifier.clickable(onClick = onModelClick) else Modifier),
                     ) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(5.dp),
-                            modifier = Modifier.padding(start = 9.dp, end = 10.dp),
-                        ) {
-                            Icon(
-                                imageVector = Icons.Filled.AutoAwesome,
-                                contentDescription = null,
-                                tint = pillIconTint,
-                                modifier = Modifier.size(14.dp),
-                            )
-                            Text(
-                                text = modelName,
-                                color = pillTextColor,
-                                fontSize = 12.5.sp,
-                                fontWeight = FontWeight.Medium,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                        }
+                        Text(
+                            text = modelName,
+                            color = if (isLight) Color(0xFF5B6472) else TextGray,
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.Medium,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.widthIn(max = 150.dp),
+                        )
                     }
 
                     // 无可发送草稿时展示默认繁忙模式切换胶囊；有草稿时右下角已有独立的「插话」「排队」双按钮
@@ -705,7 +708,10 @@ internal fun ReplicaInputBar(
                                 translationY = (-2).dp.toPx() * expandProgress
                             }
                             .clip(CircleShape)
-                            .drawBehind { drawCircle(micBgColorState.value) },
+                            .then(
+                                if (!expanded) Modifier.drawBehind { drawCircle(micBgColorState.value) }
+                                else Modifier,
+                            ),
                     ) {
                         Icon(
                             imageVector = Icons.Filled.Mic,
@@ -970,8 +976,9 @@ private fun AddButton(
     onMenuExpandedChange: (Boolean) -> Unit,
     isLight: Boolean,
 ) {
-    val btnBg = if (isLight) Color.White else ChipBg
-    val btnBorder = if (isLight) Color(0xFFEAECEF) else Color(0xFF343844)
+    // 参考展开样式：+ 按钮为白底圆形（细灰描边），深色细加号
+    val btnBg = if (isLight) Color(0xFFFFFFFF) else Color(0xFF2A2E38)
+    val btnBorder = if (isLight) Color(0xFFECEEF2) else Color(0xFF3A3F4B)
     val iconRotation by animateFloatAsState(
         targetValue = if (menuExpanded) 45f else 0f,
         animationSpec = tween(260, easing = SpringEase),
@@ -1009,7 +1016,7 @@ private fun AddButton(
         IconButton(
             onClick = { onMenuExpandedChange(!menuExpanded) },
             modifier = Modifier
-                .size(36.dp)
+                .size(40.dp)
                 .clip(CircleShape)
                 .background(btnBg)
                 .border(1.dp, btnBorder, CircleShape),
@@ -1019,7 +1026,7 @@ private fun AddButton(
                 contentDescription = "添加与控制",
                 tint = TextWhite,
                 modifier = Modifier
-                    .size(20.dp)
+                    .size(22.dp)
                     .graphicsLayer { rotationZ = iconRotation },
             )
         }

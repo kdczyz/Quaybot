@@ -3,6 +3,56 @@
 > **状态：已交付并在模拟器 + 真实远端服务器（ubuntu@203.0.113.10）端到端验证通过。**
 > SSH 远程网关连接 DSH，可发送任务、接收流式回复、工具调用实时渲染，全部可用。
 
+## 第十六轮更新（2026-11-26 08:30）— 会话栏：进会话贴底 + 「回到底部」箭头
+
+### 一、进入 / 切换会话必须落在最新内容（原来会停在中段）
+
+现象：从会话栏点开一个长历史会话，页面先落在**中段**（列表状态还是上一会话 / 上一次停留的像素位置），
+再被两三百毫秒的柔和滚动动画拖到底；网络慢、缓存快照分片抵达时这套动画还会跑两遍。
+
+根因不在滚动函数本身，而是「进会话」被当成了「来了新消息」：
+
+- 缓存快照是一次性整段替换 `itemsFlow`，`totalRenderCount` 一次暴涨 →
+  `isNewRow = true` → 走 `animateScrollToItem`（柔和跟随），起点却是旧会话的像素位置；
+- `LaunchedEffect(activeSessionId)` 里那次 `scrollToItem` 往往跑在新条目抵达之前，
+  实际跳的是**上一会话**的末项（对齐不了任何东西）。
+
+修法（`ui/screens/chat/RemoteMessageList.kt`）：
+
+1. 新增 `enterJumpPending` 进会话贴底标记：`activeSessionId` 一变即置位，`rememberedCount` 归零；
+2. 标记期间用**独立的协程**瞬时贴底（`safeScrollTo(animate = false)`：`scrollToItem` + 末项溢出补齐），
+   常规「新消息柔和跟随」协程在标记期间直接 return —— 两条滚动指令不抢 `MutatorMutex`；
+3. 缓存快照分片抵达、或正好撞上一段旧惯性滑动时 `scrollToItem` 会被跳过，
+   故按 `totalRenderCount` 最多重试 12 帧，落地判定用 `enterJumpLanded(laidOutCount, totalRenderCount, nearBottom)`：
+   空 `layoutInfo` 的贴底是真空态语义（`total <= 0 → true`），必须额外要求「已经排过行、且本轮条目全部排进来」，
+   否则新列表还没测量就被误判为已贴底，整段逻辑静默失效；
+4. 只有**手指真拖动**（`LazyListState.interactionSource` 的 `DragInteraction.Start`）才作废标记 ——
+   程序化 `scrollToItem` 不算手势，进会话不会被自己打断；用户一上翻历史也绝不会被拽回底部；
+5. `ChatReplicaScreen` 的 `LazyListState` 改为按 `currentSessionId` 重建（`remember(state.currentSessionId)`）：
+   切会话不继承上一会话的像素位置，也丢掉旧 `layoutInfo` 快照（否则空会话空态页上会残留「不在底部」判定）。
+
+### 二、上滑离开底部：输入框上方浮出「回到底部」箭头
+
+新文件 `ui/screens/chat/ChatJumpToBottom.kt`（`ChatJumpToLatestButton`）：
+
+| 面 | 实现 |
+|---|---|
+| 显隐口径 | 与自动跟随共用 `ChatBottomThresholdDp = 56.dp`（`isLazyListNearBottom`）：箭头出现 == 自动跟随已关闭，不会出现「箭头在、列表还在跟」的矛盾态 |
+| 防闪 | 离开底部要滞后 120ms 再亮：自动跟随新消息的滚动动画里视口必然经过几个「不在底部」的中间帧；滞后结束时重查一次当前布局，只有真停在中间才亮 |
+| 动效 | 淡入 140ms + 缩放 0.82→1（180ms），贴底淡出（120ms） |
+| 外观 | 40dp 圆形，`SurfaceWhite` 底 + `BorderLight` 1dp 描边 + 投影，`LinkBlue` 下拉箭头；点击带 `TextHandleMove` 轻震动 |
+| 定位 | `chatJumpArrowBottomPx = -(键盘/导航栏 inset + 输入栏底部 16dp + 整摞输入栏高度 + 10dp)`。整摞高度由 `ChatReplicaScreen` 在输入栏 `padding` **之后** `onSizeChanged` 量出 —— 斜杠菜单弹出时输入卡片高度不变但遮挡区域变高，箭头跟着再上抬，永远压在输入框上方 |
+| 点击 | `scrollToLatest()`：先 `animateScrollToItem(末项)`（会取消进行中的惯性滑动，点击永远有效），再补末项撑出视口的溢出像素；末项是几千像素长回复时不补这一步会停在正文中间、箭头也不消失 |
+| z 序 | 画在 `ReplicaInputBar` 之前：输入栏还没测出高度的头几帧，箭头被输入卡片盖住，不会闪在卡片上 |
+
+单测：`app/src/test/.../ChatScrollBottomTest.kt`（14 例）守住四组不变量：
+贴底判定边界（空列表 / 长回复溢出 / 56dp 容差 / 末项未渲染）、末项溢出计算（对不上末项、整条进视口都为 0）、
+进会话落地判定 `enterJumpLanded`（**还没测量的空 `layoutInfo` 不能算落地** —— 真空态贴底最容易写错的一处）、
+箭头偏移（键盘弹起、斜杠菜单撑高时同步上抬）。
+
+验证：`./gradlew :app:testDebugUnitTest`（全绿）、`./gradlew :app:assembleDebug`（APK 通过）。本轮无真机/模拟器可用，
+滚动时序类行为按代码路径 + 纯函数单测覆盖，真机手感待装包复看。
+
 ## 第十五轮更新（2026-11-17 00:00）— 官方对话页卡片一比一对接 + 网关卡住根治
 
 ### 一、网关卡住 / 断开无法无感重连（新根因，真机日志实锤）

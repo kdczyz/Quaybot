@@ -1,6 +1,15 @@
 package com.dsh.remote.ui.screens.chat
 
+import android.content.ContentValues
+import android.content.Context
+import android.graphics.BitmapFactory
+import android.os.Build
+import android.os.Environment
+import android.provider.MediaStore
+import android.webkit.MimeTypeMap
+import android.widget.Toast
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
@@ -21,6 +30,8 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material3.CircularProgressIndicator
@@ -37,12 +48,17 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -51,6 +67,10 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.dsh.remote.gateway.DshDeliverables
 import com.dsh.remote.ui.md.MarkdownBody
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.io.File
 
 private const val COLLAPSED_DELIVERABLES_COUNT = 4
 
@@ -87,9 +107,18 @@ internal fun TurnDeliverablesTail(
     onPreviewPresented: (file: DshDeliverables.PresentedFile) -> Unit,
     onOpenPresentedOnHost: (file: DshDeliverables.PresentedFile) -> Unit,
 ) {
-    val hasChanges = changesSummary != null && changesSummary.files.isNotEmpty()
-    val presented = deliverables.presentedFiles
-    if (!hasChanges && presented.isEmpty()) return
+    // 图片文件统一由下方的「堆叠图片卡片」展示并支持全屏下载，产物区只保留非图片修改/交付文件
+    val nonImageChanges = remember(changesSummary) {
+        changesSummary?.files
+            ?.mapIndexedNotNull { origIdx, file ->
+                if (isImageFilePath(file.path)) null else origIdx to file
+            }
+            .orEmpty()
+    }
+    val nonImagePresented = remember(deliverables.presentedFiles) {
+        deliverables.presentedFiles.filterNot { isImageFilePath(it.path) }
+    }
+    if (nonImageChanges.isEmpty() && nonImagePresented.isEmpty()) return
 
     Column(
         verticalArrangement = Arrangement.spacedBy(10.dp),
@@ -97,16 +126,17 @@ internal fun TurnDeliverablesTail(
             .fillMaxWidth()
             .padding(top = 6.dp, bottom = 6.dp),
     ) {
-        if (changesSummary != null && changesSummary.files.isNotEmpty()) {
+        if (changesSummary != null && nonImageChanges.isNotEmpty()) {
             ChangedFilesCard(
-                summary = changesSummary,
+                seq = changesSummary.seq,
+                indexedFiles = nonImageChanges,
                 light = light,
-                onOpenFile = { idx, file -> onOpenDiff(changesSummary.seq, idx, file) },
+                onOpenFile = { origIdx, file -> onOpenDiff(changesSummary.seq, origIdx, file) },
             )
         }
-        if (presented.isNotEmpty()) {
+        if (nonImagePresented.isNotEmpty()) {
             PresentedFilesList(
-                files = presented,
+                files = nonImagePresented,
                 hostDesktop = hostDesktop,
                 light = light,
                 onPreview = onPreviewPresented,
@@ -118,11 +148,13 @@ internal fun TurnDeliverablesTail(
 
 @Composable
 private fun ChangedFilesCard(
-    summary: DshDeliverables.ChangesSummary,
+    seq: Int,
+    indexedFiles: List<Pair<Int, DshDeliverables.ChangedFile>>,
     light: Boolean,
     onOpenFile: (Int, DshDeliverables.ChangedFile) -> Unit,
 ) {
-    var expanded by remember(summary.seq) { mutableStateOf(false) }
+    if (indexedFiles.isEmpty()) return
+    var expanded by remember(seq) { mutableStateOf(false) }
     val cardBg = if (light) Color(0xFFF7F8FA) else Color(0xFF1D1F26)
     val headerBg = if (light) Color(0xFFFFFFFF) else Color(0xFF23262F)
     val tileBg = if (light) Color(0xFFF2F4F7) else Color(0xFF2B2F3B)
@@ -132,9 +164,12 @@ private fun ChangedFilesCard(
     val addedColor = if (light) Color(0xFF16A34A) else Color(0xFF34D399)
     val deletedColor = if (light) Color(0xFFDC2626) else Color(0xFFF87171)
 
-    val single = if (summary.total == 1) summary.files.firstOrNull() else null
-    val foldable = summary.files.size > COLLAPSED_DELIVERABLES_COUNT
-    val visibleFiles = if (foldable && !expanded) summary.files.take(COLLAPSED_DELIVERABLES_COUNT) else summary.files
+    val totalCount = indexedFiles.size
+    val totalAdded = remember(indexedFiles) { indexedFiles.sumOf { it.second.added } }
+    val totalDeleted = remember(indexedFiles) { indexedFiles.sumOf { it.second.deleted } }
+    val single = if (totalCount == 1) indexedFiles.firstOrNull() else null
+    val foldable = indexedFiles.size > COLLAPSED_DELIVERABLES_COUNT
+    val visibleFiles = if (foldable && !expanded) indexedFiles.take(COLLAPSED_DELIVERABLES_COUNT) else indexedFiles
 
     Surface(
         shape = RoundedCornerShape(14.dp),
@@ -143,15 +178,16 @@ private fun ChangedFilesCard(
         modifier = Modifier.fillMaxWidth(),
     ) {
         Column(Modifier.fillMaxWidth()) {
+            val firstEntry = indexedFiles.first()
             Row(
                 verticalAlignment = Alignment.CenterVertically,
                 modifier = Modifier
                     .fillMaxWidth()
                     .background(headerBg)
-                    .clickable { onOpenFile(0, summary.files.first()) }
+                    .clickable { onOpenFile(firstEntry.first, firstEntry.second) }
                     .padding(horizontal = 10.dp, vertical = 10.dp),
             ) {
-                val badge = if (single != null) fileBadgeTheme(single.path) else FileBadgeTheme(ComposerSvgGlyph.FILE_CODE, LinkBlue)
+                val badge = if (single != null) fileBadgeTheme(single.second.path) else FileBadgeTheme(ComposerSvgGlyph.FILE_CODE, LinkBlue)
                 Box(
                     contentAlignment = Alignment.Center,
                     modifier = Modifier
@@ -165,7 +201,7 @@ private fun ChangedFilesCard(
                 Spacer(Modifier.width(10.dp))
                 Column(Modifier.weight(1f)) {
                     Text(
-                        text = if (single != null) "已编辑 ${DshDeliverables.basename(single.path)}" else "已编辑 ${summary.total} 个文件",
+                        text = if (single != null) "已编辑 ${DshDeliverables.basename(single.second.path)}" else "已编辑 $totalCount 个文件",
                         color = ink,
                         fontSize = 13.5.sp,
                         fontWeight = FontWeight.Medium,
@@ -175,11 +211,11 @@ private fun ChangedFilesCard(
                     Spacer(Modifier.height(2.dp))
                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         when {
-                            single?.binary == true -> Text("二进制", color = muted, fontSize = 11.sp)
-                            single?.oversized == true -> Text("过大", color = muted, fontSize = 11.sp)
+                            single?.second?.binary == true -> Text("二进制", color = muted, fontSize = 11.sp)
+                            single?.second?.oversized == true -> Text("过大", color = muted, fontSize = 11.sp)
                             else -> {
-                                Text("+${summary.added}", color = addedColor, fontSize = 11.5.sp, fontFamily = FontFamily.Monospace)
-                                Text("-${summary.deleted}", color = deletedColor, fontSize = 11.5.sp, fontFamily = FontFamily.Monospace)
+                                Text("+$totalAdded", color = addedColor, fontSize = 11.5.sp, fontFamily = FontFamily.Monospace)
+                                Text("-$totalDeleted", color = deletedColor, fontSize = 11.5.sp, fontFamily = FontFamily.Monospace)
                             }
                         }
                         Text("点击预览改动", color = muted, fontSize = 11.sp)
@@ -189,12 +225,12 @@ private fun ChangedFilesCard(
 
             if (single == null) {
                 HorizontalDivider(color = border)
-                visibleFiles.forEachIndexed { idx, f ->
+                visibleFiles.forEach { (origIdx, f) ->
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
                         modifier = Modifier
                             .fillMaxWidth()
-                            .clickable { onOpenFile(idx, f) }
+                            .clickable { onOpenFile(origIdx, f) }
                             .padding(horizontal = 12.dp, vertical = 8.dp),
                     ) {
                         Text(
@@ -226,7 +262,7 @@ private fun ChangedFilesCard(
                             .padding(horizontal = 12.dp, vertical = 8.dp),
                     ) {
                         Text(
-                            text = if (expanded) "收起" else "全部 ${summary.files.size} 个文件",
+                            text = if (expanded) "收起" else "全部 ${indexedFiles.size} 个文件",
                             color = muted,
                             fontSize = 12.sp,
                         )
@@ -364,29 +400,150 @@ private fun PresentedFilesList(
     }
 }
 
-/** 最终产物预览底部抽屉：调用 `workspaceFiles/read` 展示全文/Markdown，并支持在宿主机桌面打开或复制路径。 */
+/**
+ * 将远程下载的文件字节保存到手机本地存储（共享给产物预览抽屉与全屏大图查看器复用）：
+ * - [asPhoto] = true 且系统 >= Android 10：保存至系统相册 `Pictures/DSH`，相册与文件管理器均立即可见；
+ * - 其余情况：保存至系统「下载（Download）」目录。
+ */
+internal suspend fun saveDeliverableToLocalDownloads(
+    context: Context,
+    fileName: String,
+    bytes: ByteArray,
+    asPhoto: Boolean = false,
+): Result<String> = withContext(Dispatchers.IO) {
+    runCatching {
+        var safeName = fileName.trim()
+            .replace(Regex("[/\\\\:*?\"<>|]"), "_")
+            .ifBlank { if (asPhoto) "dsh-image-${System.currentTimeMillis()}" else "dsh-file-${System.currentTimeMillis()}" }
+
+        var detectedMime: String? = null
+        if (asPhoto) {
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+            detectedMime = bounds.outMimeType
+            if (!safeName.contains('.')) {
+                val inferredExt = when (detectedMime?.lowercase()) {
+                    "image/jpeg" -> "jpg"
+                    "image/webp" -> "webp"
+                    "image/gif" -> "gif"
+                    "image/bmp" -> "bmp"
+                    else -> "png"
+                }
+                safeName = "$safeName.$inferredExt"
+            }
+        }
+
+        val ext = safeName.substringAfterLast('.', "").lowercase()
+        val mime = detectedMime?.takeIf { it.isNotBlank() }
+            ?: MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext)
+            ?: if (asPhoto) "image/png" else "application/octet-stream"
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val resolver = context.contentResolver
+            val (collectionUri, values, displayLoc) = if (asPhoto && mime.startsWith("image/")) {
+                val rel = "${Environment.DIRECTORY_PICTURES}/DSH"
+                Triple(
+                    MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
+                    ContentValues().apply {
+                        put(MediaStore.Images.Media.DISPLAY_NAME, safeName)
+                        put(MediaStore.Images.Media.MIME_TYPE, mime)
+                        put(MediaStore.Images.Media.RELATIVE_PATH, rel)
+                        put(MediaStore.Images.Media.IS_PENDING, 1)
+                    },
+                    "相册/DSH/$safeName",
+                )
+            } else {
+                Triple(
+                    MediaStore.Downloads.EXTERNAL_CONTENT_URI,
+                    ContentValues().apply {
+                        put(MediaStore.Downloads.DISPLAY_NAME, safeName)
+                        put(MediaStore.Downloads.MIME_TYPE, mime)
+                        put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS)
+                        put(MediaStore.Downloads.IS_PENDING, 1)
+                    },
+                    "下载/$safeName",
+                )
+            }
+            val uri = resolver.insert(collectionUri, values)
+                ?: throw IllegalStateException("无法创建本地保存文件")
+            try {
+                resolver.openOutputStream(uri)?.use { out -> out.write(bytes) }
+                    ?: throw IllegalStateException("无法写入文件输出流")
+                values.clear()
+                values.put(MediaStore.MediaColumns.IS_PENDING, 0)
+                resolver.update(uri, values, null, null)
+            } catch (e: Throwable) {
+                runCatching { resolver.delete(uri, null, null) }
+                throw e
+            }
+            displayLoc
+        } else {
+            val dirType = if (asPhoto) Environment.DIRECTORY_PICTURES else Environment.DIRECTORY_DOWNLOADS
+            val publicDir = Environment.getExternalStoragePublicDirectory(dirType)
+            val baseDir = if (asPhoto && publicDir != null) File(publicDir, "DSH") else publicDir
+            val dir = if (baseDir != null && (baseDir.exists() || baseDir.mkdirs()) && baseDir.canWrite()) {
+                baseDir
+            } else {
+                context.getExternalFilesDir(dirType) ?: context.filesDir
+            }
+            var target = File(dir, safeName)
+            if (target.exists()) {
+                val base = safeName.substringBeforeLast('.')
+                val suffix = if (safeName.contains('.')) ".${safeName.substringAfterLast('.')}" else ""
+                target = File(dir, "${base}_${System.currentTimeMillis() % 10000}$suffix")
+            }
+            target.writeBytes(bytes)
+            target.absolutePath
+        }
+    }
+}
+
+/** 最终产物预览底部抽屉：支持在线预览文本/Markdown/图片，并支持远程一键下载保存到手机本地。 */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun DeliverablePreviewSheet(
     file: DshDeliverables.PresentedFile,
     hostAvailable: Boolean,
     loadContent: suspend (String) -> Result<String>,
+    loadBytes: suspend (String) -> Result<ByteArray> = { Result.failure(IllegalStateException("暂不支持远程下载")) },
     onOpenOnHost: () -> Unit,
     onDismiss: () -> Unit,
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val isImage = remember(file.path) { isImageFilePath(file.path) }
     var loading by remember(file.path) { mutableStateOf(true) }
     var text by remember(file.path) { mutableStateOf<String?>(null) }
+    var previewBitmap by remember(file.path) { mutableStateOf<ImageBitmap?>(null) }
     var error by remember(file.path) { mutableStateOf<String?>(null) }
+    var downloading by remember(file.path) { mutableStateOf(false) }
+    var downloadedLocation by remember(file.path) { mutableStateOf<String?>(null) }
+    var downloadError by remember(file.path) { mutableStateOf<String?>(null) }
     val clipboard = LocalClipboardManager.current
     var copiedPath by remember(file.path) { mutableStateOf(false) }
+    val codeSp = DshTheme.codeFontSizeSp
 
     LaunchedEffect(file.path) {
         loading = true
         error = null
-        loadContent(file.path)
-            .onSuccess { text = it }
-            .onFailure { error = it.message ?: "无法读取文件预览" }
+        text = null
+        previewBitmap = null
+        if (isImage) {
+            loadBytes(file.path)
+                .onSuccess { bytes ->
+                    val bmp = withContext(Dispatchers.Default) {
+                        runCatching { BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.asImageBitmap() }.getOrNull()
+                    }
+                    if (bmp != null) previewBitmap = bmp
+                    else error = "无法解码图片预览"
+                }
+                .onFailure { error = it.message ?: "无法加载图片预览" }
+        } else {
+            loadContent(file.path)
+                .onSuccess { text = it }
+                .onFailure { error = it.message ?: "无法读取文件预览" }
+        }
         loading = false
     }
 
@@ -410,6 +567,82 @@ internal fun DeliverablePreviewSheet(
                     Text(file.fileName, color = TextWhite, fontSize = 16.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     Text(file.path, color = TextGray, fontSize = 11.5.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
+            }
+            Spacer(Modifier.height(10.dp))
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Surface(
+                    shape = RoundedCornerShape(9.dp),
+                    color = if (downloadedLocation != null) Color(0xFF16A34A) else LinkBlue,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(9.dp))
+                        .clickable(enabled = !downloading) {
+                            downloading = true
+                            downloadError = null
+                            scope.launch {
+                                val res = loadBytes(file.path).fold(
+                                    onSuccess = { bytes ->
+                                        saveDeliverableToLocalDownloads(context, file.fileName, bytes)
+                                    },
+                                    onFailure = { e ->
+                                        // 文本已加载时兜底直接保存文本内容
+                                        val fallbackText = text
+                                        if (!isImage && fallbackText != null) {
+                                            saveDeliverableToLocalDownloads(
+                                                context,
+                                                file.fileName,
+                                                fallbackText.toByteArray(Charsets.UTF_8),
+                                            )
+                                        } else {
+                                            Result.failure(e)
+                                        }
+                                    },
+                                )
+                                downloading = false
+                                res.onSuccess { saved ->
+                                    downloadedLocation = saved
+                                    Toast.makeText(context, "已保存到本地：$saved", Toast.LENGTH_SHORT).show()
+                                }.onFailure { e ->
+                                    downloadError = e.message ?: "下载失败"
+                                    Toast.makeText(context, "下载失败：${e.message ?: "请重试"}", Toast.LENGTH_SHORT).show()
+                                }
+                            }
+                        },
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(5.dp),
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
+                    ) {
+                        if (downloading) {
+                            CircularProgressIndicator(
+                                strokeWidth = 1.8.dp,
+                                color = Color.White,
+                                modifier = Modifier.size(13.dp),
+                            )
+                        } else {
+                            Icon(
+                                imageVector = if (downloadedLocation != null) Icons.Filled.Check else Icons.Filled.Download,
+                                contentDescription = null,
+                                tint = Color.White,
+                                modifier = Modifier.size(15.dp),
+                            )
+                        }
+                        Text(
+                            text = when {
+                                downloading -> "下载中…"
+                                downloadedLocation != null -> "已保存到本地"
+                                else -> "下载到本地"
+                            },
+                            color = Color.White,
+                            fontSize = 12.5.sp,
+                            fontWeight = FontWeight.Medium,
+                        )
+                    }
+                }
                 TextButton(onClick = { clipboard.setText(AnnotatedString(file.path)); copiedPath = true }) {
                     Text(if (copiedPath) "已复制路径" else "复制路径", color = LinkBlue, fontSize = 12.5.sp)
                 }
@@ -418,6 +651,21 @@ internal fun DeliverablePreviewSheet(
                         Text("主机打开", color = LinkBlue, fontSize = 12.5.sp)
                     }
                 }
+            }
+            if (downloadedLocation != null) {
+                Text(
+                    text = "已保存至：${downloadedLocation}",
+                    color = Color(0xFF16A34A),
+                    fontSize = 11.5.sp,
+                    modifier = Modifier.padding(top = 6.dp),
+                )
+            } else if (downloadError != null) {
+                Text(
+                    text = "下载失败：${downloadError}",
+                    color = Color(0xFFDC2626),
+                    fontSize = 11.5.sp,
+                    modifier = Modifier.padding(top = 6.dp),
+                )
             }
             HorizontalDivider(color = BorderLight, modifier = Modifier.padding(vertical = 8.dp))
             Box(
@@ -436,8 +684,19 @@ internal fun DeliverablePreviewSheet(
                         Spacer(Modifier.width(10.dp))
                         Text("正在加载文件内容…", color = TextGray, fontSize = 13.sp)
                     }
+                    previewBitmap != null -> {
+                        Image(
+                            bitmap = previewBitmap!!,
+                            contentDescription = file.fileName,
+                            contentScale = ContentScale.Fit,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(max = 420.dp)
+                                .clip(RoundedCornerShape(10.dp)),
+                        )
+                    }
                     error != null -> Text(
-                        text = "未能在线预览（${error}）。可通过上方按钮在宿主机打开查看。",
+                        text = "未能在线预览（${error}）。可点击上方「下载到本地」保存后查看。",
                         color = TextGray,
                         fontSize = 13.sp,
                         modifier = Modifier.padding(vertical = 16.dp),
@@ -451,8 +710,8 @@ internal fun DeliverablePreviewSheet(
                                 text = text.orEmpty(),
                                 color = TextWhite,
                                 fontFamily = FontFamily.Monospace,
-                                fontSize = 12.5.sp,
-                                lineHeight = 19.sp,
+                                fontSize = codeSp.sp,
+                                lineHeight = (codeSp * 1.52f).sp,
                                 modifier = Modifier.horizontalScroll(rememberScrollState()),
                             )
                         }
@@ -525,6 +784,7 @@ internal fun ChangesDiffPreviewSheet(
                     cur.kind == "binary" -> Text("二进制文件，无法显示逐行对比", color = TextGray, fontSize = 13.sp, modifier = Modifier.padding(vertical = 16.dp))
                     cur.kind == "oversized" -> Text("文件过大，无法显示逐行对比", color = TextGray, fontSize = 13.sp, modifier = Modifier.padding(vertical = 16.dp))
                     else -> SelectionContainer {
+                        val diffCodeSp = DshTheme.codeFontSizeSp
                         Column(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -534,7 +794,7 @@ internal fun ChangesDiffPreviewSheet(
                                 Text(
                                     text = "@@ -${h.oldStart},${h.oldLines} +${h.newStart},${h.newLines} @@",
                                     color = LinkBlue,
-                                    fontSize = 11.5.sp,
+                                    fontSize = (diffCodeSp - 0.5f).coerceAtLeast(10f).sp,
                                     fontFamily = FontFamily.Monospace,
                                     modifier = Modifier.padding(vertical = 4.dp),
                                 )
@@ -547,8 +807,8 @@ internal fun ChangesDiffPreviewSheet(
                                     Text(
                                         text = ln,
                                         color = fg,
-                                        fontSize = 12.sp,
-                                        lineHeight = 18.sp,
+                                        fontSize = diffCodeSp.sp,
+                                        lineHeight = (diffCodeSp * 1.5f).sp,
                                         fontFamily = FontFamily.Monospace,
                                         modifier = Modifier
                                             .fillMaxWidth()

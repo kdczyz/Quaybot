@@ -13,6 +13,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.navigationBars
@@ -20,7 +21,6 @@ import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.lazy.LazyListState
-import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -43,6 +43,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.graphics.Shape
@@ -65,6 +66,12 @@ import kotlin.math.absoluteValue
 import kotlin.math.roundToInt
 import com.dsh.remote.ui.screens.chat.BgBlack
 import com.dsh.remote.ui.screens.chat.BorderLight
+import com.dsh.remote.ui.screens.chat.BotAvatarModule
+import com.dsh.remote.ui.screens.chat.BotAvatarModuleReservedHeight
+import com.dsh.remote.ui.screens.chat.rememberBotAvatarPrefsState
+import com.dsh.remote.ui.screens.chat.ChatJumpArrowGapDp
+import com.dsh.remote.ui.screens.chat.ChatJumpToLatestButton
+import com.dsh.remote.ui.screens.chat.chatJumpArrowBottomPx
 import com.dsh.remote.ui.screens.chat.ChatMode
 import com.dsh.remote.ui.screens.chat.ChatReplicaActions
 import com.dsh.remote.ui.screens.chat.ChatReplicaDataSource
@@ -98,6 +105,9 @@ import kotlinx.coroutines.launch
  * 键盘：点输入框弹键盘时页面内容跟随键盘上移（微信式丝滑跟随），
  *   主页面加 imePadding()（Compose 1.7 无 navigationBarsWithImePadding/union，用 imePadding+导航栏内边距组合），
  *   键盘高度逐帧同步，输入胶囊始终贴在键盘上方。
+ * 会话栏滚动：进入/切换会话一律瞬时落在最新内容（列表状态按 currentSessionId 重建，
+ *   不继承上一会话的像素位置），上滑离开底部时输入栏正上方浮出「回到底部」箭头
+ *   （chat/ChatJumpToBottom.kt），点击柔和滚回最新内容并补齐长回复撑出视口的溢出像素。
  * 侧边栏：点左上角两条杠，侧边栏占屏幕 82%（参考 DSH 项目实测），
  *   主页面被整体向右推开，右侧露出约 18%，主页面左上/左下角是
  *   28dp 圆角 + 阴影，像一张卡片被推开一样，点右侧主页面可收起。
@@ -113,6 +123,7 @@ import kotlinx.coroutines.launch
  * - TopBar.kt：悬浮顶栏（头像 / 豆包胶囊 / 更多）
  * - MessageList.kt：消息列表（浅色气泡 + 富媒体卡片，含 IP 蓝色下划线）
  * - InputBar.kt：悬浮底部输入胶囊
+ * - ChatJumpToBottom.kt：「回到底部」悬浮箭头 + 贴底容差口径 + 箭头偏移纯函数
  * - LeftSidebar.kt：左侧边栏（模式切换 / 文件夹 / 账号胶囊 / 设置，背板已移除）
  * - RightSidebar.kt：右侧边栏（轨迹时间线面板，无背板浮空）
  * 接口说明见根目录 INTERFACE.md（v3，含各模块实际签名与支持状态）。
@@ -162,7 +173,10 @@ fun ChatReplicaScreen(
         ReplicaMessageList(
             messages = messages,
             listState = listState,
-            modifier = Modifier.fillMaxSize()
+            // 顶部预留出 bot 形象卡的位置（真实链路由 RemoteMessageList 的 contentPadding 预留）
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(top = 88.dp + BotAvatarModuleReservedHeight)
         )
     }
 ) {
@@ -180,7 +194,13 @@ fun ChatReplicaScreen(
     var dragExpandHapticFired by remember { mutableStateOf(false) }
     val offsetAnim = remember { Animatable(0f) }
     val haptic = LocalHapticFeedback.current
-    val listState = rememberLazyListState()
+    // 会话栏列表状态按会话重建：切会话绝不能继承上一会话的像素位置（否则进新会话先闪在旧位置，
+    // 再被滚动动画拖到底），也不能留着旧的 layoutInfo 快照 —— 空会话的原生空态页上，
+    // 残留的「不在底部」判定会让输入框上方凭空冒出一个「回到底部」箭头。
+    // 每次进入会话都是全新状态（首帧在第 0 项），由 RemoteMessageList 的进会话贴底协程瞬时落到最新内容。
+    val listState = remember(state.currentSessionId) { LazyListState() }
+    // Bot 形象本地偏好（形象/配色/材质/体积），点击顶部形象卡可自定义
+    val botAvatarPrefs = rememberBotAvatarPrefsState()
     // 键盘跟随（微信式，按用户方案重做）：主页面不再用 imePadding 缩整体——Box 收缩会让
     // 列表底部内容被截，且 imeNestedScroll 在 1.7.2 上推不动。改为：列表底部 padding =
     // 键盘/导航栏实时高度 + 输入框高度 + 16dp，键盘每帧高度增量用 dispatchRawDelta 同步
@@ -190,6 +210,9 @@ fun ChatReplicaScreen(
     val focusManager = LocalFocusManager.current
     val keyboardController = LocalSoftwareKeyboardController.current
     var inputBarHeightPx by remember { mutableIntStateOf(0) }
+    // 输入栏整摞高度（斜杠菜单 + 队列/待办 dock + 输入卡片），只用于把「回到底部」箭头
+    // 摆到整个输入栏正上方：斜杠菜单弹出时输入卡片本身高度不变，但挡住箭头的区域变高了。
+    var inputStackHeightPx by remember { mutableIntStateOf(0) }
     val imeInsets = WindowInsets.ime
     val navInsets = WindowInsets.navigationBars
 
@@ -214,7 +237,9 @@ fun ChatReplicaScreen(
         mutableStateOf(with(density) { navInsets.getBottom(density).toDp() } + 84.dp)
     }
     // 在 snapshotFlow 中读取 imeInsets，避免键盘动画期间每帧触发整个 ChatReplicaScreen 重组
-    LaunchedEffect(density) {
+    // listState 也进 key：会话切换时列表状态会按会话重建，协程必须跟着换到新的那一个，
+    // 否则键盘增量还会推到上一会话的旧列表上（新列表纹丝不动、旧列表被推飞）
+    LaunchedEffect(density, listState) {
         var prevInsetPx = maxOf(
             if (sidebarActive) 0 else imeInsets.getBottom(density),
             navInsets.getBottom(density),
@@ -538,6 +563,48 @@ fun ChatReplicaScreen(
                 messageContent(listState, bottomContentPaddingDp)
             }
 
+            // 顶部渐变虚化：消息滚动到顶栏 / 形象后面时柔和消隐，形成毛玻璃式过渡
+            Box(
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .fillMaxWidth()
+                    .height(156.dp)
+                    .background(
+                        Brush.verticalGradient(
+                            colorStops = arrayOf(
+                                0.00f to BgBlack,
+                                0.55f to BgBlack.copy(alpha = 0.92f),
+                                0.82f to BgBlack.copy(alpha = 0.55f),
+                                1.00f to BgBlack.copy(alpha = 0f),
+                            )
+                        )
+                    )
+            )
+
+            // 「回到底部」悬浮箭头：贴在整摞输入栏正上方（斜杠菜单弹出时自动再上抬），
+            // 用户上滑离开底部时淡入，点一下回到最新内容。画在输入栏之前（z 序更低）：
+            // 输入栏还没测出高度的头几帧，箭头会被输入卡片盖住，不会闪在卡片上。
+            ChatJumpToLatestButton(
+                listState = listState,
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .offset {
+                        val imePx = if (sidebarActive) 0 else imeInsets.getBottom(this)
+                        val bottomPx = maxOf(imePx, navInsets.getBottom(this))
+                        // 没测到整摞高度时退回输入卡片高度（斜杠菜单未展开时两者一致）
+                        val stackPx = if (inputStackHeightPx > 0) inputStackHeightPx else inputBarHeightPx
+                        IntOffset(
+                            0,
+                            chatJumpArrowBottomPx(
+                                bottomInsetPx = bottomPx,
+                                barPaddingPx = 16.dp.roundToPx(),
+                                stackHeightPx = stackPx,
+                                gapPx = ChatJumpArrowGapDp.roundToPx(),
+                            ),
+                        )
+                    },
+            )
+
             // 悬浮底部输入栏（在 layout 阶段跟随键盘高度变化，顺滑零重组）
             ReplicaInputBar(
                 input = state.input,
@@ -559,6 +626,8 @@ fun ChatReplicaScreen(
                 permissionOptions = state.permissionOptions,
                 pendingAttachments = state.pendingAttachments,
                 slashCommands = state.slashCommands,
+                slashSkills = state.slashSkills,
+                onSlashMenuOpen = { actions.onSlashMenuOpen() },
                 onModelClick = { actions.onModelClick() },
                 onPermissionClick = { actions.onPermissionClick() },
                 onSelectPermission = { actions.onSelectPermission(it) },
@@ -583,6 +652,9 @@ fun ChatReplicaScreen(
                         IntOffset(0, -bottomPx)
                     }
                     .padding(start = 16.dp, end = 16.dp, bottom = 16.dp)
+                    // 在 padding 之后量：得到整摞输入栏（斜杠菜单 + dock + 卡片）的内容高度，
+                    // 给「回到底部」箭头定位用，不影响 bottomContentPaddingDp 那套卡片高度口径
+                    .onSizeChanged { inputStackHeightPx = it.height }
             )
 
             // 展开时点主页面任意处收起侧边栏（左或右），透明点击拦截层（视觉变暗已由 drawWithContent GPU 绘制）
@@ -610,11 +682,6 @@ fun ChatReplicaScreen(
                 .align(Alignment.TopCenter)
                 .statusBarsPadding()
                 .padding(top = 8.dp, start = 16.dp, end = 16.dp),
-            connectionBannerText = state.connectionBannerText,
-            connectionBannerBusy = state.connectionBannerBusy,
-            connectionBannerSuccess = state.connectionBannerSuccess,
-            connectionBannerError = state.connectionBannerError,
-            onBannerClick = { actions.onBannerClick() },
             onMenuClick = {
                 showSidebar = true
                 showRightSidebar = false
@@ -629,6 +696,25 @@ fun ChatReplicaScreen(
                 actions.onInviteClick()
                 onInviteClick()
             }
+        )
+
+        // 顶部居中的 bot 形象模块：用 open-bot-avatar 渲染，动作随 agent 回复轨迹实时切换；
+        // 与顶栏同一层（覆盖在主页面之上），拖动侧边栏时一起平移。
+        BotAvatarModule(
+            signals = state.botAvatarSignals,
+            prefsState = botAvatarPrefs,
+            connectionText = state.connectionBannerText,
+            connectionBusy = state.connectionBannerBusy,
+            connectionError = state.connectionBannerError,
+            onRetry = { actions.onBannerClick() },
+            modifier = Modifier
+                .graphicsLayer {
+                    val total = offsetAnim.value + dragOffsetPx
+                    translationX = total
+                }
+                .align(Alignment.TopCenter)
+                .statusBarsPadding()
+                .padding(top = 8.dp),
         )
     }
 }
