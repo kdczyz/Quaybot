@@ -15,6 +15,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.Row
@@ -23,6 +24,7 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -71,6 +73,7 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
@@ -379,12 +382,11 @@ internal fun ReplicaRightSidebar(
     onSelectTab: (String) -> Unit = {},
     anchorTurn: Int? = null,
     anchorSeq: Int? = null,
-    hasSshHost: Boolean = false,
     hostLabel: String = "",
     hostHome: String = "",
     hostRemoteUrl: String? = null,
     sessionCwd: String = "",
-    onSampleRemoteHostStats: (suspend (needInitialStatDelta: Boolean) -> String?)? = null,
+    onFetchGatewaySystemStats: (suspend () -> Result<DeviceSystemStats>)? = null,
 ) {
     val sidebarMoving = com.dsh.remote.ui.screens.LocalSidebarMoving.current
     var ledger by remember { mutableStateOf(TrajectoryModel.build(emptyList(), emptyList())) }
@@ -520,8 +522,9 @@ internal fun ReplicaRightSidebar(
         modifier = modifier
             .fillMaxWidth(0.84f)
             .fillMaxHeight()
+            .navigationBarsPadding()
             .background(Color.Transparent)
-            .padding(start = 16.dp, end = 14.dp, top = 8.dp, bottom = 12.dp),
+            .padding(start = 16.dp, end = 14.dp, top = 8.dp, bottom = 10.dp),
     ) {
         // 简约顶栏：「轨迹 / 性能」分段切换 + 右侧轻量检索与折叠图标
         Row(
@@ -584,12 +587,9 @@ internal fun ReplicaRightSidebar(
         if (selectedTab == "usage") {
             PerformanceUsageTab(
                 perf = perf,
-                hasSshHost = hasSshHost,
                 hostLabel = hostLabel,
-                hostHome = hostHome,
                 hostRemoteUrl = hostRemoteUrl,
-                sessionCwd = sessionCwd,
-                onSampleRemoteHostStats = onSampleRemoteHostStats,
+                onFetchGatewaySystemStats = onFetchGatewaySystemStats,
                 modifier = Modifier.weight(1f),
             )
         } else {
@@ -807,14 +807,16 @@ internal fun ReplicaRightSidebar(
             }
         }
 
-        Spacer(Modifier.height(8.dp))
+        if (selectedTab != "usage") {
+            Spacer(Modifier.height(8.dp))
 
-        // 6. 底部汇总 + 上下文长度 & 圆形距离压缩百分比
-        BottomStatsAndContextBar(
-            ledger = ledger,
-            perf = perf,
-            onContextRingClick = { onSelectTab("usage") },
-        )
+            // 6. 底部汇总 + 上下文长度 & 圆形距离压缩百分比（仅轨迹页展示；性能用量页已一页完整呈现全部指标）
+            BottomStatsAndContextBar(
+                ledger = ledger,
+                perf = perf,
+                onContextRingClick = { onSelectTab("usage") },
+            )
+        }
     }
 }
 
@@ -891,60 +893,313 @@ private fun SidebarModeTabPill(
     }
 }
 
+internal enum class UsageLayoutTier {
+    COMFORTABLE,
+    COMPACT,
+    ULTRA_COMPACT,
+}
+
+/**
+ * 性能用量页自适应密度档位（根据实际视口高度、宽度与字体缩放动态决定）：
+ * - 常规手机：一页完整展示全部四张卡片（主机信息 / 上下文已用 / 会话统计 / Token 用量），无需滚动
+ * - 小屏 / 超小屏：逐级收紧边距、圆环直径与字号，尽最大可能仍一页展示；极端超小屏由 verticalScroll 兜底不截断
+ */
+internal data class UsagePageLayoutSpec(
+    val tier: UsageLayoutTier,
+    val cardGapDp: Float,
+    val cardPadHDp: Float,
+    val cardPadVDp: Float,
+    val dividerPadVDp: Float,
+    val ringSizeDp: Float,
+    val ringStrokeDp: Float,
+    val titleFontSp: Float,
+    val metricLabelSp: Float,
+    val metricValueSp: Float,
+    val barHeightDp: Float,
+)
+
+internal fun computeUsageLayoutSpec(
+    availHeightDp: Float,
+    availWidthDp: Float,
+    fontScale: Float = 1f,
+): UsagePageLayoutSpec {
+    val safeScale = fontScale.coerceIn(0.85f, 2.0f)
+    val effectiveH = availHeightDp / safeScale
+    return when {
+        effectiveH >= 560f && availWidthDp >= 280f -> UsagePageLayoutSpec(
+            tier = UsageLayoutTier.COMFORTABLE,
+            cardGapDp = 9f,
+            cardPadHDp = 13f,
+            cardPadVDp = 10f,
+            dividerPadVDp = 7f,
+            ringSizeDp = 48f,
+            ringStrokeDp = 4.6f,
+            titleFontSp = 13f,
+            metricLabelSp = 11.5f,
+            metricValueSp = 12f,
+            barHeightDp = 6f,
+        )
+        effectiveH >= 435f && availWidthDp >= 235f -> UsagePageLayoutSpec(
+            tier = UsageLayoutTier.COMPACT,
+            cardGapDp = 7f,
+            cardPadHDp = 11f,
+            cardPadVDp = 8f,
+            dividerPadVDp = 5.5f,
+            ringSizeDp = 41f,
+            ringStrokeDp = 4.1f,
+            titleFontSp = 12.5f,
+            metricLabelSp = 11f,
+            metricValueSp = 11.5f,
+            barHeightDp = 5.5f,
+        )
+        else -> UsagePageLayoutSpec(
+            tier = UsageLayoutTier.ULTRA_COMPACT,
+            cardGapDp = 5f,
+            cardPadHDp = 9f,
+            cardPadVDp = 6.5f,
+            dividerPadVDp = 4.5f,
+            ringSizeDp = 35f,
+            ringStrokeDp = 3.6f,
+            titleFontSp = 12f,
+            metricLabelSp = 10.5f,
+            metricValueSp = 11f,
+            barHeightDp = 5f,
+        )
+    }
+}
+
 @Composable
 private fun PerformanceUsageTab(
     perf: PerformanceUsageSummary,
-    hasSshHost: Boolean = false,
     hostLabel: String = "",
-    hostHome: String = "",
     hostRemoteUrl: String? = null,
-    sessionCwd: String = "",
-    onSampleRemoteHostStats: (suspend (needInitialStatDelta: Boolean) -> String?)? = null,
+    onFetchGatewaySystemStats: (suspend () -> Result<DeviceSystemStats>)? = null,
     modifier: Modifier = Modifier,
 ) {
-    var deviceStats by remember(hasSshHost, onSampleRemoteHostStats) { mutableStateOf<DeviceSystemStats?>(null) }
+    val sidebarMoving = com.dsh.remote.ui.screens.LocalSidebarMoving.current
+    var deviceStats by remember(onFetchGatewaySystemStats) { mutableStateOf<DeviceSystemStats?>(null) }
+    var statsError by remember(onFetchGatewaySystemStats) { mutableStateOf<String?>(null) }
 
-    LaunchedEffect(hasSshHost, onSampleRemoteHostStats) {
-        if (!hasSshHost || onSampleRemoteHostStats == null) {
+    LaunchedEffect(onFetchGatewaySystemStats, sidebarMoving) {
+        if (onFetchGatewaySystemStats == null) {
             deviceStats = null
+            statsError = null
             return@LaunchedEffect
         }
-        var prevRemoteProcStat: ProcStatSample? = null
         while (isActive) {
-            val raw = onSampleRemoteHostStats(prevRemoteProcStat == null)
-            val parsed = raw?.let { parseRemoteHostStats(it, prevRemoteProcStat) }
-            if (parsed != null) {
-                prevRemoteProcStat = parsed.nextProcStat
-                deviceStats = parsed.stats
+            if (!sidebarMoving) {
+                onFetchGatewaySystemStats()
+                    .onSuccess { stats ->
+                        deviceStats = stats
+                        statsError = null
+                    }
+                    .onFailure { err ->
+                        statsError = err.message ?: "网关系统信息获取失败"
+                    }
             }
-            delay(1_500L)
+            delay(2_500L)
         }
     }
 
-    Column(
-        verticalArrangement = Arrangement.spacedBy(10.dp),
-        modifier = modifier
-            .fillMaxWidth()
-            .verticalScroll(rememberScrollState()),
-    ) {
-        if (hasSshHost) {
-            LocalDeviceInfoCard(stats = deviceStats, isSshMode = true)
-        } else {
-            GatewayHostInfoCard(
+    val fontScale = LocalDensity.current.fontScale
+    BoxWithConstraints(modifier = modifier.fillMaxWidth()) {
+        val layoutSpec = computeUsageLayoutSpec(
+            availHeightDp = maxHeight.value,
+            availWidthDp = maxWidth.value,
+            fontScale = fontScale,
+        )
+        // 一页完整呈现四张核心卡片；超小屏或特大字体自动切换更紧凑档位并由 verticalScroll 兜底防截断
+        Column(
+            verticalArrangement = Arrangement.spacedBy(layoutSpec.cardGapDp.dp),
+            modifier = Modifier
+                .fillMaxWidth()
+                .verticalScroll(rememberScrollState()),
+        ) {
+            // 卡片 1：网关宿主机实时状态（CPU / 内存 / 磁盘 / 运行时长与启动时间）
+            GatewayHostSystemCard(
+                stats = deviceStats,
+                errorMessage = statsError,
                 hostLabel = hostLabel,
                 hostRemoteUrl = hostRemoteUrl,
-                hostHome = hostHome,
-                sessionCwd = sessionCwd,
+                compact = true,
+                layoutSpec = layoutSpec,
+            )
+
+            // 卡片 2：上下文已用（占比 + 分段进度条 + 三项明细）
+            BotContextUsageCard(
+                perf = perf,
+                compact = true,
+                layoutSpec = layoutSpec,
+            )
+
+            // 卡片 3：会话统计（2×2 紧凑网格：模型用时 / 工具用时 / 首字 TTFT / 输出速度 TPS）
+            SessionStatsCompactCard(
+                perf = perf,
+                layoutSpec = layoutSpec,
+            )
+
+            // 卡片 4：Token 用量（总 Token + 2×2 紧凑网格）
+            BotTokenUsageCard(
+                perf = perf,
+                compact = true,
+                layoutSpec = layoutSpec,
             )
         }
+    }
+}
 
-        // 卡片 1：上下文已用（对照 DSH 上下文弹窗）
-        Surface(
-            shape = RoundedCornerShape(14.dp),
-            color = SurfaceWhite,
-            border = BorderStroke(1.dp, BorderLight),
-            modifier = Modifier.fillMaxWidth(),
+@Composable
+private fun SessionStatsCompactCard(
+    perf: PerformanceUsageSummary,
+    layoutSpec: UsagePageLayoutSpec,
+    modifier: Modifier = Modifier,
+) {
+    val isUltra = layoutSpec.tier == UsageLayoutTier.ULTRA_COMPACT
+    Surface(
+        shape = RoundedCornerShape(14.dp),
+        color = SurfaceWhite,
+        border = BorderStroke(1.dp, BorderLight.copy(alpha = 0.72f)),
+        modifier = modifier.fillMaxWidth(),
+    ) {
+        Column(
+            Modifier.padding(
+                horizontal = layoutSpec.cardPadHDp.dp,
+                vertical = layoutSpec.cardPadVDp.dp,
+            ),
         ) {
+            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+                Icon(
+                    Icons.Filled.Speed,
+                    contentDescription = null,
+                    tint = TextWhite,
+                    modifier = Modifier.size(if (isUltra) 13.5.dp else 14.5.dp),
+                )
+                Spacer(Modifier.width(5.dp))
+                Text(
+                    text = "会话统计",
+                    fontSize = layoutSpec.titleFontSp.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = TextWhite,
+                    modifier = Modifier.weight(1f),
+                )
+                Text(
+                    text = "${perf.turns} 轮 ${perf.steps} 步",
+                    fontSize = layoutSpec.metricValueSp.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    fontFamily = FontFamily.Monospace,
+                    color = TextWhite,
+                    maxLines = 1,
+                )
+            }
+            HorizontalDivider(
+                Modifier.padding(vertical = layoutSpec.dividerPadVDp.dp),
+                color = BorderLight.copy(alpha = 0.62f),
+            )
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(if (isUltra) 6.dp else 10.dp),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                CompactMetricPair(
+                    label = "模型用时",
+                    value = formatChineseDuration(perf.modelMs),
+                    labelSp = layoutSpec.metricLabelSp,
+                    valueSp = layoutSpec.metricValueSp,
+                    modifier = Modifier.weight(1f),
+                )
+                CompactMetricPair(
+                    label = "工具用时",
+                    value = formatChineseDuration(perf.toolMs),
+                    labelSp = layoutSpec.metricLabelSp,
+                    valueSp = layoutSpec.metricValueSp,
+                    modifier = Modifier.weight(1f),
+                )
+            }
+            Spacer(Modifier.height(if (isUltra) 3.dp else 4.5.dp))
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(if (isUltra) 6.dp else 10.dp),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                CompactMetricPair(
+                    label = "首字 TTFT",
+                    value = perf.avgTtftMs?.let { formatChineseDuration(it.roundToInt().toLong()) } ?: "—",
+                    labelSp = layoutSpec.metricLabelSp,
+                    valueSp = layoutSpec.metricValueSp,
+                    modifier = Modifier.weight(1f),
+                )
+                CompactMetricPair(
+                    label = "速度 TPS",
+                    value = perf.speedText ?: "—",
+                    labelSp = layoutSpec.metricLabelSp,
+                    valueSp = layoutSpec.metricValueSp,
+                    modifier = Modifier.weight(1f),
+                )
+            }
+        }
+    }
+}
+
+/**
+ * 上下文已用卡片（支持根据屏幕尺寸自适应的一页紧凑展示）。
+ */
+@Composable
+internal fun BotContextUsageCard(
+    perf: PerformanceUsageSummary,
+    compact: Boolean = false,
+    layoutSpec: UsagePageLayoutSpec? = null,
+    modifier: Modifier = Modifier,
+) {
+    val padH = (layoutSpec?.cardPadHDp ?: if (compact) 12f else 14f).dp
+    val padV = (layoutSpec?.cardPadVDp ?: if (compact) 9f else 14f).dp
+    val isUltra = layoutSpec?.tier == UsageLayoutTier.ULTRA_COMPACT
+    Surface(
+        shape = RoundedCornerShape(14.dp),
+        color = SurfaceWhite,
+        border = BorderStroke(1.dp, BorderLight.copy(alpha = if (compact) 0.72f else 1f)),
+        modifier = modifier.fillMaxWidth(),
+    ) {
+        if (compact) {
+            Column(Modifier.padding(horizontal = padH, vertical = padV)) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text("上下文已用", fontSize = (layoutSpec?.titleFontSp ?: 12f).sp, color = TextGray)
+                    Spacer(Modifier.width(5.dp))
+                    Text(
+                        "${perf.compactionPercent}%",
+                        fontSize = ((layoutSpec?.titleFontSp ?: 12.5f) + 0.5f).sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = TextWhite,
+                        modifier = Modifier.weight(1f),
+                    )
+                    Text(
+                        "${formatContextShort(perf.contextUsedTokens)} / ${formatWindowLabel(perf.contextWindowTokens)}",
+                        fontSize = (layoutSpec?.metricValueSp ?: 11.5f).sp,
+                        fontFamily = FontFamily.Monospace,
+                        color = TextWhite,
+                        maxLines = 1,
+                    )
+                }
+                Spacer(Modifier.height(if (isUltra) 4.5.dp else 6.dp))
+                SegmentedContextBar(
+                    totalWindow = perf.contextWindowTokens,
+                    usedTotal = perf.contextUsedTokens,
+                    systemTokens = perf.systemPromptTokens,
+                    toolTokens = perf.toolDefTokens,
+                    conversationTokens = perf.conversationTokens,
+                    barHeight = (layoutSpec?.barHeightDp ?: 5.5f).dp,
+                )
+                Spacer(Modifier.height(if (isUltra) 5.dp else 7.dp))
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(if (isUltra) 4.dp else 6.dp),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    CompactContextLegendCell(CtxSysSlate, "系统提示词", formatContextShort(perf.systemPromptTokens), isUltra, Modifier.weight(1f))
+                    CompactContextLegendCell(TrajPurple, "工具定义", formatContextShort(perf.toolDefTokens), isUltra, Modifier.weight(1f))
+                    CompactContextLegendCell(CtxMsgBlue, "对话消息", formatContextShort(perf.conversationTokens), isUltra, Modifier.weight(1f))
+                }
+            }
+        } else {
             Column(Modifier.padding(14.dp)) {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
@@ -984,47 +1239,166 @@ private fun PerformanceUsageTab(
                 ContextLegendRow(CtxMsgBlue, "对话消息", formatContextShort(perf.conversationTokens))
             }
         }
+    }
+}
 
-        // 卡片 2：会话统计（对照 DSH 会话统计弹窗）
-        Surface(
-            shape = RoundedCornerShape(14.dp),
-            color = SurfaceWhite,
-            border = BorderStroke(1.dp, BorderLight),
-            modifier = Modifier.fillMaxWidth(),
-        ) {
-            Column(Modifier.padding(14.dp)) {
+@Composable
+private fun CompactContextLegendCell(
+    dotColor: Color,
+    label: String,
+    value: String,
+    ultraCompact: Boolean = false,
+    modifier: Modifier = Modifier,
+) {
+    Column(
+        horizontalAlignment = Alignment.Start,
+        modifier = modifier
+            .clip(RoundedCornerShape(8.dp))
+            .background(ChipBg.copy(alpha = 0.65f))
+            .padding(horizontal = if (ultraCompact) 5.dp else 7.dp, vertical = if (ultraCompact) 3.dp else 4.dp),
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Box(
+                modifier = Modifier
+                    .size(if (ultraCompact) 5.5.dp else 6.5.dp)
+                    .clip(RoundedCornerShape(2.dp))
+                    .background(dotColor),
+            )
+            Spacer(Modifier.width(if (ultraCompact) 3.dp else 4.dp))
+            Text(
+                text = label,
+                fontSize = if (ultraCompact) 9.5.sp else 10.sp,
+                color = TextGray,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+        Spacer(Modifier.height(1.dp))
+        Text(
+            text = value,
+            fontSize = if (ultraCompact) 11.sp else 11.5.sp,
+            fontWeight = FontWeight.SemiBold,
+            fontFamily = FontFamily.Monospace,
+            color = TextWhite,
+            maxLines = 1,
+        )
+    }
+}
+
+/**
+ * Token 用量卡片（支持根据屏幕尺寸自适应的一页紧凑展示）。
+ */
+@Composable
+internal fun BotTokenUsageCard(
+    perf: PerformanceUsageSummary,
+    compact: Boolean = false,
+    layoutSpec: UsagePageLayoutSpec? = null,
+    showInlineMeta: Boolean = false,
+    modifier: Modifier = Modifier,
+) {
+    val padH = (layoutSpec?.cardPadHDp ?: if (compact) 12f else 14f).dp
+    val padV = (layoutSpec?.cardPadVDp ?: if (compact) 9f else 14f).dp
+    val divV = (layoutSpec?.dividerPadVDp ?: 6f).dp
+    val titleSp = layoutSpec?.titleFontSp ?: 12.5f
+    val labelSp = layoutSpec?.metricLabelSp ?: 11f
+    val valueSp = layoutSpec?.metricValueSp ?: 11.5f
+    val isUltra = layoutSpec?.tier == UsageLayoutTier.ULTRA_COMPACT
+    Surface(
+        shape = RoundedCornerShape(14.dp),
+        color = SurfaceWhite,
+        border = BorderStroke(1.dp, BorderLight.copy(alpha = if (compact) 0.72f else 1f)),
+        modifier = modifier.fillMaxWidth(),
+    ) {
+        if (compact) {
+            Column(Modifier.padding(horizontal = padH, vertical = padV)) {
                 Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
-                    Icon(Icons.Filled.Speed, contentDescription = null, tint = TextWhite, modifier = Modifier.size(16.dp))
-                    Spacer(Modifier.width(6.dp))
-                    Text("会话统计", fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = TextWhite, modifier = Modifier.weight(1f))
+                    Icon(
+                        Icons.Filled.Storage,
+                        contentDescription = null,
+                        tint = TextWhite,
+                        modifier = Modifier.size(if (isUltra) 13.dp else 14.dp),
+                    )
+                    Spacer(Modifier.width(5.dp))
+                    Text("Token 用量", fontSize = titleSp.sp, fontWeight = FontWeight.SemiBold, color = TextWhite)
+                    val meta = buildList {
+                        if (perf.turns > 0 || perf.steps > 0) add("${perf.turns}轮${perf.steps}步")
+                        perf.speedText?.takeIf { it.isNotBlank() }?.let { add(it) }
+                    }.joinToString(" · ")
+                    if (meta.isNotBlank() && showInlineMeta) {
+                        Spacer(Modifier.width(5.dp))
+                        Text(
+                            text = meta,
+                            fontSize = 10.sp,
+                            color = TextGray,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f),
+                        )
+                    } else {
+                        Spacer(Modifier.weight(1f))
+                    }
+                    Spacer(Modifier.width(4.dp))
                     Text(
-                        "${perf.turns} 轮 ${perf.steps} 步",
-                        fontSize = 13.sp,
+                        "${formatCommaTokens(perf.totalTokens)} tok",
+                        fontSize = valueSp.sp,
                         fontWeight = FontWeight.SemiBold,
+                        fontFamily = FontFamily.Monospace,
                         color = TextWhite,
+                        maxLines = 1,
                     )
                 }
-                HorizontalDivider(Modifier.padding(vertical = 10.dp), color = BorderLight.copy(alpha = 0.7f))
-                UsageStatRow("模型用时", formatChineseDuration(perf.modelMs))
-                Spacer(Modifier.height(8.dp))
-                UsageStatRow("工具调用用时", formatChineseDuration(perf.toolMs))
-                Spacer(Modifier.height(8.dp))
-                UsageStatRow(
-                    "首 token 平均 (TTFT)",
-                    perf.avgTtftMs?.let { formatChineseDuration(it.roundToInt().toLong()) } ?: "—",
-                )
-                Spacer(Modifier.height(8.dp))
-                UsageStatRow("输出速度 (TPS)", perf.speedText ?: "—")
+                HorizontalDivider(Modifier.padding(vertical = divV), color = BorderLight.copy(alpha = 0.6f))
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(if (isUltra) 6.dp else 10.dp),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    CompactMetricPair(
+                        label = "缓存命中",
+                        value = perf.cacheHitPercent?.let { "$it%" } ?: "—",
+                        labelSp = labelSp,
+                        valueSp = valueSp,
+                        modifier = Modifier.weight(1f),
+                    )
+                    CompactMetricPair(
+                        label = "未缓存输入",
+                        value = formatCommaTokens(perf.uncachedInputTokens),
+                        labelSp = labelSp,
+                        valueSp = valueSp,
+                        modifier = Modifier.weight(1f),
+                    )
+                }
+                Spacer(Modifier.height(if (isUltra) 3.dp else 4.5.dp))
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(if (isUltra) 6.dp else 10.dp),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    CompactMetricPair(
+                        label = "缓存读取",
+                        value = formatCommaTokens(perf.cacheReadTokens),
+                        labelSp = labelSp,
+                        valueSp = valueSp,
+                        modifier = Modifier.weight(1f),
+                    )
+                    CompactMetricPair(
+                        label = "输出",
+                        value = formatCommaTokens(perf.outputTokens),
+                        labelSp = labelSp,
+                        valueSp = valueSp,
+                        modifier = Modifier.weight(1f),
+                    )
+                }
+                if (perf.cacheWriteTokens > 0L) {
+                    Spacer(Modifier.height(if (isUltra) 3.dp else 4.5.dp))
+                    CompactMetricPair(
+                        label = "缓存写入",
+                        value = "${formatCommaTokens(perf.cacheWriteTokens)} tok",
+                        labelSp = labelSp,
+                        valueSp = valueSp,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
             }
-        }
-
-        // 卡片 3：Token 用量（对照 DSH Token 用量弹窗）
-        Surface(
-            shape = RoundedCornerShape(14.dp),
-            color = SurfaceWhite,
-            border = BorderStroke(1.dp, BorderLight),
-            modifier = Modifier.fillMaxWidth(),
-        ) {
+        } else {
             Column(Modifier.padding(14.dp)) {
                 Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
                     Icon(Icons.Filled.Storage, contentDescription = null, tint = TextWhite, modifier = Modifier.size(16.dp))
@@ -1055,99 +1429,103 @@ private fun PerformanceUsageTab(
     }
 }
 
-/**
- * Gateway 直连模式远程主机信息卡片：显示真实的 Gateway 主机名称/地址、宿主目录与工作区，
- * 绝不降级采样本机手机端硬件指标冒充远程主机。
- */
 @Composable
-private fun GatewayHostInfoCard(
-    hostLabel: String,
-    hostRemoteUrl: String?,
-    hostHome: String,
-    sessionCwd: String,
+private fun CompactMetricPair(
+    label: String,
+    value: String,
+    labelSp: Float = 11f,
+    valueSp: Float = 11.5f,
+    modifier: Modifier = Modifier,
 ) {
-    Surface(
-        shape = RoundedCornerShape(14.dp),
-        color = SurfaceWhite,
-        border = BorderStroke(1.dp, BorderLight.copy(alpha = 0.7f)),
-        modifier = Modifier.fillMaxWidth(),
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        modifier = modifier,
     ) {
-        Column(
-            verticalArrangement = Arrangement.spacedBy(6.dp),
-            modifier = Modifier.padding(13.dp),
-        ) {
-            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
-                Icon(Icons.Filled.Memory, contentDescription = null, tint = LinkBlue, modifier = Modifier.size(16.dp))
-                Spacer(Modifier.width(6.dp))
-                Text(
-                    text = "Gateway 主机信息",
-                    fontSize = 13.5.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    color = TextWhite,
-                    modifier = Modifier.weight(1f),
-                )
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(10.dp))
-                        .background(LinkBlue.copy(alpha = 0.14f))
-                        .padding(horizontal = 7.dp, vertical = 2.dp),
-                ) {
-                    Box(
-                        modifier = Modifier
-                            .size(5.5.dp)
-                            .clip(CircleShape)
-                            .background(LinkBlue),
-                    )
-                    Spacer(Modifier.width(4.dp))
-                    Text("直连", fontSize = 10.5.sp, fontWeight = FontWeight.Medium, color = LinkBlue)
-                }
-            }
-            HorizontalDivider(Modifier.padding(vertical = 4.dp), color = BorderLight.copy(alpha = 0.5f))
-            if (hostLabel.isNotBlank()) UsageStatRow("设备名称", hostLabel)
-            val addr = hostRemoteUrl?.trim().orEmpty()
-            if (addr.isNotBlank()) UsageStatRow("网关地址", addr)
-            if (hostHome.isNotBlank()) UsageStatRow("宿主目录", hostHome)
-            if (sessionCwd.isNotBlank()) UsageStatRow("工作区路径", sessionCwd)
-            Text(
-                text = "当前以 Gateway HTTPS/WebSocket 直连远程网关（CPU/内存硬件监控仅 SSH 模式可用）",
-                fontSize = 11.sp,
-                color = TextGray.copy(alpha = 0.85f),
-            )
-        }
+        Text(
+            text = label,
+            fontSize = labelSp.sp,
+            color = TextGray,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f),
+        )
+        Spacer(Modifier.width(4.dp))
+        Text(
+            text = value,
+            fontSize = valueSp.sp,
+            fontFamily = FontFamily.Monospace,
+            fontWeight = FontWeight.Medium,
+            color = TextWhite,
+            maxLines = 1,
+        )
     }
 }
 
+/**
+ * 统一网关主机信息卡片：数据 100% 来自网关 `/botmode/api/system`（含 CPU / 内存 / 磁盘 / 开机时长与电脑启动时间）。
+ */
 @Composable
-private fun LocalDeviceInfoCard(
+internal fun GatewayHostSystemCard(
     stats: DeviceSystemStats?,
-    isSshMode: Boolean = false,
+    errorMessage: String? = null,
+    hostLabel: String = "",
+    hostRemoteUrl: String? = null,
+    compact: Boolean = false,
+    layoutSpec: UsagePageLayoutSpec? = null,
+    modifier: Modifier = Modifier,
 ) {
-    val isRemote = stats?.isRemoteHost == true || isSshMode
-    val cardTitle = if (isRemote) "主机信息" else "本机信息"
-    val hostLabel = stats?.hostLabel?.takeIf { it.isNotBlank() }
+    val resolvedHost = stats?.hostLabel?.takeIf { it.isNotBlank() }
+        ?: hostLabel.takeIf { it.isNotBlank() }
+        ?: hostRemoteUrl?.removePrefix("https://")?.removePrefix("http://")?.substringBefore('/')?.takeIf { it.isNotBlank() }
+    val bootTimeStr = remember(stats?.bootTimeIso, compact) {
+        formatBootTimeLocal(stats?.bootTimeIso, compact = compact)
+    }
+    val uptimeStr = stats?.let { s ->
+        s.uptimeFormatted?.takeIf { it.isNotBlank() } ?: formatUptimeDuration(s.uptimeMs)
+    }
+    val isLive = stats != null
+    val statusColor = when {
+        isLive -> Color(0xFF10B981)
+        !errorMessage.isNullOrBlank() -> TrajOrange
+        else -> TextGray
+    }
+    val statusText = when {
+        isLive -> "网关实时"
+        !errorMessage.isNullOrBlank() -> "待连接"
+        else -> "获取中"
+    }
+    val padH = (layoutSpec?.cardPadHDp ?: if (compact) 12f else 14f).dp
+    val padV = (layoutSpec?.cardPadVDp ?: if (compact) 9f else 14f).dp
+    val divV = (layoutSpec?.dividerPadVDp ?: if (compact) 6f else 10f).dp
+    val titleSp = layoutSpec?.titleFontSp ?: if (compact) 12.5f else 14f
+    val isUltra = layoutSpec?.tier == UsageLayoutTier.ULTRA_COMPACT
 
     Surface(
         shape = RoundedCornerShape(14.dp),
         color = SurfaceWhite,
-        border = BorderStroke(1.dp, BorderLight),
-        modifier = Modifier.fillMaxWidth(),
+        border = BorderStroke(1.dp, BorderLight.copy(alpha = if (compact) 0.72f else 1f)),
+        modifier = modifier.fillMaxWidth(),
     ) {
-        Column(Modifier.padding(14.dp)) {
+        Column(Modifier.padding(horizontal = padH, vertical = padV)) {
             Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
-                Icon(Icons.Filled.Memory, contentDescription = null, tint = TextWhite, modifier = Modifier.size(16.dp))
-                Spacer(Modifier.width(6.dp))
+                Icon(
+                    Icons.Filled.Memory,
+                    contentDescription = null,
+                    tint = TextWhite,
+                    modifier = Modifier.size(if (isUltra) 13.dp else if (compact) 14.dp else 16.dp),
+                )
+                Spacer(Modifier.width(if (compact) 5.dp else 6.dp))
                 Text(
-                    cardTitle,
-                    fontSize = 14.sp,
+                    text = "主机信息",
+                    fontSize = titleSp.sp,
                     fontWeight = FontWeight.SemiBold,
                     color = TextWhite,
                 )
-                if (hostLabel != null) {
-                    Spacer(Modifier.width(6.dp))
+                if (resolvedHost != null) {
+                    Spacer(Modifier.width(5.dp))
                     Text(
-                        hostLabel,
-                        fontSize = 11.5.sp,
+                        text = resolvedHost,
+                        fontSize = if (isUltra) 10.sp else if (compact) 10.5.sp else 11.5.sp,
                         color = TextGray,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
@@ -1156,35 +1534,42 @@ private fun LocalDeviceInfoCard(
                 } else {
                     Spacer(Modifier.weight(1f))
                 }
-                Spacer(Modifier.width(6.dp))
+                Spacer(Modifier.width(5.dp))
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
                     modifier = Modifier
                         .clip(RoundedCornerShape(10.dp))
-                        .background(Color(0xFF10B981).copy(alpha = 0.14f))
-                        .padding(horizontal = 7.dp, vertical = 2.dp),
+                        .background(statusColor.copy(alpha = 0.14f))
+                        .padding(horizontal = 6.dp, vertical = 2.dp),
                 ) {
                     Box(
                         modifier = Modifier
-                            .size(6.dp)
+                            .size(5.5.dp)
                             .clip(CircleShape)
-                            .background(Color(0xFF10B981)),
+                            .background(statusColor),
                     )
-                    Spacer(Modifier.width(4.dp))
-                    Text("实时", fontSize = 10.5.sp, fontWeight = FontWeight.Medium, color = Color(0xFF10B981))
+                    Spacer(Modifier.width(3.5.dp))
+                    Text(statusText, fontSize = 10.sp, fontWeight = FontWeight.Medium, color = statusColor)
                 }
             }
 
-            HorizontalDivider(Modifier.padding(vertical = 10.dp), color = BorderLight.copy(alpha = 0.7f))
+            HorizontalDivider(
+                Modifier.padding(vertical = divV),
+                color = BorderLight.copy(alpha = 0.65f),
+            )
 
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                horizontalArrangement = Arrangement.spacedBy(if (isUltra) 4.dp else if (compact) 6.dp else 8.dp),
             ) {
                 UsageRingGauge(
                     percent = stats?.cpuPercent ?: 0,
                     label = "CPU",
                     detail = stats?.let { "${it.cpuCores} 核" } ?: "—",
+                    compact = compact,
+                    ringSizeOverrideDp = layoutSpec?.ringSizeDp,
+                    strokeOverrideDp = layoutSpec?.ringStrokeDp,
+                    ultraCompact = isUltra,
                     modifier = Modifier.weight(1f),
                 )
                 UsageRingGauge(
@@ -1193,6 +1578,10 @@ private fun LocalDeviceInfoCard(
                     detail = stats?.let {
                         "${formatBytesCompact(it.memoryUsedBytes)}/${formatBytesCompact(it.memoryTotalBytes)}"
                     } ?: "—",
+                    compact = compact,
+                    ringSizeOverrideDp = layoutSpec?.ringSizeDp,
+                    strokeOverrideDp = layoutSpec?.ringStrokeDp,
+                    ultraCompact = isUltra,
                     modifier = Modifier.weight(1f),
                 )
                 UsageRingGauge(
@@ -1201,15 +1590,83 @@ private fun LocalDeviceInfoCard(
                     detail = stats?.let {
                         "${formatBytesCompact(it.diskUsedBytes)}/${formatBytesCompact(it.diskTotalBytes)}"
                     } ?: "—",
+                    compact = compact,
+                    ringSizeOverrideDp = layoutSpec?.ringSizeDp,
+                    strokeOverrideDp = layoutSpec?.ringStrokeDp,
+                    ultraCompact = isUltra,
                     modifier = Modifier.weight(1f),
                 )
             }
 
-            HorizontalDivider(Modifier.padding(vertical = 10.dp), color = BorderLight.copy(alpha = 0.7f))
-            UsageStatRow(
-                label = "开机时长",
-                value = stats?.let { formatUptimeDuration(it.uptimeMs) } ?: "—",
+            HorizontalDivider(
+                Modifier.padding(vertical = divV),
+                color = BorderLight.copy(alpha = 0.65f),
             )
+
+            if (compact) {
+                if (stats == null && !errorMessage.isNullOrBlank()) {
+                    Text(
+                        text = errorMessage,
+                        fontSize = if (isUltra) 10.sp else 10.5.sp,
+                        color = TextGray,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                } else {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Icon(
+                            Icons.Filled.Schedule,
+                            contentDescription = null,
+                            tint = TextGray,
+                            modifier = Modifier.size(12.dp),
+                        )
+                        Spacer(Modifier.width(4.dp))
+                        Text(
+                            text = uptimeStr?.let { "运行 $it" } ?: "正在通过网关获取…",
+                            fontSize = if (isUltra) 10.sp else 10.5.sp,
+                            color = TextGray,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f),
+                        )
+                        if (!bootTimeStr.isNullOrBlank()) {
+                            Spacer(Modifier.width(6.dp))
+                            Text(
+                                text = "启动 $bootTimeStr",
+                                fontSize = if (isUltra) 10.sp else 10.5.sp,
+                                fontFamily = FontFamily.Monospace,
+                                color = TextWhite.copy(alpha = 0.88f),
+                                maxLines = 1,
+                            )
+                        }
+                    }
+                }
+            } else {
+                UsageStatRow(
+                    label = "开机时长",
+                    value = uptimeStr ?: "—",
+                )
+                if (!bootTimeStr.isNullOrBlank()) {
+                    Spacer(Modifier.height(6.dp))
+                    UsageStatRow(
+                        label = "启动时间",
+                        value = bootTimeStr,
+                    )
+                }
+                if (stats == null && !errorMessage.isNullOrBlank()) {
+                    Spacer(Modifier.height(6.dp))
+                    Text(
+                        text = errorMessage,
+                        fontSize = 11.sp,
+                        color = TextGray,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
         }
     }
 }
@@ -1219,6 +1676,10 @@ private fun UsageRingGauge(
     percent: Int,
     label: String,
     detail: String,
+    compact: Boolean = false,
+    ringSizeOverrideDp: Float? = null,
+    strokeOverrideDp: Float? = null,
+    ultraCompact: Boolean = false,
     modifier: Modifier = Modifier,
 ) {
     val clamped = percent.coerceIn(0, 100)
@@ -1233,6 +1694,8 @@ private fun UsageRingGauge(
         else -> LinkBlue
     }
     val trackColor = BorderLight.copy(alpha = 0.55f)
+    val ringSize = (ringSizeOverrideDp ?: if (compact) 44f else 58f).dp
+    val strokeDp = (strokeOverrideDp ?: if (compact) 4.4f else 5.5f).dp
 
     Column(
         horizontalAlignment = Alignment.CenterHorizontally,
@@ -1240,10 +1703,10 @@ private fun UsageRingGauge(
     ) {
         Box(
             contentAlignment = Alignment.Center,
-            modifier = Modifier.size(58.dp),
+            modifier = Modifier.size(ringSize),
         ) {
-            Canvas(modifier = Modifier.size(58.dp)) {
-                val stroke = 5.5.dp.toPx()
+            Canvas(modifier = Modifier.size(ringSize)) {
+                val stroke = strokeDp.toPx()
                 val inset = stroke / 2f
                 val arcSize = androidx.compose.ui.geometry.Size(size.width - stroke, size.height - stroke)
                 drawArc(
@@ -1269,23 +1732,23 @@ private fun UsageRingGauge(
             }
             Text(
                 text = "$clamped%",
-                fontSize = 13.sp,
+                fontSize = if (ultraCompact) 10.sp else if (compact) 11.sp else 13.sp,
                 fontWeight = FontWeight.SemiBold,
                 fontFamily = FontFamily.Monospace,
                 color = TextWhite,
             )
         }
-        Spacer(Modifier.height(6.dp))
+        Spacer(Modifier.height(if (ultraCompact) 2.dp else if (compact) 3.dp else 6.dp))
         Text(
             text = label,
-            fontSize = 12.sp,
+            fontSize = if (ultraCompact) 10.5.sp else if (compact) 11.sp else 12.sp,
             fontWeight = FontWeight.Medium,
             color = TextWhite,
             maxLines = 1,
         )
         Text(
             text = detail,
-            fontSize = 10.sp,
+            fontSize = if (ultraCompact) 9.sp else if (compact) 9.5.sp else 10.sp,
             fontFamily = FontFamily.Monospace,
             color = TextGray,
             maxLines = 1,
@@ -1301,19 +1764,20 @@ private fun SegmentedContextBar(
     systemTokens: Long,
     toolTokens: Long,
     conversationTokens: Long,
+    barHeight: androidx.compose.ui.unit.Dp = 7.dp,
 ) {
     val window = totalWindow.coerceAtLeast(1L).toFloat()
     val sysF = (systemTokens.toFloat() / window).coerceIn(0f, 1f)
     val toolF = (toolTokens.toFloat() / window).coerceIn(0f, (1f - sysF))
     val convF = (conversationTokens.toFloat() / window).coerceIn(0f, (1f - sysF - toolF))
     val extraUsedF = ((usedTotal - systemTokens - toolTokens - conversationTokens).coerceAtLeast(0L).toFloat() / window)
-        .coerceIn(0f, (1f - sysF - toolTokens - convF).coerceAtLeast(0f))
+        .coerceIn(0f, (1f - sysF - toolF - convF).coerceAtLeast(0f))
 
     val trackColor = BorderLight.copy(alpha = 0.45f)
     Canvas(
         modifier = Modifier
             .fillMaxWidth()
-            .height(7.dp)
+            .height(barHeight)
             .clip(CircleShape)
             .background(trackColor),
     ) {

@@ -32,9 +32,12 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.wrapContentHeight
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Archive
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.DesktopWindows
 import androidx.compose.material.icons.filled.Fullscreen
@@ -257,10 +260,20 @@ private enum class PointerVisualState {
     DRAGGING,
 }
 
+/** 判断退出虚拟屏全屏时是否需要自动发送交还控制权指令（纯函数，便于单测）。 */
+internal fun shouldReleaseTakeoverOnFullscreenExit(
+    localTakenOver: Boolean,
+    serverTakenOver: Boolean,
+    alreadyReleased: Boolean,
+    userManuallyReleased: Boolean,
+): Boolean = !alreadyReleased && !userManuallyReleased && (localTakenOver || serverTakenOver)
+
 /**
- * BOT 模式右侧边栏：极简单模块设计，仅保留当前 BOT 的虚拟屏幕卡片，
- * 屏幕下方只有「全屏」与「终端」两个按钮（不强行占满侧边栏高度）。
- * 侧边栏缩略图仅做预览；只有展开全屏并点击「接管」后才启用全屏触控板鼠标操控。
+ * BOT 模式右侧边栏：一页紧凑呈现四大核心模块：
+ * 1. 实时虚拟屏模块（预览 +「全屏」与「终端」快捷按钮；仅全屏点「接管」后开放触控，退出全屏自动交还接管）
+ * 2. 当前 BOT 上下文已用模块
+ * 3. 当前 BOT Token 用量模块
+ * 4. 网关宿主机系统信息模块（CPU / 内存 / 磁盘 / 开机时长与电脑启动时间）
  */
 @Composable
 internal fun BotVirtualScreenSidebar(
@@ -268,6 +281,10 @@ internal fun BotVirtualScreenSidebar(
     bot: BotModeModels.BotInfo?,
     screen: BotModeModels.BotScreenStatus?,
     screenGateway: BotModeModels.BotScreenGatewayInfo,
+    perf: PerformanceUsageSummary? = null,
+    hostLabel: String = "",
+    hostRemoteUrl: String? = null,
+    onFetchGatewaySystemStats: (suspend () -> Result<DeviceSystemStats>)? = null,
     routines: List<BotModeModels.BotRoutine> = emptyList(),
     screenFiles: List<BotModeModels.BotScreenFile> = emptyList(),
     screenHelps: List<BotModeModels.BotScreenHelp> = emptyList(),
@@ -295,6 +312,20 @@ internal fun BotVirtualScreenSidebar(
     onRefreshBotMode: () -> Unit,
     autoOpenFullscreen: Boolean = false,
     onConsumedAutoFullscreen: () -> Unit = {},
+    artifacts: List<BotModeModels.BotArtifact> = emptyList(),
+    artifactsLoading: Boolean = false,
+    artifactsError: String? = null,
+    artifactBusyId: String? = null,
+    onRefreshArtifacts: (botId: String?, roomId: String?) -> Unit = { _, _ -> },
+    onDownloadArtifact: (BotModeModels.BotArtifact) -> Unit = {},
+    onLoadArtifactPreview: suspend (artifactId: String, botId: String?) -> Result<BotModeModels.DownloadedArtifact> = { _, _ ->
+        Result.failure(IllegalStateException("未连接网关"))
+    },
+    onDownloadArtifactsBundle: (ids: List<String>, botId: String?, roomId: String?, filename: String) -> Unit = { _, _, _, _ -> },
+    onPickUploadArtifact: (botId: String, roomId: String?) -> Unit = { _, _ -> },
+    onDeleteArtifact: (artifactId: String, botId: String?) -> Unit = { _, _ -> },
+    downloadTasks: Map<String, com.dsh.remote.download.DownloadTaskState> = emptyMap(),
+    onOpenDownloaded: (String) -> Unit = {},
 ) {
     val sidebarMoving = LocalSidebarMoving.current
     val scope = rememberCoroutineScope()
@@ -309,6 +340,31 @@ internal fun BotVirtualScreenSidebar(
     var lastCursorMoveMs by remember(bot?.id) { mutableStateOf(0L) }
     var refreshNonce by remember { mutableIntStateOf(0) }
     var fullscreenOpen by remember(bot?.id) { mutableStateOf(false) }
+    var artifactsSheetOpen by remember(bot?.id) { mutableStateOf(false) }
+
+    var gatewayStats by remember(onFetchGatewaySystemStats) { mutableStateOf<DeviceSystemStats?>(null) }
+    var gatewayStatsError by remember(onFetchGatewaySystemStats) { mutableStateOf<String?>(null) }
+
+    LaunchedEffect(onFetchGatewaySystemStats, sidebarMoving, refreshNonce) {
+        if (onFetchGatewaySystemStats == null) {
+            gatewayStats = null
+            gatewayStatsError = null
+            return@LaunchedEffect
+        }
+        while (isActive) {
+            if (!sidebarMoving) {
+                onFetchGatewaySystemStats()
+                    .onSuccess { stats ->
+                        gatewayStats = stats
+                        gatewayStatsError = null
+                    }
+                    .onFailure { err ->
+                        gatewayStatsError = err.message ?: "网关系统信息获取失败"
+                    }
+            }
+            delay(2_500L)
+        }
+    }
 
     val screenState = screen?.state ?: "STOPPED"
     val isRunning = screen?.isRunning == true
@@ -361,220 +417,291 @@ internal fun BotVirtualScreenSidebar(
         }
     }
 
-    // 仅保留一个精致的虚拟屏幕模块，不必强行撑满侧边栏高度
-    Box(
-        contentAlignment = Alignment.TopCenter,
+    val effectivePerf = perf ?: PerformanceUsageSummary(
+        turns = 0,
+        steps = 0,
+        modelMs = 0L,
+        toolMs = 0L,
+        avgTtftMs = null,
+        speedText = null,
+        cacheHitPercent = null,
+        totalTokens = 0L,
+        uncachedInputTokens = 0L,
+        cacheReadTokens = 0L,
+        cacheWriteTokens = 0L,
+        outputTokens = 0L,
+        contextUsedTokens = 0L,
+        contextWindowTokens = 1_048_576L,
+        compactionPercent = 0,
+        systemPromptTokens = 0L,
+        toolDefTokens = 0L,
+        conversationTokens = 0L,
+    )
+
+    // 一页紧凑排版：实时虚拟屏 + 上下文已用 + Token 用量 + 主机信息（根据屏幕大小自适应，超小屏保底可滚动）
+    val fontScale = androidx.compose.ui.platform.LocalDensity.current.fontScale
+    BoxWithConstraints(
         modifier = modifier
             .fillMaxWidth(0.84f)
             .fillMaxHeight()
-            .navigationBarsPadding()
-            .padding(start = 10.dp, end = 14.dp, top = 14.dp, bottom = 14.dp),
+            .navigationBarsPadding(),
     ) {
+        // 扣除虚拟屏卡片大致高度后计算下方三张用量卡的自适应密度档位
+        val botUsageSpec = computeUsageLayoutSpec(
+            availHeightDp = (maxHeight.value - 200f).coerceAtLeast(320f),
+            availWidthDp = maxWidth.value,
+            fontScale = fontScale,
+        )
+        Column(
+            verticalArrangement = Arrangement.spacedBy(botUsageSpec.cardGapDp.dp),
+            modifier = Modifier
+                .fillMaxSize()
+                .verticalScroll(rememberScrollState())
+                .padding(start = 10.dp, end = 14.dp, top = 8.dp, bottom = 8.dp),
+        ) {
         if (bot == null) {
             Surface(
-                shape = RoundedCornerShape(20.dp),
+                shape = RoundedCornerShape(16.dp),
                 color = SurfaceWhite.copy(alpha = 0.94f),
                 border = BorderStroke(1.dp, BorderLight.copy(alpha = 0.6f)),
                 modifier = Modifier
                     .fillMaxWidth()
                     .wrapContentHeight(),
             ) {
-                Column(
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    modifier = Modifier.padding(horizontal = 20.dp, vertical = 28.dp),
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 14.dp),
                 ) {
                     Icon(
                         imageVector = Icons.Filled.DesktopWindows,
                         contentDescription = null,
                         tint = LinkBlue,
-                        modifier = Modifier.size(32.dp),
+                        modifier = Modifier.size(26.dp),
                     )
-                    Spacer(Modifier.height(10.dp))
-                    Text("虚拟屏幕", color = TextWhite, fontSize = 15.5.sp, fontWeight = FontWeight.SemiBold)
-                    Spacer(Modifier.height(6.dp))
-                    Text(
-                        text = "请先在左侧选择一个 BOT，即可预览并全屏操控它的专属虚拟桌面。",
-                        color = TextGray,
-                        fontSize = 12.sp,
-                        lineHeight = 17.sp,
-                    )
-                }
-            }
-            return@Box
-        }
-
-        val statusDotColor = when {
-            !isRunning -> TextGray
-            isFrozen -> Color(0xFF60A5FA)
-            screenState == "HUMAN_TAKEOVER" -> Color(0xFFF59E0B)
-            screenState == "NEED_HUMAN" -> Color(0xFFF59E0B)
-            else -> Color(0xFF22C55E)
-        }
-        val statusLabel = when {
-            !isRunning -> "未启动"
-            isFrozen -> "已冻结"
-            screenState == "HUMAN_TAKEOVER" -> "人工接管中"
-            screenState == "NEED_HUMAN" -> "等待人工接管"
-            else -> "在线"
-        }
-
-        Surface(
-            shape = RoundedCornerShape(20.dp),
-            color = SurfaceWhite.copy(alpha = 0.96f),
-            border = BorderStroke(1.dp, BorderLight.copy(alpha = 0.6f)),
-            modifier = Modifier
-                .fillMaxWidth()
-                .wrapContentHeight(),
-        ) {
-            Column(modifier = Modifier.fillMaxWidth()) {
-                // 极简顶栏：Bot 名称 + 在线状态 + 刷新
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(start = 12.dp, end = 6.dp, top = 10.dp, bottom = 8.dp),
-                ) {
-                    Box(
-                        contentAlignment = Alignment.Center,
-                        modifier = Modifier
-                            .size(28.dp)
-                            .clip(CircleShape)
-                            .background(parseBotColor(bot.color)),
-                    ) {
+                    Spacer(Modifier.width(12.dp))
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("虚拟屏幕", color = TextWhite, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+                        Spacer(Modifier.height(2.dp))
                         Text(
-                            text = bot.name.take(1).uppercase(),
-                            color = Color.White,
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.Bold,
+                            text = "在左侧选择一个 BOT，即可实时预览并全屏操控它的专属虚拟桌面。",
+                            color = TextGray,
+                            fontSize = 11.5.sp,
+                            lineHeight = 16.sp,
                         )
                     }
-                    Spacer(Modifier.width(9.dp))
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            text = bot.name,
-                            color = TextWhite,
-                            fontSize = 14.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Box(
-                                modifier = Modifier
-                                    .size(6.5.dp)
-                                    .clip(CircleShape)
-                                    .background(statusDotColor),
+                }
+            }
+        } else {
+            val statusDotColor = when {
+                !isRunning -> TextGray
+                isFrozen -> Color(0xFF60A5FA)
+                screenState == "HUMAN_TAKEOVER" -> Color(0xFFF59E0B)
+                screenState == "NEED_HUMAN" -> Color(0xFFF59E0B)
+                else -> Color(0xFF22C55E)
+            }
+            val statusLabel = when {
+                !isRunning -> "未启动"
+                isFrozen -> "已冻结"
+                screenState == "HUMAN_TAKEOVER" -> "人工接管中"
+                screenState == "NEED_HUMAN" -> "等待人工接管"
+                else -> "在线"
+            }
+
+            Surface(
+                shape = RoundedCornerShape(16.dp),
+                color = SurfaceWhite.copy(alpha = 0.96f),
+                border = BorderStroke(1.dp, BorderLight.copy(alpha = 0.65f)),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .wrapContentHeight(),
+            ) {
+                Column(modifier = Modifier.fillMaxWidth()) {
+                    // 极简顶栏：Bot 名称 + 在线状态 + 刷新
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(start = 10.dp, end = 4.dp, top = 7.dp, bottom = 6.dp),
+                    ) {
+                        Box(
+                            contentAlignment = Alignment.Center,
+                            modifier = Modifier.size(26.dp),
+                        ) {
+                            BotAvatarView(
+                                prefs = bot.effectiveAvatarPrefs(),
+                                stateKey = if (bot.running) "working" else "idle",
+                                animated = false,
+                                modifier = Modifier.size(26.dp),
                             )
-                            Spacer(Modifier.width(5.dp))
-                            Text(
-                                text = statusLabel,
-                                color = TextGray,
-                                fontSize = 11.sp,
+                        }
+                        Spacer(Modifier.width(8.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Text(
+                                    text = bot.name,
+                                    color = TextWhite,
+                                    fontSize = 13.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f, fill = false),
+                                )
+                                Spacer(Modifier.width(6.dp))
+                                Box(
+                                    modifier = Modifier
+                                        .size(6.dp)
+                                        .clip(CircleShape)
+                                        .background(statusDotColor),
+                                )
+                                Spacer(Modifier.width(4.dp))
+                                Text(
+                                    text = statusLabel,
+                                    color = TextGray,
+                                    fontSize = 10.5.sp,
+                                    maxLines = 1,
+                                )
+                            }
+                        }
+                        IconButton(
+                            onClick = {
+                                onRefreshBotMode()
+                                refreshNonce++
+                            },
+                            modifier = Modifier.size(28.dp),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.Refresh,
+                                contentDescription = "刷新屏幕",
+                                tint = TextGray,
+                                modifier = Modifier.size(16.dp),
                             )
                         }
                     }
-                    IconButton(
-                        onClick = {
-                            onRefreshBotMode()
-                            refreshNonce++
-                        },
-                        modifier = Modifier.size(32.dp),
-                    ) {
-                        Icon(
-                            imageVector = Icons.Filled.Refresh,
-                            contentDescription = "刷新屏幕",
-                            tint = TextGray,
-                            modifier = Modifier.size(17.dp),
+
+                    // 虚拟屏幕预览画布（侧边栏仅预览，不支持触控；点击运行中画面可展开全屏）
+                    SidebarScreenPreview(
+                        bitmap = previewBitmap,
+                        isRunning = isRunning,
+                        isFrozen = isFrozen,
+                        screenWidth = screenWidth,
+                        screenHeight = screenHeight,
+                        pointerX = if (isRunning) localCursorX.roundToInt() else pointerX,
+                        pointerY = if (isRunning) localCursorY.roundToInt() else pointerY,
+                        actionBusy = actionBusy,
+                        onStartRequested = { onStartScreen(bot.id) },
+                        onExpandFullscreen = { if (isRunning) fullscreenOpen = true },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .aspectRatio(16f / 9f),
+                    )
+
+                    if (!errorMessage.isNullOrBlank()) {
+                        Text(
+                            text = errorMessage,
+                            color = Color(0xFFEF4444),
+                            fontSize = 10.5.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                        )
+                    } else if (!screenGateway.available && screenGateway.error.isNotBlank()) {
+                        Text(
+                            text = screenGateway.error,
+                            color = TextGray,
+                            fontSize = 10.5.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
                         )
                     }
-                }
 
-                // 虚拟屏幕预览画布（侧边栏仅预览，不支持触控；点击运行中画面可展开全屏）
-                SidebarScreenPreview(
-                    bitmap = previewBitmap,
-                    isRunning = isRunning,
-                    isFrozen = isFrozen,
-                    screenWidth = screenWidth,
-                    screenHeight = screenHeight,
-                    pointerX = if (isRunning) localCursorX.roundToInt() else pointerX,
-                    pointerY = if (isRunning) localCursorY.roundToInt() else pointerY,
-                    actionBusy = actionBusy,
-                    onStartRequested = { onStartScreen(bot.id) },
-                    onExpandFullscreen = { if (isRunning) fullscreenOpen = true },
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .aspectRatio(16f / 9f),
-                )
-
-                if (!errorMessage.isNullOrBlank()) {
-                    Text(
-                        text = errorMessage,
-                        color = Color(0xFFEF4444),
-                        fontSize = 11.sp,
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
-                    )
-                } else if (!screenGateway.available && screenGateway.error.isNotBlank()) {
-                    Text(
-                        text = screenGateway.error,
-                        color = TextGray,
-                        fontSize = 11.sp,
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
-                    )
-                }
-
-                // 屏幕下方仅保留两个按钮：「全屏」与「终端」
-                Row(
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 12.dp, vertical = 12.dp),
-                ) {
-                    SidebarActionPill(
-                        label = "全屏",
-                        icon = Icons.Filled.Fullscreen,
-                        primary = true,
-                        enabled = !actionBusy,
-                        onClick = {
-                            if (!isRunning) {
-                                onStartScreen(bot.id)
-                            }
-                            fullscreenOpen = true
-                        },
-                        modifier = Modifier.weight(1f),
-                    )
-                    SidebarActionPill(
-                        label = "终端",
-                        icon = Icons.Filled.Terminal,
-                        primary = false,
-                        enabled = !actionBusy,
-                        onClick = {
-                            if (!isRunning) {
-                                onStartScreen(bot.id)
-                                scope.launch {
-                                    delay(900)
+                    // 屏幕下方快捷按钮：「全屏」「终端」「产物」
+                    val botArtifactCount = remember(artifacts, bot.id) {
+                        artifacts.count { it.botId.isBlank() || it.botId == bot.id }
+                    }
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 10.dp, vertical = 8.dp),
+                    ) {
+                        SidebarActionPill(
+                            label = "全屏",
+                            icon = Icons.Filled.Fullscreen,
+                            primary = true,
+                            enabled = !actionBusy,
+                            onClick = {
+                                if (!isRunning) {
+                                    onStartScreen(bot.id)
+                                }
+                                fullscreenOpen = true
+                            },
+                            modifier = Modifier.weight(1f),
+                        )
+                        SidebarActionPill(
+                            label = "终端",
+                            icon = Icons.Filled.Terminal,
+                            primary = false,
+                            enabled = !actionBusy,
+                            onClick = {
+                                if (!isRunning) {
+                                    onStartScreen(bot.id)
+                                    scope.launch {
+                                        delay(900)
+                                        onSendScreenInput(bot.id, buildJsonObject {
+                                            put("kind", "open_app")
+                                            put("app", "terminal")
+                                        })
+                                        burstRefresh()
+                                    }
+                                } else {
                                     onSendScreenInput(bot.id, buildJsonObject {
                                         put("kind", "open_app")
                                         put("app", "terminal")
                                     })
                                     burstRefresh()
                                 }
-                            } else {
-                                onSendScreenInput(bot.id, buildJsonObject {
-                                    put("kind", "open_app")
-                                    put("app", "terminal")
-                                })
-                                burstRefresh()
-                            }
-                        },
-                        modifier = Modifier.weight(1f),
-                    )
+                            },
+                            modifier = Modifier.weight(1f),
+                        )
+                        SidebarActionPill(
+                            label = if (botArtifactCount > 0) "产物($botArtifactCount)" else "产物",
+                            icon = Icons.Filled.Archive,
+                            primary = false,
+                            enabled = true,
+                            onClick = { artifactsSheetOpen = true },
+                            modifier = Modifier.weight(1f),
+                        )
+                    }
                 }
             }
+        }
+
+            // 模块 2：当前 BOT 上下文已用（自适应紧凑展示）
+            BotContextUsageCard(
+                perf = effectivePerf,
+                compact = true,
+                layoutSpec = botUsageSpec,
+            )
+
+            // 模块 3：当前 BOT Token 用量（自适应紧凑展示）
+            BotTokenUsageCard(
+                perf = effectivePerf,
+                compact = true,
+                layoutSpec = botUsageSpec,
+                showInlineMeta = true,
+            )
+
+            // 模块 4：宿主机信息（统一通过网关系统信息接口获取，含 CPU/内存/磁盘/启动时间）
+            GatewayHostSystemCard(
+                stats = gatewayStats,
+                errorMessage = gatewayStatsError,
+                hostLabel = hostLabel,
+                hostRemoteUrl = hostRemoteUrl,
+                compact = true,
+                layoutSpec = botUsageSpec,
+            )
         }
     }
 
@@ -606,6 +733,27 @@ internal fun BotVirtualScreenSidebar(
             onDismiss = { fullscreenOpen = false },
         )
     }
+
+    if (artifactsSheetOpen && targetBot != null) {
+        BotArtifactsSheet(
+            title = "${targetBot.name} · 网关产物",
+            scopeBotId = targetBot.id,
+            scopeRoomId = null,
+            artifacts = artifacts,
+            loading = artifactsLoading,
+            errorMessage = artifactsError,
+            busyId = artifactBusyId,
+            onRefresh = onRefreshArtifacts,
+            onDownloadArtifact = onDownloadArtifact,
+            onLoadPreview = onLoadArtifactPreview,
+            onDownloadBundle = onDownloadArtifactsBundle,
+            onUploadArtifact = onPickUploadArtifact,
+            onDeleteArtifact = onDeleteArtifact,
+            onDismiss = { artifactsSheetOpen = false },
+            downloadTasks = downloadTasks,
+            onOpenDownloaded = onOpenDownloaded,
+        )
+    }
 }
 
 @Composable
@@ -633,21 +781,21 @@ private fun SidebarActionPill(
         else -> TextWhite
     }
     Surface(
-        shape = RoundedCornerShape(12.dp),
+        shape = RoundedCornerShape(10.dp),
         color = bg,
         border = BorderStroke(1.dp, border),
         modifier = modifier
-            .clip(RoundedCornerShape(12.dp))
+            .clip(RoundedCornerShape(10.dp))
             .clickable(enabled = enabled, onClick = onClick),
     ) {
         Row(
             horizontalArrangement = Arrangement.Center,
             verticalAlignment = Alignment.CenterVertically,
-            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
         ) {
-            Icon(icon, contentDescription = null, tint = fg, modifier = Modifier.size(16.dp))
-            Spacer(Modifier.width(6.dp))
-            Text(label, color = fg, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
+            Icon(icon, contentDescription = null, tint = fg, modifier = Modifier.size(15.dp))
+            Spacer(Modifier.width(5.dp))
+            Text(label, color = fg, fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
         }
     }
 }
@@ -774,8 +922,48 @@ private fun BotScreenFullscreenDialog(
 
     // 只有点击「接管」按钮（或服务端已处于 HUMAN_TAKEOVER）后才允许触控操作
     var takenOver by remember(bot.id) { mutableStateOf(serverTakenOver) }
+    var userManuallyReleased by remember(bot.id) { mutableStateOf(false) }
+    var releasedOnExit by remember(bot.id) { mutableStateOf(false) }
     LaunchedEffect(serverTakenOver) {
-        if (serverTakenOver) takenOver = true
+        if (serverTakenOver) {
+            if (!userManuallyReleased && !releasedOnExit) {
+                takenOver = true
+            }
+        } else {
+            userManuallyReleased = false
+        }
+    }
+
+    val latestTakenOver by rememberUpdatedState(takenOver)
+    val latestServerTakenOver by rememberUpdatedState(serverTakenOver)
+    val latestOnRelease by rememberUpdatedState(onRelease)
+    val latestOnDismiss by rememberUpdatedState(onDismiss)
+
+    fun releaseTakeoverIfNeeded() {
+        if (
+            shouldReleaseTakeoverOnFullscreenExit(
+                localTakenOver = latestTakenOver,
+                serverTakenOver = latestServerTakenOver,
+                alreadyReleased = releasedOnExit,
+                userManuallyReleased = userManuallyReleased,
+            )
+        ) {
+            releasedOnExit = true
+            takenOver = false
+            latestOnRelease()
+        }
+    }
+
+    val handleExitFullscreen: () -> Unit = {
+        releaseTakeoverIfNeeded()
+        latestOnDismiss()
+    }
+
+    // 任意路径销毁全屏（切 BOT、系统返回、组件卸载）时兜底自动退出接管
+    DisposableEffect(bot.id) {
+        onDispose {
+            releaseTakeoverIfNeeded()
+        }
     }
 
     // 横竖屏切换（关闭全屏自动还原）
@@ -824,7 +1012,7 @@ private fun BotScreenFullscreenDialog(
     val panYState by rememberUpdatedState(panY)
 
     Dialog(
-        onDismissRequest = onDismiss,
+        onDismissRequest = handleExitFullscreen,
         properties = DialogProperties(
             usePlatformDefaultWidth = false,
             decorFitsSystemWindows = false,
@@ -1270,28 +1458,41 @@ private fun BotScreenFullscreenDialog(
                         modifier = Modifier
                             .size(40.dp)
                             .clip(CircleShape)
-                            .clickable { onDismiss() },
+                            .clickable { handleExitFullscreen() },
                     ) {
                         Box(contentAlignment = Alignment.Center) {
                             Icon(Icons.Filled.Close, contentDescription = "关闭全屏", tint = Color.White, modifier = Modifier.size(20.dp))
                         }
                     }
 
-                    // 中间居中标题 + 状态点 + 缩放重置胶囊
+                    // 中间居中标题 + 该 BOT 独立形象 + 状态点 + 缩放重置胶囊
                     Column(
                         horizontalAlignment = Alignment.CenterHorizontally,
                         modifier = Modifier
                             .weight(1f)
                             .padding(horizontal = 8.dp),
                     ) {
-                        Text(
-                            text = bot.name,
-                            color = Color.White,
-                            fontSize = 15.5.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            Box(modifier = Modifier.size(22.dp), contentAlignment = Alignment.Center) {
+                                BotAvatarView(
+                                    prefs = bot.effectiveAvatarPrefs(),
+                                    stateKey = if (bot.running) "working" else "idle",
+                                    animated = false,
+                                    modifier = Modifier.size(22.dp),
+                                )
+                            }
+                            Text(
+                                text = bot.name,
+                                color = Color.White,
+                                fontSize = 15.5.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(5.dp),
@@ -1355,10 +1556,13 @@ private fun BotScreenFullscreenDialog(
                                 .clip(RoundedCornerShape(999.dp))
                                 .clickable(enabled = !actionBusy && isRunning) {
                                     if (!takenOver) {
+                                        userManuallyReleased = false
+                                        releasedOnExit = false
                                         takenOver = true
                                         onTakeover()
                                         hintToast = "已接管：单击选中 · 长按右键 · 长按滑动拖拽 · 双指滚动/缩放"
                                     } else {
+                                        userManuallyReleased = true
                                         takenOver = false
                                         onRelease()
                                         hintToast = "已交还控制权给 BOT"
@@ -1463,6 +1667,7 @@ private fun BotScreenFullscreenDialog(
                                     leadingIcon = { Icon(Icons.Filled.Stop, contentDescription = null, tint = Color(0xFFEF4444), modifier = Modifier.size(18.dp)) },
                                     onClick = {
                                         moreMenuExpanded = false
+                                        userManuallyReleased = true
                                         takenOver = false
                                         onBrake()
                                     },

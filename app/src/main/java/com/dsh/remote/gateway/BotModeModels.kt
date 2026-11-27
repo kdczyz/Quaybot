@@ -37,12 +37,62 @@ object BotModeModels {
             get() = if (isCustom) "$provider/$model" else "DSH 默认"
     }
 
+    /**
+     * 与 `@local/dsh-botmode` 服务端 `normalizeAvatar` / BotScreen `BotAvatarBody` /
+     * 本地 `BotAvatarPrefs` 1:1 字段对齐的 12 字段形象契约。
+     */
+    data class BotAvatarConfig(
+        val avatarId: String = "mochi",
+        val customJson: String = "",
+        val color: String = "#ff8a1f",
+        val eyeColor: String = "#1b1b1b",
+        val material: String = "flat",
+        val clay: Boolean = true,
+        val yaw: Float = 0f,
+        val pitch: Float = 0f,
+        val orbit: Boolean = false,
+        val badge: Boolean = false,
+        val depth: Float = 6f,
+        val followPointer: Boolean = true,
+    )
+
+    data class BotAvatarCatalogItem(
+        val id: String,
+        val name: String,
+        val definitionJson: String = "",
+    )
+
+    data class BotAvatarPalette(
+        val id: String = "",
+        val name: String = "",
+        val color: String = "",
+        val eyeColor: String = "",
+        val accent: String = "",
+    )
+
+    data class BotAvatarCatalogInfo(
+        val version: Int = 1,
+        val defaultAvatarId: String = "mochi",
+        val defaultColor: String = "#ff8a1f",
+        val defaultEyeColor: String = "#1b1b1b",
+        val items: List<BotAvatarCatalogItem> = emptyList(),
+        val palettes: List<BotAvatarPalette> = emptyList(),
+    )
+
+    data class BotAvatarUpdateResult(
+        val botId: String,
+        val avatar: BotAvatarConfig,
+        val bot: BotInfo? = null,
+        val state: BotModeSnapshot? = null,
+    )
+
     data class BotInfo(
         val id: String,
         val name: String,
         val role: String = "",
         val instructions: String = "",
         val color: String = "#4d6bfe",
+        val avatar: BotAvatarConfig? = null,
         val sectionId: String = "general",
         val hidden: Boolean = false,
         val pinned: Boolean = false,
@@ -69,6 +119,7 @@ object BotModeModels {
         val error: String = "",
         val slot: Int = 0,
         val wsPort: Int = 0,
+        val avatar: BotAvatarConfig? = null,
     ) {
         val isRunning: Boolean get() = healthy && state != "STOPPED"
         val isFrozen: Boolean get() = state == "FROZEN"
@@ -146,6 +197,49 @@ object BotModeModels {
         val mtime: Double = 0.0,
     )
 
+    /**
+     * 经 BotScreen / Host 网关托管的 Agent 回复产物与交付物元信息
+     * （对接 `/botmode/api/artifacts*` 与 `/api/artifacts*`）。
+     */
+    data class BotArtifact(
+        val id: String,
+        val botId: String = "",
+        val botName: String = "",
+        val roomId: String = "",
+        val roomName: String = "",
+        val messageId: String = "",
+        val title: String = "",
+        val filename: String = "",
+        val kind: String = "artifact", // artifact | deliverable | file
+        val artifactType: String = "",
+        val mimeType: String = "application/octet-stream",
+        val sizeBytes: Long = 0L,
+        val sha256: String = "",
+        val sourcePath: String = "",
+        val downloadUrl: String = "",
+        val createdAt: String = "",
+        val source: String = "", // gateway | host
+    ) {
+        val displayTitle: String
+            get() = title.ifBlank { filename.ifBlank { id } }
+        val effectiveFilename: String
+            get() = filename.ifBlank { title.ifBlank { "$id.bin" } }
+    }
+
+    /** 经网关下载返回的产物字节与响应头元信息。 */
+    data class DownloadedArtifact(
+        val artifactId: String,
+        val botId: String = "",
+        val filename: String,
+        val mimeType: String = "application/octet-stream",
+        val bytes: ByteArray,
+        val sha256: String = "",
+        val source: String = "", // gateway | host-fallback
+        val kind: String = "",
+        val artifactType: String = "",
+        val isPartial: Boolean = false,
+    )
+
     data class BotReasoningEffort(
         val id: String,
         val name: String,
@@ -174,6 +268,7 @@ object BotModeModels {
         val name: String,
         val role: String = "",
         val color: String = "#4d6bfe",
+        val avatar: BotAvatarConfig? = null,
     )
 
     data class BotRoomMessage(
@@ -230,6 +325,7 @@ object BotModeModels {
         val approvals: List<BotApproval> = emptyList(),
         val questions: List<BotQuestion> = emptyList(),
         val screenHelps: List<BotScreenHelp> = emptyList(),
+        val artifacts: List<BotArtifact> = emptyList(),
         val error: String = "",
     ) {
         val visibleBots: List<BotInfo> get() = bots.filter { !it.hidden }
@@ -243,6 +339,8 @@ object BotModeModels {
         val sectionId: String = "general",
         val model: BotModelBinding = BotModelBinding(),
         val approvalPolicy: String = "ask",
+        val avatar: BotAvatarConfig? = null,
+        val avatarRandom: Boolean = false,
     )
 
     data class UploadedBotImage(

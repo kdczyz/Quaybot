@@ -31,7 +31,7 @@ class RemoteDshBootstrap(
     }
 
     data class Endpoint(
-        /** 远端 loopback 端口 */
+        /** 远端网关端口 */
         val port: Int,
         /** 启动行里的 token，只在该进程生命周期内有效 */
         val token: String,
@@ -39,9 +39,11 @@ class RemoteDshBootstrap(
         val reused: Boolean = false,
         val home: String? = null,
         val dshPath: String? = null,
+        /** 远端网关监听地址（如 127.0.0.1 或 10.0.0.140） */
+        val host: String = "127.0.0.1",
     ) {
         /** DSH fence 认可的 Host 头 */
-        val authority: String get() = "127.0.0.1:$port"
+        val authority: String get() = "${host.ifBlank { "127.0.0.1" }}:$port"
     }
 
     data class Probe(
@@ -119,6 +121,42 @@ class RemoteDshBootstrap(
               printf '%s %s %s %s\n' "${'$'}DPID" "${'$'}DPORT" "${'$'}DSEC" "${'$'}DNOW"
               return 0
             }
+            _existing_web() {
+              OWN_PID=""
+              if [ -f "${'$'}D/web.pid" ]; then OWN_PID=${'$'}(cat "${'$'}D/web.pid" 2>/dev/null); fi
+              PIDS=${'$'}(ps -eo pid=,args= 2>/dev/null | awk '/dsh/ && / web/ && !/awk/ && !/grep/ {print ${'$'}1}')
+              for P in ${'$'}PIDS; do
+                [ -n "${'$'}P" ] || continue
+                [ "${'$'}P" = "${'$'}OWN_PID" ] && continue
+                ARGS=${'$'}(ps -p "${'$'}P" -o args= 2>/dev/null) || continue
+                EPORT=${'$'}(printf '%s\n' "${'$'}ARGS" | sed -nE 's/.*--port[[:space:]]+([0-9]+).*/\1/p')
+                if [ -z "${'$'}EPORT" ] || [ "${'$'}EPORT" = "0" ]; then
+                  if command -v ss >/dev/null 2>&1; then
+                    EPORT=${'$'}(ss -lntp 2>/dev/null | grep "pid=${'$'}P," | sed -nE 's/.*:([0-9]+)[[:space:]].*/\1/p' | head -n 1)
+                  fi
+                fi
+                if [ -z "${'$'}EPORT" ] || [ "${'$'}EPORT" = "0" ]; then
+                  if command -v lsof >/dev/null 2>&1; then
+                    EPORT=${'$'}(lsof -Pan -p "${'$'}P" -iTCP -sTCP:LISTEN 2>/dev/null | sed -nE 's/.*:([0-9]+)[[:space:]]+\(LISTEN\).*/\1/p' | head -n 1)
+                  fi
+                fi
+                [ -n "${'$'}EPORT" ] && [ "${'$'}EPORT" != "0" ] || continue
+                EURL=""
+                for lf in "${'$'}HOME/logs/dsh-web.log" "${'$'}HOME/.dsh/logs/dsh-web.log" "${'$'}HOME/dsh-web.log"; do
+                  [ -f "${'$'}lf" ] || continue
+                  EURL=${'$'}(grep -aoE "https?://[^[:space:]]*:${'$'}{EPORT}/\\?token=[A-Za-z0-9_-]+" "${'$'}lf" 2>/dev/null | tail -n 1)
+                  [ -n "${'$'}EURL" ] && break
+                done
+                if [ -z "${'$'}EURL" ] && command -v journalctl >/dev/null 2>&1; then
+                  EURL=${'$'}(journalctl --user -u dsh-web.service -n 80 --no-pager 2>/dev/null | grep -aoE "https?://[^[:space:]]*:${'$'}{EPORT}/\\?token=[A-Za-z0-9_-]+" | tail -n 1)
+                fi
+                if [ -n "${'$'}EURL" ]; then
+                  printf '%s %s\n' "${'$'}P" "${'$'}EURL"
+                  return 0
+                fi
+              done
+              return 1
+            }
             """.trimIndent()
         )
     }
@@ -135,6 +173,16 @@ class RemoteDshBootstrap(
         appendLine("  printf '$TAG alive %s\\n' \"\$1\"")
         appendLine("  printf '$TAG samecmd\\n'")
         appendLine("  printf '$TAG url http://127.0.0.1:%s/?token=secret_%s_%s\\n' \"\$2\" \"\$4\" \"\$3\"")
+        appendLine("  exit 0")
+        appendLine("fi")
+        // 优先检索并复用远端已启动的 dsh web 网关（如 dsh-web.service），避免重复拉起多个网关实例。
+        appendLine("EW=\$(_existing_web)")
+        appendLine("if [ -n \"\$EW\" ]; then")
+        append(stopOldScript())
+        appendLine("  set -- \$EW")
+        appendLine("  printf '$TAG alive %s\\n' \"\$1\"")
+        appendLine("  printf '$TAG samecmd\\n'")
+        appendLine("  printf '$TAG url %s\\n' \"\$2\"")
         appendLine("  exit 0")
         appendLine("fi")
         appendLine("if grep -qE '^[[:space:]]*-[[:space:]]+id:' \"\$HOME/.dsh/profiles/desktop/cordis.patch.yml\" 2>/dev/null; then")
@@ -281,8 +329,9 @@ class RemoteDshBootstrap(
         )
         val parsedToken = url?.let { RemoteShell.tokenOf(it) }
         val parsedPort = url?.let { RemoteShell.portOf(it) }
+        val parsedHost = url?.let { RemoteShell.hostOf(it) } ?: "127.0.0.1"
         if (parsedToken != null && parsedPort != null) {
-            return Endpoint(parsedPort, parsedToken, pid, false, home, dsh)
+            return Endpoint(parsedPort, parsedToken, pid, false, home, dsh, host = parsedHost)
         }
         val tail = RemoteShell.redactTokens(log.joinToString("\n")).trim()
         if (noDsh || (exited && Regex("command not found|not found|No such file|ENOENT", RegexOption.IGNORE_CASE).containsMatchIn(tail))) {
@@ -326,8 +375,9 @@ class RemoteDshBootstrap(
                 val url = p.launchLine!!
                 val port = RemoteShell.portOf(url)!!
                 val token = RemoteShell.tokenOf(url)!!
-                onDetail("复用远端实例 127.0.0.1:$port")
-                return Endpoint(port, token, p.pid, reused = true, home = p.home)
+                val host = RemoteShell.hostOf(url) ?: "127.0.0.1"
+                onDetail("复用远端实例 $host:$port")
+                return Endpoint(port, token, p.pid, reused = true, home = p.home, host = host)
             }
             if (p.pid != null) {
                 if (p.needSync) {
@@ -339,9 +389,10 @@ class RemoteDshBootstrap(
                 val url = p.launchLine
                 val port = url?.let { RemoteShell.portOf(it) }
                 val token = url?.let { RemoteShell.tokenOf(it) }
+                val host = url?.let { RemoteShell.hostOf(it) } ?: "127.0.0.1"
                 if (port != null && token != null) {
-                    onDetail(if (adopt) "接管远端已有实例 127.0.0.1:$port" else "复用远端实例 127.0.0.1:$port")
-                    return Endpoint(port, token, p.pid, reused = true, home = p.home)
+                    onDetail(if (adopt) "接管远端已有实例 $host:$port" else "复用远端实例 $host:$port")
+                    return Endpoint(port, token, p.pid, reused = true, home = p.home, host = host)
                 }
                 onDetail("远端实例缺少启动 token，正在重启 …")
                 return start(forceRestart = true)

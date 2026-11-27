@@ -62,6 +62,7 @@ Running autonomous coding and research agents on a workstation is great—until 
 - **Multi-BOT Workspaces**: Integrates with the `dsh-botmode` plugin via the same-origin `/botmode/api/...` channel to organize bot teams, group rooms, custom roles, and per-bot model bindings.
 - **Interactive Remote Virtual Screen**: Monitor and operate remote GUI sessions from a dedicated sidebar with landscape support, touch gestures, and keyboard input.
 - **Artifact Exchange**: Preview text, Markdown, code, and images inline; stream single-file downloads; export multi-file ZIP bundles (with `manifest.json`); or upload files from your phone directly to a bot.
+- **Download progress & one-tap open**: Live progress bars in the UI and in the notification shade, an "Open" action on the completion notification, and a configurable download directory (SAF picker, no storage permission needed).
 
 ### Host Telemetry & Background Keep-Alive
 - **Live System Monitoring**: Inspect remote host CPU, memory, disk usage, uptime, token consumption, and live execution trajectories in the right sidebar.

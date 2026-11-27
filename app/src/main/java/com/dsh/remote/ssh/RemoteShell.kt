@@ -48,6 +48,16 @@ object RemoteShell {
     fun findLaunchUrl(text: String): String? =
         Regex("https?://\\S+").find(text)?.value?.trim()
 
+    /** 从 URL 抽 host（0.0.0.0 / :: 归为 127.0.0.1）。 */
+    fun hostOf(url: String): String? = runCatching {
+        val raw = java.net.URI(url).host?.trim()?.removePrefix("[")?.removeSuffix("]")
+        when {
+            raw.isNullOrEmpty() -> null
+            raw == "0.0.0.0" || raw == "::" -> "127.0.0.1"
+            else -> raw
+        }
+    }.getOrNull()
+
     /** 从 URL 抽 port（缺省 80/443）。 */
     fun portOf(url: String): Int? {
         return runCatching { java.net.URI(url).let { u -> if (u.port > 0) u.port else if (u.scheme == "https") 443 else 80 } }

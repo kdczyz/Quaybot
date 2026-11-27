@@ -117,4 +117,24 @@ class RightSidebarTrajectoryTest {
         assertEquals("9.6 秒", formatChineseDuration(summary.avgTtftMs!!.toLong()))
         assertEquals("~102K / 1M", "${formatContextShort(summary.contextUsedTokens)} / ${formatWindowLabel(summary.contextWindowTokens)}")
     }
+
+    @Test
+    fun adaptsPerformanceUsageLayoutTiersForNormalCompactAndTinyScreens() {
+        val normal = computeUsageLayoutSpec(availHeightDp = 680f, availWidthDp = 330f, fontScale = 1f)
+        val small = computeUsageLayoutSpec(availHeightDp = 500f, availWidthDp = 280f, fontScale = 1f)
+        val tiny = computeUsageLayoutSpec(availHeightDp = 390f, availWidthDp = 240f, fontScale = 1f)
+        val largeFont = computeUsageLayoutSpec(availHeightDp = 560f, availWidthDp = 300f, fontScale = 1.35f)
+
+        assertEquals(UsageLayoutTier.COMFORTABLE, normal.tier)
+        assertEquals(UsageLayoutTier.COMPACT, small.tier)
+        assertEquals(UsageLayoutTier.ULTRA_COMPACT, tiny.tier)
+        assertEquals(UsageLayoutTier.ULTRA_COMPACT, largeFont.tier)
+
+        org.junit.Assert.assertTrue(normal.cardGapDp > small.cardGapDp)
+        org.junit.Assert.assertTrue(small.cardGapDp > tiny.cardGapDp)
+        org.junit.Assert.assertTrue(normal.ringSizeDp > small.ringSizeDp)
+        org.junit.Assert.assertTrue(small.ringSizeDp > tiny.ringSizeDp)
+        org.junit.Assert.assertTrue(normal.cardPadVDp > small.cardPadVDp)
+        org.junit.Assert.assertTrue(small.cardPadVDp > tiny.cardPadVDp)
+    }
 }

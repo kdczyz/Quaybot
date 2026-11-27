@@ -23,10 +23,12 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Casino
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Edit
+import androidx.compose.material.icons.filled.Face
 import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.HorizontalDivider
@@ -50,6 +52,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
+import com.dsh.remote.gateway.BotModeClient
 import com.dsh.remote.gateway.BotModeModels
 
 internal fun parseBotColor(hex: String, fallback: Color = Color(0xFF4D6BFE)): Color {
@@ -65,6 +68,7 @@ internal fun BotEditorDialog(
     initialBot: BotModeModels.BotInfo? = null,
     sections: List<BotModeModels.BotSection>,
     modelCatalog: BotModeModels.BotModelCatalog?,
+    avatarCatalog: BotModeModels.BotAvatarCatalogInfo? = null,
     onSave: (botId: String?, draft: BotModeModels.BotDraft) -> Unit,
     onDismiss: () -> Unit,
 ) {
@@ -78,10 +82,25 @@ internal fun BotEditorDialog(
     var instructions by remember { mutableStateOf(initialBot?.instructions.orEmpty()) }
     var color by remember {
         mutableStateOf(
-            initialBot?.color?.takeIf { it.isNotBlank() }
+            initialBot?.avatar?.color?.takeIf { it.isNotBlank() }
+                ?: initialBot?.color?.takeIf { it.isNotBlank() }
                 ?: BotModeModels.PRESET_COLORS.first(),
         )
     }
+    var avatarPrefs by remember {
+        mutableStateOf(
+            initialBot?.effectiveAvatarPrefs()
+                ?: BotAvatarPrefs(
+                    avatarId = avatarCatalog?.defaultAvatarId ?: BotAvatarCatalog.DEFAULT_ID,
+                    color = color,
+                    eyeColor = BotModeClient.autoEyeColorFor(color),
+                    clay = true,
+                ),
+        )
+    }
+    var avatarRandom by remember { mutableStateOf(!isEdit) }
+    var avatarCustomized by remember { mutableStateOf(isEdit && initialBot?.avatar != null) }
+    var showAvatarCustomizer by remember { mutableStateOf(false) }
     var sectionId by remember {
         mutableStateOf(
             initialBot?.sectionId?.takeIf { sid -> effectiveSections.any { it.id == sid } }
@@ -193,6 +212,82 @@ internal fun BotEditorDialog(
                     }
                 }
 
+                // BOT 形象（与服务端 12 字段契约同步）
+                Text("BOT 形象", fontSize = 12.5.sp, fontWeight = FontWeight.Medium, color = TextGray)
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = ChipBg,
+                    border = BorderStroke(1.dp, BorderLight.copy(alpha = 0.6f)),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                    ) {
+                        Box(modifier = Modifier.size(42.dp), contentAlignment = Alignment.Center) {
+                            BotAvatarView(
+                                prefs = avatarPrefs,
+                                stateKey = "idle",
+                                animated = false,
+                                modifier = Modifier.size(42.dp),
+                            )
+                        }
+                        Spacer(Modifier.width(10.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = if (avatarRandom) "自动随机（避重配色）" else avatarPrefs.displayName,
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = TextWhite,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            Text(
+                                text = if (avatarRandom) "保存时由本机服务端随机分配" else "${avatarPrefs.color} · ${if (avatarPrefs.clay) "橡皮泥" else "平涂"}",
+                                fontSize = 11.sp,
+                                color = TextGray,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        Surface(
+                            shape = RoundedCornerShape(8.dp),
+                            color = LinkBlue.copy(alpha = 0.14f),
+                            border = BorderStroke(1.dp, LinkBlue.copy(alpha = 0.4f)),
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(8.dp))
+                                .clickable { showAvatarCustomizer = true },
+                        ) {
+                            Text(
+                                text = "自定义",
+                                fontSize = 11.5.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = LinkBlue,
+                                modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp),
+                            )
+                        }
+                        Spacer(Modifier.width(6.dp))
+                        Surface(
+                            shape = RoundedCornerShape(8.dp),
+                            color = if (avatarRandom) LinkBlue.copy(alpha = 0.16f) else SurfaceWhite,
+                            border = BorderStroke(1.dp, if (avatarRandom) LinkBlue else BorderLight.copy(alpha = 0.6f)),
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(8.dp))
+                                .clickable {
+                                    avatarRandom = !avatarRandom
+                                    if (!avatarRandom) avatarCustomized = true
+                                },
+                        ) {
+                            Text(
+                                text = "随机",
+                                fontSize = 11.5.sp,
+                                color = if (avatarRandom) LinkBlue else TextGray,
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp),
+                            )
+                        }
+                    }
+                }
+
                 // 主题色
                 Text("标识颜色", fontSize = 12.5.sp, fontWeight = FontWeight.Medium, color = TextGray)
                 Row(
@@ -211,7 +306,13 @@ internal fun BotEditorDialog(
                                     if (selected) Modifier.border(2.dp, TextWhite, CircleShape)
                                     else Modifier,
                                 )
-                                .clickable { color = hex },
+                                .clickable {
+                                    color = hex
+                                    avatarPrefs = avatarPrefs.copy(
+                                        color = hex,
+                                        eyeColor = BotModeClient.autoEyeColorFor(hex),
+                                    )
+                                },
                         ) {
                             if (selected) {
                                 Icon(Icons.Filled.Check, contentDescription = null, tint = Color.White, modifier = Modifier.size(15.dp))
@@ -415,6 +516,8 @@ internal fun BotEditorDialog(
                                 BotModeModels.BotModelBinding()
                             },
                             approvalPolicy = approvalPolicy,
+                            avatar = if (!avatarRandom && avatarCustomized) avatarPrefs.toAvatarConfig() else null,
+                            avatarRandom = avatarRandom,
                         ),
                     )
                 },
@@ -428,6 +531,23 @@ internal fun BotEditorDialog(
             }
         },
     )
+
+    if (showAvatarCustomizer) {
+        BotAvatarCustomizerDialog(
+            initialPrefs = avatarPrefs,
+            title = if (name.isNotBlank()) "自定义形象 · ${name.trim()}" else "自定义 BOT 形象",
+            subtitle = "保存 BOT 时将一并同步至本机与虚拟屏",
+            remoteCatalog = avatarCatalog,
+            resetDefaultPrefs = BotAvatarPrefs(clay = true),
+            onPrefsCommit = { next ->
+                avatarPrefs = next
+                color = next.color
+                avatarRandom = false
+                avatarCustomized = true
+            },
+            onDismiss = { showAvatarCustomizer = false },
+        )
+    }
 }
 
 @Composable
@@ -435,6 +555,8 @@ internal fun BotActionCardDialog(
     bot: BotModeModels.BotInfo,
     onDismiss: () -> Unit,
     onEdit: () -> Unit,
+    onCustomizeAvatar: () -> Unit = {},
+    onRandomizeAvatar: () -> Unit = {},
     onStop: () -> Unit,
     onCopySessionId: () -> Unit,
     onDelete: () -> Unit,
@@ -452,16 +574,13 @@ internal fun BotActionCardDialog(
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Box(
                         contentAlignment = Alignment.Center,
-                        modifier = Modifier
-                            .size(32.dp)
-                            .clip(CircleShape)
-                            .background(parseBotColor(bot.color)),
+                        modifier = Modifier.size(36.dp),
                     ) {
-                        Text(
-                            text = bot.name.take(1).uppercase(),
-                            color = Color.White,
-                            fontWeight = FontWeight.Bold,
-                            fontSize = 14.sp,
+                        BotAvatarView(
+                            prefs = bot.effectiveAvatarPrefs(),
+                            stateKey = "idle",
+                            animated = false,
+                            modifier = Modifier.size(36.dp),
                         )
                     }
                     Spacer(Modifier.width(10.dp))
@@ -518,6 +637,16 @@ internal fun BotActionCardDialog(
                         }
                     }
                 } else {
+                    ActionCardItem(
+                        icon = Icons.Filled.Face,
+                        label = "自定义 BOT 形象",
+                        onClick = onCustomizeAvatar,
+                    )
+                    ActionCardItem(
+                        icon = Icons.Filled.Casino,
+                        label = "随机更换形象",
+                        onClick = onRandomizeAvatar,
+                    )
                     ActionCardItem(
                         icon = Icons.Filled.Edit,
                         label = "编辑 BOT 设置",

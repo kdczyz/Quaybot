@@ -1,6 +1,9 @@
 package com.dsh.remote.ui.screens.chat
 
+import com.dsh.remote.gateway.BotModeModels
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /** Bot 形象动作状态映射的单测：轨迹信号 → open-bot-avatar 状态。 */
@@ -64,5 +67,70 @@ class BotAvatarStateTest {
         assertEquals("version 必须为 1", validateCustomAvatarJson("""{"version":2,"body":{"path":"M0 0"},"eyes":{}}"""))
         assertEquals("缺少 body 对象", validateCustomAvatarJson("""{"version":1,"eyes":{}}"""))
         assertEquals("不是合法的 JSON 对象", validateCustomAvatarJson("not json"))
+        assertNotNull(validateCustomAvatarJson("""{"version":1,"body":{"path":"M0 0 <script>"},"eyes":{"x":50,"y":50,"spacing":16,"scale":1}}"""))
+        assertNotNull(validateCustomAvatarJson("""{"version":1,"body":{"path":"M0 0 L10 10"},"eyes":{"x":50,"y":50,"spacing":50,"scale":1}}"""))
+        assertNotNull(validateCustomAvatarJson("""{"version":1,"body":{"path":"M0 0 L10 10"},"eyes":{"x":50,"y":50,"spacing":16,"scale":2.5}}"""))
+    }
+
+    @Test
+    fun remote_avatar_config_round_trips_with_local_prefs() {
+        val remote = BotModeModels.BotAvatarConfig(
+            avatarId = "circle",
+            customJson = "",
+            color = "#2563EB",
+            eyeColor = "#f8fafc",
+            material = "fluffy",
+            clay = true,
+            yaw = 0.35f,
+            pitch = -0.2f,
+            orbit = true,
+            badge = true,
+            depth = 9.25f,
+            followPointer = false,
+        )
+        val prefs = remote.toPrefs()
+        assertEquals("shape-circle", prefs.avatarId)
+        assertEquals("#2563eb", prefs.color)
+        assertEquals("#f8fafc", prefs.eyeColor)
+        assertEquals("fluffy", prefs.material)
+        assertTrue(prefs.clay)
+        assertTrue(prefs.orbit)
+        assertTrue(prefs.badge)
+        assertEquals(0.35f, prefs.yaw, 0.0001f)
+        assertEquals(-0.2f, prefs.pitch, 0.0001f)
+        assertEquals(9.25f, prefs.depth, 0.01f)
+
+        val back = prefs.toAvatarConfig()
+        assertEquals("shape-circle", back.avatarId)
+        assertEquals("#2563eb", back.color)
+        assertEquals(prefs.clay, back.clay)
+        assertEquals(prefs.followPointer, back.followPointer)
+    }
+
+    @Test
+    fun distinct_bots_resolve_independent_avatars_isolated_from_standard_mode() {
+        val botA = BotModeModels.BotInfo(id = "bot_alpha", name = "Alpha", color = "#2563eb")
+        val botB = BotModeModels.BotInfo(id = "bot_beta", name = "Beta", color = "#10b981")
+        val botC = BotModeModels.BotInfo(
+            id = "bot_gamma",
+            name = "Gamma",
+            color = "#ef4444",
+            avatar = BotModeModels.BotAvatarConfig(avatarId = "neko", color = "#ef4444"),
+        )
+        val pA = botA.effectiveAvatarPrefs()
+        val pB = botB.effectiveAvatarPrefs()
+        val pC = botC.effectiveAvatarPrefs()
+
+        // 确定性重复调用一致，且不同 BOT 各自独立形象
+        assertEquals(pA, botA.effectiveAvatarPrefs())
+        assertEquals("#2563eb", pA.color)
+        assertEquals("#10b981", pB.color)
+        assertEquals("neko", pC.avatarId)
+        assertTrue(pA.color != pB.color)
+
+        // 本地 per-bot 缓存生效且不干扰其他 BOT
+        val customA = BotAvatarPrefs(avatarId = "spark", color = "#8b5cf6", eyeColor = "#f8fafc", clay = true)
+        assertEquals("spark", botA.effectiveAvatarPrefs(localCached = customA).avatarId)
+        assertEquals(pB, botB.effectiveAvatarPrefs(localCached = null))
     }
 }

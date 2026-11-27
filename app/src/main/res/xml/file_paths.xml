@@ -1,4 +1,10 @@
 <?xml version="1.0" encoding="utf-8"?>
 <paths>
     <cache-path name="camera" path="camera/" />
+    <!-- 产物下载低版本（Android 9 及以下）回落路径：公共下载目录 / 相册 / 应用专属目录 -->
+    <cache-path name="cache_root" path="." />
+    <files-path name="files_root" path="." />
+    <external-files-path name="external_files" path="." />
+    <external-path name="external_downloads" path="Download/" />
+    <external-path name="external_pictures" path="Pictures/" />
 </paths>

@@ -368,4 +368,428 @@ class BotModeClientTest {
             assertTrue(recordedCommands.any { it.contains("room.control") && it.contains("stop") })
         }
     }
+
+    @Test
+    fun `fetchSystemInfo reads host metrics via botmode gateway and falls back to api system`() = runBlocking {
+        val samplePayload = """
+            {
+              "ok": true,
+              "system": {
+                "available": true,
+                "source": "gateway",
+                "hostname": "gw-host",
+                "cpu": { "usage_percent": 41.8, "cores": 6 },
+                "memory": { "total_bytes": 17179869184, "used_bytes": 8589934592, "usage_percent": 50.0 },
+                "disk": { "path": "/", "total_bytes": 107374182400, "used_bytes": 64424509440, "usage_percent": 60.0 },
+                "uptime": { "seconds": 7200, "formatted": "2小时 0分", "boot_time": "2026-11-27T08:00:00+00:00" }
+              }
+            }
+        """.trimIndent()
+        val seenPaths = mutableListOf<String>()
+        val (server, rpc) = startFakeGateway { method, path, _, _, _ ->
+            seenPaths.add("$method $path")
+            if (method == "GET" && path == "/botmode/api/system") {
+                Triple(200, mapOf("Content-Type" to "application/json"), samplePayload.toByteArray())
+            } else {
+                Triple(404, emptyMap(), ByteArray(0))
+            }
+        }
+        server.use {
+            val stats = BotModeClient(rpc).fetchSystemInfo().getOrThrow()
+            assertEquals("gw-host", stats.hostLabel)
+            assertEquals(42, stats.cpuPercent)
+            assertEquals(6, stats.cpuCores)
+            assertEquals(50, stats.memoryPercent)
+            assertEquals(60, stats.diskPercent)
+            assertEquals(7_200_000L, stats.uptimeMs)
+            assertEquals("2026-11-27T08:00:00+00:00", stats.bootTimeIso)
+            assertTrue(seenPaths.contains("GET /botmode/api/system"))
+        }
+
+        val fallbackPaths = mutableListOf<String>()
+        val (server2, rpc2) = startFakeGateway { method, path, _, _, _ ->
+            fallbackPaths.add("$method $path")
+            if (method == "GET" && path == "/api/system") {
+                val direct = """
+                    {
+                      "ok": true,
+                      "source": "gateway",
+                      "hostname": "direct-gw",
+                      "cpu": { "usage_percent": 15.0, "cores": 4 },
+                      "memory": { "total_bytes": 8589934592, "used_bytes": 2147483648, "usage_percent": 25.0 },
+                      "disk": { "path": "/", "total_bytes": 53687091200, "used_bytes": 10737418240, "usage_percent": 20.0 },
+                      "uptime": { "seconds": 3600 }
+                    }
+                """.trimIndent()
+                Triple(200, mapOf("Content-Type" to "application/json"), direct.toByteArray())
+            } else {
+                Triple(404, emptyMap(), ByteArray(0))
+            }
+        }
+        server2.use {
+            val stats = BotModeClient(rpc2).fetchSystemInfo().getOrThrow()
+            assertEquals("direct-gw", stats.hostLabel)
+            assertEquals(15, stats.cpuPercent)
+            assertEquals(listOf("GET /botmode/api/system", "GET /api/system"), fallbackPaths)
+        }
+    }
+
+    @Test
+    fun `avatar endpoints parse normalize save randomize and catalog via botmode gateway`() = runBlocking {
+        val stateWithAvatars = """
+            {
+              "ok": true,
+              "state": {
+                "version": 8,
+                "sections": [],
+                "bots": [
+                  {
+                    "id": "bot_1",
+                    "name": "小橘",
+                    "color": "#ff8a1f",
+                    "avatar": {
+                      "avatarId": "circle",
+                      "customJson": "",
+                      "color": "#F60",
+                      "material": "fluffy",
+                      "clay": true,
+                      "yaw": 1.5,
+                      "pitch": -0.9,
+                      "orbit": true,
+                      "badge": "red",
+                      "depth": 20,
+                      "followPointer": false
+                    }
+                  }
+                ],
+                "rooms": [
+                  {
+                    "id": "room_1",
+                    "name": "协作群",
+                    "memberIds": ["bot_1"],
+                    "members": [
+                      {
+                        "id": "bot_1",
+                        "name": "小橘",
+                        "color": "#2563eb",
+                        "avatar": {
+                          "avatarId": "neko",
+                          "color": "#2563EB",
+                          "clay": true,
+                          "depth": 8
+                        }
+                      }
+                    ]
+                  }
+                ],
+                "screens": {
+                  "bot_1": {
+                    "bot_id": "bot_1",
+                    "state": "IDLE",
+                    "healthy": true,
+                    "avatar": { "avatarId": "mochi", "color": "#10b981", "eyeColor": "#1b1b1b" }
+                  }
+                },
+                "screenGateway": { "available": true }
+              }
+            }
+        """.trimIndent()
+
+        val recorded = mutableListOf<Triple<String, String, String>>()
+        val (server, rpc) = startFakeGateway { method, path, query, _, body ->
+            val bodyStr = body.toString(Charsets.UTF_8)
+            recorded.add(Triple(method, "$path?$query".trimEnd('?'), bodyStr))
+            when {
+                method == "GET" && path == "/botmode/api/state" ->
+                    Triple(200, mapOf("Content-Type" to "application/json"), stateWithAvatars.toByteArray())
+                method == "GET" && path == "/botmode/api/avatar" && query.contains("botId=bot_1") ->
+                    Triple(
+                        200,
+                        mapOf("Content-Type" to "application/json"),
+                        """{"ok":true,"botId":"bot_1","name":"小橘","avatar":{"avatarId":"droid","color":"#10b981","eyeColor":"#1b1b1b","material":"flat","clay":true,"yaw":0.12,"pitch":-0.1,"orbit":false,"badge":false,"depth":6,"followPointer":true}}""".toByteArray(),
+                    )
+                method == "GET" && path == "/botmode/api/avatar" ->
+                    Triple(
+                        200,
+                        mapOf("Content-Type" to "application/json"),
+                        """{"ok":true,"avatars":{"bot_1":{"avatarId":"droid","color":"#10b981","eyeColor":"#1b1b1b","material":"flat","clay":true,"yaw":0,"pitch":0,"orbit":false,"badge":false,"depth":6,"followPointer":true}}}""".toByteArray(),
+                    )
+                method == "PUT" && path == "/botmode/api/avatar" -> {
+                    val req = Json.parseToJsonElement(bodyStr).jsonObject
+                    val isRandom = req["random"]?.jsonPrimitive?.content == "true"
+                    val respAvatar = if (isRandom) {
+                        """{"avatarId":"spark","color":"#8b5cf6","eyeColor":"#f8fafc","material":"flat","clay":true,"yaw":0,"pitch":0,"orbit":true,"badge":false,"depth":6,"followPointer":true}"""
+                    } else {
+                        req["avatar"].toString()
+                    }
+                    val reply = """{"ok":true,"botId":"bot_1","avatar":$respAvatar,"bot":{"id":"bot_1","name":"小橘","color":"#8b5cf6","avatar":$respAvatar}}"""
+                    Triple(200, mapOf("Content-Type" to "application/json"), reply.toByteArray())
+                }
+                method == "GET" && path == "/botmode/api/avatar/catalog" ->
+                    Triple(
+                        200,
+                        mapOf("Content-Type" to "application/json"),
+                        """{"ok":true,"catalog":{"version":1,"defaultAvatarId":"mochi","defaultColor":"#ff8a1f","defaultEyeColor":"#1b1b1b","items":[{"id":"mochi","name":"Mochi"},{"id":"neko","name":"Neko"}],"palettes":[{"id":"coral","name":"赤陶橙","base":"#ff6a1a","eye":"#141622","accent":"#ffaa66"}]}}""".toByteArray(),
+                    )
+                method == "POST" && path == "/botmode/api/command" ->
+                    Triple(200, mapOf("Content-Type" to "application/json"), stateWithAvatars.toByteArray())
+                else -> Triple(404, emptyMap(), ByteArray(0))
+            }
+        }
+
+        server.use {
+            val client = BotModeClient(rpc)
+
+            // 1. fetchState 解析 bots / rooms.members / screens 里的 12 字段形象并归一化约束
+            val snap = client.fetchState().getOrThrow()
+            val botAvatar = snap.bots[0].avatar!!
+            assertEquals("shape-circle", botAvatar.avatarId)
+            assertEquals("#ff6600", botAvatar.color)
+            assertEquals("#1b1b1b", botAvatar.eyeColor)
+            assertEquals("fluffy", botAvatar.material)
+            assertTrue(botAvatar.clay)
+            assertEquals(0.9f, botAvatar.yaw, 0.0001f)
+            assertEquals(-0.6f, botAvatar.pitch, 0.0001f)
+            assertTrue(botAvatar.orbit)
+            assertTrue(botAvatar.badge)
+            assertEquals(14f, botAvatar.depth, 0.01f)
+            assertFalse(botAvatar.followPointer)
+            assertEquals("#ff6600", snap.bots[0].color)
+
+            val memberAvatar = snap.rooms[0].members[0].avatar!!
+            assertEquals("neko", memberAvatar.avatarId)
+            assertEquals("#2563eb", memberAvatar.color)
+            assertEquals("#f8fafc", memberAvatar.eyeColor)
+            assertEquals("mochi", snap.screens["bot_1"]?.avatar?.avatarId)
+
+            // 2. GET /botmode/api/avatar 与 ?botId=
+            val allAvatars = client.fetchAvatars().getOrThrow()
+            assertEquals("droid", allAvatars["bot_1"]?.avatarId)
+            val single = client.fetchAvatar("bot_1").getOrThrow()
+            assertEquals("droid", single.avatarId)
+            assertEquals(0.12f, single.yaw, 0.0001f)
+
+            // 3. PUT /botmode/api/avatar（保存 & 随机）
+            val updated = client.saveAvatar(
+                "bot_1",
+                BotModeModels.BotAvatarConfig(
+                    avatarId = "star",
+                    color = "#EF4444",
+                    eyeColor = "#FFF",
+                    material = "fluffy",
+                    clay = false,
+                    yaw = 0.25f,
+                    pitch = -0.15f,
+                    orbit = true,
+                    badge = true,
+                    depth = 9.5f,
+                    followPointer = false,
+                ),
+            ).getOrThrow()
+            assertEquals("shape-star", updated.avatar.avatarId)
+            assertEquals("#ef4444", updated.avatar.color)
+            assertEquals("#ffffff", updated.avatar.eyeColor)
+            assertFalse(updated.avatar.clay)
+
+            val randomized = client.randomizeAvatar("bot_1").getOrThrow()
+            assertEquals("spark", randomized.avatar.avatarId)
+            assertEquals("#8b5cf6", randomized.avatar.color)
+
+            // 4. GET /botmode/api/avatar/catalog
+            val catalog = client.fetchAvatarCatalog().getOrThrow()
+            assertEquals(1, catalog.version)
+            assertEquals("mochi", catalog.defaultAvatarId)
+            assertEquals(2, catalog.items.size)
+            assertEquals(1, catalog.palettes.size)
+            assertEquals("#ff6a1a", catalog.palettes[0].color)
+
+            // 5. bot.save 携带 draft.avatar 与 draft.avatarRandom
+            client.saveBot(
+                draft = BotModeModels.BotDraft(
+                    name = "设计助手",
+                    avatar = BotModeModels.BotAvatarConfig(avatarId = "neko", color = "#10b981"),
+                    avatarRandom = false,
+                ),
+            ).getOrThrow()
+            assertTrue(
+                recorded.any { (m, p, b) ->
+                    m == "POST" && p == "/botmode/api/command" && b.contains("\"avatar\"") && b.contains("\"neko\"")
+                },
+            )
+        }
+    }
+
+    @Test
+    fun `saveAvatar falls back to bot avatar save command when REST endpoint returns 404`() = runBlocking {
+        val seen = mutableListOf<String>()
+        val (server, rpc) = startFakeGateway { method, path, _, _, body ->
+            seen.add("$method $path")
+            if (method == "PUT" && path == "/botmode/api/avatar") {
+                Triple(404, mapOf("Content-Type" to "application/json"), """{"ok":false,"error":"not found"}""".toByteArray())
+            } else if (method == "POST" && path == "/botmode/api/command") {
+                val txt = body.toString(Charsets.UTF_8)
+                assertTrue(txt.contains("\"bot.avatar.save\""))
+                val reply = """{"ok":true,"state":{"version":9,"sections":[],"bots":[{"id":"bot_1","name":"测试","color":"#2563eb","avatar":{"avatarId":"mecha","color":"#2563eb","eyeColor":"#f8fafc"}}],"screens":{},"screenGateway":{"available":false}},"result":{"botId":"bot_1","avatar":{"avatarId":"mecha","color":"#2563eb","eyeColor":"#f8fafc"}}}"""
+                Triple(200, mapOf("Content-Type" to "application/json"), reply.toByteArray())
+            } else {
+                Triple(404, emptyMap(), ByteArray(0))
+            }
+        }
+        server.use {
+            val res = BotModeClient(rpc).saveAvatar(
+                "bot_1",
+                BotModeModels.BotAvatarConfig(avatarId = "mecha", color = "#2563eb"),
+            ).getOrThrow()
+            assertEquals("mecha", res.avatar.avatarId)
+            assertEquals("#2563eb", res.avatar.color)
+            assertEquals(listOf("PUT /botmode/api/avatar", "POST /botmode/api/command"), seen)
+        }
+    }
+
+    @Test
+    fun `artifact gateway endpoints list publish download range bundle and delete cleanly`() = runBlocking {
+        val sampleHtml = "<h1>系统正常</h1>".toByteArray(Charsets.UTF_8)
+        val fakeZip = byteArrayOf(0x50, 0x4B, 0x03, 0x04, 0x14, 0x00, 0x00, 0x00)
+        val recorded = mutableListOf<Triple<String, String, Map<String, String>>>()
+
+        val (server, rpc) = startFakeGateway { method, path, query, headers, body ->
+            recorded.add(Triple(method, "$path?$query".trimEnd('?'), headers))
+            when {
+                method == "GET" && path == "/botmode/api/artifacts" -> {
+                    val reply = """
+                        {
+                          "ok": true,
+                          "artifacts": [
+                            {
+                              "id": "art_01",
+                              "botId": "bot_1",
+                              "botName": "运维",
+                              "roomId": "room_9",
+                              "title": "巡检报告",
+                              "filename": "巡检报告.html",
+                              "kind": "artifact",
+                              "artifactType": "html",
+                              "mimeType": "text/html; charset=utf-8",
+                              "sizeBytes": ${sampleHtml.size},
+                              "sha256": "abc123",
+                              "sourcePath": "/workspace/report.html",
+                              "source": "gateway"
+                            }
+                          ]
+                        }
+                    """.trimIndent()
+                    Triple(200, mapOf("Content-Type" to "application/json"), reply.toByteArray())
+                }
+                method == "POST" && path == "/botmode/api/artifacts" && headers["content-type"]?.contains("application/json") == true -> {
+                    val req = Json.parseToJsonElement(body.toString(Charsets.UTF_8)).jsonObject
+                    val title = req["title"]?.jsonPrimitive?.content.orEmpty()
+                    val reply = """{"ok":true,"artifact":{"id":"art_json_1","botId":"bot_1","title":"$title","filename":"report.html","kind":"artifact","artifactType":"html","mimeType":"text/html","sizeBytes":20,"source":"gateway"}}"""
+                    Triple(200, mapOf("Content-Type" to "application/json"), reply.toByteArray())
+                }
+                method == "POST" && path == "/botmode/api/artifacts" -> {
+                    assertTrue(headers.containsKey("x-file-name"))
+                    val reply = """{"ok":true,"artifact":{"id":"art_bin_1","botId":"bot_1","title":"photo.png","filename":"photo.png","kind":"file","mimeType":"image/png","sizeBytes":${body.size},"source":"gateway"}}"""
+                    Triple(200, mapOf("Content-Type" to "application/json"), reply.toByteArray())
+                }
+                method == "GET" && path == "/botmode/api/artifacts/download" -> {
+                    val range = headers["range"]
+                    val respCode = if (range != null) 206 else 200
+                    val bytes = if (range != null) sampleHtml.copyOfRange(0, 4) else sampleHtml
+                    Triple(
+                        respCode,
+                        mapOf(
+                            "Content-Type" to "text/html; charset=utf-8",
+                            "Content-Disposition" to "attachment; filename=\"report.html\"; filename*=UTF-8''%E5%B7%A1%E6%A3%80%E6%8A%A5%E5%91%8A.html",
+                            "X-Artifact-Id" to "art_01",
+                            "X-Bot-Id" to "bot_1",
+                            "X-Artifact-Sha256" to "abc123",
+                            "X-Artifact-Source" to "gateway",
+                            "X-Artifact-Kind" to "artifact",
+                            "X-Artifact-Type" to "html",
+                        ),
+                        bytes,
+                    )
+                }
+                method == "POST" && path == "/botmode/api/artifacts/bundle" -> {
+                    Triple(
+                        200,
+                        mapOf(
+                            "Content-Type" to "application/zip",
+                            "Content-Disposition" to "attachment; filename=\"deliverables.zip\"",
+                            "X-Artifact-Source" to "gateway",
+                        ),
+                        fakeZip,
+                    )
+                }
+                method == "DELETE" && path == "/botmode/api/artifacts" -> {
+                    Triple(200, mapOf("Content-Type" to "application/json"), """{"ok":true,"deleted":true}""".toByteArray())
+                }
+                else -> Triple(404, emptyMap(), ByteArray(0))
+            }
+        }
+
+        server.use {
+            val client = BotModeClient(rpc)
+
+            val list = client.listArtifacts(botId = "bot_1", roomId = "room_9").getOrThrow()
+            assertEquals(1, list.size)
+            assertEquals("art_01", list[0].id)
+            assertEquals("巡检报告.html", list[0].filename)
+            assertEquals("gateway", list[0].source)
+
+            val pubJson = client.publishArtifactJson(
+                botId = "bot_1",
+                title = "巡检报告",
+                filename = "report.html",
+                artifactType = "html",
+                content = "<h1>OK</h1>",
+            ).getOrThrow()
+            assertEquals("art_json_1", pubJson.id)
+
+            val pubBin = client.publishArtifactBytes(
+                botId = "bot_1",
+                filename = "photo.png",
+                bytes = byteArrayOf(1, 2, 3, 4),
+                mimeType = "image/png",
+            ).getOrThrow()
+            assertEquals("art_bin_1", pubBin.id)
+            assertEquals(4L, pubBin.sizeBytes)
+
+            val dl = client.downloadArtifact("art_01", botId = "bot_1").getOrThrow()
+            assertEquals("巡检报告.html", dl.filename)
+            assertEquals("gateway", dl.source)
+            assertEquals("abc123", dl.sha256)
+            assertFalse(dl.isPartial)
+            assertArrayEquals(sampleHtml, dl.bytes)
+
+            val partial = client.downloadArtifact("art_01", botId = "bot_1", rangeHeader = "bytes=0-3").getOrThrow()
+            assertTrue(partial.isPartial)
+            assertEquals(4, partial.bytes.size)
+
+            val bundle = client.downloadArtifactsBundle(
+                ids = listOf("art_01"),
+                botId = "bot_1",
+                filename = "deliverables.zip",
+            ).getOrThrow()
+            assertEquals("deliverables.zip", bundle.filename)
+            assertArrayEquals(fakeZip, bundle.bytes)
+
+            client.deleteArtifact("art_01", botId = "bot_1").getOrThrow()
+            assertTrue(recorded.any { it.first == "DELETE" && it.second.contains("id=art_01") })
+        }
+    }
+
+    @Test
+    fun `parseContentDispositionFilename decodes RFC5987 utf8 and fallback filenames`() {
+        assertEquals(
+            "巡检报告.html",
+            BotModeClient.parseContentDispositionFilename(
+                "attachment; filename=\"fallback.html\"; filename*=UTF-8''%E5%B7%A1%E6%A3%80%E6%8A%A5%E5%91%8A.html",
+            ),
+        )
+        assertEquals(
+            "bundle.zip",
+            BotModeClient.parseContentDispositionFilename("attachment; filename=\"bundle.zip\""),
+        )
+    }
 }

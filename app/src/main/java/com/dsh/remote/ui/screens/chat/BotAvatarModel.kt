@@ -8,6 +8,11 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.platform.LocalContext
+import com.dsh.remote.gateway.BotModeClient
+import com.dsh.remote.gateway.BotModeModels
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.jsonObject
+import kotlin.math.abs
 
 /**
  * Bot 形象（open-bot-avatar）在本地的模型层。
@@ -207,4 +212,108 @@ internal fun rememberBotAvatarPrefsState(): BotAvatarPrefsState {
     val ctx = LocalContext.current
     val store = remember(ctx) { BotAvatarStore(ctx) }
     return remember(store) { BotAvatarPrefsState(store, store.load()) }
+}
+
+/** 远端 12 字段形象契约 -> 本地渲染模型 [BotAvatarPrefs]。 */
+internal fun BotModeModels.BotAvatarConfig.toPrefs(): BotAvatarPrefs {
+    val n = BotModeClient.normalizeAvatar(this)
+    return BotAvatarPrefs(
+        avatarId = if (BotAvatarCatalog.byId.containsKey(n.avatarId)) n.avatarId else BotAvatarCatalog.DEFAULT_ID,
+        customJson = n.customJson,
+        color = n.color,
+        eyeColor = n.eyeColor,
+        material = n.material,
+        clay = n.clay,
+        yaw = n.yaw,
+        pitch = n.pitch,
+        orbit = n.orbit,
+        badge = n.badge,
+        depth = n.depth,
+        followPointer = n.followPointer,
+    )
+}
+
+/** 本地渲染模型 [BotAvatarPrefs] -> 远端 12 字段形象契约。 */
+internal fun BotAvatarPrefs.toAvatarConfig(): BotModeModels.BotAvatarConfig =
+    BotModeClient.normalizeAvatar(
+        BotModeModels.BotAvatarConfig(
+            avatarId = avatarId,
+            customJson = customJson,
+            color = color,
+            eyeColor = eyeColor,
+            material = material,
+            clay = clay,
+            yaw = yaw,
+            pitch = pitch,
+            orbit = orbit,
+            badge = badge,
+            depth = depth,
+            followPointer = followPointer,
+        ),
+    )
+
+/**
+ * 不同 BOT 各自的独立形象本地缓存（SharedPreferences `"dsh_per_bot_avatars"`），
+ * 与普通模式的 `"dsh_bot_avatar"` 完全物理隔离：
+ * - 普通模式单独使用 `BotAvatarStore("dsh_bot_avatar")`
+ * - BOT 模式下每个 `botId` 独立存取，服务端下发 `bot.avatar` 时优先以服务端为准并同步刷新缓存
+ */
+internal class PerBotAvatarStore(context: Context) {
+    private val sp = context.applicationContext
+        .getSharedPreferences("dsh_per_bot_avatars", Context.MODE_PRIVATE)
+    private val json = Json { ignoreUnknownKeys = true }
+
+    fun load(botId: String): BotAvatarPrefs? {
+        if (botId.isBlank()) return null
+        val raw = sp.getString("bot_$botId", null)?.takeIf { it.isNotBlank() } ?: return null
+        val obj = runCatching { json.parseToJsonElement(raw).jsonObject }.getOrNull() ?: return null
+        return BotModeClient.parseAvatar(obj)?.toPrefs()
+    }
+
+    fun save(botId: String, prefs: BotAvatarPrefs) {
+        if (botId.isBlank()) return
+        val encoded = BotModeClient.avatarToJson(prefs.toAvatarConfig()).toString()
+        sp.edit().putString("bot_$botId", encoded).apply()
+    }
+
+    fun remove(botId: String) {
+        if (botId.isBlank()) return
+        sp.edit().remove("bot_$botId").apply()
+    }
+}
+
+/** 根据 botId 确定性生成差异化兜底形象（保证不同 BOT 即使在旧网关未返回 avatar 时也各有独立形象）。 */
+internal fun deterministicFallbackAvatar(botId: String, colorHex: String): BotAvatarPrefs {
+    val items = BotAvatarCatalog.items
+    var h = 2166136261L
+    for (ch in botId) {
+        h = (h xor ch.code.toLong()) * 16777619L
+    }
+    val idx = abs((h % items.size).toInt()) % items.size
+    val pickedId = items[idx].id
+    val normColor = BotModeClient.normalizeHexColor(colorHex, PALETTES[idx % PALETTES.size].base)
+    return BotAvatarPrefs(
+        avatarId = pickedId,
+        color = normColor,
+        eyeColor = BotModeClient.autoEyeColorFor(normColor),
+        clay = true,
+    )
+}
+
+/** 读取单个 Bot 的有效形象：优先使用服务端下发的 12 字段 `avatar`，其次本地该 botId 独立缓存，最后按 botId 确定性差异化兜底。 */
+internal fun BotModeModels.BotInfo.effectiveAvatarPrefs(
+    localCached: BotAvatarPrefs? = null,
+): BotAvatarPrefs {
+    avatar?.let { return it.toPrefs() }
+    if (localCached != null) return localCached
+    return deterministicFallbackAvatar(id, color)
+}
+
+/** 读取群聊成员的有效形象：优先使用成员携带的 12 字段 `avatar`，其次本地该 botId 独立缓存，最后按 member.id 确定性差异化兜底。 */
+internal fun BotModeModels.BotRoomMember.effectiveAvatarPrefs(
+    localCached: BotAvatarPrefs? = null,
+): BotAvatarPrefs {
+    avatar?.let { return it.toPrefs() }
+    if (localCached != null) return localCached
+    return deterministicFallbackAvatar(id, color)
 }

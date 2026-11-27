@@ -30,6 +30,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Casino
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Tune
@@ -46,11 +47,17 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.compose.foundation.horizontalScroll
+import com.dsh.remote.gateway.BotModeClient
+import com.dsh.remote.gateway.BotModeModels
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -95,16 +102,25 @@ internal fun BotAvatarModule(
     signals: BotAvatarSignals,
     prefsState: BotAvatarPrefsState,
     modifier: Modifier = Modifier,
+    isBotMode: Boolean = false,
     connectionText: String? = null,
     connectionBusy: Boolean = false,
     connectionError: Boolean = false,
     onRetry: () -> Unit = {},
+    overridePrefs: BotAvatarPrefs? = null,
+    remoteBotId: String? = null,
+    remoteBotName: String? = null,
+    remoteSyncing: Boolean = false,
+    remoteCatalog: BotModeModels.BotAvatarCatalogInfo? = null,
+    onSaveRemotePrefs: ((BotAvatarPrefs) -> Unit)? = null,
+    onRandomizeRemote: (() -> Unit)? = null,
 ) {
-    var displayState by remember { mutableStateOf(deriveAvatarState(signals)) }
-    var wasRunning by remember { mutableStateOf(signals.running) }
+    val avatarScopeKey = if (isBotMode) "bot:${remoteBotId ?: "empty"}" else "standard"
+    var displayState by remember(avatarScopeKey) { mutableStateOf(deriveAvatarState(signals)) }
+    var wasRunning by remember(avatarScopeKey) { mutableStateOf(signals.running) }
 
     // 轨迹驱动：running 由真变假且无异常时，先亮「已完成 + 开心」2.6s，再回到待命。
-    LaunchedEffect(signals) {
+    LaunchedEffect(signals, avatarScopeKey) {
         val base = deriveAvatarState(signals)
         if (wasRunning && !signals.running && !signals.error && !signals.blocked) {
             displayState = AvatarState.DONE
@@ -116,10 +132,16 @@ internal fun BotAvatarModule(
         wasRunning = signals.running
     }
 
-    var showCustomizer by remember { mutableStateOf(false) }
+    var showCustomizer by remember(avatarScopeKey) { mutableStateOf(false) }
     // 点击气泡 → 锚定顶部中间放大展示全部内容；4s 后自动收起
     var bubbleExpanded by remember { mutableStateOf(false) }
-    val prefs = prefsState.prefs
+    // 普通模式始终使用独立本地形象；BOT 模式使用对应 BOT 的独立形象（绝不串用普通模式形象）
+    val prefs = if (isBotMode) {
+        overridePrefs ?: deterministicFallbackAvatar(remoteBotId ?: "bot-placeholder", BotAvatarCatalog.DEFAULT_COLOR)
+    } else {
+        prefsState.prefs
+    }
+    val canCustomize = !isBotMode || (remoteBotId != null && onSaveRemotePrefs != null)
 
     // 胶囊文案：连接/重试通知优先，其次当前轨迹。
     val capsuleText: String? = when {
@@ -222,15 +244,17 @@ internal fun BotAvatarModule(
             modifier = Modifier
                 .zIndex(1f)
                 .size(BotAvatarSize)
-                .clickable { showCustomizer = true },
+                .clickable(enabled = canCustomize) { showCustomizer = true },
             contentAlignment = Alignment.Center,
         ) {
-            BotAvatarView(
-                prefs = prefs,
-                stateKey = displayState.key,
-                lockedMood = null,
-                modifier = Modifier.fillMaxSize(),
-            )
+            key(avatarScopeKey) {
+                BotAvatarView(
+                    prefs = prefs,
+                    stateKey = displayState.key,
+                    lockedMood = null,
+                    modifier = Modifier.fillMaxSize(),
+                )
+            }
         }
     }
 
@@ -245,8 +269,37 @@ internal fun BotAvatarModule(
         }
     }
 
-    if (showCustomizer) {
-        BotAvatarCustomizerDialog(prefsState = prefsState, onDismiss = { showCustomizer = false })
+    if (showCustomizer && canCustomize) {
+        key(avatarScopeKey) {
+            if (isBotMode && onSaveRemotePrefs != null) {
+                BotAvatarCustomizerDialog(
+                    initialPrefs = prefs,
+                    title = if (!remoteBotName.isNullOrBlank()) "Bot 形象 · $remoteBotName" else "Bot 形象",
+                    subtitle = "独立形象 · 同步至本机 BOT 与虚拟屏",
+                    syncing = remoteSyncing,
+                    remoteCatalog = remoteCatalog,
+                    resetDefaultPrefs = deterministicFallbackAvatar(
+                        remoteBotId ?: "bot",
+                        BotAvatarCatalog.DEFAULT_COLOR,
+                    ),
+                    onPrefsCommit = onSaveRemotePrefs,
+                    onRandomize = onRandomizeRemote,
+                    onDismiss = { showCustomizer = false },
+                )
+            } else if (!isBotMode) {
+                BotAvatarCustomizerDialog(
+                    initialPrefs = prefsState.prefs,
+                    title = "Bot 形象",
+                    subtitle = "普通模式独立形象（与 BOT 模式互不影响）",
+                    syncing = false,
+                    remoteCatalog = remoteCatalog,
+                    resetDefaultPrefs = BotAvatarPrefs(),
+                    onPrefsCommit = { next -> prefsState.update { next } },
+                    onRandomize = null,
+                    onDismiss = { showCustomizer = false },
+                )
+            }
+        }
     }
 }
 
@@ -274,35 +327,127 @@ private val BODY_SWATCHES = listOf(
 )
 private val EYE_SWATCHES = listOf("#151515", "#ffffff", "#0a7cff", "#e11d48")
 
-/** 校验用户导入的自定义定义 JSON；返回 null 表示通过，否则返回错误文案。 */
+private val SVG_PATH_SAFE_REGEX = Regex("^[MmLlHhVvCcSsQqTtAaZz0-9eE.,+\\-\\s]+$")
+
+/** 校验用户导入的自定义定义 JSON（与服务端 `validateCustomAvatarJson` 契约一致）；返回 null 表示通过。 */
 internal fun validateCustomAvatarJson(raw: String): String? {
     val text = raw.trim()
     if (text.isEmpty()) return "内容为空"
+    if (text.toByteArray(Charsets.UTF_8).size > BotModeClient.MAX_CUSTOM_JSON_BYTES) {
+        return "JSON 超过 32 KB 限制"
+    }
     val obj = runCatching { Json.parseToJsonElement(text).jsonObject }.getOrNull()
         ?: return "不是合法的 JSON 对象"
     val version = runCatching { obj["version"]!!.jsonPrimitive.intOrNull }.getOrNull()
     if (version != 1) return "version 必须为 1"
     val body = obj["body"] as? JsonObject ?: return "缺少 body 对象"
-    val path = (body["path"] as? JsonPrimitive)?.contentOrNull
+    val path = (body["path"] as? JsonPrimitive)?.contentOrNull?.trim()
     if (path.isNullOrBlank()) return "body.path 不能为空"
-    obj["eyes"] as? JsonObject ?: return "缺少 eyes 对象"
+    if (path.length > 6000) return "body.path 超过 6000 字符限制"
+    if (!SVG_PATH_SAFE_REGEX.matches(path)) return "body.path 包含非法 SVG 路径字符"
+    val eyes = obj["eyes"] as? JsonObject ?: return "缺少 eyes 对象"
+    val ex = (eyes["x"] as? JsonPrimitive)?.doubleOrNullCompat
+    val ey = (eyes["y"] as? JsonPrimitive)?.doubleOrNullCompat
+    val spacing = (eyes["spacing"] as? JsonPrimitive)?.doubleOrNullCompat
+    val scale = (eyes["scale"] as? JsonPrimitive)?.doubleOrNullCompat
+    if (ex == null || !ex.isFinite() || ey == null || !ey.isFinite()) return "eyes.x / eyes.y 必须为有效数字"
+    if (spacing == null || !spacing.isFinite() || spacing <= 0.0 || spacing > 40.0) {
+        return "eyes.spacing 必须在 (0, 40] 范围内"
+    }
+    if (scale == null || !scale.isFinite() || scale < 0.6 || scale > 1.8) {
+        return "eyes.scale 必须在 [0.6, 1.8] 范围内"
+    }
     return null
 }
 
 private val JsonPrimitive.intOrNull: Int?
     get() = runCatching { content.toInt() }.getOrNull()
+private val JsonPrimitive.doubleOrNullCompat: Double?
+    get() = runCatching { content.toDouble() }.getOrNull()
 private val JsonPrimitive.contentOrNull: String?
     get() = runCatching { content }.getOrNull()
 
 @Composable
-private fun BotAvatarCustomizerDialog(
-    prefsState: BotAvatarPrefsState,
+internal fun BotAvatarCustomizerDialog(
+    initialPrefs: BotAvatarPrefs,
+    title: String = "Bot 形象",
+    subtitle: String? = null,
+    syncing: Boolean = false,
+    remoteCatalog: BotModeModels.BotAvatarCatalogInfo? = null,
+    resetDefaultPrefs: BotAvatarPrefs = BotAvatarPrefs(),
+    onPrefsCommit: (BotAvatarPrefs) -> Unit,
+    onRandomize: (() -> Unit)? = null,
     onDismiss: () -> Unit,
 ) {
-    val prefs = prefsState.prefs
-    var customText by remember { mutableStateOf(if (prefs.isCustom) prefs.customJson else "") }
+    var prefs by remember { mutableStateOf(initialPrefs) }
+    var lastCommitted by remember { mutableStateOf(initialPrefs) }
+    var dragYaw by remember { mutableStateOf(initialPrefs.yaw) }
+    var dragPitch by remember { mutableStateOf(initialPrefs.pitch) }
+    var customText by remember { mutableStateOf(if (initialPrefs.isCustom) initialPrefs.customJson else "") }
     var customError by remember { mutableStateOf<String?>(null) }
-    var colorText by remember { mutableStateOf(prefs.color) }
+    var colorText by remember { mutableStateOf(initialPrefs.color) }
+    var pendingDebouncedCommit by remember { mutableStateOf(false) }
+
+    // 远端形象变更（例如点击「随机形象」后服务端返回新配置）时同步刷新预览
+    LaunchedEffect(initialPrefs) {
+        if (initialPrefs != lastCommitted) {
+            prefs = initialPrefs
+            lastCommitted = initialPrefs
+            dragYaw = initialPrefs.yaw
+            dragPitch = initialPrefs.pitch
+            customText = if (initialPrefs.isCustom) initialPrefs.customJson else ""
+            colorText = initialPrefs.color
+            pendingDebouncedCommit = false
+        }
+    }
+
+    val latestCommit by rememberUpdatedState(onPrefsCommit)
+    val latestPrefs by rememberUpdatedState(prefs)
+    val latestLastCommitted by rememberUpdatedState(lastCommitted)
+
+    fun updateImmediate(transform: (BotAvatarPrefs) -> BotAvatarPrefs) {
+        val next = transform(prefs)
+        if (next == prefs) return
+        prefs = next
+        lastCommitted = next
+        pendingDebouncedCommit = false
+        latestCommit(next)
+    }
+
+    fun updateDebounced(transform: (BotAvatarPrefs) -> BotAvatarPrefs) {
+        val next = transform(prefs)
+        if (next == prefs) return
+        prefs = next
+        pendingDebouncedCommit = true
+    }
+
+    LaunchedEffect(prefs, pendingDebouncedCommit) {
+        if (!pendingDebouncedCommit) return@LaunchedEffect
+        delay(320L)
+        if (prefs != lastCommitted) {
+            lastCommitted = prefs
+            latestCommit(prefs)
+        }
+        pendingDebouncedCommit = false
+    }
+
+    DisposableEffect(Unit) {
+        onDispose {
+            if (latestPrefs != latestLastCommitted) {
+                latestCommit(latestPrefs)
+            }
+        }
+    }
+
+    val clayPalettes = remember(remoteCatalog) {
+        val remote = remoteCatalog?.palettes.orEmpty()
+        if (remote.isNotEmpty()) {
+            remote.map { Triple(it.name.ifBlank { it.id }, it.color, it.eyeColor) }
+        } else {
+            PALETTES.map { Triple(it.name, it.base, it.eye) }
+        }
+    }
+
     val fieldColors = OutlinedTextFieldDefaults.colors(
         focusedTextColor = TextWhite,
         unfocusedTextColor = TextWhite,
@@ -328,7 +473,7 @@ private fun BotAvatarCustomizerDialog(
                 .fillMaxWidth()
                 .padding(horizontal = 14.dp, vertical = 20.dp)
                 .widthIn(max = 520.dp)
-                .heightIn(max = 720.dp),
+                .heightIn(max = 740.dp),
         ) {
             Column(
                 modifier = Modifier
@@ -339,7 +484,52 @@ private fun BotAvatarCustomizerDialog(
                 // 标题
                 Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
                     Column(Modifier.weight(1f)) {
-                        Text("Bot 形象", fontSize = 20.sp, fontWeight = FontWeight.Bold, color = TextWhite)
+                        Text(
+                            text = title,
+                            fontSize = 19.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = TextWhite,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        if (!subtitle.isNullOrBlank()) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Text(subtitle, fontSize = 11.5.sp, color = TextGray)
+                                if (syncing) {
+                                    Spacer(Modifier.width(6.dp))
+                                    CircularProgressIndicator(
+                                        modifier = Modifier.size(11.dp),
+                                        strokeWidth = 1.6.dp,
+                                        color = LinkBlue,
+                                    )
+                                }
+                            }
+                        }
+                    }
+                    if (onRandomize != null) {
+                        Surface(
+                            shape = RoundedCornerShape(999.dp),
+                            color = LinkBlue.copy(alpha = 0.13f),
+                            border = BorderStroke(1.dp, LinkBlue.copy(alpha = 0.35f)),
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(999.dp))
+                                .clickable(enabled = !syncing) { onRandomize() },
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Filled.Casino,
+                                    contentDescription = "随机形象",
+                                    tint = LinkBlue,
+                                    modifier = Modifier.size(15.dp),
+                                )
+                                Spacer(Modifier.width(4.dp))
+                                Text("随机", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = LinkBlue)
+                            }
+                        }
+                        Spacer(Modifier.width(8.dp))
                     }
                     Surface(
                         shape = CircleShape,
@@ -359,8 +549,6 @@ private fun BotAvatarCustomizerDialog(
                 Spacer(Modifier.height(12.dp))
 
                 // 实时预览：可拖动手动 3D 转动（yaw / pitch）
-                var dragYaw by remember { mutableStateOf(prefs.yaw) }
-                var dragPitch by remember { mutableStateOf(prefs.pitch) }
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -372,7 +560,7 @@ private fun BotAvatarCustomizerDialog(
                                 change.consume()
                                 dragYaw = (dragYaw + dragAmount.x / 220f).coerceIn(-0.9f, 0.9f)
                                 dragPitch = (dragPitch - dragAmount.y / 260f).coerceIn(-0.6f, 0.6f)
-                                prefsState.setView(dragYaw, dragPitch)
+                                updateDebounced { it.copy(yaw = dragYaw, pitch = dragPitch) }
                             }
                         },
                     contentAlignment = Alignment.Center,
@@ -414,7 +602,7 @@ private fun BotAvatarCustomizerDialog(
                 Spacer(Modifier.height(8.dp))
                 BotAvatarGalleryGrid(
                     prefs = prefs,
-                    onPick = { id -> prefsState.selectAvatar(id) },
+                    onPick = { id -> updateImmediate { it.copy(avatarId = id, customJson = "") } },
                     modifier = Modifier
                         .fillMaxWidth()
                         .height(238.dp)
@@ -422,10 +610,47 @@ private fun BotAvatarCustomizerDialog(
                 )
 
                 Spacer(Modifier.height(16.dp))
-                SectionLabel("主体配色")
+                SectionLabel("黏土色板 / 主体配色")
                 Spacer(Modifier.height(8.dp))
-                SwatchRow(BODY_SWATCHES, prefs.color) { hex ->
-                    prefsState.setColor(hex); colorText = hex
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                ) {
+                    clayPalettes.forEach { (_, hex, eyeHex) ->
+                        val c = runCatching { Color(AndroidColor.parseColor(hex)) }.getOrDefault(Color.Gray)
+                        val isSel = prefs.color.equals(hex, ignoreCase = true)
+                        Box(
+                            contentAlignment = Alignment.Center,
+                            modifier = Modifier
+                                .size(30.dp)
+                                .clip(CircleShape)
+                                .background(c)
+                                .then(
+                                    if (isSel) Modifier.border(2.dp, TextWhite, CircleShape)
+                                    else Modifier.border(1.dp, BorderLight.copy(alpha = 0.5f), CircleShape),
+                                )
+                                .clickable {
+                                    colorText = hex
+                                    updateImmediate {
+                                        it.copy(
+                                            color = hex,
+                                            eyeColor = eyeHex.ifBlank { BotModeClient.autoEyeColorFor(hex) },
+                                        )
+                                    }
+                                },
+                        ) {
+                            if (isSel) {
+                                Icon(
+                                    Icons.Filled.Check,
+                                    contentDescription = null,
+                                    tint = if (BotModeClient.autoEyeColorFor(hex) == "#1b1b1b") Color.Black else Color.White,
+                                    modifier = Modifier.size(15.dp),
+                                )
+                            }
+                        }
+                    }
                 }
                 Spacer(Modifier.height(8.dp))
                 var showPalette by remember { mutableStateOf(false) }
@@ -445,21 +670,28 @@ private fun BotAvatarCustomizerDialog(
                     Spacer(Modifier.height(8.dp))
                     ColorPicker(
                         current = try { Color(AndroidColor.parseColor(prefs.color)) } catch (e: Exception) { Color(0xFFFF8A1F) },
-                        onColor = { hex -> prefsState.setColor(hex); colorText = hex },
+                        onColor = { hex ->
+                            val norm = BotModeClient.normalizeHexColor(hex, prefs.color)
+                            colorText = norm
+                            updateDebounced { it.copy(color = norm) }
+                        },
                     )
                 }
 
                 Spacer(Modifier.height(12.dp))
                 SectionLabel("眼睛配色")
                 Spacer(Modifier.height(8.dp))
-                SwatchRow(EYE_SWATCHES, prefs.eyeColor) { hex -> prefsState.setEyeColor(hex) }
+                SwatchRow(EYE_SWATCHES, prefs.eyeColor) { hex ->
+                    val norm = BotModeClient.normalizeHexColor(hex, prefs.eyeColor)
+                    updateImmediate { it.copy(eyeColor = norm) }
+                }
 
                 Spacer(Modifier.height(14.dp))
                 SectionLabel("材质 / 体积 / 视线")
                 Spacer(Modifier.height(8.dp))
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    ChoiceChip("平面", prefs.material == "flat") { prefsState.setMaterial("flat") }
-                    ChoiceChip("毛绒", prefs.material == "fluffy") { prefsState.setMaterial("fluffy") }
+                    ChoiceChip("平面", prefs.material == "flat") { updateImmediate { it.copy(material = "flat") } }
+                    ChoiceChip("毛绒", prefs.material == "fluffy") { updateImmediate { it.copy(material = "fluffy") } }
                 }
                 Spacer(Modifier.height(6.dp))
                 Row(verticalAlignment = Alignment.CenterVertically) {
@@ -467,14 +699,14 @@ private fun BotAvatarCustomizerDialog(
                         Text("橡皮泥质感", fontSize = 13.sp, color = TextWhite)
                         Text("左上高光 + 右下内阴影（参考 Image-bot）", fontSize = 11.sp, color = TextGray)
                     }
-                    Switch(checked = prefs.clay, onCheckedChange = { prefsState.setClay(it) })
+                    Switch(checked = prefs.clay, onCheckedChange = { on -> updateImmediate { it.copy(clay = on) } })
                 }
                 Spacer(Modifier.height(6.dp))
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text("体积 ${prefs.depth.toInt()}", fontSize = 12.5.sp, color = TextGray, modifier = Modifier.width(72.dp))
                     Slider(
                         value = prefs.depth,
-                        onValueChange = { prefsState.setDepth(it) },
+                        onValueChange = { d -> updateDebounced { it.copy(depth = d.coerceIn(0f, 14f)) } },
                         valueRange = 0f..14f,
                         modifier = Modifier.weight(1f),
                     )
@@ -484,21 +716,21 @@ private fun BotAvatarCustomizerDialog(
                         Text("跟随视线", fontSize = 13.sp, color = TextWhite)
                         Text("眼睛与身体跟随手指/指针", fontSize = 11.sp, color = TextGray)
                     }
-                    Switch(checked = prefs.followPointer, onCheckedChange = { prefsState.setFollowPointer(it) })
+                    Switch(checked = prefs.followPointer, onCheckedChange = { on -> updateImmediate { it.copy(followPointer = on) } })
                 }
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Column(Modifier.weight(1f)) {
                         Text("轨道粒子", fontSize = 13.sp, color = TextWhite)
                         Text("环绕身体的动态粒子（Grok 引擎）", fontSize = 11.sp, color = TextGray)
                     }
-                    Switch(checked = prefs.orbit, onCheckedChange = { prefsState.setOrbit(it) })
+                    Switch(checked = prefs.orbit, onCheckedChange = { on -> updateImmediate { it.copy(orbit = on) } })
                 }
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Column(Modifier.weight(1f)) {
                         Text("通知角标", fontSize = 13.sp, color = TextWhite)
                         Text("右上角红点提醒", fontSize = 11.sp, color = TextGray)
                     }
-                    Switch(checked = prefs.badge, onCheckedChange = { prefsState.setBadge(it) })
+                    Switch(checked = prefs.badge, onCheckedChange = { on -> updateImmediate { it.copy(badge = on) } })
                 }
 
                 Spacer(Modifier.height(16.dp))
@@ -532,7 +764,7 @@ private fun BotAvatarCustomizerDialog(
                             if (err != null) {
                                 customError = err
                             } else {
-                                prefsState.setCustomJson(customText.trim())
+                                updateImmediate { it.copy(customJson = customText.trim()) }
                                 customError = null
                             }
                         },
@@ -541,7 +773,7 @@ private fun BotAvatarCustomizerDialog(
                     ) { Text("应用自定义形象", color = Color.White, fontSize = 12.5.sp) }
                     if (prefs.isCustom) {
                         TextButton(onClick = {
-                            prefsState.setCustomJson("")
+                            updateImmediate { it.copy(customJson = "") }
                             customText = ""
                         }) { Text("取消自定义", color = TextGray, fontSize = 12.5.sp) }
                     }
@@ -550,12 +782,12 @@ private fun BotAvatarCustomizerDialog(
                 Spacer(Modifier.height(16.dp))
                 Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
                     TextButton(onClick = {
-                        prefsState.reset()
-                        dragYaw = 0f
-                        dragPitch = 0f
+                        updateImmediate { resetDefaultPrefs }
+                        dragYaw = resetDefaultPrefs.yaw
+                        dragPitch = resetDefaultPrefs.pitch
                         customText = ""
                         customError = null
-                        colorText = BotAvatarCatalog.DEFAULT_COLOR
+                        colorText = resetDefaultPrefs.color
                     }) { Text("恢复默认", color = TextGray, fontSize = 12.5.sp) }
                     Spacer(Modifier.weight(1f))
                     Button(

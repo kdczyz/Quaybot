@@ -14,6 +14,7 @@ import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
 import com.dsh.remote.R
+import com.dsh.remote.download.SavedDownload
 import com.dsh.remote.ui.MainActivity
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
@@ -86,12 +87,15 @@ object DshNotificationManager {
     const val CHANNEL_COMPLETED = "dsh_task_done"
     const val CHANNEL_GATEWAY = "dsh_gateway_status"
     const val CHANNEL_KEEP_ALIVE = "dsh_keep_alive"
+    /** 产物下载进度与完成通知（低打扰，进度条常驻到落盘结束）。 */
+    const val CHANNEL_DOWNLOAD = "dsh_download_progress"
 
     const val EXTRA_SESSION_ID = "dsh_notify_session_id"
     const val EXTRA_ENTRY_ID = "dsh_notify_entry_id"
     const val EXTRA_KIND = "dsh_notify_kind"
 
     const val KEEP_ALIVE_NOTIFICATION_ID = 10001
+    private const val DOWNLOAD_NOTIFICATION_BASE = 90000
     private const val GROUP_KEY_TASKS = "com.dsh.remote.TASKS"
 
     private const val PREF_FILE = "dsh-remote"
@@ -105,6 +109,8 @@ object DshNotificationManager {
     private const val KEY_FOREGROUND = "notify_foreground"
     private const val KEY_KEEP_ALIVE = "notify_keep_alive"
     private const val KEY_PERMISSION_ASKED = "notify_permission_asked"
+    /** 已投递的下载通知 ID（进程被杀后下次启动可清理残留的常驻进度条）。 */
+    private const val KEY_DOWNLOAD_NOTIF_IDS = "download_notif_ids"
 
     private val channelsReady = AtomicBoolean(false)
 
@@ -170,7 +176,17 @@ object DshNotificationManager {
                 enableVibration(false)
                 setSound(null, null)
             }
-            nm.createNotificationChannels(listOf(interaction, alert, completed, gateway, keepAlive))
+            val download = NotificationChannel(
+                CHANNEL_DOWNLOAD,
+                "产物下载",
+                NotificationManager.IMPORTANCE_LOW,
+            ).apply {
+                description = "产物下载进度与下载完成提醒，点击可直接打开下载好的文件"
+                setShowBadge(true)
+                enableVibration(false)
+                setSound(null, null)
+            }
+            nm.createNotificationChannels(listOf(interaction, alert, completed, gateway, keepAlive, download))
         }
         channelsReady.set(true)
     }
@@ -426,8 +442,209 @@ object DshNotificationManager {
             .build()
     }
 
-    private fun computeNotificationId(event: DshNotificationEvent): Int {
-        // 审批与提问每张卡独立一条，方便同时挂起多张；完成/中断/报错按会话覆盖避免刷屏
+    // =========================================================================
+    // 产物下载：进度通知 + 完成通知（带「打开」动作）
+    // =========================================================================
+
+    /** 同一任务的下载通知复用同一个 ID，进度刷新不刷屏。 */
+    fun downloadNotificationId(key: String): Int =
+        DOWNLOAD_NOTIFICATION_BASE + (key.hashCode() and 0x3FFF)
+
+    private fun rememberDownloadNotification(context: Context, id: Int) {
+        val sp = context.getSharedPreferences(PREF_FILE, Context.MODE_PRIVATE)
+        val ids = sp.getStringSet(KEY_DOWNLOAD_NOTIF_IDS, emptySet()).orEmpty().toMutableSet()
+        if (ids.add(id.toString())) {
+            sp.edit().putStringSet(KEY_DOWNLOAD_NOTIF_IDS, ids).apply()
+        }
+    }
+
+    private fun forgetDownloadNotification(context: Context, id: Int) {
+        val sp = context.getSharedPreferences(PREF_FILE, Context.MODE_PRIVATE)
+        val ids = sp.getStringSet(KEY_DOWNLOAD_NOTIF_IDS, emptySet()).orEmpty().toMutableSet()
+        if (ids.remove(id.toString())) {
+            sp.edit().putStringSet(KEY_DOWNLOAD_NOTIF_IDS, ids).apply()
+        }
+    }
+
+    /** App 启动时清理上次进程遗留的下载通知（下载随进程结束而中断，残留进度条会一直挂着）。 */
+    fun clearStaleDownloads(context: Context) {
+        val sp = context.getSharedPreferences(PREF_FILE, Context.MODE_PRIVATE)
+        val ids = sp.getStringSet(KEY_DOWNLOAD_NOTIF_IDS, emptySet()).orEmpty()
+        if (ids.isEmpty()) return
+        val nm = NotificationManagerCompat.from(context)
+        ids.forEach { raw -> raw.toIntOrNull()?.let { runCatching { nm.cancel(it) } } }
+        sp.edit().putStringSet(KEY_DOWNLOAD_NOTIF_IDS, emptySet()).apply()
+    }
+
+    private fun buildOpenFileIntent(context: Context, saved: SavedDownload): Intent? {
+        if (!saved.canOpen) return null
+        val uri = runCatching { android.net.Uri.parse(saved.uriString) }.getOrNull() ?: return null
+        return Intent(Intent.ACTION_VIEW).apply {
+            setDataAndType(uri, saved.mimeType.ifBlank { "application/octet-stream" })
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+    }
+
+    /** 通知栏实时进度；[received]/[total] 中 total 未知时显示不确定进度条。 */
+    fun postDownloadProgress(
+        context: Context,
+        key: String,
+        fileName: String,
+        received: Long,
+        total: Long,
+    ): Boolean {
+        ensureChannels(context)
+        if (!loadPrefs(context).enabled) return false
+        val prefs = com.dsh.remote.download.DownloadPrefsStore.load(context)
+        if (!prefs.notifyProgress) return false
+        if (!hasNotificationPermission(context)) return false
+
+        val pct = com.dsh.remote.download.DownloadFormat.percent(received, total)
+        val body = if (pct != null) {
+            "$pct% · ${com.dsh.remote.download.DownloadFormat.sizeProgressText(received, total)}"
+        } else {
+            "已下载 ${com.dsh.remote.download.DownloadFormat.formatBytes(received)}"
+        }
+        val launchIntent = Intent(context, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+        }
+        val pi = PendingIntent.getActivity(
+            context,
+            downloadNotificationId(key),
+            launchIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+        val builder = NotificationCompat.Builder(context, CHANNEL_DOWNLOAD)
+            .setSmallIcon(R.drawable.ic_stat_dsh)
+            .setColor(0xFF2563EB.toInt())
+            .setContentTitle("正在下载 ${fileName.take(40)}")
+            .setContentText(body)
+            .setSubText("产物下载")
+            .setProgress(100, pct ?: 0, pct == null)
+            .setOngoing(true)
+            .setOnlyAlertOnce(true)
+            .setSilent(true)
+            .setShowWhen(false)
+            .setPriority(NotificationCompat.PRIORITY_LOW)
+            .setCategory(NotificationCompat.CATEGORY_PROGRESS)
+            .setContentIntent(pi)
+        return runCatching {
+            NotificationManagerCompat.from(context)
+                .notify(downloadNotificationId(key), builder.build())
+            rememberDownloadNotification(context, downloadNotificationId(key))
+            true
+        }.getOrElse { false }
+    }
+
+    /** 下载完成：进度条收敛为完成态，标题栏与动作按钮都能一键打开已下载文件。 */
+    fun postDownloadComplete(context: Context, key: String, saved: SavedDownload): Boolean {
+        ensureChannels(context)
+        if (!loadPrefs(context).enabled) {
+            cancelDownload(context, key)
+            return false
+        }
+        val prefs = com.dsh.remote.download.DownloadPrefsStore.load(context)
+        if (!prefs.notifyCompleted) {
+            cancelDownload(context, key)
+            return false
+        }
+        if (!hasNotificationPermission(context)) {
+            cancelDownload(context, key)
+            return false
+        }
+        val openIntent = buildOpenFileIntent(context, saved)
+        val notifId = downloadNotificationId(key)
+        val contentPi = if (openIntent != null) {
+            PendingIntent.getActivity(
+                context,
+                notifId,
+                openIntent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+            )
+        } else {
+            PendingIntent.getActivity(
+                context,
+                notifId,
+                Intent(context, MainActivity::class.java).apply {
+                    flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+                },
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+            )
+        }
+        val sizeText = com.dsh.remote.download.DownloadFormat.formatBytes(saved.sizeBytes)
+        val body = "${saved.location} · $sizeText"
+        val builder = NotificationCompat.Builder(context, CHANNEL_DOWNLOAD)
+            .setSmallIcon(R.drawable.ic_stat_dsh)
+            .setColor(0xFF16A34A.toInt())
+            .setContentTitle("下载完成：${saved.fileName.take(40)}")
+            .setContentText(body)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(body))
+            .setSubText("产物下载")
+            .setAutoCancel(true)
+            .setOnlyAlertOnce(false)
+            .setPriority(NotificationCompat.PRIORITY_DEFAULT)
+            .setCategory(NotificationCompat.CATEGORY_STATUS)
+            .setContentIntent(contentPi)
+            .setWhen(System.currentTimeMillis())
+            .setShowWhen(true)
+        if (openIntent != null) {
+            builder.addAction(
+                R.drawable.ic_stat_dsh,
+                "打开",
+                PendingIntent.getActivity(
+                    context,
+                    notifId + 7919,
+                    openIntent,
+                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+                ),
+            )
+        }
+        return runCatching {
+            NotificationManagerCompat.from(context).notify(notifId, builder.build())
+            rememberDownloadNotification(context, notifId)
+            true
+        }.getOrElse { false }
+    }
+
+    /** 下载失败：把常驻进度条收敛成一条可自动消失的失败提示。 */
+    fun postDownloadFailed(context: Context, key: String, fileName: String, reason: String): Boolean {
+        ensureChannels(context)
+        if (!hasNotificationPermission(context)) return false
+        val body = reason.ifBlank { "请检查网关连接后重试" }
+        val builder = NotificationCompat.Builder(context, CHANNEL_DOWNLOAD)
+            .setSmallIcon(R.drawable.ic_stat_dsh)
+            .setColor(0xFFDC2626.toInt())
+            .setContentTitle("下载失败：${fileName.take(40)}")
+            .setContentText(body)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(body))
+            .setAutoCancel(true)
+            .setOngoing(false)
+            .setPriority(NotificationCompat.PRIORITY_DEFAULT)
+            .setContentIntent(
+                PendingIntent.getActivity(
+                    context,
+                    downloadNotificationId(key),
+                    Intent(context, MainActivity::class.java).apply {
+                        flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+                    },
+                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+                ),
+            )
+        return runCatching {
+            NotificationManagerCompat.from(context).notify(downloadNotificationId(key), builder.build())
+            rememberDownloadNotification(context, downloadNotificationId(key))
+            true
+        }.getOrElse { false }
+    }
+
+    /** 移除某任务的下载通知（完成后若关闭了完成通知也会调用）。 */
+    fun cancelDownload(context: Context, key: String) {
+        val id = downloadNotificationId(key)
+        runCatching { NotificationManagerCompat.from(context).cancel(id) }
+        forgetDownloadNotification(context, id)
+    }
+
+    private fun computeNotificationId(event: DshNotificationEvent): Int {        // 审批与提问每张卡独立一条，方便同时挂起多张；完成/中断/报错按会话覆盖避免刷屏
         val seed = when (event.kind) {
             NotificationEventKind.APPROVAL, NotificationEventKind.QUESTION -> event.dedupKey.ifBlank {
                 "${event.sessionId}:${event.kind.name}:${System.currentTimeMillis()}"

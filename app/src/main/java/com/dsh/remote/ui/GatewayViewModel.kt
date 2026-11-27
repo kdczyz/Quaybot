@@ -12,12 +12,22 @@ import androidx.core.content.FileProvider
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.dsh.remote.SshKeyStore
+import com.dsh.remote.download.DownloadFormat
+import com.dsh.remote.download.DownloadPhase
+import com.dsh.remote.download.DownloadPreferences
+import com.dsh.remote.download.DownloadPrefsStore
+import com.dsh.remote.download.DownloadTaskState
+import com.dsh.remote.download.BUNDLE_DOWNLOAD_KEY
+import com.dsh.remote.download.artifactDownloadKey
+import com.dsh.remote.download.presentedDownloadKey
+import com.dsh.remote.download.LocalDownloadStore
 import com.dsh.remote.gateway.BotModeClient
 import com.dsh.remote.gateway.BotModeModels
 import com.dsh.remote.gateway.ConnectionKind
 import com.dsh.remote.gateway.ConnectionTester
 import com.dsh.remote.gateway.detectConnectionKind
 import com.dsh.remote.gateway.DshAccountSnapshot
+import com.dsh.remote.gateway.DshDeliverables
 import com.dsh.remote.gateway.DshSettingsSnapshot
 import com.dsh.remote.gateway.GatewayEntry
 import com.dsh.remote.gateway.GatewayRegistry
@@ -37,6 +47,8 @@ import com.dsh.remote.ui.screens.chat.ChatMode
 import com.dsh.remote.ui.screens.chat.PendingComposerAttachment
 import com.dsh.remote.ui.screens.chat.SlashDispatch
 import com.dsh.remote.ui.screens.chat.SlashRoute
+import com.dsh.remote.ui.screens.chat.toAvatarConfig
+import com.dsh.remote.ui.screens.chat.toPrefs
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -87,6 +99,8 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
 
     init {
         DshNotificationManager.ensureChannels(app)
+        // 上次进程被杀时可能留下常驻的下载进度通知，启动时清理
+        DshNotificationManager.clearStaleDownloads(app)
     }
 
     fun refreshNotificationPermission() {
@@ -434,7 +448,7 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
                         showConnectingBanner("正在建立 SSH 隧道…")
                         val (lp, remotePort) = connector.establishTunnel()
                         localPort = lp
-                        hostHeader = "127.0.0.1:$remotePort"
+                        hostHeader = connector.currentAuthority()
                         showConnectingBanner("正在连接中…")
                         var token = connector.fetchLaunchToken(remotePort)
                         val http = GatewayHttpClient(cookieJar, hostHeader = hostHeader)
@@ -507,7 +521,7 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
                         when (entry.kind) {
                             ConnectionKind.SSH -> {
                                 val connector = tunnel ?: return@refreshLink false
-                                val remotePortBefore = connector.currentRemotePort()
+                                val authorityBefore = connector.currentAuthority()
                                 // 只有 SSH 会话真的死了才需要重建隧道 + 重新拿 token。
                                 // 纯 WS 断开（EOF/ping 超时）情况下 SSH 和 cookie 都还有效，
                                 // 此时再兑换一次 token 反而会挥霍凭证 → beforeReconnect 失败 → 重连死循环。
@@ -515,18 +529,18 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
                                 if (!connector.ensureAlive { /* 状态由 status 流展示 */ }) {
                                     return@refreshLink false
                                 }
-                                // 网关可能已经重启并换了端口（旧 cookie 绑定的 authority 随之失效）。
-                                // 端口变了 → 必须重新拉 token 并用新的 Host 头兑换 cookie。
-                                val portChanged = connector.currentRemotePort() != remotePortBefore
-                                if (wasAlive && !portChanged) return@refreshLink true   // SSH 没死且端口没变：沿用现有 cookie
+                                // 网关可能已经重启并换了地址或端口（旧 cookie 绑定的 authority 随之失效）。
+                                // authority 变了 → 必须重新拉 token 并用新的 Host 头兑换 cookie。
+                                val newHostHeader = connector.currentAuthority()
+                                val endpointChanged = newHostHeader != authorityBefore
+                                if (wasAlive && !endpointChanged) return@refreshLink true   // SSH 没死且端点没变：沿用现有 cookie
                                 val token = connector.fetchLaunchToken(connector.currentRemotePort())
                                 if (token.isNullOrBlank()) {
                                     // 拿不到新 token 时不要贸然继续：沿用旧 cookie 只会得到 403
                                     connectingStatus = "网关 token 不可用，正在重试…"
-                                    return@refreshLink portChanged.not()
+                                    return@refreshLink endpointChanged.not()
                                 }
-                                val newHostHeader = "127.0.0.1:${connector.currentRemotePort()}"
-                                // hostHeader 是构造参数（val），端口变了要用新的 authority 头
+                                // hostHeader 是构造参数（val），端点变了要用新的 authority 头
                                 val http = GatewayHttpClient(cookieJar, hostHeader = newHostHeader)
                                 if (!http.exchangeTokenForCookie(
                                         "http://127.0.0.1:${connector.boundLocalPort()}",
@@ -3152,6 +3166,18 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
     }
     var botModelCatalog by mutableStateOf<BotModeModels.BotModelCatalog?>(null)
         private set
+    var botAvatarCatalog by mutableStateOf<BotModeModels.BotAvatarCatalogInfo?>(null)
+        private set
+    var botAvatarSyncing by mutableStateOf(false)
+        private set
+    var botArtifacts by mutableStateOf<List<BotModeModels.BotArtifact>>(emptyList())
+        private set
+    var botArtifactsLoading by mutableStateOf(false)
+        private set
+    var botArtifactsError by mutableStateOf<String?>(null)
+        private set
+    var botArtifactBusyId by mutableStateOf<String?>(null)
+        private set
     var botScreenFiles by mutableStateOf<List<BotModeModels.BotScreenFile>>(emptyList())
         private set
     var botScreenActionBusy by mutableStateOf(false)
@@ -3159,6 +3185,9 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
     var botScreenError by mutableStateOf<String?>(null)
         private set
 
+    private val perBotAvatarStore by lazy {
+        com.dsh.remote.ui.screens.chat.PerBotAvatarStore(getApplication())
+    }
     private var botModePollJob: Job? = null
     private var lastHarnessSessionId: String? = null
     private var botClientCache: Pair<LiveSession, BotModeClient>? = null
@@ -3182,6 +3211,12 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
         activeBotId = null
         activeRoomId = null
         botModelCatalog = null
+        botAvatarCatalog = null
+        botAvatarSyncing = false
+        botArtifacts = emptyList()
+        botArtifactsLoading = false
+        botArtifactsError = null
+        botArtifactBusyId = null
         botScreenFiles = emptyList()
         botScreenActionBusy = false
         botScreenError = null
@@ -3217,6 +3252,8 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
             startBotModePolling()
             refreshBotMode(autoOpenFirstBot = true)
             refreshBotModels(force = false)
+            refreshBotAvatarCatalog()
+            refreshBotArtifacts()
         } else {
             selectedMode = ChatMode.HARNESS
             botModePollJob?.cancel()
@@ -3235,6 +3272,42 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
         setChatMode(selectedMode.toggle())
     }
 
+    /**
+     * 对服务端下发的 BOT 快照做按 `botId` 独立形象补齐与缓存同步（与普通模式 `dsh_bot_avatar` 完全隔离）：
+     * - 服务端已带 `bot.avatar` 时立即写入该 `botId` 的本地独立缓存
+     * - 旧网关未返回 `bot.avatar` 时从该 `botId` 独立缓存恢复，绝不串用普通模式形象
+     */
+    private fun applyBotModeSnapshot(snap: BotModeModels.BotModeSnapshot) {
+        val hydratedBots = snap.bots.map { b ->
+            val av = b.avatar
+            if (av != null) {
+                perBotAvatarStore.save(b.id, av.toPrefs())
+                b
+            } else {
+                val cached = perBotAvatarStore.load(b.id)
+                if (cached != null) {
+                    val cfg = cached.toAvatarConfig()
+                    b.copy(avatar = cfg, color = cfg.color)
+                } else {
+                    b
+                }
+            }
+        }
+        val avatarByBotId = hydratedBots.associate { it.id to it.avatar }
+        val hydratedRooms = snap.rooms.map { r ->
+            r.copy(
+                members = r.members.map { m ->
+                    val av = m.avatar ?: avatarByBotId[m.id] ?: perBotAvatarStore.load(m.id)?.toAvatarConfig()
+                    if (av != null) m.copy(avatar = av, color = av.color) else m
+                },
+            )
+        }
+        botModeState = snap.copy(bots = hydratedBots, rooms = hydratedRooms)
+        if (snap.artifacts.isNotEmpty()) {
+            botArtifacts = snap.artifacts
+        }
+    }
+
     private fun startBotModePolling() {
         botModePollJob?.cancel()
         botModePollJob = viewModelScope.launch(Dispatchers.IO) {
@@ -3244,7 +3317,7 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
                 val client = botClient() ?: break
                 client.fetchState().onSuccess { snap ->
                     withContext(Dispatchers.Main) {
-                        botModeState = snap
+                        applyBotModeSnapshot(snap)
                         botModeError = if (snap.supported) null else snap.error
                         val roomStillExists = activeRoomId != null && snap.rooms.any { it.id == activeRoomId }
                         if (!roomStillExists) {
@@ -3277,7 +3350,7 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch(Dispatchers.IO) {
             client.fetchState().onSuccess { snap ->
                 withContext(Dispatchers.Main) {
-                    botModeState = snap
+                    applyBotModeSnapshot(snap)
                     botModeLoading = false
                     botModeError = if (snap.supported) null else snap.error
                     if (snap.supported && selectedMode == ChatMode.BOT) {
@@ -3323,6 +3396,110 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    fun refreshBotAvatarCatalog() {
+        val client = botClient() ?: return
+        viewModelScope.launch(Dispatchers.IO) {
+            client.fetchAvatarCatalog().onSuccess { catalog ->
+                withContext(Dispatchers.Main) {
+                    botAvatarCatalog = catalog
+                }
+            }
+        }
+    }
+
+    fun refreshBotAvatars() {
+        val client = botClient() ?: return
+        viewModelScope.launch(Dispatchers.IO) {
+            client.fetchAvatars().onSuccess { avatarMap ->
+                withContext(Dispatchers.Main) {
+                    val cur = botModeState ?: return@withContext
+                    botModeState = cur.copy(
+                        bots = cur.bots.map { b ->
+                            val av = avatarMap[b.id] ?: return@map b
+                            b.copy(avatar = av, color = av.color.ifBlank { b.color })
+                        },
+                        rooms = cur.rooms.map { r ->
+                            r.copy(
+                                members = r.members.map { m ->
+                                    val av = avatarMap[m.id] ?: return@map m
+                                    m.copy(avatar = av, color = av.color.ifBlank { m.color })
+                                },
+                            )
+                        },
+                    )
+                }
+            }
+        }
+    }
+
+    private fun patchLocalBotAvatar(botId: String, avatar: BotModeModels.BotAvatarConfig) {
+        val normalized = BotModeClient.normalizeAvatar(avatar)
+        perBotAvatarStore.save(botId, normalized.toPrefs())
+        val cur = botModeState ?: return
+        botModeState = cur.copy(
+            bots = cur.bots.map { b ->
+                if (b.id == botId) b.copy(avatar = normalized, color = normalized.color) else b
+            },
+            rooms = cur.rooms.map { r ->
+                r.copy(
+                    members = r.members.map { m ->
+                        if (m.id == botId) m.copy(avatar = normalized, color = normalized.color) else m
+                    },
+                )
+            },
+        )
+    }
+
+    fun saveBotAvatar(botId: String, avatar: BotModeModels.BotAvatarConfig) {
+        val client = botClient() ?: return
+        val normalized = BotModeClient.normalizeAvatar(avatar)
+        patchLocalBotAvatar(botId, normalized)
+        botAvatarSyncing = true
+        viewModelScope.launch(Dispatchers.IO) {
+            client.saveAvatar(botId, normalized).onSuccess { res ->
+                withContext(Dispatchers.Main) {
+                    botAvatarSyncing = false
+                    perBotAvatarStore.save(res.botId, res.avatar.toPrefs())
+                    if (res.state != null) {
+                        applyBotModeSnapshot(res.state)
+                    } else {
+                        patchLocalBotAvatar(res.botId, res.avatar)
+                    }
+                }
+            }.onFailure { err ->
+                withContext(Dispatchers.Main) {
+                    botAvatarSyncing = false
+                    actionMessage = err.message ?: "同步 BOT 形象失败"
+                    actionUndo = null
+                }
+            }
+        }
+    }
+
+    fun randomizeBotAvatar(botId: String) {
+        val client = botClient() ?: return
+        botAvatarSyncing = true
+        viewModelScope.launch(Dispatchers.IO) {
+            client.randomizeAvatar(botId).onSuccess { res ->
+                withContext(Dispatchers.Main) {
+                    botAvatarSyncing = false
+                    perBotAvatarStore.save(res.botId, res.avatar.toPrefs())
+                    if (res.state != null) {
+                        applyBotModeSnapshot(res.state)
+                    } else {
+                        patchLocalBotAvatar(res.botId, res.avatar)
+                    }
+                }
+            }.onFailure { err ->
+                withContext(Dispatchers.Main) {
+                    botAvatarSyncing = false
+                    actionMessage = err.message ?: "随机 BOT 形象失败"
+                    actionUndo = null
+                }
+            }
+        }
+    }
+
     fun selectBot(botId: String) {
         val bot = botModeState?.visibleBots?.firstOrNull { it.id == botId } ?: return
         activeRoomId = null
@@ -3357,7 +3534,7 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch(Dispatchers.IO) {
             client.saveRoom(roomId, draft).onSuccess { res ->
                 withContext(Dispatchers.Main) {
-                    botModeState = res.state
+                    applyBotModeSnapshot(res.state)
                     botModeError = null
                     val createdId = res.result?.get("id")?.let { (it as? kotlinx.serialization.json.JsonPrimitive)?.content }
                         ?: res.state.rooms.lastOrNull { it.name == draft.name.trim() }?.id
@@ -3384,7 +3561,7 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch(Dispatchers.IO) {
             client.deleteRoom(roomId).onSuccess { res ->
                 withContext(Dispatchers.Main) {
-                    botModeState = res.state
+                    applyBotModeSnapshot(res.state)
                     if (activeRoomId == roomId) {
                         activeRoomId = null
                         val nextBot = res.state.visibleBots.firstOrNull()
@@ -3409,7 +3586,7 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
         val client = botClient() ?: return
         viewModelScope.launch(Dispatchers.IO) {
             client.controlRoom(roomId, action).onSuccess { res ->
-                withContext(Dispatchers.Main) { botModeState = res.state }
+                withContext(Dispatchers.Main) { applyBotModeSnapshot(res.state) }
             }.onFailure { err ->
                 withContext(Dispatchers.Main) {
                     actionMessage = err.message ?: "群聊控制失败"
@@ -3457,7 +3634,7 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch(Dispatchers.IO) {
             client.saveBot(botId, draft).onSuccess { res ->
                 withContext(Dispatchers.Main) {
-                    botModeState = res.state
+                    applyBotModeSnapshot(res.state)
                     botModeError = null
                     val savedBot = res.bot ?: res.state.visibleBots.lastOrNull { it.name == draft.name.trim() }
                     if (savedBot != null) {
@@ -3485,7 +3662,8 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch(Dispatchers.IO) {
             client.deleteBot(botId).onSuccess { res ->
                 withContext(Dispatchers.Main) {
-                    botModeState = res.state
+                    perBotAvatarStore.remove(botId)
+                    applyBotModeSnapshot(res.state)
                     if (activeBotId == botId) {
                         val next = res.state.visibleBots.firstOrNull()
                         activeBotId = next?.id
@@ -3521,7 +3699,7 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
             clearPendingAttachments()
             viewModelScope.launch(Dispatchers.IO) {
                 client.sendRoom(room.id, trimmedRoom).onSuccess { res ->
-                    withContext(Dispatchers.Main) { botModeState = res.state }
+                    withContext(Dispatchers.Main) { applyBotModeSnapshot(res.state) }
                 }.onFailure { err ->
                     withContext(Dispatchers.Main) {
                         actionMessage = "发送群消息失败：${err.message ?: "未知错误"}"
@@ -3585,7 +3763,7 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
                 }
                 val res = client.dispatchBot(bot.id, trimmed, uploadedImages).getOrThrow()
                 withContext(Dispatchers.Main) {
-                    botModeState = res.state
+                    applyBotModeSnapshot(res.state)
                 }
             } catch (e: Exception) {
                 withContext(Dispatchers.Main) {
@@ -3605,11 +3783,11 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch(Dispatchers.IO) {
             if (room != null && client != null) {
                 client.controlRoom(room.id, "stop").onSuccess { res ->
-                    withContext(Dispatchers.Main) { botModeState = res.state }
+                    withContext(Dispatchers.Main) { applyBotModeSnapshot(res.state) }
                 }
             } else if (bot != null && client != null) {
                 client.stopBot(bot.id).onSuccess { res ->
-                    withContext(Dispatchers.Main) { botModeState = res.state }
+                    withContext(Dispatchers.Main) { applyBotModeSnapshot(res.state) }
                 }
             }
             if (live != null && room == null) {
@@ -3630,7 +3808,7 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch(Dispatchers.IO) {
             action(client).onSuccess { res ->
                 withContext(Dispatchers.Main) {
-                    botModeState = res.state
+                    applyBotModeSnapshot(res.state)
                     botScreenActionBusy = false
                 }
             }.onFailure { err ->
@@ -3656,6 +3834,12 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
     suspend fun fetchBotScreenPreview(botId: String, cached: Boolean = true): Result<BotModeModels.BotScreenPreviewFrame> {
         val client = botClient() ?: return Result.failure(IllegalStateException("未连接网关"))
         return client.screenPreview(botId, cached)
+    }
+
+    /** 统一经由网关系统信息接口获取宿主机实时硬件状态（CPU / 内存 / 磁盘 / 启动时间）。 */
+    suspend fun fetchGatewaySystemStats(diskPath: String? = null): Result<com.dsh.remote.ui.screens.chat.DeviceSystemStats> {
+        val client = botClient() ?: return Result.failure(IllegalStateException("未连接网关"))
+        return client.fetchSystemInfo(diskPath)
     }
 
     fun sendBotScreenInput(botId: String, input: JsonObject) {
@@ -3760,12 +3944,431 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    // =========================================================================
+    // Agent 回复产物网关收发（`/botmode/api/artifacts*`）
+    // =========================================================================
+
+    fun refreshBotArtifacts(botId: String? = null, roomId: String? = null) {
+        val client = botClient() ?: return
+        botArtifactsLoading = true
+        botArtifactsError = null
+        viewModelScope.launch(Dispatchers.IO) {
+            client.listArtifacts(botId = botId, roomId = roomId, limit = 200).onSuccess { list ->
+                withContext(Dispatchers.Main) {
+                    botArtifacts = list
+                    botArtifactsLoading = false
+                    botArtifactsError = null
+                }
+            }.onFailure { err ->
+                withContext(Dispatchers.Main) {
+                    botArtifactsLoading = false
+                    botArtifactsError = err.message ?: "读取网关产物列表失败"
+                }
+            }
+        }
+    }
+
+    suspend fun downloadBotArtifactBytes(
+        artifactId: String,
+        botId: String? = null,
+        inline: Boolean = false,
+    ): Result<BotModeModels.DownloadedArtifact> {
+        val client = botClient() ?: return Result.failure(IllegalStateException("未连接网关"))
+        return client.downloadArtifact(artifactId = artifactId, botId = botId, inline = inline)
+    }
+
+    // =========================================================================
+    // 产物下载：进度 / 通知 / 打开 / 下载目录偏好
+    // =========================================================================
+
+    /** 产物下载偏好（目录、通知开关），设置页修改后立即持久化。 */
+    var downloadPrefs by mutableStateOf(DownloadPrefsStore.load(app))
+        private set
+
+    /**
+     * 进行中与刚完成的下载任务表：key = `artifact:<id>` / `bundle` / `presented:<path>`。
+     * UI（产物面板、交付卡、预览抽屉）与通知共用这一份状态。
+     */
+    var downloadTasks by mutableStateOf<Map<String, DownloadTaskState>>(emptyMap())
+        private set
+
+    fun updateDownloadPrefs(transform: (DownloadPreferences) -> DownloadPreferences) {
+        val next = transform(downloadPrefs)
+        downloadPrefs = next
+        DownloadPrefsStore.save(getApplication(), next)
+    }
+
+    /** 设置页选定自定义下载目录（SAF 持久授权）。 */
+    fun selectDownloadDirectory(uri: Uri) {
+        val adopted = DownloadPrefsStore.adoptTree(getApplication(), uri)
+        actionMessage = if (adopted != null) {
+            downloadPrefs = adopted
+            "下载目录已切换为：${adopted.directoryLabel}"
+        } else {
+            "该目录不可写入，仍使用系统下载目录"
+        }
+        actionUndo = null
+    }
+
+    /** 恢复为系统下载目录。 */
+    fun resetDownloadDirectory() {
+        downloadPrefs = DownloadPrefsStore.clearTree(getApplication())
+        actionMessage = "下载目录已恢复为系统下载目录（Download）"
+        actionUndo = null
+    }
+
+    fun openDownloadDirectory() {
+        val app = getApplication<Application>()
+        LocalDownloadStore.openDirectory(app, downloadPrefs).onFailure {
+            actionMessage = "当前下载目录：${downloadPrefs.directoryLabel}"
+            actionUndo = null
+        }
+    }
+
+    fun downloadTask(key: String): DownloadTaskState? = downloadTasks[key]
+
+    /** 关闭/清除某个已结束的下载任务卡片。 */
+    fun dismissDownloadTask(key: String) {
+        val task = downloadTasks[key] ?: return
+        if (task.isRunning) return
+        downloadTasks = downloadTasks - key
+    }
+
+    /** 打开已下载好的产物（下载完成后的「打开」按钮与完成通知共用）。 */
+    fun openDownloadedFile(key: String) {
+        val task = downloadTasks[key] ?: return
+        val saved = task.saved
+        if (saved == null) {
+            actionMessage = "文件还未下载完成"
+            actionUndo = null
+            return
+        }
+        val app = getApplication<Application>()
+        LocalDownloadStore.open(app, saved).onSuccess {
+            DshNotificationManager.cancelDownload(app, key)
+        }.onFailure { err ->
+            actionMessage = "打开文件失败：${err.message ?: "请到 ${saved.location} 查看"}"
+            actionUndo = null
+        }
+    }
+
+    /**
+     * 通用下载流程：拉流（实时进度）→ 落盘（遵循设置里的下载目录）→ 完成通知 + 「打开」。
+     */
+    private fun startDownloadTask(
+        key: String,
+        fileName: String,
+        busyId: String? = null,
+        fetch: suspend (onProgress: suspend (Long, Long) -> Unit) -> Result<BotModeModels.DownloadedArtifact>,
+    ) {
+        if (downloadTasks[key]?.isRunning == true) return
+        val app = getApplication<Application>()
+        val safeName = fileName.ifBlank { "artifact.bin" }
+        botArtifactBusyId = busyId
+        // 状态表只保留进行中的任务与最近几条完成态，避免长期使用后无限增长
+        val retained = downloadTasks.entries
+            .filter { it.value.isRunning }
+            .associate { it.key to it.value }
+        val recentDone = downloadTasks.entries
+            .filter { !it.value.isRunning && it.key != key }
+            .sortedByDescending { it.value.startedAt }
+            .take(6)
+            .associate { it.key to it.value }
+        downloadTasks = retained + recentDone + (key to DownloadTaskState(key = key, fileName = safeName))
+        DshNotificationManager.postDownloadProgress(app, key, safeName, 0L, 0L)
+
+        viewModelScope.launch(Dispatchers.IO) {
+            var lastNotifyAt = 0L
+            var lastPercent = -2
+            val result = fetch { received, total ->
+                withContext(Dispatchers.Main.immediate) {
+                    val cur = downloadTasks[key] ?: return@withContext
+                    if (cur.phase != DownloadPhase.RUNNING) return@withContext
+                    downloadTasks = downloadTasks + (
+                        key to cur.copy(
+                            bytesReceived = received,
+                            bytesTotal = total,
+                            phase = DownloadPhase.RUNNING,
+                        )
+                        )
+                }
+                val now = System.currentTimeMillis()
+                val percent = DownloadFormat.percent(received, total) ?: -1
+                // 未知总长时按时间窗刷新，已知百分比时只在百分比变化时刷新，兼顾流畅与省电
+                if (now - lastNotifyAt >= 400L && (percent != lastPercent || percent < 0)) {
+                    lastNotifyAt = now
+                    lastPercent = percent
+                    DshNotificationManager.postDownloadProgress(app, key, safeName, received, total)
+                }
+            }
+
+            withContext(Dispatchers.Main.immediate) {
+                val cur = downloadTasks[key]
+                if (cur != null && cur.phase == DownloadPhase.RUNNING) {
+                    downloadTasks = downloadTasks + (key to cur.copy(phase = DownloadPhase.SAVING))
+                }
+            }
+
+            val saveResult = result.fold(
+                onSuccess = { dl ->
+                    val name = dl.filename.ifBlank { safeName }
+                    val asPhoto = DownloadFormat.isImage(dl.mimeType, name)
+                    LocalDownloadStore.save(
+                        context = app,
+                        fileName = name,
+                        bytes = dl.bytes,
+                        asPhoto = asPhoto,
+                        prefs = downloadPrefs,
+                        mimeHint = dl.mimeType,
+                    ).map { it to dl }
+                },
+                onFailure = { Result.failure(it) },
+            )
+
+            withContext(Dispatchers.Main.immediate) {
+                botArtifactBusyId = null
+                saveResult.onSuccess { (saved, dl) ->
+                    val cur = downloadTasks[key]
+                    downloadTasks = downloadTasks + (
+                        key to (cur ?: DownloadTaskState(key, saved.fileName)).copy(
+                            fileName = saved.fileName,
+                            phase = DownloadPhase.DONE,
+                            bytesReceived = saved.sizeBytes,
+                            bytesTotal = saved.sizeBytes,
+                            saved = saved,
+                            error = null,
+                        )
+                        )
+                    DshNotificationManager.postDownloadComplete(app, key, saved)
+                    val size = DownloadFormat.formatBytes(saved.sizeBytes)
+                    actionMessage = buildString {
+                        append("已下载")
+                        if (dl.source == "gateway") append("（经网关）")
+                        append("：${saved.location} · $size")
+                        if (saved.note.isNotBlank()) append(" · ${saved.note}")
+                    }
+                    actionUndo = null
+                }.onFailure { err ->
+                    val reason = err.message ?: "未知错误"
+                    val cur = downloadTasks[key]
+                    downloadTasks = downloadTasks + (
+                        key to (cur ?: DownloadTaskState(key, safeName)).copy(
+                            phase = DownloadPhase.FAILED,
+                            error = reason,
+                        )
+                        )
+                    DshNotificationManager.postDownloadFailed(app, key, safeName, reason)
+                    actionMessage = "下载失败：$reason"
+                    actionUndo = null
+                }
+            }
+        }
+    }
+
+    /** 经网关下载单个产物到本地（带进度、通知，完成后可「打开」）。 */
+    fun downloadBotArtifactToLocal(artifact: BotModeModels.BotArtifact) {
+        val client = botClient() ?: run {
+            actionMessage = "未连接网关，无法下载产物"
+            actionUndo = null
+            return
+        }
+        val key = artifactDownloadKey(artifact.id)
+        startDownloadTask(
+            key = key,
+            fileName = artifact.effectiveFilename.ifBlank { "artifact-${artifact.id}" },
+            busyId = artifact.id,
+        ) { onProgress ->
+            client.downloadArtifact(
+                artifactId = artifact.id,
+                botId = artifact.botId.takeIf { it.isNotBlank() },
+                filename = artifact.effectiveFilename,
+                onProgress = onProgress,
+            )
+        }
+    }
+
+    /**
+     * 对话交付文件（presented）下载：走 [downloadDeliverableViaGateway] 的网关优先通道，
+     * 进度、通知、打开行为与产物面板一致。
+     */
+    fun downloadPresentedDeliverable(file: DshDeliverables.PresentedFile) {
+        val key = presentedDownloadKey(file.path)
+        startDownloadTask(key = key, fileName = file.fileName) { onProgress ->
+            downloadDeliverableViaGateway(file.path, onProgress).map { raw ->
+                BotModeModels.DownloadedArtifact(
+                    artifactId = key,
+                    filename = file.fileName,
+                    mimeType = LocalDownloadStore.resolveMime(file.fileName),
+                    bytes = raw,
+                    source = "gateway",
+                )
+            }
+        }
+    }
+
+    /**
+     * 批量将多个产物经网关打包为 ZIP 下载至手机本地（`POST /botmode/api/artifacts/bundle`）。
+     */
+    fun downloadBotArtifactsBundleToLocal(
+        ids: List<String> = emptyList(),
+        botId: String? = null,
+        roomId: String? = null,
+        filename: String = "agent-artifacts.zip",
+    ) {
+        val client = botClient() ?: run {
+            actionMessage = "未连接网关，无法打包下载产物"
+            actionUndo = null
+            return
+        }
+        startDownloadTask(key = BUNDLE_DOWNLOAD_KEY, fileName = filename, busyId = "__bundle__") { onProgress ->
+            client.downloadArtifactsBundle(
+                ids = ids,
+                botId = botId,
+                roomId = roomId,
+                filename = filename,
+                onProgress = onProgress,
+            )
+        }
+    }
+
+    /**
+     * 从手机选择文件并通过网关发布为指定 BOT 的产物（`POST /botmode/api/artifacts`，网关上行发送）。
+     */
+    fun uploadUriAsBotArtifact(botId: String, uri: Uri, roomId: String? = null) {
+        val client = botClient() ?: return
+        botArtifactBusyId = "__upload__"
+        viewModelScope.launch(Dispatchers.IO) {
+            val ctx = getApplication<Application>()
+            val mime = ctx.contentResolver.getType(uri) ?: "application/octet-stream"
+            val name = resolveDisplayName(uri) ?: "artifact_${System.currentTimeMillis()}"
+            val bytes = runCatching {
+                ctx.contentResolver.openInputStream(uri)?.use { it.readBytes() }
+            }.getOrNull()
+            if (bytes == null || bytes.isEmpty()) {
+                withContext(Dispatchers.Main) {
+                    botArtifactBusyId = null
+                    actionMessage = "读取文件失败或文件为空"
+                    actionUndo = null
+                }
+                return@launch
+            }
+            client.publishArtifactBytes(
+                botId = botId,
+                filename = name,
+                bytes = bytes,
+                mimeType = mime,
+                title = name,
+                kind = "file",
+                roomId = roomId,
+            ).onSuccess { published ->
+                val refreshed = client.listArtifacts(limit = 200).getOrNull()
+                withContext(Dispatchers.Main) {
+                    botArtifactBusyId = null
+                    if (refreshed != null) {
+                        botArtifacts = refreshed
+                    } else {
+                        botArtifacts = listOf(published) + botArtifacts.filterNot { it.id == published.id }
+                    }
+                    actionMessage = "已通过网关发送产物：${published.effectiveFilename}"
+                    actionUndo = null
+                }
+            }.onFailure { err ->
+                withContext(Dispatchers.Main) {
+                    botArtifactBusyId = null
+                    actionMessage = "网关发送产物失败：${err.message ?: "未知错误"}"
+                    actionUndo = null
+                }
+            }
+        }
+    }
+
+    fun deleteBotArtifact(artifactId: String, botId: String? = null) {
+        val client = botClient() ?: return
+        botArtifactBusyId = artifactId
+        viewModelScope.launch(Dispatchers.IO) {
+            client.deleteArtifact(artifactId, botId).onSuccess {
+                withContext(Dispatchers.Main) {
+                    botArtifactBusyId = null
+                    botArtifacts = botArtifacts.filterNot { it.id == artifactId }
+                    actionMessage = "已删除产物"
+                    actionUndo = null
+                }
+            }.onFailure { err ->
+                withContext(Dispatchers.Main) {
+                    botArtifactBusyId = null
+                    actionMessage = "删除产物失败：${err.message ?: "未知错误"}"
+                    actionUndo = null
+                }
+            }
+        }
+    }
+
+    /**
+     * 产物交付下载统一走网关通道（`/botmode/api/artifacts*` 懒同步 + 流式下载）：
+     * 1. 若命中网关已有产物（按 `sourcePath` 或文件名匹配），直接经 `GET /botmode/api/artifacts/download` 下载；
+     * 2. 若当前处于 BOT 模式且网关支持 `dsh-botmode`，先通过 `POST /botmode/api/artifacts`（`filePath`）懒同步到网关再下载；
+     * 3. 网关未安装插件或路径位于普通会话工作区时，无缝回落至 `LiveSession.downloadDeliverableBytes`。
+     */
+    suspend fun downloadDeliverableViaGateway(
+        path: String,
+        onProgress: (suspend (Long, Long) -> Unit)? = null,
+    ): Result<ByteArray> = withContext(Dispatchers.IO) {
+        val live = activeLive ?: return@withContext Result.failure(IllegalStateException("会话未就绪"))
+        val client = botClient()
+        val targetBot = activeBot()
+        val normalizedTarget = path.trim()
+        val baseName = com.dsh.remote.gateway.DshDeliverables.basename(normalizedTarget)
+        if (client != null && (selectedMode == ChatMode.BOT || botModeState?.supported != false)) {
+            val cached = botArtifacts.firstOrNull { art ->
+                (targetBot == null || art.botId.isBlank() || art.botId == targetBot.id) && (
+                    art.sourcePath.equals(normalizedTarget, ignoreCase = false) ||
+                        (art.sourcePath.isNotBlank() && normalizedTarget.endsWith(art.sourcePath)) ||
+                        (baseName.isNotBlank() && art.filename == baseName)
+                    )
+            }
+            if (cached != null) {
+                val dl = client.downloadArtifact(
+                    artifactId = cached.id,
+                    botId = cached.botId.takeIf { it.isNotBlank() } ?: targetBot?.id,
+                    filename = baseName.ifBlank { cached.effectiveFilename },
+                    onProgress = onProgress,
+                )
+                if (dl.isSuccess && dl.getOrThrow().bytes.isNotEmpty()) {
+                    return@withContext Result.success(dl.getOrThrow().bytes)
+                }
+            }
+            if (targetBot != null && normalizedTarget.isNotBlank()) {
+                val pub = client.publishArtifactJson(
+                    botId = targetBot.id,
+                    title = baseName,
+                    filename = baseName,
+                    kind = "deliverable",
+                    filePath = normalizedTarget,
+                )
+                if (pub.isSuccess) {
+                    val created = pub.getOrThrow()
+                    val dl = client.downloadArtifact(
+                        artifactId = created.id,
+                        botId = targetBot.id,
+                        filename = baseName.ifBlank { created.effectiveFilename },
+                        onProgress = onProgress,
+                    )
+                    if (dl.isSuccess && dl.getOrThrow().bytes.isNotEmpty()) {
+                        return@withContext Result.success(dl.getOrThrow().bytes)
+                    }
+                }
+            }
+        }
+        onProgress?.invoke(0L, 0L)
+        live.downloadDeliverableBytes(path)
+    }
+
     fun saveBotRoutine(botId: String, name: String, cron: String, prompt: String) {
         val client = botClient() ?: return
         viewModelScope.launch(Dispatchers.IO) {
             client.routineSave(botId, name, cron, prompt, enabled = true).onSuccess { res ->
                 withContext(Dispatchers.Main) {
-                    botModeState = res.state
+                    applyBotModeSnapshot(res.state)
                     actionMessage = "已保存定时任务"
                     actionUndo = null
                 }
@@ -3782,7 +4385,7 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
         val client = botClient() ?: return
         viewModelScope.launch(Dispatchers.IO) {
             client.routineToggle(routineId, enabled).onSuccess { res ->
-                withContext(Dispatchers.Main) { botModeState = res.state }
+                withContext(Dispatchers.Main) { applyBotModeSnapshot(res.state) }
             }.onFailure { err ->
                 withContext(Dispatchers.Main) {
                     actionMessage = err.message ?: "操作失败"
@@ -3797,7 +4400,7 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch(Dispatchers.IO) {
             client.routineRun(routineId).onSuccess { res ->
                 withContext(Dispatchers.Main) {
-                    botModeState = res.state
+                    applyBotModeSnapshot(res.state)
                     actionMessage = "已触发定时任务"
                     actionUndo = null
                 }
@@ -3814,7 +4417,7 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
         val client = botClient() ?: return
         viewModelScope.launch(Dispatchers.IO) {
             client.routineDelete(routineId).onSuccess { res ->
-                withContext(Dispatchers.Main) { botModeState = res.state }
+                withContext(Dispatchers.Main) { applyBotModeSnapshot(res.state) }
             }.onFailure { err ->
                 withContext(Dispatchers.Main) {
                     actionMessage = err.message ?: "删除失败"
@@ -3828,7 +4431,7 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
         val client = botClient() ?: return
         viewModelScope.launch(Dispatchers.IO) {
             client.decideApproval(approvalId, decision).onSuccess { res ->
-                withContext(Dispatchers.Main) { botModeState = res.state }
+                withContext(Dispatchers.Main) { applyBotModeSnapshot(res.state) }
             }.onFailure { err ->
                 withContext(Dispatchers.Main) {
                     actionMessage = err.message ?: "审批操作失败"
@@ -3842,7 +4445,7 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
         val client = botClient() ?: return
         viewModelScope.launch(Dispatchers.IO) {
             client.decideQuestion(questionId, answers).onSuccess { res ->
-                withContext(Dispatchers.Main) { botModeState = res.state }
+                withContext(Dispatchers.Main) { applyBotModeSnapshot(res.state) }
             }.onFailure { err ->
                 withContext(Dispatchers.Main) {
                     actionMessage = err.message ?: "提交回答失败"
@@ -3856,7 +4459,7 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
         val client = botClient() ?: return
         viewModelScope.launch(Dispatchers.IO) {
             client.decideScreenHelp(helpId, decision, note).onSuccess { res ->
-                withContext(Dispatchers.Main) { botModeState = res.state }
+                withContext(Dispatchers.Main) { applyBotModeSnapshot(res.state) }
             }.onFailure { err ->
                 withContext(Dispatchers.Main) {
                     actionMessage = err.message ?: "操作失败"

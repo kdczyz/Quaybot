@@ -65,12 +65,13 @@ class ConnectionTester {
                     else -> "新启动（本次 Test 在远端拉起了网关，端口 $remotePort）"
                 }
             )
-            legs += Leg.Step("本地隧道", true, "127.0.0.1:$localPort → 远端 :$remotePort")
+            val remoteAuthority = connector.currentAuthority()
+            legs += Leg.Step("本地隧道", true, "127.0.0.1:$localPort → 远端 $remoteAuthority")
 
             // Leg 4: token → cookie（Host 头必须匹配远端 authority）
             val token = connector.fetchLaunchToken(remotePort)
             val cookieJar = MemoryCookieJar()
-            val hostHeader = "127.0.0.1:$remotePort"
+            val hostHeader = remoteAuthority
             val http = GatewayHttpClient(cookieJar, hostHeader = hostHeader)
             val localUrl = "http://127.0.0.1:$localPort"
             val exchanged = token != null && http.exchangeTokenForCookie(localUrl, token, hostHeader)

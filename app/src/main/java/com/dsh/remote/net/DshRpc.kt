@@ -673,6 +673,122 @@ class DshRpc(
         attempt(allowRetry = true)
     }
 
+    /**
+     * 与 [httpCall] 同源的流式版本：响应体按 64KB 分块读取并回调进度，用于大文件下载的进度条。
+     *
+     * - 进度回调为 suspend，调用方可直接切主线程刷新 UI / 通知；
+     * - 关闭透明 gzip 并显式声明 `Accept-Encoding: identity`，保证 `content-length` 与实收字节一致；
+     * - LAN Bridge 分片通道无法增量透传，退化为一跳到底（0 → 100%），保证功能可用性优先。
+     */
+    suspend fun httpCallStreaming(
+        method: String,
+        path: String,
+        body: ByteArray? = null,
+        contentType: String? = null,
+        extraHeaders: Map<String, String> = emptyMap(),
+        accept: String = "*/*",
+        timeoutMs: Long = 600_000,
+        onProgress: (suspend (received: Long, total: Long) -> Unit)? = null,
+    ): HttpResult = withContext(Dispatchers.IO) {
+        val upperMethod = method.uppercase()
+        val lan = lanBridgeProvider?.invoke()
+        if (lan != null) {
+            // 局域网分片桥接一次请求拿全量，无增量进度可用
+            val res = httpCall(
+                method = upperMethod,
+                path = path,
+                body = body,
+                contentType = contentType,
+                extraHeaders = extraHeaders,
+                accept = accept,
+                timeoutMs = timeoutMs,
+            )
+            val size = res.bodyBytes.size.toLong()
+            onProgress?.invoke(size, if (size > 0) size else 0L)
+            return@withContext res
+        }
+
+        val effectiveTimeout = timeoutMs.coerceAtLeast(5_000L)
+        val callClient = client.newBuilder()
+            .callTimeout(effectiveTimeout, TimeUnit.MILLISECONDS)
+            .readTimeout(effectiveTimeout, TimeUnit.MILLISECONDS)
+            .writeTimeout(effectiveTimeout, TimeUnit.MILLISECONDS)
+            .build()
+        val reqBuilder = Request.Builder()
+            .url(httpUrl(path))
+            .header("Accept", accept)
+            .header("Accept-Encoding", "identity")
+            .auth()
+        extraHeaders.forEach { (k, v) -> reqBuilder.header(k, v) }
+        val mediaType = contentType?.toMediaType()
+        when (upperMethod) {
+            "GET" -> reqBuilder.get()
+            "DELETE" -> reqBuilder.delete(body?.toRequestBody(mediaType))
+            "POST" -> reqBuilder.post((body ?: ByteArray(0)).toRequestBody(mediaType ?: "application/json; charset=utf-8".toMediaType()))
+            else -> reqBuilder.method(upperMethod, body?.toRequestBody(mediaType))
+        }
+
+        val resp = try {
+            callClient.newCall(reqBuilder.build()).execute()
+        } catch (e: java.io.IOException) {
+            return@withContext HttpResult(0, (e.message ?: "IO error").toByteArray(Charsets.UTF_8))
+        }
+        resp.use { r ->
+            val hdrs = LinkedHashMap<String, String>()
+            for (i in 0 until r.headers.size) {
+                hdrs[r.headers.name(i).lowercase()] = r.headers.value(i)
+            }
+            val total = parseTotalBytes(hdrs["content-length"], hdrs["content-range"])
+            // 初始缓冲按总长预取但封顶 1MB，避免大文件一次分配几十 MB
+            val out = java.io.ByteArrayOutputStream(
+                total.coerceIn(0L, 1024L * 1024L).toInt().coerceAtLeast(32 * 1024),
+            )
+            val stream = r.body?.byteStream()
+            var received = 0L
+            var lastEmitAt = 0L
+            var lastEmitBytes = 0L
+            if (stream != null) {
+                val buf = ByteArray(64 * 1024)
+                while (true) {
+                    val n = try {
+                        stream.read(buf)
+                    } catch (e: java.io.IOException) {
+                        if (received > 0) break else throw e
+                    }
+                    if (n <= 0) break
+                    out.write(buf, 0, n)
+                    received += n
+                    val now = System.currentTimeMillis()
+                    val shouldEmit = onProgress != null && (
+                        now - lastEmitAt >= 120L ||
+                            received - lastEmitBytes >= 512L * 1024L ||
+                            (total > 0 && received >= total)
+                        )
+                    if (shouldEmit) {
+                        lastEmitAt = now
+                        lastEmitBytes = received
+                        onProgress?.invoke(received, total)
+                    }
+                }
+            }
+            if (onProgress != null && (received != lastEmitBytes || total <= 0)) {
+                onProgress.invoke(received, if (total > 0) total else received)
+            }
+            HttpResult(
+                code = r.code,
+                bodyBytes = out.toByteArray(),
+                contentType = hdrs["content-type"].orEmpty(),
+                headers = hdrs,
+            )
+        }
+    }
+
+    /** 从 `content-length` / `content-range: bytes 0-99/1234` 解析总字节数。 */
+    private fun parseTotalBytes(contentLength: String?, contentRange: String?): Long {
+        contentRange?.substringAfterLast('/', "")?.trim()?.toLongOrNull()?.let { if (it > 0) return it }
+        return contentLength?.trim()?.toLongOrNull()?.coerceAtLeast(0L) ?: 0L
+    }
+
     /** webServer 普通路由 GET：成功返回 body，其它情况返回 null。 */
     suspend fun httpGet(path: String, accept: String = "application/json"): String? {
         val res = httpCall("GET", path, accept = accept)

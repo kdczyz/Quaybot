@@ -165,11 +165,11 @@ class SshTunnelConnector(
             }
         }
         endpoint = ep
-        onLog(if (ep.reused) "reusing existing gateway on :${ep.port}" else "gateway started on :${ep.port}")
-        lastFetchDebug = "port=${ep.port} tokenLen=${ep.token.length}"
+        onLog(if (ep.reused) "reusing existing gateway on ${ep.authority}" else "gateway started on ${ep.authority}")
+        lastFetchDebug = "target=${ep.authority} tokenLen=${ep.token.length}"
 
         // 本地转发：监听器随 connector 存活，opener 每次读取当前 shell + 当前 endpoint
-        // （SSH 重连后 endpoint 会更新，端口跟随新实例，但本地监听端口保持不变）
+        // （SSH 重连后 endpoint 会更新，地址与端口跟随新实例，但本地监听端口保持不变）
         suspectDead = false
         val fwd = forwarder ?: LocalForwarder.bind(
             onChannelError = { err ->
@@ -178,11 +178,16 @@ class SshTunnelConnector(
                 suspectDead = true
             }
         ) {
-            (shell ?: throw IllegalStateException("ssh closed")) to (endpoint?.port ?: ep.port)
+            val active = endpoint ?: ep
+            LocalForwarder.Target(
+                session = shell ?: throw IllegalStateException("ssh closed"),
+                host = active.host,
+                port = active.port,
+            )
         }
         forwarder = fwd
         if (lanBridgeEnabled) setupLanBridge(s, host, ep.port, onLog)
-        onLog("tunnel up: 127.0.0.1:${fwd.port} -> $host:${ep.port} (via ssh)")
+        onLog("tunnel up: 127.0.0.1:${fwd.port} -> ${ep.authority} (via ssh $host)")
         fwd.port to ep.port
     }
 
@@ -203,12 +208,18 @@ class SshTunnelConnector(
         // attach 模式或 endpoint 无 token：从远端日志里抓完整 URL（含 token 值）。
         // 优先读我们托管实例的 web.log（每次启动清空，最后一行必属当前进程），再退回用户日志。
         val script = buildString {
-            append("for f in \"\$HOME/.dsh-app-remote/web.log\" \"\$HOME/logs/dsh-web.log\" \"\$HOME/dsh-web.log\"; do ")
+            append("for f in \"\$HOME/logs/dsh-web.log\" \"\$HOME/.dsh/logs/dsh-web.log\" \"\$HOME/.dsh-app-remote/web.log\" \"\$HOME/dsh-web.log\"; do ")
             append("[ -f \"\$f\" ] || continue; ")
-            // token 为 base64url：[A-Za-z0-9_-]+；抓整段 URL，& 后若有其它参数也一并保留。
-            append("L=\$(grep -oE 'https?://[^ ]*[?&]token=[A-Za-z0-9_-]+' \"\$f\" 2>/dev/null | tail -1); ")
+            append("L=\$(grep -aoE 'https?://[^[:space:]]*:$remotePort/[?&]token=[A-Za-z0-9_-]+' \"\$f\" 2>/dev/null | tail -1); ")
             append("[ -n \"\$L\" ] && { printf '%s\\n' \"\$L\"; break; }; ")
-            append("done")
+            append("done; ")
+            append("if [ -z \"\$L\" ]; then ")
+            append("for f in \"\$HOME/logs/dsh-web.log\" \"\$HOME/.dsh/logs/dsh-web.log\" \"\$HOME/.dsh-app-remote/web.log\" \"\$HOME/dsh-web.log\"; do ")
+            append("[ -f \"\$f\" ] || continue; ")
+            append("L=\$(grep -aoE 'https?://[^[:space:]]*[?&]token=[A-Za-z0-9_-]+' \"\$f\" 2>/dev/null | tail -1); ")
+            append("[ -n \"\$L\" ] && { printf '%s\\n' \"\$L\"; break; }; ")
+            append("done; ")
+            append("fi")
         }
         val r = s.run(script, 15_000)
         val line = r.stdout.lineSequence().lastOrNull { it.contains("token=") }
@@ -257,7 +268,7 @@ class SshTunnelConnector(
             val existingShell = shell
             val existingEp = endpoint
             if (existingShell != null && existingShell.isAlive() && existingEp != null) {
-                val portOk = runCatching { existingShell.probeLocalPort(existingEp.port) }.getOrDefault(false)
+                val portOk = runCatching { existingShell.probeLocalPort(existingEp.port, existingEp.host) }.getOrDefault(false)
                 if (portOk) {
                     suspectDead = false
                     return@withContext true
@@ -294,10 +305,17 @@ class SshTunnelConnector(
                         android.util.Log.w("DshSsh", "direct-tcpip channel error: ${err.message}")
                         suspectDead = true
                     }
-                ) { (shell ?: throw IllegalStateException("ssh closed")) to endpoint!!.port }
+                ) {
+                    val active = endpoint ?: ep
+                    LocalForwarder.Target(
+                        session = shell ?: throw IllegalStateException("ssh closed"),
+                        host = active.host,
+                        port = active.port,
+                    )
+                }
                 forwarder = fwd
                 if (lanBridgeEnabled) setupLanBridge(s, host, ep.port, onLog)
-                onLog("SSH 重连完成: 127.0.0.1:${fwd.port} -> $host:${ep.port}")
+                onLog("SSH 重连完成: 127.0.0.1:${fwd.port} -> ${ep.authority}")
                 true
             } catch (e: Exception) {
                 suspectDead = true
@@ -308,8 +326,14 @@ class SshTunnelConnector(
         }
     }
 
+    /** 取当前网关 host（支持远端非 127.0.0.1 监听地址，如 10.0.0.140）。 */
+    fun currentRemoteHost(): String = endpoint?.host?.ifBlank { "127.0.0.1" } ?: "127.0.0.1"
+
     /** 取当前网关端口（重连后可能变化）；优先用 endpoint，其次请求端口。 */
     fun currentRemotePort(): Int = endpoint?.port ?: remotePortRequested
+
+    /** 取当前网关 authority（`<host>:<port>`，用于 HTTP Host 头与 cookie 绑定）。 */
+    fun currentAuthority(): String = "${currentRemoteHost()}:${currentRemotePort()}"
 
     private fun pluginPrelude(dshResolved: String?): String = buildString {
         append("export PATH=\"")
@@ -665,41 +689,6 @@ class SshTunnelConnector(
         val res = runCatching { s.run(script, 15_000) }.getOrElse { return@withContext Result.failure(it) }
         if (res.exitCode == 0) Result.success(Unit)
         else Result.failure(IllegalStateException(res.stderr.trim().ifBlank { "退出登录失败" }))
-    }
-
-    /** 采集远端 SSH 主机的实时系统资源占用输出（兼容 Linux 与 macOS）。 */
-    suspend fun sampleRemoteHostStatsOutput(needInitialStatDelta: Boolean = false): String? = withContext(Dispatchers.IO) {
-        val s = shell ?: return@withContext null
-        if (!s.isAlive()) return@withContext null
-        val sleepStatSnippet = if (needInitialStatDelta) {
-            "echo \"STAT0=$(head -n1 /proc/stat 2>/dev/null)\"; sleep 0.2"
-        } else {
-            ""
-        }
-        val script = """
-            OS=${'$'}(uname -s 2>/dev/null || echo Unknown)
-            echo "OS=${'$'}OS"
-            echo "HOST=${'$'}(hostname 2>/dev/null || echo '')"
-            if [ "${'$'}OS" = "Linux" ]; then
-              CORES=${'$'}(nproc 2>/dev/null || grep -c '^processor' /proc/cpuinfo 2>/dev/null || echo 1)
-              echo "CORES=${'$'}CORES"
-              $sleepStatSnippet
-              echo "STAT=${'$'}(head -n1 /proc/stat 2>/dev/null)"
-              awk '/^MemTotal:|^MemAvailable:|^MemFree:|^Buffers:|^Cached:/ {k=${'$'}1; sub(/:/, "", k); print "MEM_" k "=" ${'$'}2}' /proc/meminfo 2>/dev/null
-              echo "DISK=${'$'}(df -kP / 2>/dev/null | tail -n1)"
-              echo "UPTIME=${'$'}(cut -d' ' -f1 /proc/uptime 2>/dev/null)"
-            elif [ "${'$'}OS" = "Darwin" ]; then
-              echo "CORES=${'$'}(sysctl -n hw.ncpu 2>/dev/null || echo 1)"
-              echo "MEMTOTAL=${'$'}(sysctl -n hw.memsize 2>/dev/null || echo 0)"
-              echo "BOOTTIME=${'$'}(sysctl -n kern.boottime 2>/dev/null)"
-              echo "NOW=${'$'}(date +%s 2>/dev/null)"
-              echo "DISK=${'$'}( (df -kP /System/Volumes/Data 2>/dev/null || df -kP /) | tail -n1 )"
-              echo "MACCPU=${'$'}(top -l 2 -n 0 -s 0 2>/dev/null | grep 'CPU usage:' | tail -n1)"
-              vm_stat 2>/dev/null | awk "/page size of/ { match(\${'$'}0, /[0-9]+/); print \"PAGESIZE=\" substr(\${'$'}0, RSTART, RLENGTH) } /Pages wired down:|Pages active:|Anonymous pages:|Pages occupied by compressor:/ { split(\${'$'}0, a, \":\"); gsub(/[^0-9]/, \"\", a[2]); gsub(/ /, \"_\", a[1]); print \"VM_\" a[1] \"=\" a[2] }"
-            fi
-        """.trimIndent()
-        val res = runCatching { s.run(script, 6_000) }.getOrNull() ?: return@withContext null
-        if (res.exitCode != 0 && res.stdout.isBlank()) null else res.stdout
     }
 
     /** 在远端 SSH 主机执行轻量脚本并返回标准输出（用于桌面版 DSH 缺少 `directoryPicker/list` 时的目录浏览与建目录）。 */

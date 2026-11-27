@@ -5,13 +5,17 @@ import androidx.activity.compose.LocalOnBackPressedDispatcherOwner
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.SizeTransform
+import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.CubicBezierEasing
 import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
 import androidx.compose.animation.shrinkVertically
 import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideOutHorizontally
@@ -26,6 +30,7 @@ import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -34,6 +39,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -63,6 +69,7 @@ import androidx.compose.material.icons.filled.SmartToy
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material.icons.filled.PushPin
+import androidx.compose.material.icons.filled.QrCode2
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Terminal
@@ -102,9 +109,11 @@ import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.clipPath
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
@@ -112,6 +121,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.dsh.remote.gateway.ConnectionKind
 import kotlin.math.PI
 import kotlin.math.cos
 import kotlin.math.max
@@ -376,6 +386,18 @@ private fun presetDisplayName(preset: com.dsh.remote.gateway.LiveSession.AgentPr
     }
 }
 
+private fun presetShortLabel(preset: com.dsh.remote.gateway.LiveSession.AgentPresetItem?, fallbackId: String): String {
+    val id = preset?.id ?: fallbackId
+    return when (id) {
+        "standard" -> "标准"
+        "ptc" -> "PTC"
+        "minimal" -> "极简"
+        "cordis" -> "创造"
+        else -> preset?.name?.takeIf { it.isNotBlank() }?.removeSuffix("模式")?.trim()?.ifBlank { "标准" }
+            ?: id.ifBlank { "标准" }
+    }
+}
+
 /**
  * 左侧边栏：顶栏（动态 Agent 预设选择 + 新建会话）→ 搜索条 → 工作区 + 会话分组列表 → 底部液态融合胶囊 Dock。
  */
@@ -383,6 +405,8 @@ private fun presetDisplayName(preset: com.dsh.remote.gateway.LiveSession.AgentPr
 internal fun ReplicaLeftSidebar(
     modifier: Modifier = Modifier,
     selectedMode: ChatMode,
+    modeSwipeProgress: Float = 0f,
+    modeSwipeArmed: Boolean = false,
     onModeToggle: () -> Unit,
     onSelectMode: (ChatMode) -> Unit = { _ -> onModeToggle() },
     botModeState: com.dsh.remote.gateway.BotModeModels.BotModeSnapshot? = null,
@@ -391,8 +415,12 @@ internal fun ReplicaLeftSidebar(
     activeBotId: String? = null,
     activeRoomId: String? = null,
     botModelCatalog: com.dsh.remote.gateway.BotModeModels.BotModelCatalog? = null,
+    botAvatarCatalog: com.dsh.remote.gateway.BotModeModels.BotAvatarCatalogInfo? = null,
+    botAvatarSyncing: Boolean = false,
     onSelectBot: (String) -> Unit = {},
     onSaveBot: (String?, com.dsh.remote.gateway.BotModeModels.BotDraft) -> Unit = { _, _ -> },
+    onSaveBotAvatar: (String, com.dsh.remote.gateway.BotModeModels.BotAvatarConfig) -> Unit = { _, _ -> },
+    onRandomizeBotAvatar: (String) -> Unit = {},
     onDeleteBot: (String) -> Unit = {},
     onStopBot: (String) -> Unit = {},
     onRefreshBotMode: () -> Unit = {},
@@ -412,6 +440,7 @@ internal fun ReplicaLeftSidebar(
     selectedAccount: Int,
     onAccountSelect: (Int) -> Unit,
     onAccountEdit: (Int) -> Unit = {},
+    onAccountShowQr: (Int) -> Unit = {},
     onAddConnection: () -> Unit,
     onSettingsClick: () -> Unit,
     settingsOpen: Boolean = false,
@@ -458,6 +487,7 @@ internal fun ReplicaLeftSidebar(
     var showBotEditor by remember { mutableStateOf(false) }
     var editingBot by remember { mutableStateOf<com.dsh.remote.gateway.BotModeModels.BotInfo?>(null) }
     var actionCardBot by remember { mutableStateOf<com.dsh.remote.gateway.BotModeModels.BotInfo?>(null) }
+    var customizingAvatarBotId by remember { mutableStateOf<String?>(null) }
     var showRoomEditor by remember { mutableStateOf(false) }
     var editingRoom by remember { mutableStateOf<com.dsh.remote.gateway.BotModeModels.BotRoomInfo?>(null) }
     var actionCardRoom by remember { mutableStateOf<com.dsh.remote.gateway.BotModeModels.BotRoomInfo?>(null) }
@@ -485,6 +515,8 @@ internal fun ReplicaLeftSidebar(
     }
     val currentPresetItem = effectivePresets.firstOrNull { it.id == activePresetId }
     val activePresetLabel = presetDisplayName(currentPresetItem, activePresetId)
+    val activePresetShortLabel = presetShortLabel(currentPresetItem, activePresetId)
+    val haptic = LocalHapticFeedback.current
 
     val displayedFolders = remember(folders, searchOpen, searchQuery) {
         if (searchOpen && searchQuery.isNotBlank()) filterSidebarFolders(folders, searchQuery)
@@ -554,154 +586,99 @@ internal fun ReplicaLeftSidebar(
                         .fillMaxSize()
                         .padding(start = 18.dp, end = 14.dp, top = 14.dp, bottom = 22.dp),
                 ) {
-                    // 顶部一行：模式切换胶囊（普通对话模式 <-> 进入 BOT 模式通道） + 右侧「新建会话 / 新建 BOT」按钮
+                    // 顶部一行：对称等高分段式滑动模式切换器 + 固定尺寸圆角主新建按钮（切换模式零宽度跳动）
                     val isBotMode = selectedMode == ChatMode.BOT
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Surface(
-                            shape = RoundedCornerShape(22.dp),
-                            color = BubbleGray,
-                            border = BorderStroke(1.dp, BorderLight.copy(alpha = 0.55f)),
-                            modifier = Modifier
-                                .weight(1f)
-                                .height(44.dp),
-                        ) {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                modifier = Modifier
-                                    .fillMaxSize()
-                                    .padding(3.dp),
-                            ) {
-                                // 左段：普通对话模式（已在此模式时点击可切换 Agent 预设）
-                                Box(
-                                    contentAlignment = Alignment.Center,
-                                    modifier = Modifier
-                                        .weight(1f)
-                                        .fillMaxHeight()
-                                        .clip(RoundedCornerShape(19.dp))
-                                        .background(if (!isBotMode) SurfaceWhite else Color.Transparent)
-                                        .clickable {
-                                            if (isBotMode) onSelectMode(ChatMode.HARNESS)
-                                            else showPresetPicker = true
-                                        }
-                                        .padding(horizontal = 8.dp),
-                                ) {
-                                    Row(
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.Center,
-                                    ) {
-                                        Icon(
-                                            imageVector = Icons.Filled.Hub,
-                                            contentDescription = "普通模式",
-                                            tint = if (!isBotMode) LinkBlue else TextGray,
-                                            modifier = Modifier.size(15.dp),
-                                        )
-                                        Spacer(Modifier.width(4.dp))
-                                        Text(
-                                            text = if (!isBotMode) activePresetLabel else "对话",
-                                            color = if (!isBotMode) TextWhite else TextGray,
-                                            fontSize = 13.sp,
-                                            fontWeight = if (!isBotMode) FontWeight.SemiBold else FontWeight.Medium,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis,
-                                        )
-                                    }
-                                }
-                                // 右段：进入 BOT 模式的通道
-                                Box(
-                                    contentAlignment = Alignment.Center,
-                                    modifier = Modifier
-                                        .weight(1f)
-                                        .fillMaxHeight()
-                                        .clip(RoundedCornerShape(19.dp))
-                                        .background(if (isBotMode) LinkBlue.copy(alpha = 0.22f) else Color.Transparent)
-                                        .clickable {
-                                            if (!isBotMode) {
-                                                searchOpen = false
-                                                onSelectMode(ChatMode.BOT)
-                                            }
-                                        }
-                                        .padding(horizontal = 8.dp),
-                                ) {
-                                    Row(
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.Center,
-                                    ) {
-                                        Icon(
-                                            imageVector = Icons.Filled.SmartToy,
-                                            contentDescription = "BOT 模式",
-                                            tint = if (isBotMode) LinkBlue else TextGray,
-                                            modifier = Modifier.size(15.dp),
-                                        )
-                                        Spacer(Modifier.width(4.dp))
-                                        Text(
-                                            text = "BOT 模式",
-                                            color = if (isBotMode) LinkBlue else TextWhite.copy(alpha = 0.85f),
-                                            fontSize = 13.sp,
-                                            fontWeight = if (isBotMode) FontWeight.SemiBold else FontWeight.Medium,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis,
-                                        )
-                                    }
-                                }
+                    SidebarTopHeaderBar(
+                        isBotMode = isBotMode,
+                        activePresetShortLabel = activePresetShortLabel,
+                        onSelectStandard = {
+                            if (isBotMode) {
+                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                onSelectMode(ChatMode.HARNESS)
+                            } else {
+                                showPresetPicker = true
                             }
-                        }
-                        Spacer(modifier = Modifier.width(10.dp))
-                        if (isBotMode) {
-                            Surface(
-                                shape = RoundedCornerShape(22.dp),
-                                color = LinkBlue.copy(alpha = 0.16f),
-                                border = BorderStroke(1.dp, LinkBlue.copy(alpha = 0.45f)),
+                        },
+                        onSelectBot = {
+                            if (!isBotMode) {
+                                searchOpen = false
+                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                onSelectMode(ChatMode.BOT)
+                            }
+                        },
+                        onNewSession = onNewSession,
+                        onCreateBot = {
+                            editingBot = null
+                            showBotEditor = true
+                        },
+                    )
+
+                    // 左侧边栏继续滑动切换模式时的实时阻尼进度提示胶囊
+                    AnimatedVisibility(
+                        visible = modeSwipeProgress > 0.04f,
+                        enter = expandVertically(tween(140, easing = FastOutSlowInEasing)) + fadeIn(tween(120)),
+                        exit = shrinkVertically(tween(160, easing = FastOutSlowInEasing)) + fadeOut(tween(120)),
+                    ) {
+                        val targetModeLabel = if (isBotMode) "标准模式" else "BOT 模式"
+                        val targetIcon = if (isBotMode) Icons.Filled.Hub else Icons.Filled.SmartToy
+                        val accentColor = if (modeSwipeArmed) LinkBlue else TextGray
+                        Surface(
+                            shape = RoundedCornerShape(12.dp),
+                            color = if (modeSwipeArmed) LinkBlue.copy(alpha = 0.14f) else SurfaceWhite.copy(alpha = 0.9f),
+                            border = BorderStroke(
+                                1.dp,
+                                if (modeSwipeArmed) LinkBlue.copy(alpha = 0.55f) else BorderLight.copy(alpha = 0.7f),
+                            ),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(top = 8.dp),
+                        ) {
+                            Column(
                                 modifier = Modifier
-                                    .height(44.dp)
-                                    .clip(RoundedCornerShape(22.dp))
-                                    .clickable {
-                                        editingBot = null
-                                        showBotEditor = true
-                                    },
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 10.dp, vertical = 7.dp),
                             ) {
                                 Row(
                                     verticalAlignment = Alignment.CenterVertically,
-                                    modifier = Modifier.padding(horizontal = 12.dp),
+                                    horizontalArrangement = Arrangement.Center,
+                                    modifier = Modifier.fillMaxWidth(),
                                 ) {
                                     Icon(
-                                        imageVector = Icons.Filled.Add,
-                                        contentDescription = "新建 BOT",
-                                        tint = LinkBlue,
-                                        modifier = Modifier.size(18.dp),
+                                        imageVector = targetIcon,
+                                        contentDescription = null,
+                                        tint = accentColor,
+                                        modifier = Modifier.size(14.dp),
                                     )
-                                    Spacer(Modifier.width(4.dp))
+                                    Spacer(Modifier.width(6.dp))
                                     Text(
-                                        text = "新建 BOT",
-                                        color = LinkBlue,
-                                        fontSize = 13.sp,
-                                        fontWeight = FontWeight.SemiBold,
+                                        text = if (modeSwipeArmed) "松手切换至 $targetModeLabel" else "继续滑动切换至 $targetModeLabel",
+                                        color = if (modeSwipeArmed) LinkBlue else TextWhite.copy(alpha = 0.85f),
+                                        fontSize = 11.5.sp,
+                                        fontWeight = if (modeSwipeArmed) FontWeight.SemiBold else FontWeight.Medium,
                                         maxLines = 1,
                                     )
                                 }
-                            }
-                        } else {
-                            Surface(
-                                shape = CircleShape,
-                                color = LinkBlue.copy(alpha = 0.14f),
-                                border = BorderStroke(1.dp, LinkBlue.copy(alpha = 0.35f)),
-                                modifier = Modifier
-                                    .size(44.dp)
-                                    .clip(CircleShape)
-                                    .clickable { onNewSession() },
-                            ) {
-                                Box(contentAlignment = Alignment.Center) {
-                                    Icon(
-                                        imageVector = Icons.Filled.Add,
-                                        contentDescription = "新建会话",
-                                        tint = LinkBlue,
-                                        modifier = Modifier.size(22.dp),
+                                Spacer(Modifier.height(5.dp))
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .height(3.dp)
+                                        .clip(CircleShape)
+                                        .background(BorderLight.copy(alpha = 0.5f)),
+                                ) {
+                                    Box(
+                                        modifier = Modifier
+                                            .fillMaxWidth(modeSwipeProgress.coerceIn(0.05f, 1f))
+                                            .fillMaxHeight()
+                                            .clip(CircleShape)
+                                            .background(if (modeSwipeArmed) LinkBlue else LinkBlue.copy(alpha = 0.6f)),
                                     )
                                 }
                             }
                         }
                     }
 
-                    Spacer(modifier = Modifier.height(12.dp))
+                    Spacer(modifier = Modifier.height(10.dp))
 
                     // 可平滑展开收起的会话搜索框
                     AnimatedVisibility(
@@ -787,6 +764,7 @@ internal fun ReplicaLeftSidebar(
 
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .padding(horizontal = 4.dp),
@@ -794,22 +772,50 @@ internal fun ReplicaLeftSidebar(
                             Text(
                                 text = if (searchOpen && searchQuery.isNotBlank()) "搜索 BOT" else "BOT 团队 (${allBots.size})",
                                 color = TextGray,
-                                fontSize = 13.sp,
+                                fontSize = 12.5.sp,
                                 fontWeight = FontWeight.Medium,
                                 modifier = Modifier.weight(1f),
                             )
                             Surface(
                                 shape = RoundedCornerShape(999.dp),
-                                color = ChipBg,
-                                border = BorderStroke(1.dp, BorderLight.copy(alpha = 0.6f)),
+                                color = LinkBlue.copy(alpha = 0.11f),
+                                border = BorderStroke(1.dp, LinkBlue.copy(alpha = 0.32f)),
                                 modifier = Modifier
                                     .clip(RoundedCornerShape(999.dp))
-                                    .clickable { onRefreshBotMode() },
+                                    .clickable {
+                                        editingBot = null
+                                        showBotEditor = true
+                                    },
                             ) {
                                 Row(
                                     verticalAlignment = Alignment.CenterVertically,
-                                    modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp),
+                                    modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.5.dp),
                                 ) {
+                                    Icon(
+                                        imageVector = Icons.Filled.Add,
+                                        contentDescription = "新建 BOT",
+                                        tint = LinkBlue,
+                                        modifier = Modifier.size(13.5.dp),
+                                    )
+                                    Spacer(Modifier.width(3.dp))
+                                    Text(
+                                        text = "新建 BOT",
+                                        fontSize = 11.5.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = LinkBlue,
+                                    )
+                                }
+                            }
+                            Surface(
+                                shape = CircleShape,
+                                color = ChipBg,
+                                border = BorderStroke(1.dp, BorderLight.copy(alpha = 0.6f)),
+                                modifier = Modifier
+                                    .size(28.dp)
+                                    .clip(CircleShape)
+                                    .clickable { onRefreshBotMode() },
+                            ) {
+                                Box(contentAlignment = Alignment.Center) {
                                     if (botModeLoading) {
                                         CircularProgressIndicator(
                                             modifier = Modifier.size(13.dp),
@@ -820,17 +826,10 @@ internal fun ReplicaLeftSidebar(
                                         Icon(
                                             imageVector = Icons.Filled.Refresh,
                                             contentDescription = "刷新 BOT",
-                                            tint = LinkBlue,
+                                            tint = TextGray,
                                             modifier = Modifier.size(14.dp),
                                         )
                                     }
-                                    Spacer(Modifier.width(4.dp))
-                                    Text(
-                                        text = "刷新",
-                                        fontSize = 12.sp,
-                                        fontWeight = FontWeight.Medium,
-                                        color = TextWhite.copy(alpha = 0.9f),
-                                    )
                                 }
                             }
                         }
@@ -925,15 +924,21 @@ internal fun ReplicaLeftSidebar(
                                     }
                                 }
                                 else -> {
-                                    val sectionGroups = remember(sections, filteredBots) {
-                                        sections.mapNotNull { sec ->
-                                            val list = filteredBots.filter { it.sectionId == sec.id }
+                                    val uniqueBots = remember(filteredBots) {
+                                        filteredBots.distinctBy { it.id }
+                                    }
+                                    val uniqueSections = remember(sections) {
+                                        sections.distinctBy { it.id }
+                                    }
+                                    val sectionGroups = remember(uniqueSections, uniqueBots) {
+                                        uniqueSections.mapNotNull { sec ->
+                                            val list = uniqueBots.filter { it.sectionId == sec.id }
                                             if (list.isEmpty()) null else sec to list
                                         }
                                     }
-                                    val orphanBots = remember(sections, filteredBots) {
-                                        val known = sections.map { it.id }.toSet()
-                                        filteredBots.filter { it.sectionId !in known }
+                                    val orphanBots = remember(uniqueSections, uniqueBots) {
+                                        val known = uniqueSections.map { it.id }.toSet()
+                                        uniqueBots.filter { it.sectionId !in known }
                                     }
                                     LazyColumn(modifier = Modifier.fillMaxSize()) {
                                         sectionGroups.forEach { (sec, groupBots) ->
@@ -1199,6 +1204,7 @@ internal fun ReplicaLeftSidebar(
             },
             onAccountSelect = onAccountSelect,
             onAccountEdit = onAccountEdit,
+            onAccountShowQr = onAccountShowQr,
             onAddConnection = onAddConnection,
         )
     }
@@ -1438,6 +1444,7 @@ internal fun ReplicaLeftSidebar(
             initialBot = editingBot,
             sections = botModeState?.sections.orEmpty(),
             modelCatalog = botModelCatalog,
+            avatarCatalog = botAvatarCatalog,
             onSave = { botId, draft ->
                 showBotEditor = false
                 editingBot = null
@@ -1460,6 +1467,14 @@ internal fun ReplicaLeftSidebar(
                 editingBot = bot
                 showBotEditor = true
             },
+            onCustomizeAvatar = {
+                actionCardBot = null
+                customizingAvatarBotId = bot.id
+            },
+            onRandomizeAvatar = {
+                actionCardBot = null
+                onRandomizeBotAvatar(bot.id)
+            },
             onStop = {
                 actionCardBot = null
                 onStopBot(bot.id)
@@ -1473,6 +1488,26 @@ internal fun ReplicaLeftSidebar(
                 onDeleteBot(bot.id)
             },
         )
+    }
+
+    // ---- 直接编辑任意 BOT 远端形象 ----
+    customizingAvatarBotId?.let { targetBotId ->
+        val targetBot = botModeState?.bots?.firstOrNull { it.id == targetBotId }
+        if (targetBot == null) {
+            customizingAvatarBotId = null
+        } else {
+            BotAvatarCustomizerDialog(
+                initialPrefs = targetBot.effectiveAvatarPrefs(),
+                title = "Bot 形象 · ${targetBot.name}",
+                subtitle = "同步至本机 BOT 配置与虚拟屏",
+                syncing = botAvatarSyncing,
+                remoteCatalog = botAvatarCatalog,
+                resetDefaultPrefs = BotAvatarPrefs(clay = true),
+                onPrefsCommit = { next -> onSaveBotAvatar(targetBot.id, next.toAvatarConfig()) },
+                onRandomize = { onRandomizeBotAvatar(targetBot.id) },
+                onDismiss = { customizingAvatarBotId = null },
+            )
+        }
     }
 
     // ---- 新建 / 编辑群聊弹窗 ----
@@ -1558,6 +1593,7 @@ private fun LiquidAccountDock(
     onSettingsClick: () -> Unit,
     onAccountSelect: (Int) -> Unit,
     onAccountEdit: (Int) -> Unit,
+    onAccountShowQr: (Int) -> Unit,
     onAddConnection: () -> Unit,
 ) {
     val density = LocalDensity.current
@@ -1765,6 +1801,19 @@ private fun LiquidAccountDock(
                             if (isCur) {
                                 Icon(Icons.Filled.Check, contentDescription = "当前主机", tint = LinkBlue, modifier = Modifier.size(15.dp))
                                 Spacer(Modifier.width(4.dp))
+                            }
+                            if (account.kind == ConnectionKind.GATEWAY) {
+                                Icon(
+                                    imageVector = Icons.Filled.QrCode2,
+                                    contentDescription = "显示主机二维码",
+                                    tint = TextGray,
+                                    modifier = Modifier
+                                        .size(22.dp)
+                                        .clip(CircleShape)
+                                        .clickable(enabled = accountPanelExpanded) { onAccountShowQr(index) }
+                                        .padding(3.dp),
+                                )
+                                Spacer(Modifier.width(2.dp))
                             }
                             Icon(
                                 imageVector = Icons.Filled.Edit,
@@ -2240,16 +2289,13 @@ private fun BotSidebarRow(
     ) {
         Box(
             contentAlignment = Alignment.Center,
-            modifier = Modifier
-                .size(34.dp)
-                .clip(CircleShape)
-                .background(avatarColor),
+            modifier = Modifier.size(36.dp),
         ) {
-            Text(
-                text = bot.name.take(1).uppercase(),
-                color = Color.White,
-                fontSize = 14.sp,
-                fontWeight = FontWeight.Bold,
+            BotAvatarView(
+                prefs = bot.effectiveAvatarPrefs(),
+                stateKey = if (bot.running) "working" else "idle",
+                animated = false,
+                modifier = Modifier.size(36.dp),
             )
         }
         Spacer(Modifier.width(10.dp))
@@ -2579,4 +2625,193 @@ private fun RoomEditorDialog(
             TextButton(onClick = onDismiss) { Text("取消", color = TextGray) }
         },
     )
+}
+
+/**
+ * 左侧边栏顶部重塑栏：
+ * - 左侧：带平滑滑动指示块的双段模式切换器（标准/预设 <-> BOT），文案精简不截断、零宽度跳动
+ * - 右侧：固定 42dp 同圆角主新建按钮（标准模式「新建会话」浅蓝通透态 <-> BOT 模式「新建 BOT」实心主色态）
+ */
+@Composable
+private fun SidebarTopHeaderBar(
+    isBotMode: Boolean,
+    activePresetShortLabel: String,
+    onSelectStandard: () -> Unit,
+    onSelectBot: () -> Unit,
+    onNewSession: () -> Unit,
+    onCreateBot: () -> Unit,
+) {
+    val actionBg by animateColorAsState(
+        targetValue = if (isBotMode) LinkBlue else LinkBlue.copy(alpha = 0.13f),
+        animationSpec = tween(220, easing = FastOutSlowInEasing),
+        label = "sidebarHeaderActionBg",
+    )
+    val actionBorder by animateColorAsState(
+        targetValue = if (isBotMode) LinkBlue else LinkBlue.copy(alpha = 0.35f),
+        animationSpec = tween(220, easing = FastOutSlowInEasing),
+        label = "sidebarHeaderActionBorder",
+    )
+    val sliderBg by animateColorAsState(
+        targetValue = if (isBotMode) LinkBlue else SurfaceWhite,
+        animationSpec = tween(220, easing = FastOutSlowInEasing),
+        label = "sidebarModeSliderBg",
+    )
+
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        // 左侧：等宽双段滑动模式切换胶囊
+        Surface(
+            shape = RoundedCornerShape(14.dp),
+            color = BubbleGray,
+            border = BorderStroke(1.dp, BorderLight.copy(alpha = 0.6f)),
+            modifier = Modifier
+                .weight(1f)
+                .height(42.dp),
+        ) {
+            BoxWithConstraints(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(3.dp),
+            ) {
+                val segWidth = maxWidth / 2f
+                val sliderOffset by animateDpAsState(
+                    targetValue = if (isBotMode) segWidth else 0.dp,
+                    animationSpec = tween(220, easing = FastOutSlowInEasing),
+                    label = "sidebarModeSliderOffset",
+                )
+
+                // 平滑左右移动的高亮滑块
+                Surface(
+                    shape = RoundedCornerShape(11.dp),
+                    color = sliderBg,
+                    border = if (!isBotMode) BorderStroke(1.dp, BorderLight.copy(alpha = 0.78f)) else null,
+                    shadowElevation = if (!isBotMode && DshTheme.isLight) 1.dp else 0.dp,
+                    modifier = Modifier
+                        .offset(x = sliderOffset)
+                        .width(segWidth)
+                        .fillMaxHeight(),
+                ) {}
+
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.fillMaxSize(),
+                ) {
+                    // 左段：标准模式（已选中时点击弹出预设选择器）
+                    Box(
+                        contentAlignment = Alignment.Center,
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxHeight()
+                            .clip(RoundedCornerShape(11.dp))
+                            .clickable(
+                                interactionSource = remember { MutableInteractionSource() },
+                                indication = null,
+                                onClick = onSelectStandard,
+                            )
+                            .padding(horizontal = 6.dp),
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.Center,
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.Hub,
+                                contentDescription = "标准模式",
+                                tint = if (!isBotMode) LinkBlue else TextGray,
+                                modifier = Modifier.size(14.dp),
+                            )
+                            Spacer(Modifier.width(4.dp))
+                            Text(
+                                text = if (!isBotMode) activePresetShortLabel else "标准",
+                                color = if (!isBotMode) TextWhite else TextGray,
+                                fontSize = 12.5.sp,
+                                fontWeight = if (!isBotMode) FontWeight.SemiBold else FontWeight.Medium,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            if (!isBotMode) {
+                                Spacer(Modifier.width(1.dp))
+                                Icon(
+                                    imageVector = Icons.Filled.KeyboardArrowDown,
+                                    contentDescription = "切换预设",
+                                    tint = TextGray,
+                                    modifier = Modifier.size(13.dp),
+                                )
+                            }
+                        }
+                    }
+
+                    // 右段：BOT 模式
+                    Box(
+                        contentAlignment = Alignment.Center,
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxHeight()
+                            .clip(RoundedCornerShape(11.dp))
+                            .clickable(
+                                interactionSource = remember { MutableInteractionSource() },
+                                indication = null,
+                                onClick = onSelectBot,
+                            )
+                            .padding(horizontal = 6.dp),
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.Center,
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.SmartToy,
+                                contentDescription = "BOT 模式",
+                                tint = if (isBotMode) Color.White else TextGray,
+                                modifier = Modifier.size(14.dp),
+                            )
+                            Spacer(Modifier.width(4.dp))
+                            Text(
+                                text = "BOT",
+                                color = if (isBotMode) Color.White else TextGray,
+                                fontSize = 12.5.sp,
+                                fontWeight = if (isBotMode) FontWeight.SemiBold else FontWeight.Medium,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        // 右侧：固定 42dp 同圆角主操作按钮（标准模式：新建会话 / BOT 模式：新建 BOT）
+        Surface(
+            shape = RoundedCornerShape(14.dp),
+            color = actionBg,
+            border = BorderStroke(1.dp, actionBorder),
+            modifier = Modifier
+                .size(42.dp)
+                .clip(RoundedCornerShape(14.dp))
+                .clickable {
+                    if (isBotMode) onCreateBot() else onNewSession()
+                },
+        ) {
+            Box(contentAlignment = Alignment.Center) {
+                AnimatedContent(
+                    targetState = isBotMode,
+                    transitionSpec = {
+                        (fadeIn(tween(180)) + scaleIn(initialScale = 0.85f, animationSpec = tween(180)))
+                            .togetherWith(fadeOut(tween(140)) + scaleOut(targetScale = 0.85f, animationSpec = tween(140)))
+                    },
+                    label = "sidebarHeaderNewActionIcon",
+                ) { botMode ->
+                    Icon(
+                        imageVector = Icons.Filled.Add,
+                        contentDescription = if (botMode) "新建 BOT" else "新建会话",
+                        tint = if (botMode) Color.White else LinkBlue,
+                        modifier = Modifier.size(20.dp),
+                    )
+                }
+            }
+        }
+    }
 }

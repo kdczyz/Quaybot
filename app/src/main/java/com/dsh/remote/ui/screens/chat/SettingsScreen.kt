@@ -48,6 +48,7 @@ import androidx.compose.material.icons.filled.Description
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Extension
+import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.Hub
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.KeyboardArrowUp
@@ -114,6 +115,7 @@ import com.dsh.remote.gateway.DshSettingsSnapshot.SchemaField
 import com.dsh.remote.gateway.DshSettingsSnapshot.TabSection
 import com.dsh.remote.gateway.DshSettingsSnapshot.UiPreferences
 import com.dsh.remote.gateway.LiveSession
+import com.dsh.remote.download.DownloadPreferences
 import com.dsh.remote.notify.NotificationPreferences
 import com.dsh.remote.ui.MainActivity
 import kotlinx.coroutines.Dispatchers
@@ -278,6 +280,12 @@ internal fun SettingsScreen(
     onUpdateNotificationPrefs: ((NotificationPreferences) -> NotificationPreferences) -> Unit = {},
     onSendTestNotification: () -> Unit = {},
     onOpenSystemNotificationSettings: () -> Unit = {},
+    /** 产物下载偏好：下载目录、进度/完成通知、图片相册偏好。 */
+    downloadPrefs: DownloadPreferences = DownloadPreferences(),
+    onUpdateDownloadPrefs: ((DownloadPreferences) -> DownloadPreferences) -> Unit = {},
+    onPickDownloadDirectory: () -> Unit = {},
+    onResetDownloadDirectory: () -> Unit = {},
+    onOpenDownloadDirectory: () -> Unit = {},
 ) {
     val context = LocalContext.current
     var currentPage by remember { mutableStateOf(SettingsPage.HOME) }
@@ -2804,6 +2812,121 @@ internal fun SettingsScreen(
 
                 // ==================== 二级页：系统与存储 ====================
                 SettingsPage.SYSTEM -> {
+                    item(key = "sub-sys-downloads") {
+                        SettingsGroupHeader("下载与存储")
+                        Spacer(Modifier.height(6.dp))
+                        SettingsCard {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Filled.Folder,
+                                    contentDescription = null,
+                                    tint = LinkBlue,
+                                    modifier = Modifier.size(22.dp),
+                                )
+                                Column(Modifier.weight(1f)) {
+                                    Text(
+                                        "产物下载目录",
+                                        fontSize = 14.sp,
+                                        fontWeight = FontWeight.Medium,
+                                        color = TextWhite,
+                                    )
+                                    Text(
+                                        downloadPrefs.directoryLabel,
+                                        fontSize = 12.sp,
+                                        color = TextGray,
+                                        maxLines = 2,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                            }
+                            Row(
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                modifier = Modifier.padding(top = 12.dp),
+                            ) {
+                                Surface(
+                                    shape = RoundedCornerShape(10.dp),
+                                    color = LinkBlue,
+                                    modifier = Modifier.clip(RoundedCornerShape(10.dp)).clickable(onClick = onPickDownloadDirectory),
+                                ) {
+                                    Text(
+                                        if (downloadPrefs.hasCustomDirectory) "更换目录" else "选择下载目录",
+                                        fontSize = 13.sp,
+                                        fontWeight = FontWeight.Medium,
+                                        color = Color.White,
+                                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
+                                    )
+                                }
+                                Surface(
+                                    shape = RoundedCornerShape(10.dp),
+                                    color = ChipBg,
+                                    border = BorderStroke(1.dp, BorderLight),
+                                    modifier = Modifier.clip(RoundedCornerShape(10.dp)).clickable(onClick = onOpenDownloadDirectory),
+                                ) {
+                                    Text(
+                                        "打开目录",
+                                        fontSize = 13.sp,
+                                        color = TextWhite,
+                                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                                    )
+                                }
+                                if (downloadPrefs.hasCustomDirectory) {
+                                    Surface(
+                                        shape = RoundedCornerShape(10.dp),
+                                        color = ChipBg,
+                                        border = BorderStroke(1.dp, BorderLight),
+                                        modifier = Modifier.clip(RoundedCornerShape(10.dp)).clickable(onClick = onResetDownloadDirectory),
+                                    ) {
+                                        Text(
+                                            "恢复默认",
+                                            fontSize = 13.sp,
+                                            color = TextGray,
+                                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                                        )
+                                    }
+                                }
+                            }
+                            Text(
+                                text = "选择自定义目录后，所有产物（含打包 ZIP）都会直接下载到该目录；未选择时使用系统下载目录。",
+                                fontSize = 11.5.sp,
+                                color = TextGray,
+                                lineHeight = 16.sp,
+                                modifier = Modifier.padding(top = 10.dp),
+                            )
+                            HorizontalDivider(Modifier.padding(vertical = 12.dp), color = BorderLight.copy(alpha = 0.6f))
+                            SettingSwitchRow(
+                                title = "通知栏显示下载进度",
+                                subtitle = "下载时长文件时在通知栏展示实时进度与速度字节数",
+                                checked = downloadPrefs.notifyProgress,
+                                onCheckedChange = { checked ->
+                                    onUpdateDownloadPrefs { it.copy(notifyProgress = checked) }
+                                },
+                            )
+                            HorizontalDivider(Modifier.padding(vertical = 12.dp), color = BorderLight.copy(alpha = 0.6f))
+                            SettingSwitchRow(
+                                title = "下载完成通知",
+                                subtitle = "下载结束后发送通知，点击通知或「打开」按钮可直接打开文件",
+                                checked = downloadPrefs.notifyCompleted,
+                                onCheckedChange = { checked ->
+                                    onUpdateDownloadPrefs { it.copy(notifyCompleted = checked) }
+                                },
+                            )
+                            HorizontalDivider(Modifier.padding(vertical = 12.dp), color = BorderLight.copy(alpha = 0.6f))
+                            SettingSwitchRow(
+                                title = "图片默认保存到相册",
+                                subtitle = "未设置自定义目录时，图片类产物保存至相册 Pictures/DSH",
+                                checked = downloadPrefs.galleryForImages,
+                                enabled = !downloadPrefs.hasCustomDirectory,
+                                onCheckedChange = { checked ->
+                                    onUpdateDownloadPrefs { it.copy(galleryForImages = checked) }
+                                },
+                            )
+                        }
+                    }
+
                     item(key = "sub-sys") {
                         SettingsCard {
                             SettingSegmentRow(

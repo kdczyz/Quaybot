@@ -24,6 +24,8 @@ import androidx.compose.material.icons.filled.Key
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Public
+import androidx.compose.material.icons.filled.QrCode2
+import androidx.compose.material.icons.filled.QrCodeScanner
 import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material3.*
@@ -53,6 +55,8 @@ import com.dsh.remote.gateway.buildSshHost
 import com.dsh.remote.gateway.normalizeGatewayUrlAndToken
 import com.dsh.remote.gateway.parseSshHostParts
 import com.dsh.remote.ui.GatewayViewModel
+import com.dsh.remote.ui.qr.QrPayload
+import com.dsh.remote.ui.qr.QrScannerDialog
 import com.dsh.remote.ui.screens.chat.BgBlack
 import com.dsh.remote.ui.screens.chat.BorderLight
 import com.dsh.remote.ui.screens.chat.BotAvatarModuleReservedHeight
@@ -63,6 +67,7 @@ import com.dsh.remote.ui.screens.chat.ChatReplicaActions
 import com.dsh.remote.ui.screens.chat.ChatReplicaUiState
 import com.dsh.remote.ui.screens.chat.ChipBg
 import com.dsh.remote.ui.screens.chat.GatewayChatReplicaDataSource
+import com.dsh.remote.ui.screens.chat.PerformanceUsageSummary
 import com.dsh.remote.ui.screens.chat.ReplicaAccount
 import com.dsh.remote.ui.screens.chat.ReplicaFolder
 import com.dsh.remote.ui.screens.chat.ReplicaSession
@@ -76,6 +81,8 @@ import com.dsh.remote.ui.screens.chat.SettingsScreen
 import com.dsh.remote.ui.screens.chat.SurfaceWhite
 import com.dsh.remote.ui.screens.chat.TextGray
 import com.dsh.remote.ui.screens.chat.TextWhite
+import com.dsh.remote.ui.screens.chat.TrajectoryModel
+import com.dsh.remote.ui.screens.chat.computePerformanceUsage
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import java.text.SimpleDateFormat
@@ -92,7 +99,12 @@ import java.util.Locale
 fun GatewayApp(vm: GatewayViewModel = viewModel()) {
     var showAddSsh by remember { mutableStateOf(false) }
     var showAddGateway by remember { mutableStateOf(false) }
-    var showAddAuto by remember { mutableStateOf(false) }
+    // 「添加主机」先行二级菜单：SSH 链接 / 网关连接 / 扫码链接
+    var showAddHostMenu by remember { mutableStateOf(false) }
+    var showAddScan by remember { mutableStateOf(false) }
+    var addPrefill by remember { mutableStateOf<AddDevicePrefill?>(null) }
+    /** 主机面板里点二维码按钮的目标主机（Gateway 类型）。 */
+    var qrEntry by remember { mutableStateOf<GatewayEntry?>(null) }
     var showKeyManager by remember { mutableStateOf(false) }
     var showSettings by remember { mutableStateOf(false) }
     var showListSettings by remember { mutableStateOf(false) }
@@ -110,6 +122,16 @@ fun GatewayApp(vm: GatewayViewModel = viewModel()) {
         botScreenUploadBotId = null
         if (uri != null && !bid.isNullOrBlank()) {
             vm.uploadUriToBotScreen(bid, uri)
+        }
+    }
+    var botArtifactUploadTarget by remember { mutableStateOf<Pair<String, String?>?>(null) }
+    val pickBotArtifactLauncher = androidx.activity.compose.rememberLauncherForActivityResult(
+        androidx.activity.result.contract.ActivityResultContracts.OpenDocument(),
+    ) { uri ->
+        val target = botArtifactUploadTarget
+        botArtifactUploadTarget = null
+        if (uri != null && target != null && target.first.isNotBlank()) {
+            vm.uploadUriAsBotArtifact(target.first, uri, target.second)
         }
     }
     val pickAlbumLauncher = androidx.activity.compose.rememberLauncherForActivityResult(
@@ -156,7 +178,74 @@ fun GatewayApp(vm: GatewayViewModel = viewModel()) {
     // 这样复刻界面的“添加连接”在聊天页也能弹出来；旧 ChatScreen 留着当 fallback
     if (showAddSsh) AddDeviceDialog(vm, initialKind = ConnectionKind.SSH, onOpenKeyManager = { showKeyManager = true }) { showAddSsh = false }
     if (showAddGateway) AddDeviceDialog(vm, initialKind = ConnectionKind.GATEWAY, onOpenKeyManager = { showKeyManager = true }) { showAddGateway = false }
-    if (showAddAuto) AddDeviceDialog(vm, initialKind = ConnectionKind.SSH, onOpenKeyManager = { showKeyManager = true }) { showAddAuto = false }
+    if (showAddHostMenu) {
+        AddHostMenu(
+            onSsh = {
+                showAddHostMenu = false
+                showAddSsh = true
+            },
+            onGateway = {
+                showAddHostMenu = false
+                showAddGateway = true
+            },
+            onScan = {
+                showAddHostMenu = false
+                showAddScan = true
+            },
+            onDismiss = { showAddHostMenu = false },
+        )
+    }
+    if (showAddScan) {
+        val scanContext = androidx.compose.ui.platform.LocalContext.current
+        QrScannerDialog(
+            onResult = { text ->
+                showAddScan = false
+                val payload = QrPayload.parse(text)
+                if (payload == null) {
+                    android.widget.Toast.makeText(
+                        scanContext,
+                        "无法识别该二维码内容，请确认是网关链接或 SSH 串",
+                        android.widget.Toast.LENGTH_SHORT,
+                    ).show()
+                } else if (payload.kind == ConnectionKind.GATEWAY && payload.encrypted) {
+                    android.widget.Toast.makeText(
+                        scanContext,
+                        "这是端到端加密链接（#k=），只能在浏览器打开；App 连接请在插件里切到「安卓 App」二维码，或使用 ?token= 启动链接",
+                        android.widget.Toast.LENGTH_LONG,
+                    ).show()
+                } else {
+                    addPrefill = AddDevicePrefill(
+                        kind = payload.kind,
+                        sshHost = payload.sshHost,
+                        gatewayUrl = payload.gatewayUrl,
+                        gatewayToken = payload.token,
+                    )
+                }
+            },
+            onDismiss = { showAddScan = false },
+        )
+    }
+    addPrefill?.let { prefill ->
+        AddDeviceDialog(
+            vm,
+            initialKind = prefill.kind,
+            prefill = prefill,
+            onOpenKeyManager = { showKeyManager = true },
+        ) { addPrefill = null }
+    }
+    qrEntry?.let { entry ->
+        val entryQrLink = remember(entry) { QrPayload.linkOf(entry.url, entry.launchToken) }
+        val entryHasToken = remember(entry) {
+            normalizeGatewayUrlAndToken(entry.url, entry.launchToken).second.isNotBlank()
+        }
+        QrLinkDialog(
+            title = "主机二维码",
+            subtitle = "${entry.name} · 扫描即可复用同一启动链接",
+            link = entryQrLink.ifBlank { entry.url },
+            note = if (entryHasToken) null else "二维码不含 token，请使用启动链接",
+            onDismiss = { qrEntry = null },
+        )
+    }
     if (showKeyManager) KeyManagerDialog(vm) { showKeyManager = false }
     if (showFeedbackDialog) {
         SessionFeedbackDialog(
@@ -379,6 +468,7 @@ fun GatewayApp(vm: GatewayViewModel = viewModel()) {
                 ReplicaAccount(
                     name = e.name,
                     subtitle = if (e.kind == ConnectionKind.SSH) e.sshHost else e.url,
+                    kind = e.kind,
                     status = if (e.name == vm.activeEntryName) {
                         when {
                             liveStatus.startsWith("ready") -> "已连接"
@@ -482,6 +572,12 @@ fun GatewayApp(vm: GatewayViewModel = viewModel()) {
                 override fun onSaveBot(botId: String?, draft: BotModeModels.BotDraft) {
                     vm.saveBot(botId, draft)
                 }
+                override fun onSaveBotAvatar(botId: String, avatar: BotModeModels.BotAvatarConfig) {
+                    vm.saveBotAvatar(botId, avatar)
+                }
+                override fun onRandomizeBotAvatar(botId: String) {
+                    vm.randomizeBotAvatar(botId)
+                }
                 override fun onDeleteBot(botId: String) {
                     vm.deleteBot(botId)
                 }
@@ -491,6 +587,7 @@ fun GatewayApp(vm: GatewayViewModel = viewModel()) {
                 override fun onRefreshBotMode() {
                     vm.refreshBotMode()
                     vm.refreshBotModels(force = true)
+                    vm.refreshBotAvatarCatalog()
                 }
                 override fun onSelectRoom(roomId: String) {
                     accountPanelExpanded = false
@@ -566,9 +663,13 @@ fun GatewayApp(vm: GatewayViewModel = viewModel()) {
                     accountPanelExpanded = false
                     editingEntry = vm.registry.entries.getOrNull(index)
                 }
+                override fun onAccountShowQr(index: Int) {
+                    accountPanelExpanded = false
+                    qrEntry = vm.registry.entries.getOrNull(index)
+                }
                 override fun onAddConnection() {
                     accountPanelExpanded = false
-                    showAddAuto = true
+                    showAddHostMenu = true
                 }
                 override fun onSettingsClick() {
                     accountPanelExpanded = false
@@ -579,7 +680,7 @@ fun GatewayApp(vm: GatewayViewModel = viewModel()) {
                 }
                 override fun onBannerClick() {
                     if (vm.connectionBannerError) vm.retryConnection()
-                    else if (vm.registry.entries.isEmpty()) showAddAuto = true
+                    else if (vm.registry.entries.isEmpty()) showAddHostMenu = true
                 }
                 override fun onRightSidebarTabSelect(tab: String) { vm.updateRightSidebarTab(tab) }
                 override fun onSelectAgentPreset(presetId: String) {
@@ -694,6 +795,8 @@ fun GatewayApp(vm: GatewayViewModel = viewModel()) {
             activeRoomId = vm.activeRoomId,
             openRightSidebarNonce = vm.openRightSidebarNonce,
             botModelCatalog = vm.botModelCatalog,
+            botAvatarCatalog = vm.botAvatarCatalog,
+            botAvatarSyncing = vm.botAvatarSyncing,
         )
         // 消息区与轨迹侧栏分别按需订阅 live.itemsFlow 与 live.usageFlow：流式吐字期间不再牵动顶栏/左栏/输入栏重组
         ChatReplicaScreen(
@@ -723,13 +826,75 @@ fun GatewayApp(vm: GatewayViewModel = viewModel()) {
                 )
             },
             rightSidebarContent = {
+                val usage by live.usageFlow.collectAsState()
+                val traceItemsList by live.itemsFlow.collectAsState()
+                val sidebarMoving = LocalSidebarMoving.current
+                var traceEvents by remember(live, sessionId) {
+                    mutableStateOf<List<com.dsh.remote.gateway.ChatTranscript.Event>>(emptyList())
+                }
+                LaunchedEffect(traceItemsList, sessionId, sidebarMoving) {
+                    if (sidebarMoving && traceEvents.isNotEmpty()) return@LaunchedEffect
+                    traceEvents = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
+                        live.rawEventsSnapshot()
+                    }
+                }
+                val fetchGatewayStats = remember(vm, live) {
+                    suspend { vm.fetchGatewaySystemStats() }
+                }
                 if (selectedMode == ChatMode.BOT) {
                     val screensMap = botModeState?.screens.orEmpty()
                     val activeScreen = activeBot?.let { screensMap[it.id] }
+                    val botContextWindow = remember(activeBot?.model, modelCatalog, activeContextWindow) {
+                        val bm = activeBot?.model
+                        if (bm != null && bm.isCustom) {
+                            modelCatalog?.firstOrNull { it.provider == bm.provider && it.modelId == bm.model }?.contextWindow
+                                ?: activeContextWindow
+                        } else {
+                            activeContextWindow
+                        }
+                    }
+                    var botPerf by remember(live, sessionId, activeBot?.id) {
+                        mutableStateOf(
+                            computePerformanceUsage(
+                                ledger = TrajectoryModel.build(emptyList(), emptyList()),
+                                events = emptyList(),
+                                items = emptyList(),
+                                usage = usage,
+                                turnsFallback = usage?.turns ?: (summaries.firstOrNull { it.sessionId == sessionId }?.turns ?: 0),
+                                stepsFallback = usage?.steps ?: traceItemsList.size,
+                                speedTextFallback = usage?.speedText,
+                                cacheHitTextFallback = usage?.cacheHitText,
+                                totalTextFallback = usage?.totalText,
+                                activeContextWindow = botContextWindow,
+                            ),
+                        )
+                    }
+                    LaunchedEffect(traceEvents, traceItemsList, usage, botContextWindow, sessionId, sidebarMoving) {
+                        if (sidebarMoving) return@LaunchedEffect
+                        botPerf = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
+                            val ledger = TrajectoryModel.build(traceEvents, traceItemsList)
+                            computePerformanceUsage(
+                                ledger = ledger,
+                                events = traceEvents,
+                                items = traceItemsList,
+                                usage = usage,
+                                turnsFallback = usage?.turns ?: (summaries.firstOrNull { it.sessionId == sessionId }?.turns ?: 0),
+                                stepsFallback = usage?.steps ?: traceItemsList.size,
+                                speedTextFallback = usage?.speedText,
+                                cacheHitTextFallback = usage?.cacheHitText,
+                                totalTextFallback = usage?.totalText,
+                                activeContextWindow = botContextWindow,
+                            )
+                        }
+                    }
                     BotVirtualScreenSidebar(
                         bot = activeBot,
                         screen = activeScreen,
                         screenGateway = botModeState?.screenGateway ?: BotModeModels.BotScreenGatewayInfo(),
+                        perf = botPerf,
+                        hostLabel = vm.activeEntryName,
+                        hostRemoteUrl = live.remoteBaseUrl ?: live.hostHeader,
+                        onFetchGatewaySystemStats = fetchGatewayStats,
                         routines = botModeState?.routines.orEmpty(),
                         screenFiles = vm.botScreenFiles,
                         screenHelps = botModeState?.screenHelps.orEmpty(),
@@ -760,20 +925,25 @@ fun GatewayApp(vm: GatewayViewModel = viewModel()) {
                         onRefreshBotMode = { vm.refreshBotMode() },
                         autoOpenFullscreen = vm.pendingAutoFullscreenScreen,
                         onConsumedAutoFullscreen = { vm.consumeAutoFullscreenScreen() },
+                        artifacts = vm.botArtifacts,
+                        artifactsLoading = vm.botArtifactsLoading,
+                        artifactsError = vm.botArtifactsError,
+                        artifactBusyId = vm.botArtifactBusyId,
+                        onRefreshArtifacts = { bid, rid -> vm.refreshBotArtifacts(bid, rid) },
+                        onDownloadArtifact = { art -> vm.downloadBotArtifactToLocal(art) },
+                        onLoadArtifactPreview = { aid, bid -> vm.downloadBotArtifactBytes(aid, bid, inline = true) },
+                        onDownloadArtifactsBundle = { ids, bid, rid, fn ->
+                            vm.downloadBotArtifactsBundleToLocal(ids, bid, rid, fn)
+                        },
+                        onPickUploadArtifact = { bid, rid ->
+                            botArtifactUploadTarget = bid to rid
+                            pickBotArtifactLauncher.launch(arrayOf("*/*"))
+                        },
+                        onDeleteArtifact = { aid, bid -> vm.deleteBotArtifact(aid, bid) },
+                        downloadTasks = vm.downloadTasks,
+                        onOpenDownloaded = { key -> vm.openDownloadedFile(key) },
                     )
                 } else {
-                    val usage by live.usageFlow.collectAsState()
-                    val traceItemsList by live.itemsFlow.collectAsState()
-                    val sidebarMoving = LocalSidebarMoving.current
-                    var traceEvents by remember(live, sessionId) {
-                        mutableStateOf<List<com.dsh.remote.gateway.ChatTranscript.Event>>(emptyList())
-                    }
-                    LaunchedEffect(traceItemsList, sessionId, sidebarMoving) {
-                        if (sidebarMoving && traceEvents.isNotEmpty()) return@LaunchedEffect
-                        traceEvents = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
-                            live.rawEventsSnapshot()
-                        }
-                    }
                     ReplicaRightSidebar(
                         events = traceEvents,
                         items = traceItemsList,
@@ -790,14 +960,11 @@ fun GatewayApp(vm: GatewayViewModel = viewModel()) {
                         onSelectTab = { vm.updateRightSidebarTab(it) },
                         anchorTurn = chatScrollAnchor.turn,
                         anchorSeq = chatScrollAnchor.seq,
-                        hasSshHost = live.hasSshHost,
                         hostLabel = vm.activeEntryName,
                         hostHome = live.hostHome,
                         hostRemoteUrl = live.remoteBaseUrl ?: live.hostHeader,
                         sessionCwd = live.sessionCwd,
-                        onSampleRemoteHostStats = { needInitialDelta ->
-                            live.sampleRemoteHostStatsOutput(needInitialDelta)
-                        },
+                        onFetchGatewaySystemStats = fetchGatewayStats,
                     )
                 }
             },
@@ -869,6 +1036,25 @@ fun GatewayApp(vm: GatewayViewModel = viewModel()) {
                     vm.requestOpenRightSidebar(autoFullscreen = true)
                 },
                 onControlRoom = { rid, act -> vm.controlRoom(rid, act) },
+                downloadDeliverableBytes = { path -> vm.downloadDeliverableViaGateway(path) },
+                botArtifacts = vm.botArtifacts,
+                botArtifactsLoading = vm.botArtifactsLoading,
+                botArtifactsError = vm.botArtifactsError,
+                botArtifactBusyId = vm.botArtifactBusyId,
+                onRefreshBotArtifacts = { bid, rid -> vm.refreshBotArtifacts(bid, rid) },
+                onDownloadBotArtifact = { art -> vm.downloadBotArtifactToLocal(art) },
+                onLoadBotArtifactPreview = { aid, bid -> vm.downloadBotArtifactBytes(aid, bid, inline = true) },
+                onDownloadBotArtifactsBundle = { ids, bid, rid, fn ->
+                    vm.downloadBotArtifactsBundleToLocal(ids, bid, rid, fn)
+                },
+                onPickUploadBotArtifact = { bid, rid ->
+                    botArtifactUploadTarget = bid to rid
+                    pickBotArtifactLauncher.launch(arrayOf("*/*"))
+                },
+                onDeleteBotArtifact = { aid, bid -> vm.deleteBotArtifact(aid, bid) },
+                downloadTasks = vm.downloadTasks,
+                onOpenDownloaded = { key -> vm.openDownloadedFile(key) },
+                onDownloadPresentedFile = { file -> vm.downloadPresentedDeliverable(file) },
             )
         }
         // 权限选择器：优先使用服务端 permissionPresets/catalog
@@ -946,6 +1132,7 @@ fun GatewayApp(vm: GatewayViewModel = viewModel()) {
             ReplicaAccount(
                 name = e.name,
                 subtitle = if (e.kind == ConnectionKind.SSH) e.sshHost else e.url,
+                kind = e.kind,
                 status = if (e.name == vm.activeEntryName) {
                     when {
                         vm.connectionBannerBusy -> "正在连接中"
@@ -998,9 +1185,13 @@ fun GatewayApp(vm: GatewayViewModel = viewModel()) {
                 offlineAccountExpanded = false
                 editingEntry = vm.registry.entries.getOrNull(index)
             }
+            override fun onAccountShowQr(index: Int) {
+                offlineAccountExpanded = false
+                qrEntry = vm.registry.entries.getOrNull(index)
+            }
             override fun onAddConnection() {
                 offlineAccountExpanded = false
-                showAddAuto = true
+                showAddHostMenu = true
             }
             override fun onSettingsClick() {
                 offlineAccountExpanded = false
@@ -1016,7 +1207,7 @@ fun GatewayApp(vm: GatewayViewModel = viewModel()) {
             override fun onRetryAttachment(id: String) { vm.retryPendingAttachment(id) }
             override fun onBannerClick() {
                 if (vm.connectionBannerError) vm.retryConnection()
-                else if (vm.registry.entries.isEmpty()) showAddAuto = true
+                else if (vm.registry.entries.isEmpty()) showAddHostMenu = true
             }
             override fun onRightSidebarTabSelect(tab: String) { vm.updateRightSidebarTab(tab) }
         }
@@ -1136,7 +1327,7 @@ fun GatewayApp(vm: GatewayViewModel = viewModel()) {
                 } else if (vm.registry.entries.isEmpty()) {
                     Spacer(Modifier.height(14.dp))
                     Button(
-                        onClick = { showAddAuto = true },
+                        onClick = { showAddHostMenu = true },
                         colors = ButtonDefaults.buttonColors(containerColor = LinkBlue),
                     ) {
                         Text("添加主机连接", color = androidx.compose.ui.graphics.Color.White)
@@ -1268,6 +1459,14 @@ private fun StyledDeviceDialogCard(
     }
 }
 
+/** 二级菜单 / 扫码链接得到的预填内容，直接落进「添加设备」表单。 */
+private data class AddDevicePrefill(
+    val kind: ConnectionKind,
+    val sshHost: String = "",
+    val gatewayUrl: String = "",
+    val gatewayToken: String = "",
+)
+
 /**
  * 重新设计的统一「添加设备」弹窗：
  * - SSH 隧道：用户名、主机地址（可选端口）、密码或私钥认证 + 可选高级配置
@@ -1278,16 +1477,21 @@ private fun StyledDeviceDialogCard(
 private fun AddDeviceDialog(
     vm: GatewayViewModel,
     initialKind: ConnectionKind = ConnectionKind.SSH,
+    /** 扫码 / 二级菜单带来的预填内容；非空时按其中的类型直接落表。 */
+    prefill: AddDevicePrefill? = null,
     onOpenKeyManager: () -> Unit,
     onDismiss: () -> Unit,
 ) {
-    var mode by remember { mutableStateOf(initialKind) }
+    val (prefillUser, prefillHost, prefillPort) = remember(prefill) {
+        parseSshHostParts(prefill?.sshHost.orEmpty())
+    }
+    var mode by remember(prefill, initialKind) { mutableStateOf(prefill?.kind ?: initialKind) }
     var name by remember { mutableStateOf("") }
 
     // SSH 表单状态
-    var sshUser by remember { mutableStateOf("") }
-    var sshHost by remember { mutableStateOf("") }
-    var sshPort by remember { mutableStateOf("") }
+    var sshUser by remember(prefill) { mutableStateOf(prefillUser) }
+    var sshHost by remember(prefill) { mutableStateOf(prefillHost) }
+    var sshPort by remember(prefill) { mutableStateOf(prefillPort) }
     var useKeyAuth by remember { mutableStateOf(false) }
     var sshPassword by remember { mutableStateOf("") }
     var showPassword by remember { mutableStateOf(false) }
@@ -1305,8 +1509,11 @@ private fun AddDeviceDialog(
     var adopt by remember { mutableStateOf(false) }
 
     // Gateway 表单状态
-    var gatewayUrl by remember { mutableStateOf("") }
-    var gatewayToken by remember { mutableStateOf("") }
+    var gatewayUrl by remember(prefill) { mutableStateOf(prefill?.gatewayUrl.orEmpty()) }
+    var gatewayToken by remember(prefill) { mutableStateOf(prefill?.gatewayToken.orEmpty()) }
+    var showGatewayQr by remember { mutableStateOf(false) }
+    var showGatewayScan by remember { mutableStateOf(false) }
+    var gatewayScanMsg by remember { mutableStateOf("") }
 
     val inputColors = themedInputColors()
     val fieldShape = RoundedCornerShape(14.dp)
@@ -1316,6 +1523,10 @@ private fun AddDeviceDialog(
     }
     val urlHasEmbeddedToken = remember(gatewayUrl) {
         gatewayUrl.contains("token=", ignoreCase = true)
+    }
+    // 当前表单解析出的完整启动链接（URL + token），用于生成二维码
+    val gatewayLaunchLink = remember(parsedGatewayUrl, parsedGatewayToken) {
+        QrPayload.linkOf(parsedGatewayUrl, parsedGatewayToken)
     }
 
     val composedSshHost = remember(sshUser, sshHost, sshPort) {
@@ -1766,6 +1977,97 @@ private fun AddDeviceDialog(
                         )
                     }
                 }
+            }
+
+            Spacer(Modifier.height(10.dp))
+
+            // 二维码：把当前解析出的完整链接渲染出来，或反向扫码回填
+            Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
+                OutlinedButton(
+                    onClick = { showGatewayQr = true },
+                    enabled = parsedGatewayUrl.isNotBlank(),
+                    shape = RoundedCornerShape(12.dp),
+                    border = BorderStroke(1.dp, BorderLight),
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(42.dp),
+                ) {
+                    Icon(
+                        Icons.Filled.QrCode2,
+                        contentDescription = null,
+                        tint = LinkBlue,
+                        modifier = Modifier.size(17.dp),
+                    )
+                    Spacer(Modifier.width(6.dp))
+                    Text("显示二维码", color = TextGray, fontSize = 12.5.sp, fontWeight = FontWeight.Medium)
+                }
+                OutlinedButton(
+                    onClick = { showGatewayScan = true },
+                    shape = RoundedCornerShape(12.dp),
+                    border = BorderStroke(1.dp, BorderLight),
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(42.dp),
+                ) {
+                    Icon(
+                        Icons.Filled.QrCodeScanner,
+                        contentDescription = null,
+                        tint = LinkBlue,
+                        modifier = Modifier.size(17.dp),
+                    )
+                    Spacer(Modifier.width(6.dp))
+                    Text("扫码填入", color = TextGray, fontSize = 12.5.sp, fontWeight = FontWeight.Medium)
+                }
+            }
+            if (gatewayScanMsg.isNotBlank()) {
+                Spacer(Modifier.height(6.dp))
+                Text(
+                    text = gatewayScanMsg,
+                    fontSize = 11.5.sp,
+                    lineHeight = 16.sp,
+                    color = Color(0xFFF59E0B),
+                )
+            }
+
+            if (showGatewayQr) {
+                QrLinkDialog(
+                    title = "启动链接二维码",
+                    subtitle = "扫描后可直接填入网关地址与 Token",
+                    link = gatewayLaunchLink,
+                    note = if (parsedGatewayToken.isBlank()) "二维码不含 token，请使用启动链接" else null,
+                    onDismiss = { showGatewayQr = false },
+                )
+            }
+            if (showGatewayScan) {
+                QrScannerDialog(
+                    onResult = { text ->
+                        showGatewayScan = false
+                        val payload = QrPayload.parse(text)
+                        when {
+                            payload == null ->
+                                gatewayScanMsg = "无法识别该二维码内容，请确认是网关链接或 SSH 串"
+                            payload.kind == ConnectionKind.GATEWAY && payload.encrypted -> {
+                                gatewayUrl = payload.gatewayUrl
+                                gatewayToken = ""
+                                gatewayScanMsg = "这是端到端加密链接（#k=），只能在浏览器打开；App 连接请扫插件「安卓 App」二维码（?token=）"
+                            }
+                            payload.kind == ConnectionKind.GATEWAY -> {
+                                gatewayUrl = payload.gatewayUrl
+                                gatewayToken = payload.token
+                                gatewayScanMsg = "已识别网关启动链接，点击「添加并连接」即可"
+                            }
+                            else -> {
+                                val (u, h, p) = parseSshHostParts(payload.sshHost)
+                                sshUser = u
+                                sshHost = h
+                                sshPort = p
+                                gatewayScanMsg = ""
+                                mode = ConnectionKind.SSH
+                            }
+                        }
+                    },
+                    onDismiss = { showGatewayScan = false },
+                )
             }
         }
 
@@ -2283,6 +2585,12 @@ private fun EmbeddedSidebarSettings(
     },
 ) {
     LaunchedEffect(vm.activeLive) { vm.startSettingsSync() }
+    // 产物下载目录选择器（SAF 持久授权，无需存储权限）
+    val pickDownloadTreeLauncher = androidx.activity.compose.rememberLauncherForActivityResult(
+        androidx.activity.result.contract.ActivityResultContracts.OpenDocumentTree(),
+    ) { uri ->
+        if (uri != null) vm.selectDownloadDirectory(uri)
+    }
     val lifecycleOwner = androidx.lifecycle.compose.LocalLifecycleOwner.current
     DisposableEffect(lifecycleOwner) {
         val obs = androidx.lifecycle.LifecycleEventObserver { _, event ->
@@ -2340,5 +2648,10 @@ private fun EmbeddedSidebarSettings(
         onUpdateNotificationPrefs = { transform -> vm.updateNotificationPrefs(transform) },
         onSendTestNotification = { vm.sendTestNotification() },
         onOpenSystemNotificationSettings = { vm.openSystemNotificationSettings() },
+        downloadPrefs = vm.downloadPrefs,
+        onUpdateDownloadPrefs = { transform -> vm.updateDownloadPrefs(transform) },
+        onPickDownloadDirectory = { pickDownloadTreeLauncher.launch(null) },
+        onResetDownloadDirectory = { vm.resetDownloadDirectory() },
+        onOpenDownloadDirectory = { vm.openDownloadDirectory() },
     )
 }

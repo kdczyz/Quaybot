@@ -134,6 +134,25 @@ internal fun RemoteMessageList(
     onDecideBotQuestion: (questionId: String, answers: kotlinx.serialization.json.JsonObject) -> Unit = { _, _ -> },
     onOpenVirtualScreenTakeover: (botId: String) -> Unit = {},
     onControlRoom: (roomId: String, action: String) -> Unit = { _, _ -> },
+    downloadDeliverableBytes: (suspend (String) -> Result<ByteArray>)? = null,
+    botArtifacts: List<com.dsh.remote.gateway.BotModeModels.BotArtifact> = emptyList(),
+    botArtifactsLoading: Boolean = false,
+    botArtifactsError: String? = null,
+    botArtifactBusyId: String? = null,
+    onRefreshBotArtifacts: (botId: String?, roomId: String?) -> Unit = { _, _ -> },
+    onDownloadBotArtifact: (com.dsh.remote.gateway.BotModeModels.BotArtifact) -> Unit = {},
+    onLoadBotArtifactPreview: suspend (artifactId: String, botId: String?) -> Result<com.dsh.remote.gateway.BotModeModels.DownloadedArtifact> = { _, _ ->
+        Result.failure(IllegalStateException("未连接网关"))
+    },
+    onDownloadBotArtifactsBundle: (ids: List<String>, botId: String?, roomId: String?, filename: String) -> Unit = { _, _, _, _ -> },
+    onPickUploadBotArtifact: (botId: String, roomId: String?) -> Unit = { _, _ -> },
+    onDeleteBotArtifact: (artifactId: String, botId: String?) -> Unit = { _, _ -> },
+    /** 产物 / 交付文件下载任务状态（进度与完成态），产物面板、交付卡与预览抽屉共享。 */
+    downloadTasks: Map<String, com.dsh.remote.download.DownloadTaskState> = emptyMap(),
+    /** 下载完成后点击「打开」的回调，key 与 downloadTasks 的 key 一致。 */
+    onOpenDownloaded: (String) -> Unit = {},
+    /** 交付文件下载入口（由 ViewModel 驱动，带进度与通知）。 */
+    onDownloadPresentedFile: ((DshDeliverables.PresentedFile) -> Unit)? = null,
 ) {
     val uiPrefs = DshTheme.prefs
     val textSp = DshTheme.textFontSizeSp
@@ -207,6 +226,20 @@ internal fun RemoteMessageList(
                 onDecideBotQuestion = onDecideBotQuestion,
                 onOpenVirtualScreenTakeover = onOpenVirtualScreenTakeover,
                 onControlRoom = onControlRoom,
+                downloadDeliverableBytes = downloadDeliverableBytes,
+                botArtifacts = botArtifacts,
+                botArtifactsLoading = botArtifactsLoading,
+                botArtifactsError = botArtifactsError,
+                botArtifactBusyId = botArtifactBusyId,
+                onRefreshBotArtifacts = onRefreshBotArtifacts,
+                onDownloadBotArtifact = onDownloadBotArtifact,
+                onLoadBotArtifactPreview = onLoadBotArtifactPreview,
+                onDownloadBotArtifactsBundle = onDownloadBotArtifactsBundle,
+                onPickUploadBotArtifact = onPickUploadBotArtifact,
+                onDeleteBotArtifact = onDeleteBotArtifact,
+                downloadTasks = downloadTasks,
+                onOpenDownloaded = onOpenDownloaded,
+                onDownloadPresentedFile = onDownloadPresentedFile,
             )
         }
     }
@@ -251,6 +284,25 @@ private fun RemoteMessageListContent(
     onDecideBotQuestion: (questionId: String, answers: kotlinx.serialization.json.JsonObject) -> Unit = { _, _ -> },
     onOpenVirtualScreenTakeover: (botId: String) -> Unit = {},
     onControlRoom: (roomId: String, action: String) -> Unit = { _, _ -> },
+    downloadDeliverableBytes: (suspend (String) -> Result<ByteArray>)? = null,
+    botArtifacts: List<com.dsh.remote.gateway.BotModeModels.BotArtifact> = emptyList(),
+    botArtifactsLoading: Boolean = false,
+    botArtifactsError: String? = null,
+    botArtifactBusyId: String? = null,
+    onRefreshBotArtifacts: (botId: String?, roomId: String?) -> Unit = { _, _ -> },
+    onDownloadBotArtifact: (com.dsh.remote.gateway.BotModeModels.BotArtifact) -> Unit = {},
+    onLoadBotArtifactPreview: suspend (artifactId: String, botId: String?) -> Result<com.dsh.remote.gateway.BotModeModels.DownloadedArtifact> = { _, _ ->
+        Result.failure(IllegalStateException("未连接网关"))
+    },
+    onDownloadBotArtifactsBundle: (ids: List<String>, botId: String?, roomId: String?, filename: String) -> Unit = { _, _, _, _ -> },
+    onPickUploadBotArtifact: (botId: String, roomId: String?) -> Unit = { _, _ -> },
+    onDeleteBotArtifact: (artifactId: String, botId: String?) -> Unit = { _, _ -> },
+    /** 产物 / 交付文件下载任务状态（进度与完成态），产物面板、交付卡与预览抽屉共享。 */
+    downloadTasks: Map<String, com.dsh.remote.download.DownloadTaskState> = emptyMap(),
+    /** 下载完成后点击「打开」的回调，key 与 downloadTasks 的 key 一致。 */
+    onOpenDownloaded: (String) -> Unit = {},
+    /** 交付文件下载入口（由 ViewModel 驱动，带进度与通知）。 */
+    onDownloadPresentedFile: ((DshDeliverables.PresentedFile) -> Unit)? = null,
 ) {
     val rawItems by live.itemsFlow.collectAsState()
     var frozenItems by remember(live) { mutableStateOf(rawItems) }
@@ -267,6 +319,10 @@ private fun RemoteMessageListContent(
     var previewPresented by remember(live, activeSessionId) { mutableStateOf<DshDeliverables.PresentedFile?>(null) }
     var previewDiffTarget by remember(live, activeSessionId) { mutableStateOf<Triple<Int, Int, DshDeliverables.ChangedFile>?>(null) }
     val msgScope = rememberCoroutineScope()
+    val context = androidx.compose.ui.platform.LocalContext.current
+    val effectiveDownloadBytes: suspend (String) -> Result<ByteArray> = remember(live, downloadDeliverableBytes) {
+        downloadDeliverableBytes ?: { p -> live.downloadDeliverableBytes(p) }
+    }
 
     if (isBotMode && activeRoom != null) {
         val roomHelps = remember(botScreenHelps, activeRoom.id) {
@@ -291,6 +347,18 @@ private fun RemoteMessageListContent(
             onDecideQuestion = onDecideBotQuestion,
             onOpenVirtualScreenTakeover = onOpenVirtualScreenTakeover,
             onControlRoom = onControlRoom,
+            artifacts = botArtifacts,
+            artifactsLoading = botArtifactsLoading,
+            artifactsError = botArtifactsError,
+            artifactBusyId = botArtifactBusyId,
+            onRefreshArtifacts = onRefreshBotArtifacts,
+            onDownloadArtifact = onDownloadBotArtifact,
+            onLoadArtifactPreview = onLoadBotArtifactPreview,
+            onDownloadArtifactsBundle = onDownloadBotArtifactsBundle,
+            onPickUploadArtifact = onPickUploadBotArtifact,
+            onDeleteArtifact = onDeleteBotArtifact,
+            downloadTasks = downloadTasks,
+            onOpenDownloaded = onOpenDownloaded,
         )
         return
     }
@@ -628,6 +696,27 @@ private fun RemoteMessageListContent(
                             live.openPresentedFile(file.seq, file.index, file.path, action = "open")
                         }
                     },
+                    onDownloadPresented = { file ->
+                        if (onDownloadPresentedFile != null) {
+                            onDownloadPresentedFile.invoke(file)
+                        } else {
+                            msgScope.launch {
+                                val res = effectiveDownloadBytes(file.path).fold(
+                                    onSuccess = { bytes ->
+                                        saveDeliverableToLocalDownloads(context, file.fileName, bytes)
+                                    },
+                                    onFailure = { Result.failure(it) },
+                                )
+                                res.onSuccess { saved ->
+                                    android.widget.Toast.makeText(context, "已下载到本地：$saved", android.widget.Toast.LENGTH_SHORT).show()
+                                }.onFailure { err ->
+                                    android.widget.Toast.makeText(context, "下载失败：${err.message ?: "请重试"}", android.widget.Toast.LENGTH_SHORT).show()
+                                }
+                            }
+                        }
+                    },
+                    downloadTasks = downloadTasks,
+                    onOpenDownloaded = onOpenDownloaded,
                 )
                 Spacer(Modifier.height(8.dp))
             }
@@ -706,15 +795,19 @@ private fun RemoteMessageListContent(
     }
 
     previewPresented?.let { file ->
+        val sheetKey = com.dsh.remote.download.presentedDownloadKey(file.path)
         DeliverablePreviewSheet(
             file = file,
             hostAvailable = hostDesktop?.available == true,
             loadContent = { p -> live.readDeliverableText(p) },
-            loadBytes = { p -> live.downloadDeliverableBytes(p) },
+            loadBytes = { p -> effectiveDownloadBytes(p) },
             onOpenOnHost = {
                 msgScope.launch { live.openPresentedFile(file.seq, file.index, file.path, action = "open") }
             },
             onDismiss = { previewPresented = null },
+            downloadTask = downloadTasks[sheetKey],
+            onStartDownload = onDownloadPresentedFile?.let { { it(file) } },
+            onOpenDownloaded = { onOpenDownloaded(sheetKey) },
         )
     }
 
@@ -1447,16 +1540,13 @@ private fun BotEmptyHero(
             } else {
                 Box(
                     contentAlignment = Alignment.Center,
-                    modifier = Modifier
-                        .size(56.dp)
-                        .clip(CircleShape)
-                        .background(parseBotColor(bot.color)),
+                    modifier = Modifier.size(64.dp),
                 ) {
-                    Text(
-                        text = bot.name.take(1).uppercase(),
-                        color = Color.White,
-                        fontSize = 22.sp,
-                        fontWeight = FontWeight.Bold,
+                    BotAvatarView(
+                        prefs = bot.effectiveAvatarPrefs(),
+                        stateKey = if (bot.running) "thinking" else "idle",
+                        animated = true,
+                        modifier = Modifier.size(64.dp),
                     )
                 }
                 Spacer(Modifier.height(12.dp))
@@ -1517,8 +1607,24 @@ private fun BotRoomTranscriptView(
     onDecideQuestion: (questionId: String, answers: kotlinx.serialization.json.JsonObject) -> Unit,
     onOpenVirtualScreenTakeover: (botId: String) -> Unit,
     onControlRoom: (roomId: String, action: String) -> Unit,
+    artifacts: List<com.dsh.remote.gateway.BotModeModels.BotArtifact> = emptyList(),
+    artifactsLoading: Boolean = false,
+    artifactsError: String? = null,
+    artifactBusyId: String? = null,
+    onRefreshArtifacts: (botId: String?, roomId: String?) -> Unit = { _, _ -> },
+    onDownloadArtifact: (com.dsh.remote.gateway.BotModeModels.BotArtifact) -> Unit = {},
+    onLoadArtifactPreview: suspend (artifactId: String, botId: String?) -> Result<com.dsh.remote.gateway.BotModeModels.DownloadedArtifact> = { _, _ ->
+        Result.failure(IllegalStateException("未连接网关"))
+    },
+    onDownloadArtifactsBundle: (ids: List<String>, botId: String?, roomId: String?, filename: String) -> Unit = { _, _, _, _ -> },
+    onPickUploadArtifact: (botId: String, roomId: String?) -> Unit = { _, _ -> },
+    onDeleteArtifact: (artifactId: String, botId: String?) -> Unit = { _, _ -> },
+    downloadTasks: Map<String, com.dsh.remote.download.DownloadTaskState> = emptyMap(),
+    onOpenDownloaded: (String) -> Unit = {},
 ) {
     val listState = androidx.compose.foundation.lazy.rememberLazyListState()
+    var roomArtifactsOpen by remember(room.id) { mutableStateOf(false) }
+    val roomArtifactCount = remember(artifacts, room.id) { artifacts.count { it.roomId == room.id } }
     val totalCount = room.transcript.size + helps.size + approvals.size + questions.size
     LaunchedEffect(room.id, totalCount) {
         if (totalCount > 0) {
@@ -1558,6 +1664,14 @@ private fun BotRoomTranscriptView(
                             Text(room.name, color = TextWhite, fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
                             val names = room.members.joinToString(" · ") { it.name }.ifBlank { "${room.memberIds.size} 位 BOT 成员" }
                             Text(names, color = TextGray, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        }
+                        TextButton(onClick = { roomArtifactsOpen = true }) {
+                            Text(
+                                text = if (roomArtifactCount > 0) "产物($roomArtifactCount)" else "产物",
+                                color = LinkBlue,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.SemiBold,
+                            )
                         }
                         if (room.running) {
                             TextButton(onClick = { onControlRoom(room.id, "stop") }) {
@@ -1628,21 +1742,36 @@ private fun BotRoomTranscriptView(
                     }
                     else -> {
                         val bColor = parseBotColor(msg.color)
+                        val member = room.members.firstOrNull { it.id == msg.botId }
                         Column(modifier = Modifier.fillMaxWidth()) {
                             Row(verticalAlignment = Alignment.CenterVertically) {
-                                Box(
-                                    contentAlignment = Alignment.Center,
-                                    modifier = Modifier
-                                        .size(22.dp)
-                                        .clip(CircleShape)
-                                        .background(bColor),
-                                ) {
-                                    Text(
-                                        text = msg.botName.ifBlank { "B" }.take(1).uppercase(),
-                                        color = Color.White,
-                                        fontSize = 11.sp,
-                                        fontWeight = FontWeight.Bold,
-                                    )
+                                if (member != null) {
+                                    Box(
+                                        contentAlignment = Alignment.Center,
+                                        modifier = Modifier.size(24.dp),
+                                    ) {
+                                        BotAvatarView(
+                                            prefs = member.effectiveAvatarPrefs(),
+                                            stateKey = "idle",
+                                            animated = false,
+                                            modifier = Modifier.size(24.dp),
+                                        )
+                                    }
+                                } else {
+                                    Box(
+                                        contentAlignment = Alignment.Center,
+                                        modifier = Modifier
+                                            .size(22.dp)
+                                            .clip(CircleShape)
+                                            .background(bColor),
+                                    ) {
+                                        Text(
+                                            text = msg.botName.ifBlank { "B" }.take(1).uppercase(),
+                                            color = Color.White,
+                                            fontSize = 11.sp,
+                                            fontWeight = FontWeight.Bold,
+                                        )
+                                    }
                                 }
                                 Spacer(Modifier.width(7.dp))
                                 Text(
@@ -1698,6 +1827,28 @@ private fun BotRoomTranscriptView(
                 onSubmit = { answers -> onDecideQuestion(q.id, answers) },
             )
         }
+    }
+
+    if (roomArtifactsOpen) {
+        val uploadBotId = room.leadBotId.ifBlank { room.members.firstOrNull()?.id.orEmpty() }
+        BotArtifactsSheet(
+            title = "${room.name} · 群聊网关产物",
+            scopeBotId = uploadBotId.takeIf { it.isNotBlank() },
+            scopeRoomId = room.id,
+            artifacts = artifacts,
+            loading = artifactsLoading,
+            errorMessage = artifactsError,
+            busyId = artifactBusyId,
+            onRefresh = onRefreshArtifacts,
+            onDownloadArtifact = onDownloadArtifact,
+            onLoadPreview = onLoadArtifactPreview,
+            onDownloadBundle = onDownloadArtifactsBundle,
+            onUploadArtifact = if (uploadBotId.isNotBlank()) onPickUploadArtifact else null,
+            onDeleteArtifact = onDeleteArtifact,
+            onDismiss = { roomArtifactsOpen = false },
+            downloadTasks = downloadTasks,
+            onOpenDownloaded = onOpenDownloaded,
+        )
     }
 }
 

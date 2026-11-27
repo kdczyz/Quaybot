@@ -4999,9 +4999,9 @@ class LiveSession(
 
     val hasSshHost: Boolean get() = tunnel != null
 
-    /** 采集远端 SSH 主机实时系统状态原始输出（无 SSH 隧道时返回 null）。 */
-    suspend fun sampleRemoteHostStatsOutput(needInitialStatDelta: Boolean = false): String? =
-        tunnel?.sampleRemoteHostStatsOutput(needInitialStatDelta)
+    /** 通过网关系统信息接口获取宿主机实时系统信息（CPU / 内存 / 磁盘 / 启动时间）。 */
+    suspend fun fetchGatewaySystemStats(diskPath: String? = null): Result<com.dsh.remote.ui.screens.chat.DeviceSystemStats> =
+        BotModeClient(rpc).fetchSystemInfo(diskPath)
 
     fun close() {
         saveCache()

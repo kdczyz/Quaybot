@@ -1,6 +1,8 @@
 package com.dsh.remote.gateway
 
 import com.dsh.remote.net.DshRpc
+import com.dsh.remote.ui.screens.chat.DeviceSystemStats
+import com.dsh.remote.ui.screens.chat.parseGatewaySystemStats
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
@@ -9,13 +11,16 @@ import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.doubleOrNull
+import kotlinx.serialization.json.floatOrNull
 import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.longOrNull
 import kotlinx.serialization.json.put
+import java.net.URLDecoder
 import java.net.URLEncoder
+import kotlin.math.roundToInt
 
 /**
  * 通过 DSH 网关 `/botmode/api/...` 同源通道转发 BOT 模式全部控制面、消息派发与虚拟屏能力。
@@ -52,6 +57,35 @@ class BotModeClient(private val rpc: DshRpc) {
         parseState(stateObj)
     }
 
+    /**
+     * 通过网关系统信息接口获取宿主机实时指标（CPU / 内存 / 磁盘 / 开机时长与启动时间）。
+     * 优先请求 DSH 网关同源代理 `/botmode/api/system`，若返回 404 则兼容尝试 `/api/system`。
+     */
+    suspend fun fetchSystemInfo(diskPath: String? = null): Result<DeviceSystemStats> = runCatching {
+        val query = diskPath?.trim()?.takeIf { it.isNotEmpty() }?.let {
+            "?disk_path=${URLEncoder.encode(it, "UTF-8")}"
+        }.orEmpty()
+        var res = rpc.httpCall(
+            method = "GET",
+            path = "/botmode/api/system$query",
+            accept = "application/json",
+            timeoutMs = 8_000,
+        )
+        if (res.code == 404) {
+            res = rpc.httpCall(
+                method = "GET",
+                path = "/api/system$query",
+                accept = "application/json",
+                timeoutMs = 8_000,
+            )
+        }
+        val text = res.bodyString()
+        if (!res.isSuccessful) {
+            throw IllegalStateException(extractApiError(text) ?: "读取网关系统信息失败 (HTTP ${res.code})")
+        }
+        parseGatewaySystemStats(text).getOrThrow()
+    }
+
     suspend fun fetchModels(force: Boolean = false): Result<BotModeModels.BotModelCatalog> = runCatching {
         val path = if (force) "/botmode/api/models?force=1" else "/botmode/api/models"
         val res = rpc.httpCall("GET", path, accept = "application/json", timeoutMs = 20_000)
@@ -66,6 +100,164 @@ class BotModeClient(private val rpc: DshRpc) {
         val cat = root["catalog"] as? JsonObject ?: JsonObject(emptyMap())
         parseModelCatalog(cat)
     }
+
+    /**
+     * 拉取全部 Bot 的 12 字段形象配置（`GET /botmode/api/avatar`）。
+     */
+    suspend fun fetchAvatars(): Result<Map<String, BotModeModels.BotAvatarConfig>> = runCatching {
+        val res = rpc.httpCall(
+            method = "GET",
+            path = "/botmode/api/avatar",
+            accept = "application/json",
+            timeoutMs = 15_000,
+        )
+        val text = res.bodyString()
+        if (!res.isSuccessful) {
+            throw IllegalStateException(extractApiError(text) ?: "读取 BOT 形象列表失败 (${res.code})")
+        }
+        val root = json.parseToJsonElement(text).jsonObject
+        if (root["ok"]?.jsonPrimitive?.booleanOrNull != true) {
+            throw IllegalStateException(root.str("error") ?: "BOT 形象接口返回异常")
+        }
+        val out = LinkedHashMap<String, BotModeModels.BotAvatarConfig>()
+        (root["avatars"] as? JsonObject)?.forEach { (botId, el) ->
+            val obj = el as? JsonObject ?: return@forEach
+            parseAvatar(obj)?.let { out[botId] = it }
+        }
+        out
+    }
+
+    /**
+     * 拉取单个 Bot 的 12 字段形象配置（`GET /botmode/api/avatar?botId=<id>`）。
+     */
+    suspend fun fetchAvatar(botId: String): Result<BotModeModels.BotAvatarConfig> = runCatching {
+        val qBot = URLEncoder.encode(botId, "UTF-8")
+        val res = rpc.httpCall(
+            method = "GET",
+            path = "/botmode/api/avatar?botId=$qBot",
+            accept = "application/json",
+            timeoutMs = 15_000,
+        )
+        val text = res.bodyString()
+        if (!res.isSuccessful) {
+            throw IllegalStateException(extractApiError(text) ?: "读取 BOT 形象失败 (${res.code})")
+        }
+        val root = json.parseToJsonElement(text).jsonObject
+        if (root["ok"]?.jsonPrimitive?.booleanOrNull != true) {
+            throw IllegalStateException(root.str("error") ?: "BOT 形象读取失败")
+        }
+        val avObj = root["avatar"] as? JsonObject
+            ?: throw IllegalStateException("BOT 形象字段缺失")
+        parseAvatar(avObj) ?: throw IllegalStateException("BOT 形象解析失败")
+    }
+
+    /**
+     * 更新指定 Bot 形象（`PUT /botmode/api/avatar`），同步更新 `bot.color`、落盘并推送至 BotScreen 网关。
+     * 若远端旧版本不支持 REST 端点（404/405），自动回落到 `/botmode/api/command` 的 `bot.avatar.save`。
+     */
+    suspend fun saveAvatar(
+        botId: String,
+        avatar: BotModeModels.BotAvatarConfig,
+    ): Result<BotModeModels.BotAvatarUpdateResult> = runCatching {
+        val normalized = normalizeAvatar(avatar)
+        val bodyObj = buildJsonObject {
+            put("botId", botId)
+            put("avatar", avatarToJson(normalized))
+        }
+        val res = rpc.httpCall(
+            method = "PUT",
+            path = "/botmode/api/avatar",
+            body = bodyObj.toString().toByteArray(Charsets.UTF_8),
+            contentType = "application/json; charset=utf-8",
+            accept = "application/json",
+            timeoutMs = 15_000,
+        )
+        if (res.code == 404 || res.code == 405) {
+            val cmdRes = commandSaveAvatar(botId, normalized).getOrThrow()
+            val parsedAv = parseAvatar(cmdRes.result?.get("avatar") as? JsonObject, normalized.color)
+                ?: cmdRes.bot?.avatar
+                ?: normalized
+            return@runCatching BotModeModels.BotAvatarUpdateResult(
+                botId = botId,
+                avatar = parsedAv,
+                bot = cmdRes.bot,
+                state = cmdRes.state,
+            )
+        }
+        parseAvatarUpdateResponse(res.isSuccessful, res.code, res.bodyString(), botId, normalized)
+    }
+
+    /**
+     * 随机生成指定 Bot 形象（`PUT /botmode/api/avatar` `{ botId, random: true }`）。
+     * 若远端旧版本返回 404/405，回落到 `bot.avatar.randomize` 命令。
+     */
+    suspend fun randomizeAvatar(botId: String): Result<BotModeModels.BotAvatarUpdateResult> = runCatching {
+        val bodyObj = buildJsonObject {
+            put("botId", botId)
+            put("random", true)
+        }
+        val res = rpc.httpCall(
+            method = "PUT",
+            path = "/botmode/api/avatar",
+            body = bodyObj.toString().toByteArray(Charsets.UTF_8),
+            contentType = "application/json; charset=utf-8",
+            accept = "application/json",
+            timeoutMs = 15_000,
+        )
+        if (res.code == 404 || res.code == 405) {
+            val cmdRes = commandRandomizeAvatar(botId).getOrThrow()
+            val parsedAv = parseAvatar(cmdRes.result?.get("avatar") as? JsonObject)
+                ?: cmdRes.bot?.avatar
+                ?: BotModeModels.BotAvatarConfig()
+            return@runCatching BotModeModels.BotAvatarUpdateResult(
+                botId = botId,
+                avatar = parsedAv,
+                bot = cmdRes.bot,
+                state = cmdRes.state,
+            )
+        }
+        parseAvatarUpdateResponse(res.isSuccessful, res.code, res.bodyString(), botId, null)
+    }
+
+    /**
+     * 获取内置 19 形象定义与 12 套黏土色板（`GET /botmode/api/avatar/catalog`）。
+     */
+    suspend fun fetchAvatarCatalog(): Result<BotModeModels.BotAvatarCatalogInfo> = runCatching {
+        val res = rpc.httpCall(
+            method = "GET",
+            path = "/botmode/api/avatar/catalog",
+            accept = "application/json",
+            timeoutMs = 15_000,
+        )
+        val text = res.bodyString()
+        if (!res.isSuccessful) {
+            throw IllegalStateException(extractApiError(text) ?: "读取形象目录失败 (${res.code})")
+        }
+        val root = json.parseToJsonElement(text).jsonObject
+        if (root["ok"]?.jsonPrimitive?.booleanOrNull != true) {
+            throw IllegalStateException(root.str("error") ?: "形象目录接口返回异常")
+        }
+        val cat = root["catalog"] as? JsonObject ?: JsonObject(emptyMap())
+        parseAvatarCatalog(cat)
+    }
+
+    suspend fun commandSaveAvatar(
+        botId: String,
+        avatar: BotModeModels.BotAvatarConfig,
+    ): Result<BotModeModels.BotCommandResult> = command(
+        type = "bot.avatar.save",
+        payload = buildJsonObject {
+            put("botId", botId)
+            put("avatar", avatarToJson(normalizeAvatar(avatar)))
+        },
+    )
+
+    suspend fun commandRandomizeAvatar(botId: String): Result<BotModeModels.BotCommandResult> = command(
+        type = "bot.avatar.randomize",
+        payload = buildJsonObject {
+            put("botId", botId)
+        },
+    )
 
     suspend fun uploadImage(
         bytes: ByteArray,
@@ -137,13 +329,15 @@ class BotModeClient(private val rpc: DshRpc) {
         botId: String? = null,
         draft: BotModeModels.BotDraft,
     ): Result<BotModeModels.BotCommandResult> {
+        val effectiveColor = draft.avatar?.color?.takeIf { it.isNotBlank() }
+            ?: draft.color.ifBlank { "#4d6bfe" }
         val payload = buildJsonObject {
             if (!botId.isNullOrBlank()) put("botId", botId)
             put("draft", buildJsonObject {
                 put("name", draft.name.trim())
                 put("role", draft.role.trim())
                 put("instructions", draft.instructions.trim())
-                put("color", draft.color.ifBlank { "#4d6bfe" })
+                put("color", effectiveColor)
                 put("sectionId", draft.sectionId.ifBlank { "general" })
                 put("approvalPolicy", draft.approvalPolicy.ifBlank { "ask" })
                 put("model", buildJsonObject {
@@ -151,6 +345,12 @@ class BotModeClient(private val rpc: DshRpc) {
                     put("model", draft.model.model.trim())
                     put("reasoningEffort", draft.model.reasoningEffort.trim())
                 })
+                if (draft.avatar != null) {
+                    put("avatar", avatarToJson(normalizeAvatar(draft.avatar)))
+                }
+                if (draft.avatarRandom) {
+                    put("avatarRandom", true)
+                }
             })
         }
         return command("bot.save", payload)
@@ -362,6 +562,314 @@ class BotModeClient(private val rpc: DshRpc) {
         }
     }
 
+    // =========================================================================
+    // 产物网关收发接口（`/botmode/api/artifacts*`）
+    // =========================================================================
+
+    /**
+     * 列出经网关/Host 合并的 Agent 回复产物与交付物（`GET /botmode/api/artifacts`）。
+     */
+    suspend fun listArtifacts(
+        botId: String? = null,
+        roomId: String? = null,
+        kind: String? = null,
+        limit: Int = 100,
+    ): Result<List<BotModeModels.BotArtifact>> = runCatching {
+        val params = buildList {
+            if (!botId.isNullOrBlank()) add("botId=${URLEncoder.encode(botId.trim(), "UTF-8")}")
+            if (!roomId.isNullOrBlank()) add("roomId=${URLEncoder.encode(roomId.trim(), "UTF-8")}")
+            if (!kind.isNullOrBlank()) add("kind=${URLEncoder.encode(kind.trim(), "UTF-8")}")
+            add("limit=${limit.coerceIn(1, 500)}")
+        }
+        val query = if (params.isEmpty()) "" else "?${params.joinToString("&")}"
+        val res = rpc.httpCall(
+            method = "GET",
+            path = "/botmode/api/artifacts$query",
+            accept = "application/json",
+            timeoutMs = 15_000,
+        )
+        val text = res.bodyString()
+        if (!res.isSuccessful) {
+            throw IllegalStateException(extractApiError(text) ?: "读取产物列表失败 (${res.code})")
+        }
+        val root = json.parseToJsonElement(text).jsonObject
+        if (root["ok"]?.jsonPrimitive?.booleanOrNull == false) {
+            throw IllegalStateException(root.str("error") ?: "产物列表接口返回异常")
+        }
+        val arr = (root["artifacts"] as? JsonArray)
+            ?: (root["items"] as? JsonArray)
+            ?: return@runCatching emptyList()
+        arr.mapNotNull { el -> (el as? JsonObject)?.let(::parseArtifact) }
+    }
+
+    /**
+     * 通过 JSON 发布/同步产物到网关（支持文本/Base64 内容或工作区安全 `filePath` 懒同步）：
+     * `POST /botmode/api/artifacts` (`application/json`)。
+     */
+    suspend fun publishArtifactJson(
+        botId: String,
+        title: String = "",
+        filename: String = "",
+        kind: String = "artifact",
+        artifactType: String = "",
+        mimeType: String = "",
+        content: String? = null,
+        encoding: String = "utf-8",
+        filePath: String? = null,
+        roomId: String? = null,
+        roomName: String? = null,
+        messageId: String? = null,
+        artifactId: String? = null,
+    ): Result<BotModeModels.BotArtifact> = runCatching {
+        val bodyObj = buildJsonObject {
+            put("botId", botId)
+            if (!artifactId.isNullOrBlank()) put("artifactId", artifactId)
+            if (title.isNotBlank()) put("title", title)
+            if (filename.isNotBlank()) put("filename", filename)
+            if (kind.isNotBlank()) put("kind", kind)
+            if (artifactType.isNotBlank()) put("artifactType", artifactType)
+            if (mimeType.isNotBlank()) put("mimeType", mimeType)
+            if (content != null) {
+                put("content", content)
+                put("encoding", encoding.ifBlank { "utf-8" })
+            }
+            if (!filePath.isNullOrBlank()) put("filePath", filePath)
+            if (!roomId.isNullOrBlank()) put("roomId", roomId)
+            if (!roomName.isNullOrBlank()) put("roomName", roomName)
+            if (!messageId.isNullOrBlank()) put("messageId", messageId)
+        }
+        val res = rpc.httpCall(
+            method = "POST",
+            path = "/botmode/api/artifacts",
+            body = bodyObj.toString().toByteArray(Charsets.UTF_8),
+            contentType = "application/json; charset=utf-8",
+            accept = "application/json",
+            timeoutMs = 30_000,
+        )
+        val text = res.bodyString()
+        if (!res.isSuccessful) {
+            throw IllegalStateException(extractApiError(text) ?: "发布产物失败 (${res.code})")
+        }
+        val root = json.parseToJsonElement(text).jsonObject
+        if (root["ok"]?.jsonPrimitive?.booleanOrNull == false) {
+            throw IllegalStateException(root.str("error") ?: "发布产物失败")
+        }
+        val artObj = (root["artifact"] as? JsonObject) ?: root
+        parseArtifact(artObj) ?: throw IllegalStateException("产物响应缺少 id")
+    }
+
+    /**
+     * 通过原始二进制体上传产物并同步到网关（`POST /botmode/api/artifacts` + `X-File-Name`）。
+     */
+    suspend fun publishArtifactBytes(
+        botId: String,
+        filename: String,
+        bytes: ByteArray,
+        mimeType: String = "application/octet-stream",
+        title: String = "",
+        kind: String = "file",
+        roomId: String? = null,
+    ): Result<BotModeModels.BotArtifact> = runCatching {
+        val safeName = filename.trim().ifBlank { "artifact.bin" }
+        val encodedName = URLEncoder.encode(safeName, "UTF-8")
+        val params = buildList {
+            add("botId=${URLEncoder.encode(botId.trim(), "UTF-8")}")
+            add("filename=$encodedName")
+            if (title.isNotBlank()) add("title=${URLEncoder.encode(title.trim(), "UTF-8")}")
+            if (kind.isNotBlank()) add("kind=${URLEncoder.encode(kind.trim(), "UTF-8")}")
+            if (!roomId.isNullOrBlank()) add("roomId=${URLEncoder.encode(roomId.trim(), "UTF-8")}")
+        }
+        val res = rpc.httpCall(
+            method = "POST",
+            path = "/botmode/api/artifacts?${params.joinToString("&")}",
+            body = bytes,
+            contentType = mimeType.ifBlank { "application/octet-stream" },
+            extraHeaders = mapOf("x-file-name" to encodedName),
+            accept = "application/json",
+            timeoutMs = 60_000,
+        )
+        val text = res.bodyString()
+        if (!res.isSuccessful) {
+            throw IllegalStateException(extractApiError(text) ?: "上传产物失败 (${res.code})")
+        }
+        val root = json.parseToJsonElement(text).jsonObject
+        if (root["ok"]?.jsonPrimitive?.booleanOrNull == false) {
+            throw IllegalStateException(root.str("error") ?: "上传产物失败")
+        }
+        val artObj = (root["artifact"] as? JsonObject) ?: root
+        parseArtifact(artObj) ?: throw IllegalStateException("上传产物响应缺少 id")
+    }
+
+    /**
+     * 通过网关下载单个产物文件流（`GET /botmode/api/artifacts/download?id=...`，
+     * 支持 HTTP `Range` 断点续传与 RFC 5987 中文文件名解析，兼容 `/botmode/api/artifacts/{id}/download`）。
+     */
+    suspend fun downloadArtifact(
+        artifactId: String,
+        botId: String? = null,
+        inline: Boolean = false,
+        filename: String? = null,
+        rangeHeader: String? = null,
+        /** 大文件下载进度回调（received, total）；total 未知时为 0。 */
+        onProgress: (suspend (Long, Long) -> Unit)? = null,
+    ): Result<BotModeModels.DownloadedArtifact> = runCatching {
+        val qId = URLEncoder.encode(artifactId.trim(), "UTF-8")
+        val params = buildList {
+            add("id=$qId")
+            if (!botId.isNullOrBlank()) add("botId=${URLEncoder.encode(botId.trim(), "UTF-8")}")
+            if (inline) add("inline=1")
+            if (!filename.isNullOrBlank()) add("filename=${URLEncoder.encode(filename.trim(), "UTF-8")}")
+        }
+        val extraHdrs = if (!rangeHeader.isNullOrBlank()) mapOf("Range" to rangeHeader.trim()) else emptyMap()
+        suspend fun fetch(path: String) = if (onProgress != null) {
+            rpc.httpCallStreaming(
+                method = "GET",
+                path = path,
+                extraHeaders = extraHdrs,
+                accept = "*/*",
+                timeoutMs = 600_000,
+                onProgress = onProgress,
+            )
+        } else {
+            rpc.httpCall(
+                method = "GET",
+                path = path,
+                extraHeaders = extraHdrs,
+                accept = "*/*",
+                timeoutMs = 60_000,
+            )
+        }
+        var res = fetch("/botmode/api/artifacts/download?${params.joinToString("&")}")
+        if (res.code == 404) {
+            val restParams = params.drop(1)
+            val restQuery = if (restParams.isEmpty()) "" else "?${restParams.joinToString("&")}"
+            res = fetch("/botmode/api/artifacts/$qId/download$restQuery")
+        }
+        if (res.code !in 200..299) {
+            throw IllegalStateException(extractApiError(res.bodyString()) ?: "下载产物失败 (${res.code})")
+        }
+        val resolvedName = parseContentDispositionFilename(res.header("content-disposition"))
+            ?: filename?.takeIf { it.isNotBlank() }
+            ?: "$artifactId.bin"
+        BotModeModels.DownloadedArtifact(
+            artifactId = res.header("x-artifact-id")?.takeIf { it.isNotBlank() } ?: artifactId,
+            botId = res.header("x-bot-id")?.takeIf { it.isNotBlank() } ?: botId.orEmpty(),
+            filename = resolvedName,
+            mimeType = res.contentType.substringBefore(';').trim().ifBlank { "application/octet-stream" },
+            bytes = res.bodyBytes,
+            sha256 = res.header("x-artifact-sha256").orEmpty(),
+            source = res.header("x-artifact-source").orEmpty(),
+            kind = res.header("x-artifact-kind").orEmpty(),
+            artifactType = res.header("x-artifact-type").orEmpty(),
+            isPartial = res.code == 206,
+        )
+    }
+
+    /**
+     * 通过网关批量打包多个产物为 ZIP 下载（`POST /botmode/api/artifacts/bundle`，含 `manifest.json`）。
+     */
+    suspend fun downloadArtifactsBundle(
+        ids: List<String> = emptyList(),
+        botId: String? = null,
+        roomId: String? = null,
+        filename: String = "agent-artifacts.zip",
+        onProgress: (suspend (Long, Long) -> Unit)? = null,
+    ): Result<BotModeModels.DownloadedArtifact> = runCatching {
+        val bodyObj = buildJsonObject {
+            if (ids.isNotEmpty()) {
+                put("ids", buildJsonArray { ids.forEach { add(JsonPrimitive(it)) } })
+                put("artifact_ids", buildJsonArray { ids.forEach { add(JsonPrimitive(it)) } })
+            }
+            if (!botId.isNullOrBlank()) put("botId", botId.trim())
+            if (!roomId.isNullOrBlank()) put("roomId", roomId.trim())
+            if (filename.isNotBlank()) put("filename", filename.trim())
+        }
+        val bodyBytes = bodyObj.toString().toByteArray(Charsets.UTF_8)
+        val res = if (onProgress != null) {
+            rpc.httpCallStreaming(
+                method = "POST",
+                path = "/botmode/api/artifacts/bundle",
+                body = bodyBytes,
+                contentType = "application/json; charset=utf-8",
+                accept = "application/zip, */*",
+                timeoutMs = 600_000,
+                onProgress = onProgress,
+            )
+        } else {
+            rpc.httpCall(
+                method = "POST",
+                path = "/botmode/api/artifacts/bundle",
+                body = bodyBytes,
+                contentType = "application/json; charset=utf-8",
+                accept = "application/zip, */*",
+                timeoutMs = 90_000,
+            )
+        }
+        if (!res.isSuccessful) {
+            throw IllegalStateException(extractApiError(res.bodyString()) ?: "打包下载产物失败 (${res.code})")
+        }
+        val resolvedName = parseContentDispositionFilename(res.header("content-disposition"))
+            ?: filename.ifBlank { "agent-artifacts.zip" }
+        BotModeModels.DownloadedArtifact(
+            artifactId = "bundle",
+            botId = botId.orEmpty(),
+            filename = resolvedName,
+            mimeType = res.contentType.substringBefore(';').trim().ifBlank { "application/zip" },
+            bytes = res.bodyBytes,
+            source = res.header("x-artifact-source").orEmpty().ifBlank { "gateway" },
+            kind = "bundle",
+            artifactType = "zip",
+        )
+    }
+
+    /**
+     * 删除网关与 Host 索引中的产物（`DELETE /botmode/api/artifacts?id=...`，404/405 回落 `artifact.delete` 命令）。
+     */
+    suspend fun deleteArtifact(artifactId: String, botId: String? = null): Result<Unit> = runCatching {
+        val qId = URLEncoder.encode(artifactId.trim(), "UTF-8")
+        val qBot = botId?.trim()?.takeIf { it.isNotEmpty() }?.let { "&botId=${URLEncoder.encode(it, "UTF-8")}" }.orEmpty()
+        val res = rpc.httpCall(
+            method = "DELETE",
+            path = "/botmode/api/artifacts?id=$qId$qBot",
+            accept = "application/json",
+            timeoutMs = 15_000,
+        )
+        if (res.code == 404 || res.code == 405) {
+            commandDeleteArtifact(artifactId, botId).getOrThrow()
+            return@runCatching
+        }
+        if (!res.isSuccessful) {
+            throw IllegalStateException(extractApiError(res.bodyString()) ?: "删除产物失败 (${res.code})")
+        }
+    }
+
+    suspend fun commandListArtifacts(
+        botId: String? = null,
+        roomId: String? = null,
+        kind: String? = null,
+        limit: Int = 100,
+    ): Result<BotModeModels.BotCommandResult> = command(
+        type = "artifact.list",
+        payload = buildJsonObject {
+            if (!botId.isNullOrBlank()) put("botId", botId.trim())
+            if (!roomId.isNullOrBlank()) put("roomId", roomId.trim())
+            if (!kind.isNullOrBlank()) put("kind", kind.trim())
+            put("limit", limit.coerceIn(1, 500))
+        },
+    )
+
+    suspend fun commandDeleteArtifact(
+        artifactId: String,
+        botId: String? = null,
+    ): Result<BotModeModels.BotCommandResult> = command(
+        type = "artifact.delete",
+        payload = buildJsonObject {
+            put("id", artifactId.trim())
+            put("artifactId", artifactId.trim())
+            if (!botId.isNullOrBlank()) put("botId", botId.trim())
+        },
+    )
+
     suspend fun routineSave(
         botId: String,
         name: String,
@@ -447,6 +955,7 @@ class BotModeClient(private val rpc: DshRpc) {
                 error = s.str("error").orEmpty(),
                 slot = s["slot"]?.jsonPrimitive?.intOrNull ?: 0,
                 wsPort = s["ws_port"]?.jsonPrimitive?.intOrNull ?: 0,
+                avatar = parseAvatar(s["avatar"] as? JsonObject),
             )
         }
         val sgObj = obj["screenGateway"] as? JsonObject
@@ -529,6 +1038,9 @@ class BotModeClient(private val rpc: DshRpc) {
                 createdAt = sh.str("createdAt").orEmpty(),
             )
         }
+        val artifacts = (obj["artifacts"] as? JsonArray).orEmpty().mapNotNull { el ->
+            (el as? JsonObject)?.let(::parseArtifact)
+        }
         return BotModeModels.BotModeSnapshot(
             supported = true,
             version = obj["version"]?.jsonPrimitive?.intOrNull ?: 0,
@@ -541,18 +1053,22 @@ class BotModeClient(private val rpc: DshRpc) {
             approvals = approvals,
             questions = questions,
             screenHelps = screenHelps,
+            artifacts = artifacts,
         )
     }
 
     private fun parseBot(b: JsonObject): BotModeModels.BotInfo? {
         val id = b.str("id") ?: return null
         val mObj = b["model"] as? JsonObject
+        val color = b.str("color") ?: "#4d6bfe"
+        val avatar = parseAvatar(b["avatar"] as? JsonObject, fallbackColor = color)
         return BotModeModels.BotInfo(
             id = id,
             name = b.str("name") ?: id,
             role = b.str("role").orEmpty(),
             instructions = b.str("instructions").orEmpty(),
-            color = b.str("color") ?: "#4d6bfe",
+            color = avatar?.color?.ifBlank { color } ?: color,
+            avatar = avatar,
             sectionId = b.str("sectionId") ?: "general",
             hidden = b["hidden"]?.jsonPrimitive?.booleanOrNull == true,
             pinned = b["pinned"]?.jsonPrimitive?.booleanOrNull == true,
@@ -583,11 +1099,14 @@ class BotModeClient(private val rpc: DshRpc) {
         val members = (r["members"] as? JsonArray).orEmpty().mapNotNull { el ->
             val m = el as? JsonObject ?: return@mapNotNull null
             val mid = m.str("id") ?: return@mapNotNull null
+            val mColor = m.str("color") ?: "#4d6bfe"
+            val mAvatar = parseAvatar(m["avatar"] as? JsonObject, fallbackColor = mColor)
             BotModeModels.BotRoomMember(
                 id = mid,
                 name = m.str("name") ?: mid,
                 role = m.str("role").orEmpty(),
-                color = m.str("color") ?: "#4d6bfe",
+                color = mAvatar?.color?.ifBlank { mColor } ?: mColor,
+                avatar = mAvatar,
             )
         }
         val speakingIds = (r["speakingBotIds"] as? JsonArray).orEmpty().mapNotNull { el ->
@@ -667,6 +1186,261 @@ class BotModeClient(private val rpc: DshRpc) {
         return BotModeModels.BotModelCatalog(defaultSelection = defaultSel, groups = groups)
     }
 
+    private fun parseAvatarUpdateResponse(
+        isSuccessful: Boolean,
+        statusCode: Int,
+        bodyText: String,
+        requestedBotId: String,
+        fallbackAvatar: BotModeModels.BotAvatarConfig?,
+    ): BotModeModels.BotAvatarUpdateResult {
+        if (!isSuccessful) {
+            throw IllegalStateException(extractApiError(bodyText) ?: "更新 BOT 形象失败 ($statusCode)")
+        }
+        val root = json.parseToJsonElement(bodyText).jsonObject
+        if (root["ok"]?.jsonPrimitive?.booleanOrNull != true) {
+            throw IllegalStateException(root.str("error") ?: "更新 BOT 形象失败")
+        }
+        val stateObj = root["state"] as? JsonObject
+        val botObj = root["bot"] as? JsonObject
+        val parsedBot = botObj?.let(::parseBot)
+        val parsedState = stateObj?.let(::parseState)
+        val resolvedBotId = root.str("botId")?.takeIf { it.isNotBlank() } ?: parsedBot?.id ?: requestedBotId
+        val parsedAvatar = parseAvatar(
+            root["avatar"] as? JsonObject,
+            fallbackColor = parsedBot?.color ?: fallbackAvatar?.color,
+        ) ?: parsedBot?.avatar ?: fallbackAvatar ?: BotModeModels.BotAvatarConfig()
+        return BotModeModels.BotAvatarUpdateResult(
+            botId = resolvedBotId,
+            avatar = parsedAvatar,
+            bot = parsedBot,
+            state = parsedState,
+        )
+    }
+
+    private fun parseAvatarCatalog(cat: JsonObject): BotModeModels.BotAvatarCatalogInfo {
+        val items = (cat["items"] as? JsonArray).orEmpty().mapNotNull { el ->
+            val obj = el as? JsonObject ?: return@mapNotNull null
+            val id = obj.str("id") ?: return@mapNotNull null
+            val name = obj.str("name") ?: id
+            val defJson = when {
+                obj["json"] is JsonPrimitive -> obj.str("json").orEmpty()
+                obj["definition"] is JsonObject -> obj["definition"].toString()
+                obj["body"] is JsonObject && obj["eyes"] is JsonObject -> obj.toString()
+                else -> ""
+            }
+            BotModeModels.BotAvatarCatalogItem(id = id, name = name, definitionJson = defJson)
+        }
+        val palettes = (cat["palettes"] as? JsonArray).orEmpty().mapNotNull { el ->
+            val obj = el as? JsonObject ?: return@mapNotNull null
+            val color = normalizeHexColor(
+                obj.str("color") ?: obj.str("base") ?: obj.str("body"),
+                "",
+            )
+            if (color.isBlank()) return@mapNotNull null
+            val eyeColor = normalizeHexColor(
+                obj.str("eyeColor") ?: obj.str("eye"),
+                autoEyeColorFor(color),
+            )
+            val accent = normalizeHexColor(obj.str("accent"), "")
+            BotModeModels.BotAvatarPalette(
+                id = obj.str("id").orEmpty(),
+                name = obj.str("name").orEmpty(),
+                color = color,
+                eyeColor = eyeColor,
+                accent = accent,
+            )
+        }
+        return BotModeModels.BotAvatarCatalogInfo(
+            version = cat["version"]?.jsonPrimitive?.intOrNull ?: 1,
+            defaultAvatarId = normalizeAvatarId(cat.str("defaultAvatarId")),
+            defaultColor = normalizeHexColor(cat.str("defaultColor"), DEFAULT_AVATAR_COLOR),
+            defaultEyeColor = normalizeHexColor(cat.str("defaultEyeColor"), DEFAULT_AVATAR_EYE_COLOR),
+            items = items,
+            palettes = palettes,
+        )
+    }
+
+    private fun parseArtifact(obj: JsonObject): BotModeModels.BotArtifact? {
+        val id = obj.str("id") ?: obj.str("artifact_id") ?: obj.str("artifactId") ?: return null
+        return BotModeModels.BotArtifact(
+            id = id,
+            botId = obj.str("botId") ?: obj.str("bot_id").orEmpty(),
+            botName = obj.str("botName") ?: obj.str("bot_name").orEmpty(),
+            roomId = obj.str("roomId") ?: obj.str("room_id").orEmpty(),
+            roomName = obj.str("roomName") ?: obj.str("room_name").orEmpty(),
+            messageId = obj.str("messageId") ?: obj.str("message_id").orEmpty(),
+            title = obj.str("title").orEmpty(),
+            filename = obj.str("filename") ?: obj.str("name").orEmpty(),
+            kind = obj.str("kind") ?: "artifact",
+            artifactType = obj.str("artifactType") ?: obj.str("artifact_type") ?: obj.str("type").orEmpty(),
+            mimeType = obj.str("mimeType") ?: obj.str("mime_type") ?: "application/octet-stream",
+            sizeBytes = obj["sizeBytes"]?.jsonPrimitive?.longOrNull
+                ?: obj["size_bytes"]?.jsonPrimitive?.longOrNull
+                ?: obj["size"]?.jsonPrimitive?.longOrNull
+                ?: 0L,
+            sha256 = obj.str("sha256").orEmpty(),
+            sourcePath = obj.str("sourcePath") ?: obj.str("source_path").orEmpty(),
+            downloadUrl = obj.str("downloadUrl") ?: obj.str("download_url").orEmpty(),
+            createdAt = obj.str("createdAt") ?: obj.str("created_at") ?: obj.str("updatedAt") ?: obj.str("updated_at").orEmpty(),
+            source = obj.str("source").orEmpty(),
+        )
+    }
+
     private fun JsonObject.str(key: String): String? =
         (this[key] as? JsonPrimitive)?.content
+
+    companion object {
+        const val DEFAULT_AVATAR_ID = "mochi"
+        const val DEFAULT_AVATAR_COLOR = "#ff8a1f"
+        const val DEFAULT_AVATAR_EYE_COLOR = "#1b1b1b"
+        const val MAX_CUSTOM_JSON_BYTES = 32 * 1024
+
+        private val BUILTIN_AVATAR_IDS = setOf(
+            "droid", "ghost", "grok-pod", "guardian", "mecha",
+            "mochi", "neko", "orbiter", "relay", "spark",
+            "shape-blob", "shape-capsule", "shape-circle", "shape-cloud", "shape-droplet",
+            "shape-hexagon", "shape-sphere", "shape-squircle", "shape-star",
+        )
+
+        private val SHAPE_SHORTHANDS = setOf(
+            "blob", "capsule", "circle", "cloud", "droplet",
+            "hexagon", "sphere", "squircle", "star",
+        )
+
+        private val HEX3_REGEX = Regex("^#([0-9a-fA-F]{3})$")
+        private val HEX6_REGEX = Regex("^#([0-9a-fA-F]{6})$")
+
+        fun normalizeAvatarId(raw: String?): String {
+            val clean = raw?.trim()?.lowercase().orEmpty()
+            if (clean.isEmpty()) return DEFAULT_AVATAR_ID
+            if (clean in BUILTIN_AVATAR_IDS) return clean
+            if (clean in SHAPE_SHORTHANDS) return "shape-$clean"
+            return DEFAULT_AVATAR_ID
+        }
+
+        fun normalizeHexColor(raw: String?, fallback: String = DEFAULT_AVATAR_COLOR): String {
+            val clean = raw?.trim()?.lowercase().orEmpty()
+            if (HEX6_REGEX.matches(clean)) return clean
+            val m3 = HEX3_REGEX.matchEntire(clean)
+            if (m3 != null) {
+                val g = m3.groupValues[1]
+                return "#${g[0]}${g[0]}${g[1]}${g[1]}${g[2]}${g[2]}"
+            }
+            return fallback
+        }
+
+        fun autoEyeColorFor(bodyHex: String): String {
+            val norm = normalizeHexColor(bodyHex, DEFAULT_AVATAR_COLOR)
+            val r = norm.substring(1, 3).toInt(16) / 255.0
+            val g = norm.substring(3, 5).toInt(16) / 255.0
+            val b = norm.substring(5, 7).toInt(16) / 255.0
+            val luma = 0.299 * r + 0.587 * g + 0.114 * b
+            return if (luma < 0.48) "#f8fafc" else "#1b1b1b"
+        }
+
+        fun normalizeAvatar(
+            avatar: BotModeModels.BotAvatarConfig,
+            fallbackColor: String? = null,
+        ): BotModeModels.BotAvatarConfig {
+            val baseFallback = normalizeHexColor(fallbackColor, DEFAULT_AVATAR_COLOR)
+            val color = normalizeHexColor(avatar.color, baseFallback)
+            val eyeColor = normalizeHexColor(avatar.eyeColor, autoEyeColorFor(color))
+            val material = if (avatar.material.trim().equals("fluffy", ignoreCase = true)) "fluffy" else "flat"
+            val yaw = roundDecimals(avatar.yaw.coerceIn(-0.9f, 0.9f), 4)
+            val pitch = roundDecimals(avatar.pitch.coerceIn(-0.6f, 0.6f), 4)
+            val depth = roundDecimals(avatar.depth.coerceIn(0f, 14f), 2)
+            val customTrim = avatar.customJson.trim()
+            val safeCustom = if (customTrim.toByteArray(Charsets.UTF_8).size <= MAX_CUSTOM_JSON_BYTES) customTrim else ""
+            return BotModeModels.BotAvatarConfig(
+                avatarId = normalizeAvatarId(avatar.avatarId),
+                customJson = safeCustom,
+                color = color,
+                eyeColor = eyeColor,
+                material = material,
+                clay = avatar.clay,
+                yaw = yaw,
+                pitch = pitch,
+                orbit = avatar.orbit,
+                badge = avatar.badge,
+                depth = depth,
+                followPointer = avatar.followPointer,
+            )
+        }
+
+        fun parseAvatar(
+            obj: JsonObject?,
+            fallbackColor: String? = null,
+        ): BotModeModels.BotAvatarConfig? {
+            if (obj == null) return null
+            val baseFallback = normalizeHexColor(fallbackColor, DEFAULT_AVATAR_COLOR)
+            val color = normalizeHexColor((obj["color"] as? JsonPrimitive)?.content, baseFallback)
+            val rawEye = (obj["eyeColor"] as? JsonPrimitive)?.content
+            val eyeColor = if (rawEye.isNullOrBlank()) autoEyeColorFor(color) else normalizeHexColor(rawEye, autoEyeColorFor(color))
+            val badgePrim = obj["badge"] as? JsonPrimitive
+            val badge = badgePrim?.booleanOrNull ?: when (badgePrim?.content?.trim()?.lowercase()) {
+                "red", "blue", "true", "1" -> true
+                else -> false
+            }
+            val rawAvatar = BotModeModels.BotAvatarConfig(
+                avatarId = (obj["avatarId"] as? JsonPrimitive)?.content ?: DEFAULT_AVATAR_ID,
+                customJson = (obj["customJson"] as? JsonPrimitive)?.content.orEmpty(),
+                color = color,
+                eyeColor = eyeColor,
+                material = (obj["material"] as? JsonPrimitive)?.content ?: "flat",
+                clay = (obj["clay"] as? JsonPrimitive)?.booleanOrNull ?: true,
+                yaw = (obj["yaw"] as? JsonPrimitive)?.floatOrNull ?: 0f,
+                pitch = (obj["pitch"] as? JsonPrimitive)?.floatOrNull ?: 0f,
+                orbit = (obj["orbit"] as? JsonPrimitive)?.booleanOrNull ?: false,
+                badge = badge,
+                depth = (obj["depth"] as? JsonPrimitive)?.floatOrNull ?: 6f,
+                followPointer = (obj["followPointer"] as? JsonPrimitive)?.booleanOrNull ?: true,
+            )
+            return normalizeAvatar(rawAvatar, fallbackColor = baseFallback)
+        }
+
+        fun avatarToJson(avatar: BotModeModels.BotAvatarConfig): JsonObject {
+            val n = normalizeAvatar(avatar)
+            return buildJsonObject {
+                put("avatarId", n.avatarId)
+                put("customJson", n.customJson)
+                put("color", n.color)
+                put("eyeColor", n.eyeColor)
+                put("material", n.material)
+                put("clay", n.clay)
+                put("yaw", n.yaw.toDouble())
+                put("pitch", n.pitch.toDouble())
+                put("orbit", n.orbit)
+                put("badge", n.badge)
+                put("depth", n.depth.toDouble())
+                put("followPointer", n.followPointer)
+            }
+        }
+
+        /**
+         * 解析 RFC 5987 `Content-Disposition` 响应头中的真实文件名：
+         * 优先 `filename*=UTF-8''...`（支持中文文件名），其次 `filename="..."`。
+         */
+        fun parseContentDispositionFilename(header: String?): String? {
+            if (header.isNullOrBlank()) return null
+            val starMatch = Regex("filename\\*\\s*=\\s*(?:UTF-8|utf-8)''([^;\\r\\n]+)").find(header)
+            if (starMatch != null) {
+                val raw = starMatch.groupValues[1].trim().trim('"')
+                val decoded = runCatching { URLDecoder.decode(raw, "UTF-8") }.getOrDefault(raw)
+                if (decoded.isNotBlank()) return decoded
+            }
+            val plainMatch = Regex("filename\\s*=\\s*\"([^\"]+)\"|filename\\s*=\\s*([^;\\s\\r\\n]+)").find(header)
+            if (plainMatch != null) {
+                val raw = (plainMatch.groupValues[1].ifBlank { plainMatch.groupValues[2] }).trim()
+                if (raw.isNotBlank()) return raw
+            }
+            return null
+        }
+
+        private fun roundDecimals(value: Float, decimals: Int): Float {
+            if (!value.isFinite()) return 0f
+            var factor = 1.0
+            repeat(decimals) { factor *= 10.0 }
+            return ((value * factor).roundToInt() / factor).toFloat()
+        }
+    }
 }

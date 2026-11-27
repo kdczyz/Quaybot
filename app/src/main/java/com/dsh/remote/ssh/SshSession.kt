@@ -230,14 +230,15 @@ class SshSession private constructor(val session: Session) {
             ?.takeIf { it.isNotEmpty() }
     }
 
-    /** 探测远端 loopback 端口是否已监听（端口 0 之前用；复用判断在 bootstrap 里）。 */
-    suspend fun probeLocalPort(remotePort: Int): Boolean {
+    /** 探测远端指定 host:port 是否已监听（复用判断在 bootstrap 里）。 */
+    suspend fun probeLocalPort(remotePort: Int, remoteHost: String = "127.0.0.1"): Boolean {
+        val safeHost = remoteHost.trim().takeIf { it.matches(Regex("^[0-9A-Za-z._-]+$")) } ?: "127.0.0.1"
         // jsch 不暴露裸 direct-tcpip，用 nc/ss 探测更稳
         return runCatching {
             val r = run(
                 "if command -v ss >/dev/null 2>&1; then ss -lnt 2>/dev/null | grep -q \":$remotePort \" && echo OPEN || echo CLOSED; " +
-                    "elif command -v nc >/dev/null 2>&1; then nc -z 127.0.0.1 $remotePort >/dev/null 2>&1 && echo OPEN || echo CLOSED; " +
-                    "else (exec 3<>/dev/tcp/127.0.0.1/$remotePort) 2>/dev/null && echo OPEN || echo CLOSED; fi",
+                    "elif command -v nc >/dev/null 2>&1; then nc -z $safeHost $remotePort >/dev/null 2>&1 && echo OPEN || echo CLOSED; " +
+                    "else (exec 3<>/dev/tcp/$safeHost/$remotePort) 2>/dev/null && echo OPEN || echo CLOSED; fi",
                 8000
             )
             r.stdout.contains("OPEN")

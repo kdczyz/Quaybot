@@ -2,6 +2,7 @@ package com.dsh.remote.ui.screens.chat
 
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.StateFlow
+import com.dsh.remote.gateway.ConnectionKind
 
 // 复刻屏的接口声明：UI 与 remote 数据层之间的契约。
 // 只声明，不实现、不改行为。2026-11-16 09:03 重新核对：本文件是目标契约，
@@ -45,7 +46,9 @@ enum class ChatMode(val label: String) {
 data class ReplicaAccount(
     val name: String,
     val subtitle: String,
-    val status: String = "已连接"
+    val status: String = "已连接",
+    // 连接类型：主机面板据此只给 GATEWAY 主机显示二维码入口
+    val kind: ConnectionKind = ConnectionKind.SSH,
 )
 
 // ---- 旁聊文件夹二级存储：点文件夹头折叠/展开，会话缩进显示 ----
@@ -189,6 +192,8 @@ data class ChatReplicaUiState(
     val activeRoomId: String? = null,
     val openRightSidebarNonce: Int = 0,
     val botModelCatalog: com.dsh.remote.gateway.BotModeModels.BotModelCatalog? = null,
+    val botAvatarCatalog: com.dsh.remote.gateway.BotModeModels.BotAvatarCatalogInfo? = null,
+    val botAvatarSyncing: Boolean = false,
 )
 
 // ---- UI 动作：各叶子组件的回调收拢到这里 ----
@@ -220,6 +225,8 @@ interface ChatReplicaActions {
     fun onSelectMode(mode: ChatMode) {}
     fun onSelectBot(botId: String) {}
     fun onSaveBot(botId: String?, draft: com.dsh.remote.gateway.BotModeModels.BotDraft) {}
+    fun onSaveBotAvatar(botId: String, avatar: com.dsh.remote.gateway.BotModeModels.BotAvatarConfig) {}
+    fun onRandomizeBotAvatar(botId: String) {}
     fun onDeleteBot(botId: String) {}
     fun onStopBot(botId: String) {}
     fun onRefreshBotMode() {}
@@ -243,6 +250,8 @@ interface ChatReplicaActions {
     fun onAccountCollapse() {}
     fun onAccountSelect(index: Int)
     fun onAccountEdit(index: Int) {}
+    /** 主机面板里的二维码按钮：Gateway 类型主机展示完整启动链接二维码。 */
+    fun onAccountShowQr(index: Int) {}
     fun onAddConnection()
     fun onSettingsClick()
     fun onCloseSettings() {}

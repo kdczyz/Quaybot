@@ -100,6 +100,12 @@ dependencies {
     // OkHttp for HTTP + WebSocket with cookie jar
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
 
+    // 二维码：ZXing core 负责编解码，CameraX 负责实时预览与图像分析
+    implementation("com.google.zxing:core:3.5.3")
+    implementation("androidx.camera:camera-camera2:1.3.4")
+    implementation("androidx.camera:camera-lifecycle:1.3.4")
+    implementation("androidx.camera:camera-view:1.3.4")
+
     // JSON
     implementation("org.jetbrains.kotlinx:kotlinx-serialization-json:1.7.2")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.1")

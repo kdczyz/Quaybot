@@ -3,6 +3,56 @@
 > **状态：已交付并在模拟器 + 真实远端服务器（ubuntu@203.0.113.10）端到端验证通过。**
 > SSH 远程网关连接 DSH，可发送任务、接收流式回复、工具调用实时渲染，全部可用。
 
+## 第十七轮更新（2026-11-27）— 产物下载：进度条 + 通知进度 + 一键打开 + 目录自选
+
+四项诉求（进度显示 / 通知进度与完成通知 / 完成后「打开」/ 设置里选下载目录）落在同一个下载内核上，
+新建 `com.dsh.remote.download` 包，履带式改造原有「字节拿全 → 一次性写盘 → 弹 Toast」的老链路。
+
+### 一、下载内核：流式读 + 可观察任务
+
+| 层 | 实现 |
+|---|---|
+| 传输 | `DshRpc.httpCallStreaming()`：OkHttp 响应体按 64KB 分块读，`Accept-Encoding: identity` 保证 `content-length` 与实收字节一致；120ms / 512KB 双阈值节流回调；`content-range` 兜底解析 206 总长。LAN Bridge 分片通道无法增量透传，退化为一跳到底（0 → 100%） |
+| 网关 | `BotModeClient.downloadArtifact(..., onProgress)` / `downloadArtifactsBundle(..., onProgress)`：传 `onProgress` 走流式，不传仍走原 `httpCall`（预览等小文件零改动） |
+| 状态 | `DownloadTaskState`（RUNNING / SAVING / DONE / FAILED + 已收字节 / 总字节 / `SavedDownload`），key 固定为 `artifact:<id>`、`bundle`、`presented:<path>`，UI 与通知共用一份 |
+| 编排 | `GatewayViewModel.startDownloadTask()`：进度回调切主线程写 Compose 状态；字节到齐后置 SAVING，落盘成功置 DONE 并登记可打开句柄；失败置 FAILED。任务表只保留进行中 + 最近 6 条完成态，长期使用不膨胀 |
+
+### 二、通知：进度条 + 完成可点开
+
+`DshNotificationManager` 新增 `dsh_download_progress` 低打扰渠道（无声音、无振动）：
+
+- **进度**：同 key 复用同一通知 ID，`setProgress(100, pct, pct == null)`，未知总长走不确定进度条；`setOnlyAlertOnce + setSilent`，不刷屏不响铃；按百分比变化 / 400ms 时间窗节流；
+- **完成**：同一 ID 收敛为完成态，标题「下载完成：文件名」，正文带保存位置与体积，`setAutoCancel`，**点击通知或「打开」动作按钮都直接 ACTION_VIEW 打开文件**；用户关掉完成通知时自动撤掉进度条；
+- **失败**：收敛为一条可自动消失的失败提示；
+- **总开关尊重**：`NotificationPreferences.enabled` 关闭时一律不弹；`DownloadPreferences.notifyProgress / notifyCompleted` 分别单独可控；
+- **残留清理**：投递过的下载通知 ID 落盘，App 启动时 `clearStaleDownloads()` 清掉上次进程被杀留下的常驻进度条。
+
+### 三、落盘与「打开」：自定义目录优先
+
+`LocalDownloadStore.save()` 三级落盘，全部返回可直接打开的 URI：
+
+1. 设置里选了自定义目录 → SAF（`DocumentsContract.createDocument` + 持久授权），命中 `treeUri` 就写进去；授权失效 / 不可写自动回落并附降级提示；
+2. 图片且开启相册偏好 → `Pictures/DSH`（Android 10+ 走 MediaStore）；
+3. 其余 → 系统 `Download/`（Android 10+ MediaStore，Android 8/9 走公共目录，不可写时退应用专属目录 + FileProvider）。
+
+`FileProvider` 路径补 `Download/`、`Pictures/`、cache/files 根目录，保证低版本保存的文件也能被「打开」。
+打开动作先 ACTION_VIEW（带 `GRANT_READ_URI_PERMISSION`），无可用查看器时退回 `ACTION_SEND` 分享面板。
+
+### 四、UI：进度条 + 打开按钮
+
+| 面 | 改动 |
+|---|---|
+| 网关产物面板 | 行内进度条 + `42% · 1.2 MB / 3.4 MB`，完成后右侧按钮变绿色「打开」；顶部新增下载任务概览（含打包 ZIP），逐条显示进度 / 已保存位置 / 打开 |
+| 产物预览抽屉 | 下载按钮带百分比，抽屉内 4dp 进度条 + 已保存位置；完成后出现绿色「打开文件」，按钮文案转「重新下载」 |
+| 对话交付卡 | 交付文件行显示进度与「已保存 · 路径」，完成后出现「打开」胶囊；预览抽屉同上一行 |
+| 设置 · 系统与存储 | 新增「下载与存储」分组：当前目录展示 + 「选择下载目录 / 更换目录 / 打开目录 / 恢复默认」，外加进度通知、完成通知、图片存相册三个开关；目录选择走 `ACTION_OPEN_DOCUMENT_TREE`，选中即写探针文件验证可写 |
+
+### 五、验证
+
+- `./gradlew :app:testDebugUnitTest --offline`：212 例全绿（新增 `DownloadFormatTest` 11 例：进度换算、字节格式化、文件名清洗、扩展名补齐、可打开判定、任务键稳定性）；
+- `./gradlew :app:assembleDebug --offline`：通过；
+- 本轮无真机/模拟器可用：进度节流、通知 ID 复用、SAF 授权失效回落等路径按代码路径与纯函数单测覆盖，UI 手感待装包复看。
+
 ## 第十六轮更新（2026-11-26 08:30）— 会话栏：进会话贴底 + 「回到底部」箭头
 
 ### 一、进入 / 切换会话必须落在最新内容（原来会停在中段）

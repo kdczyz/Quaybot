@@ -188,7 +188,21 @@ internal fun BotAvatarView(
     LaunchedEffect(avatar) { onReady(avatar != null) }
 
     val scheduler = remember { GrokScheduler() }
-    val frame = remember { mutableStateOf<RenderFrame?>(null) }
+    val frame = remember(animated) {
+        mutableStateOf<RenderFrame?>(
+            if (!animated) {
+                RenderFrame(
+                    body = staticBodyPose(),
+                    rings = expressionRings(AvatarMood.NEUTRAL),
+                    blink = 1f,
+                    look = P2(0f, 0f),
+                    time = 0f,
+                )
+            } else {
+                null
+            },
+        )
+    }
 
     LaunchedEffect(stateKey, animated, lockedMood) {
         scheduler.setState(stateKey, lockedMood)
@@ -253,7 +267,7 @@ internal fun BotAvatarView(
             parsed.bodyPaths.forEach { nc.drawPath(it, bodyPaint) }
 
             // 橡皮泥质感：左上高光 + 右下内阴影（对齐 upstream clay.ts）
-            if (prefs.clay) applyClay(nc, parsed.bodyPaths, bodyColor)
+            if (prefs.clay) applyClay(nc, parsed.bodyPaths)
 
             // 轨道粒子（orbit）：12 色板 accent 色的 6 颗小点绕行
             if (prefs.orbit) drawOrbit(nc, parsed, f.time, stateKey, palette?.accent ?: "#ffaa66")
@@ -279,35 +293,48 @@ private data class RenderFrame(
     val time: Float,
 )
 
-/** 橡皮泥质感：裁剪到身体后叠左上径向高光 + 右下内阴影。 */
-private fun applyClay(canvas: android.graphics.Canvas, bodyPaths: List<Path>, bodyColor: Color) {
+private val clayHighlightPaint: Paint by lazy {
+    Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        shader = RadialGradient(
+            34f,
+            30f,
+            58f,
+            intArrayOf(
+                android.graphics.Color.argb(128, 255, 255, 255),
+                android.graphics.Color.argb(32, 255, 255, 255),
+                android.graphics.Color.TRANSPARENT,
+            ),
+            floatArrayOf(0f, 0.48f, 1f),
+            Shader.TileMode.CLAMP,
+        )
+    }
+}
+
+private val clayShadowPaint: Paint by lazy {
+    Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        shader = RadialGradient(
+            38f,
+            36f,
+            58f,
+            intArrayOf(
+                android.graphics.Color.TRANSPARENT,
+                android.graphics.Color.argb(22, 0, 0, 0),
+                android.graphics.Color.argb(96, 0, 0, 0),
+            ),
+            floatArrayOf(0f, 0.56f, 1f),
+            Shader.TileMode.CLAMP,
+        )
+    }
+}
+
+/** 橡皮泥质感：裁剪到身体后叠左上径向高光 + 右下内阴影（兼容全部 Android API，使用 int[] RadialGradient）。 */
+private fun applyClay(canvas: android.graphics.Canvas, bodyPaths: List<Path>) {
+    if (bodyPaths.isEmpty()) return
     val clip = Path().apply { bodyPaths.forEach { addPath(it) } }
     val layer = canvas.save()
     canvas.clipPath(clip)
-    val hi = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        shader = RadialGradient(
-            34f, 30f, 2f, 42f, 40f, 62f,
-            longArrayOf(
-                android.graphics.Color.argb(120, 255, 255, 255).toLong(),
-                android.graphics.Color.argb(28, 255, 255, 255).toLong(),
-                android.graphics.Color.TRANSPARENT.toLong(),
-            ),
-            floatArrayOf(0f, 0.48f, 1f), Shader.TileMode.CLAMP,
-        )
-    }
-    canvas.drawPaint(hi)
-    val sh = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        shader = RadialGradient(
-            68f, 70f, 4f, 52f, 52f, 60f,
-            longArrayOf(
-                android.graphics.Color.argb(0, 0, 0, 0).toLong(),
-                android.graphics.Color.argb(20, 0, 0, 0).toLong(),
-                android.graphics.Color.argb(92, 0, 0, 0).toLong(),
-            ),
-            floatArrayOf(0f, 0.55f, 1f), Shader.TileMode.CLAMP,
-        )
-    }
-    canvas.drawPaint(sh)
+    canvas.drawPaint(clayHighlightPaint)
+    canvas.drawPaint(clayShadowPaint)
     canvas.restoreToCount(layer)
 }
 
