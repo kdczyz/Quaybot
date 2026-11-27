@@ -120,6 +120,17 @@ import kotlinx.coroutines.withContext
 private val SpringEase = CubicBezierEasing(0.22f, 1f, 0.36f, 1f)
 private const val SpringDurationMs = 260
 
+// ---- 底栏圆形按钮的统一几何口径（`+` / 麦克风 / 发送 / 停止共用）----
+// 折叠态输入卡片高 52dp（上下各 10dp 内边距 + 32dp 文本行），36dp 按钮 + 8dp 底边距
+// 正好落在卡片里、上下各留 8dp；这是「+ 和麦克风同高、同圆心」的唯一解。
+// 之前 `+` 单独用 40dp 却和麦克风共用 8dp 底边距：圆心高出 2dp、顶端只剩 4dp 余量，
+// 圆环被卡片圆角切掉一截，视觉上就是「左侧加号错位 / 顶着上边框」。
+private val ComposerCircleButtonSize = 36.dp
+private val ComposerCircleButtonInset = 8.dp
+// 卡片 52dp 高时 30dp 圆角被钳到 26dp（= 半高，整张卡片成了胶囊）；胶囊左端半圆的弧线
+// 在按钮上下边缘处内收约 7dp。起点内缩给到 10dp，按钮圆才完整落在白卡里、不咬边。
+private val ComposerCircleButtonStartInset = 10.dp
+
 /**
  * 悬浮底部变形输入栏（单容器 + 四角锚点定位 + `/` 指令面板 + 附件预览条 + `+` SVG 多功能面板）。
  */
@@ -542,11 +553,11 @@ internal fun ReplicaInputBar(
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                     modifier = Modifier
                         .align(Alignment.BottomStart)
-                        .padding(start = 8.dp, bottom = 8.dp, end = rightReserveDp)
-                        .graphicsLayer {
-                            translationX = 4.dp.toPx() * expandProgress
-                            translationY = (-2).dp.toPx() * expandProgress
-                        },
+                        .padding(
+                            start = ComposerCircleButtonStartInset,
+                            bottom = ComposerCircleButtonInset,
+                            end = rightReserveDp,
+                        ),
                 ) {
                     AddButton(
                         modelName = modelName,
@@ -641,7 +652,7 @@ internal fun ReplicaInputBar(
                         border = BorderStroke(1.dp, if (altIsSteer) LinkBlue.copy(alpha = 0.45f) else pillBorder),
                         modifier = Modifier
                             .align(Alignment.BottomEnd)
-                            .padding(end = 92.dp, bottom = 11.dp)
+                            .padding(end = 92.dp, bottom = ComposerCircleButtonInset + 1.dp)
                             .height(34.dp)
                             .clip(RoundedCornerShape(18.dp))
                             .clickable { onSendWithMode(input.trim(), altMode) },
@@ -672,7 +683,7 @@ internal fun ReplicaInputBar(
                         border = BorderStroke(1.dp, LinkBlue.copy(alpha = 0.45f)),
                         modifier = Modifier
                             .align(Alignment.BottomEnd)
-                            .padding(end = 56.dp, bottom = 11.dp)
+                            .padding(end = 56.dp, bottom = ComposerCircleButtonInset + 1.dp)
                             .height(34.dp)
                             .clip(RoundedCornerShape(18.dp))
                             .clickable(onClick = onSteerAllQueued),
@@ -701,11 +712,16 @@ internal fun ReplicaInputBar(
                         onClick = {},
                         modifier = Modifier
                             .align(Alignment.BottomEnd)
-                            .padding(end = 8.dp, bottom = 8.dp)
-                            .size(36.dp)
+                            .padding(
+                                end = ComposerCircleButtonInset,
+                                bottom = ComposerCircleButtonInset,
+                            )
+                            .size(ComposerCircleButtonSize)
                             .graphicsLayer {
+                                // 只做横向让位（给发送按钮腾位置），不再做 -2dp 纵向补偿：
+                                // 纵向一律由 padding(bottom = ComposerCircleButtonInset) 统一，
+                                // 否则展开态里麦克风会比 + 高 2dp，又是一种「错位」。
                                 translationX = (-50).dp.toPx() * expandProgress
-                                translationY = (-2).dp.toPx() * expandProgress
                             }
                             .clip(CircleShape)
                             .then(
@@ -729,7 +745,10 @@ internal fun ReplicaInputBar(
                         isLight = isLight,
                         modifier = Modifier
                             .align(Alignment.BottomEnd)
-                            .padding(end = 8.dp, bottom = 8.dp),
+                            .padding(
+                                end = ComposerCircleButtonInset,
+                                bottom = ComposerCircleButtonInset,
+                            ),
                     )
                 } else if (expanded && !hasText && !hasAttachments && isRunning) {
                     StopButton(
@@ -737,7 +756,7 @@ internal fun ReplicaInputBar(
                         isLight = isLight,
                         modifier = Modifier
                             .align(Alignment.BottomEnd)
-                            .padding(end = 12.dp, bottom = 10.dp),
+                            .padding(end = 12.dp, bottom = ComposerCircleButtonInset),
                     )
                 } else if (isRunning && canSend && expanded) {
                     val primarySteer = promptMode == "steer"
@@ -746,7 +765,7 @@ internal fun ReplicaInputBar(
                         color = if (primarySteer) LinkBlue else sendBgColorState.value,
                         modifier = Modifier
                             .align(Alignment.BottomEnd)
-                            .padding(end = 12.dp, bottom = 10.dp)
+                            .padding(end = 12.dp, bottom = ComposerCircleButtonInset)
                             .height(36.dp)
                             .clip(RoundedCornerShape(18.dp))
                             .clickable { onSendWithMode(input.trim(), promptMode) },
@@ -776,8 +795,8 @@ internal fun ReplicaInputBar(
                         enabled = canSend && expanded,
                         modifier = Modifier
                             .align(Alignment.BottomEnd)
-                            .padding(end = 12.dp, bottom = 10.dp)
-                            .size(36.dp)
+                            .padding(end = 12.dp, bottom = ComposerCircleButtonInset)
+                            .size(ComposerCircleButtonSize)
                             .graphicsLayer {
                                 val p = expandProgress
                                 alpha = p
@@ -1016,7 +1035,7 @@ private fun AddButton(
         IconButton(
             onClick = { onMenuExpandedChange(!menuExpanded) },
             modifier = Modifier
-                .size(40.dp)
+                .size(ComposerCircleButtonSize)
                 .clip(CircleShape)
                 .background(btnBg)
                 .border(1.dp, btnBorder, CircleShape),
@@ -1026,7 +1045,7 @@ private fun AddButton(
                 contentDescription = "添加与控制",
                 tint = TextWhite,
                 modifier = Modifier
-                    .size(22.dp)
+                    .size(20.dp)
                     .graphicsLayer { rotationZ = iconRotation },
             )
         }

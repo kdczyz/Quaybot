@@ -28,7 +28,7 @@ import kotlinx.coroutines.flow.StateFlow
 //   真实数据要换成 GatewayChatReplicaDataSource（见 INTERFACE.md 第 5 节）；
 //   onAddConnection / onSettingsClick 独立运行默认空实现，等 remote 的对话框。
 
-// ---- 模式：左侧边栏顶部单按钮，bot / harness 来回切，默认 bot ----
+// ---- 模式：左侧边栏顶部切换按钮，默认 harness（普通对话），点击进入 bot 模式 ----
 enum class ChatMode(val label: String) {
     BOT("bot"),
     HARNESS("harness");
@@ -37,7 +37,7 @@ enum class ChatMode(val label: String) {
 
     companion object {
         fun fromLabel(label: String): ChatMode =
-            if (label == HARNESS.label) HARNESS else BOT
+            if (label == BOT.label) BOT else HARNESS
     }
 }
 
@@ -109,7 +109,7 @@ data class ChatReplicaUiState(
     val input: String = "",
     val showLeftSidebar: Boolean = false,
     val showRightSidebar: Boolean = false,
-    val selectedMode: ChatMode = ChatMode.BOT,
+    val selectedMode: ChatMode = ChatMode.HARNESS,
     val accounts: List<ReplicaAccount> = listOf(
         ReplicaAccount("203.0.113.10", "ARM 服务器"),
         ReplicaAccount("user@example.com", "Google 账号"),
@@ -181,6 +181,14 @@ data class ChatReplicaUiState(
     val runningCommands: List<com.dsh.remote.gateway.LiveSession.RunningCommandItem> = emptyList(),
     // Bot 形象动作信号：全部由 agent 回复轨迹（running / approvals / todos / commands / 队列）投影而来
     val botAvatarSignals: BotAvatarSignals = BotAvatarSignals(),
+    // BOT 模式状态（通过 DSH 网关 /botmode/api/* 同步）
+    val botModeState: com.dsh.remote.gateway.BotModeModels.BotModeSnapshot? = null,
+    val botModeLoading: Boolean = false,
+    val botModeError: String? = null,
+    val activeBotId: String? = null,
+    val activeRoomId: String? = null,
+    val openRightSidebarNonce: Int = 0,
+    val botModelCatalog: com.dsh.remote.gateway.BotModeModels.BotModelCatalog? = null,
 )
 
 // ---- UI 动作：各叶子组件的回调收拢到这里 ----
@@ -209,6 +217,20 @@ interface ChatReplicaActions {
     fun onPermissionClick() {}
     fun onLoadOlderHistory() {}
     fun onModeToggle()
+    fun onSelectMode(mode: ChatMode) {}
+    fun onSelectBot(botId: String) {}
+    fun onSaveBot(botId: String?, draft: com.dsh.remote.gateway.BotModeModels.BotDraft) {}
+    fun onDeleteBot(botId: String) {}
+    fun onStopBot(botId: String) {}
+    fun onRefreshBotMode() {}
+    fun onSelectRoom(roomId: String) {}
+    fun onSaveRoom(roomId: String?, draft: com.dsh.remote.gateway.BotModeModels.BotRoomDraft) {}
+    fun onDeleteRoom(roomId: String) {}
+    fun onControlRoom(roomId: String, action: String) {}
+    fun onDecideBotApproval(approvalId: String, decision: String) {}
+    fun onDecideBotQuestion(questionId: String, answers: kotlinx.serialization.json.JsonObject) {}
+    fun onDecideBotScreenHelp(helpId: String, decision: String, note: String) {}
+    fun onTakeoverBotScreen(botId: String) {}
     fun onNewSession()
     fun onCloseSidebar()
     fun onFolderToggle(folderId: String)

@@ -1,4 +1,4 @@
-# DSH Remote（Android）
+# QuayBot（Android）
 
 用手机接管自己的 **DeepSeek Harness（DSH）** 实例：通过 SSH 隧道或 Gateway 直连，复刻官方对话页的会话、流式回复、工具轨迹、交互卡片、设置与插件管理。
 
@@ -14,7 +14,7 @@
 - **输入**：附件/图片上传、排队与插话（steer）、斜杠命令、模型与思考深度、权限预设
 - **设置**：DSH `settings/describe` 的 Schemastery schema 动态渲染；模型发现、凭据、插件市场、账号登录
 - **宿主能力**：目录浏览/建目录（`directoryPicker` 或桌面版终端降级）、后台作业看板、主机资源监控
-- **Bot 形象**：对话页顶部居中**完全透明悬浮**的 bot 形象（下方实时轨迹胶囊，展示调用工具/思考/排队/等待确认与连接/重试通知）（形象与表情/动作取自 Desktop/Image-bot（Avatar Forge），**Compose 原生绘制、不依赖 WebView**，并**自动轮询 16 种表情**）：待机呼吸漂浮 + 随机眨眼 + 随机小动作（左右看/点头/歪头/弹跳/拉伸/开心），并随 agent 回复轨迹切换思考/执行/等待确认/完成状态；支持内置画廊、配色 / 材质 / 体积自定义与导入自定义形象 JSON
+- **Bot 形象**：对话页顶部居中**完全透明悬浮**的 bot 形象（下方实时轨迹胶囊，展示调用工具/思考/排队/等待确认与连接/重试通知）（形象与表情/动作取自 Desktop/Image-bot（Avatar Forge），**Compose 原生绘制、不依赖 WebView**，并**自动轮询 Grok 引擎 15 种表情（48 点眼环 + 弹簧形变）**）：待机呼吸漂浮 + 随机眨眼 + 随机小动作（左右看/点头/歪头/弹跳/拉伸/开心），并随 agent 回复轨迹切换思考/执行/等待确认/完成状态；支持内置画廊、配色 / 材质 / 体积自定义与导入自定义形象 JSON
 - **Markdown**：表格、代码高亮、Callout、折叠块、Mermaid、KaTeX（全部离线资源）
 
 ## 架构
@@ -101,7 +101,7 @@ keyPassword=...
 
 - `docs/DELIVERY.md`：逐轮故障复盘（真机日志 → 根因 → 修法）
 - `docs/BUILD.md`：构建与部署
-- `docs/BOT-AVATAR.md`：Bot 形象模块（open-bot-avatar 集成、轨迹→动作映射、重新生成）
+- `docs/BOT-AVATAR.md`：Bot 形象模块（Image-bot / Grok 引擎、48 点眼环、轨迹→动作映射、重新生成）
 - `tools/`：`build-bot-avatar-bundle.sh` / `gen-bot-avatar-catalog.mjs` 等资源再生成脚本
 - `docs/SESSION-MENU-API-MAPPING.md` / `SETTINGS-API-MAPPING.md`：协议映射
 - `server/`：远端初始化脚本、launchd/systemd、Caddyfile

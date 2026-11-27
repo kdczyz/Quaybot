@@ -43,6 +43,7 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.lifecycle.viewmodel.compose.viewModel
+import com.dsh.remote.gateway.BotModeModels
 import com.dsh.remote.gateway.ConnectionKind
 import com.dsh.remote.gateway.ConnectionTester
 import com.dsh.remote.gateway.detectConnectionKind
@@ -56,6 +57,7 @@ import com.dsh.remote.ui.screens.chat.BgBlack
 import com.dsh.remote.ui.screens.chat.BorderLight
 import com.dsh.remote.ui.screens.chat.BotAvatarModuleReservedHeight
 import com.dsh.remote.ui.screens.chat.BotAvatarSignals
+import com.dsh.remote.ui.screens.chat.BotVirtualScreenSidebar
 import com.dsh.remote.ui.screens.chat.ChatMode
 import com.dsh.remote.ui.screens.chat.ChatReplicaActions
 import com.dsh.remote.ui.screens.chat.ChatReplicaUiState
@@ -100,6 +102,16 @@ fun GatewayApp(vm: GatewayViewModel = viewModel()) {
     var editingEntry by remember { mutableStateOf<GatewayEntry?>(null) }
 
     var cameraOutputUri by remember { mutableStateOf<android.net.Uri?>(null) }
+    var botScreenUploadBotId by remember { mutableStateOf<String?>(null) }
+    val pickBotScreenFileLauncher = androidx.activity.compose.rememberLauncherForActivityResult(
+        androidx.activity.result.contract.ActivityResultContracts.OpenDocument(),
+    ) { uri ->
+        val bid = botScreenUploadBotId
+        botScreenUploadBotId = null
+        if (uri != null && !bid.isNullOrBlank()) {
+            vm.uploadUriToBotScreen(bid, uri)
+        }
+    }
     val pickAlbumLauncher = androidx.activity.compose.rememberLauncherForActivityResult(
         androidx.activity.result.contract.ActivityResultContracts.PickMultipleVisualMedia(5),
     ) { uris ->
@@ -201,7 +213,10 @@ fun GatewayApp(vm: GatewayViewModel = viewModel()) {
                 }
             }
         }
-        var selectedMode by remember(live) { mutableStateOf(ChatMode.BOT) }
+        val selectedMode = vm.selectedMode
+        val botModeState = vm.botModeState
+        val activeBot = vm.activeBot()
+        val activeRoom = vm.activeRoom()
         var selectedAccount by remember(live) {
             mutableStateOf(
                 vm.registry.entries.indexOfFirst { it.name == vm.activeEntryName }.coerceAtLeast(0)
@@ -393,20 +408,36 @@ fun GatewayApp(vm: GatewayViewModel = viewModel()) {
                     onSendWithMode(text, null)
                 }
                 override fun onSendWithMode(text: String, modeOverride: String?) {
-                    val dispatched = vm.sendComposerInput(
-                        rawText = text,
-                        onPickFile = launchFiles,
-                        onOpenModel = {
-                            vm.loadModelCatalog()
-                            showModelPicker = true
-                        },
-                        onOpenPermission = {
-                            vm.loadModelCatalog()
-                            showPermissionPicker = true
-                        },
-                        onOpenFeedback = { showFeedbackDialog = true },
-                        modeOverride = modeOverride,
-                    )
+                    val dispatched = if (vm.selectedMode == ChatMode.BOT) {
+                        vm.sendBotMessage(
+                            rawText = text,
+                            onPickFile = launchFiles,
+                            onOpenModel = {
+                                vm.loadModelCatalog()
+                                showModelPicker = true
+                            },
+                            onOpenPermission = {
+                                vm.loadModelCatalog()
+                                showPermissionPicker = true
+                            },
+                            onOpenFeedback = { showFeedbackDialog = true },
+                        )
+                    } else {
+                        vm.sendComposerInput(
+                            rawText = text,
+                            onPickFile = launchFiles,
+                            onOpenModel = {
+                                vm.loadModelCatalog()
+                                showModelPicker = true
+                            },
+                            onOpenPermission = {
+                                vm.loadModelCatalog()
+                                showPermissionPicker = true
+                            },
+                            onOpenFeedback = { showFeedbackDialog = true },
+                            modeOverride = modeOverride,
+                        )
+                    }
                     if (dispatched) input = ""
                 }
                 override fun onPromptModeToggle() { vm.togglePromptMode() }
@@ -423,7 +454,9 @@ fun GatewayApp(vm: GatewayViewModel = viewModel()) {
                 override fun onExecuteSlashCommand(line: String) { vm.executeSlashCommand(line) }
                 override fun onSlashMenuOpen() { vm.refreshSlashCatalog() }
                 override fun onOpenFeedback() { showFeedbackDialog = true }
-                override fun onCancel() { vm.cancelRun() }
+                override fun onCancel() {
+                    if (vm.selectedMode == ChatMode.BOT) vm.cancelBotRun() else vm.cancelRun()
+                }
                 override fun onModelClick() {
                     vm.loadModelCatalog()
                     showModelPicker = true
@@ -435,7 +468,56 @@ fun GatewayApp(vm: GatewayViewModel = viewModel()) {
                 override fun onLoadOlderHistory() {
                     scope.launch { runCatching { live.loadMoreHistory() } }
                 }
-                override fun onModeToggle() { selectedMode = selectedMode.toggle() }
+                override fun onModeToggle() { vm.toggleChatMode() }
+                override fun onSelectMode(mode: ChatMode) {
+                    accountPanelExpanded = false
+                    showSettings = false
+                    vm.setChatMode(mode)
+                }
+                override fun onSelectBot(botId: String) {
+                    accountPanelExpanded = false
+                    showSettings = false
+                    vm.selectBot(botId)
+                }
+                override fun onSaveBot(botId: String?, draft: BotModeModels.BotDraft) {
+                    vm.saveBot(botId, draft)
+                }
+                override fun onDeleteBot(botId: String) {
+                    vm.deleteBot(botId)
+                }
+                override fun onStopBot(botId: String) {
+                    vm.cancelBotRun()
+                }
+                override fun onRefreshBotMode() {
+                    vm.refreshBotMode()
+                    vm.refreshBotModels(force = true)
+                }
+                override fun onSelectRoom(roomId: String) {
+                    accountPanelExpanded = false
+                    showSettings = false
+                    vm.selectRoom(roomId)
+                }
+                override fun onSaveRoom(roomId: String?, draft: BotModeModels.BotRoomDraft) {
+                    vm.saveRoom(roomId, draft)
+                }
+                override fun onDeleteRoom(roomId: String) {
+                    vm.deleteRoom(roomId)
+                }
+                override fun onControlRoom(roomId: String, action: String) {
+                    vm.controlRoom(roomId, action)
+                }
+                override fun onDecideBotApproval(approvalId: String, decision: String) {
+                    vm.decideBotApproval(approvalId, decision)
+                }
+                override fun onDecideBotQuestion(questionId: String, answers: kotlinx.serialization.json.JsonObject) {
+                    vm.decideBotQuestion(questionId, answers)
+                }
+                override fun onDecideBotScreenHelp(helpId: String, decision: String, note: String) {
+                    vm.decideBotScreenHelp(helpId, decision, note)
+                }
+                override fun onTakeoverBotScreen(botId: String) {
+                    vm.takeoverBotScreen(botId)
+                }
                 override fun onNewSession() {
                     accountPanelExpanded = false
                     showSettings = false
@@ -580,7 +662,7 @@ fun GatewayApp(vm: GatewayViewModel = viewModel()) {
             permissionLabel = permissionLabelFor(permission),
             currentSessionId = sessionId,
             switchingSessionId = vm.switchingSessionId,
-            isRunning = running,
+            isRunning = running || (selectedMode == ChatMode.BOT && (activeBot?.running == true || activeRoom?.running == true)),
             connectionBannerText = vm.connectionBannerText,
             connectionBannerBusy = vm.connectionBannerBusy,
             connectionBannerSuccess = vm.connectionBannerSuccess,
@@ -605,6 +687,13 @@ fun GatewayApp(vm: GatewayViewModel = viewModel()) {
             todos = todos,
             runningCommands = runningCommands,
             botAvatarSignals = botAvatarSignals,
+            botModeState = botModeState,
+            botModeLoading = vm.botModeLoading,
+            botModeError = vm.botModeError,
+            activeBotId = vm.activeBotId,
+            activeRoomId = vm.activeRoomId,
+            openRightSidebarNonce = vm.openRightSidebarNonce,
+            botModelCatalog = vm.botModelCatalog,
         )
         // 消息区与轨迹侧栏分别按需订阅 live.itemsFlow 与 live.usageFlow：流式吐字期间不再牵动顶栏/左栏/输入栏重组
         ChatReplicaScreen(
@@ -634,43 +723,83 @@ fun GatewayApp(vm: GatewayViewModel = viewModel()) {
                 )
             },
             rightSidebarContent = {
-                val usage by live.usageFlow.collectAsState()
-                val traceItemsList by live.itemsFlow.collectAsState()
-                val sidebarMoving = LocalSidebarMoving.current
-                var traceEvents by remember(live, sessionId) {
-                    mutableStateOf<List<com.dsh.remote.gateway.ChatTranscript.Event>>(emptyList())
-                }
-                LaunchedEffect(traceItemsList, sessionId, sidebarMoving) {
-                    if (sidebarMoving && traceEvents.isNotEmpty()) return@LaunchedEffect
-                    traceEvents = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
-                        live.rawEventsSnapshot()
+                if (selectedMode == ChatMode.BOT) {
+                    val screensMap = botModeState?.screens.orEmpty()
+                    val activeScreen = activeBot?.let { screensMap[it.id] }
+                    BotVirtualScreenSidebar(
+                        bot = activeBot,
+                        screen = activeScreen,
+                        screenGateway = botModeState?.screenGateway ?: BotModeModels.BotScreenGatewayInfo(),
+                        routines = botModeState?.routines.orEmpty(),
+                        screenFiles = vm.botScreenFiles,
+                        screenHelps = botModeState?.screenHelps.orEmpty(),
+                        approvals = botModeState?.approvals.orEmpty(),
+                        actionBusy = vm.botScreenActionBusy,
+                        errorMessage = vm.botScreenError,
+                        fetchPreview = { botId, cached -> vm.fetchBotScreenPreview(botId, cached) },
+                        onStartScreen = { vm.startBotScreen(it) },
+                        onFreezeScreen = { vm.freezeBotScreen(it) },
+                        onThawScreen = { vm.thawBotScreen(it) },
+                        onTakeoverScreen = { vm.takeoverBotScreen(it) },
+                        onReleaseScreen = { vm.releaseBotScreen(it) },
+                        onBrakeScreen = { vm.brakeBotScreen(it) },
+                        onSendScreenInput = { botId, inp -> vm.sendBotScreenInput(botId, inp) },
+                        onRefreshFiles = { vm.refreshBotScreenFiles(it) },
+                        onPickUploadFile = { botId ->
+                            botScreenUploadBotId = botId
+                            pickBotScreenFileLauncher.launch(arrayOf("*/*"))
+                        },
+                        onDownloadFile = { botId, name -> vm.downloadAndShareBotScreenFile(botId, name) },
+                        onDeleteFile = { botId, name -> vm.deleteBotScreenFile(botId, name) },
+                        onSaveRoutine = { bid, n, c, p -> vm.saveBotRoutine(bid, n, c, p) },
+                        onToggleRoutine = { rid, en -> vm.toggleBotRoutine(rid, en) },
+                        onRunRoutine = { rid -> vm.runBotRoutine(rid) },
+                        onDeleteRoutine = { rid -> vm.deleteBotRoutine(rid) },
+                        onDecideScreenHelp = { hid, dec, note -> vm.decideBotScreenHelp(hid, dec, note) },
+                        onDecideApproval = { aid, dec -> vm.decideBotApproval(aid, dec) },
+                        onRefreshBotMode = { vm.refreshBotMode() },
+                        autoOpenFullscreen = vm.pendingAutoFullscreenScreen,
+                        onConsumedAutoFullscreen = { vm.consumeAutoFullscreenScreen() },
+                    )
+                } else {
+                    val usage by live.usageFlow.collectAsState()
+                    val traceItemsList by live.itemsFlow.collectAsState()
+                    val sidebarMoving = LocalSidebarMoving.current
+                    var traceEvents by remember(live, sessionId) {
+                        mutableStateOf<List<com.dsh.remote.gateway.ChatTranscript.Event>>(emptyList())
                     }
+                    LaunchedEffect(traceItemsList, sessionId, sidebarMoving) {
+                        if (sidebarMoving && traceEvents.isNotEmpty()) return@LaunchedEffect
+                        traceEvents = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
+                            live.rawEventsSnapshot()
+                        }
+                    }
+                    ReplicaRightSidebar(
+                        events = traceEvents,
+                        items = traceItemsList,
+                        hasMoreHistory = live.transcript.hasMoreHistory,
+                        onLoadOlderHistory = { actions.onLoadOlderHistory() },
+                        turns = usage?.turns ?: (summaries.firstOrNull { it.sessionId == sessionId }?.turns ?: 0),
+                        steps = usage?.steps ?: traceItemsList.size,
+                        speedText = usage?.speedText,
+                        cacheHitText = usage?.cacheHitText,
+                        totalText = usage?.totalText,
+                        usageStats = usage,
+                        activeContextWindow = activeContextWindow,
+                        selectedTab = vm.rightSidebarTab,
+                        onSelectTab = { vm.updateRightSidebarTab(it) },
+                        anchorTurn = chatScrollAnchor.turn,
+                        anchorSeq = chatScrollAnchor.seq,
+                        hasSshHost = live.hasSshHost,
+                        hostLabel = vm.activeEntryName,
+                        hostHome = live.hostHome,
+                        hostRemoteUrl = live.remoteBaseUrl ?: live.hostHeader,
+                        sessionCwd = live.sessionCwd,
+                        onSampleRemoteHostStats = { needInitialDelta ->
+                            live.sampleRemoteHostStatsOutput(needInitialDelta)
+                        },
+                    )
                 }
-                ReplicaRightSidebar(
-                    events = traceEvents,
-                    items = traceItemsList,
-                    hasMoreHistory = live.transcript.hasMoreHistory,
-                    onLoadOlderHistory = { actions.onLoadOlderHistory() },
-                    turns = usage?.turns ?: (summaries.firstOrNull { it.sessionId == sessionId }?.turns ?: 0),
-                    steps = usage?.steps ?: traceItemsList.size,
-                    speedText = usage?.speedText,
-                    cacheHitText = usage?.cacheHitText,
-                    totalText = usage?.totalText,
-                    usageStats = usage,
-                    activeContextWindow = activeContextWindow,
-                    selectedTab = vm.rightSidebarTab,
-                    onSelectTab = { vm.updateRightSidebarTab(it) },
-                    anchorTurn = chatScrollAnchor.turn,
-                    anchorSeq = chatScrollAnchor.seq,
-                    hasSshHost = live.hasSshHost,
-                    hostLabel = vm.activeEntryName,
-                    hostHome = live.hostHome,
-                    hostRemoteUrl = live.remoteBaseUrl ?: live.hostHeader,
-                    sessionCwd = live.sessionCwd,
-                    onSampleRemoteHostStats = { needInitialDelta ->
-                        live.sampleRemoteHostStatsOutput(needInitialDelta)
-                    },
-                )
             },
         ) { listState, bottomPadding ->
             val workspaceChoices = remember(workspaceState, summaries, live.sessionCwd) {
@@ -726,6 +855,20 @@ fun GatewayApp(vm: GatewayViewModel = viewModel()) {
                 hostDirectoryError = vm.hostDirectoryError,
                 onBrowseHostDirectory = { vm.loadHostDirectories(it) },
                 onCreateHostDirectory = { p, n -> vm.createHostDirectoryAndEnter(p, n) },
+                isBotMode = selectedMode == ChatMode.BOT,
+                activeBot = activeBot,
+                activeRoom = activeRoom,
+                botScreenHelps = botModeState?.screenHelps.orEmpty(),
+                botApprovals = botModeState?.approvals.orEmpty(),
+                botQuestions = botModeState?.questions.orEmpty(),
+                onDecideBotScreenHelp = { hid, dec, note -> vm.decideBotScreenHelp(hid, dec, note) },
+                onDecideBotApproval = { aid, dec -> vm.decideBotApproval(aid, dec) },
+                onDecideBotQuestion = { qid, ans -> vm.decideBotQuestion(qid, ans) },
+                onOpenVirtualScreenTakeover = { botId ->
+                    vm.takeoverBotScreen(botId)
+                    vm.requestOpenRightSidebar(autoFullscreen = true)
+                },
+                onControlRoom = { rid, act -> vm.controlRoom(rid, act) },
             )
         }
         // 权限选择器：优先使用服务端 permissionPresets/catalog
@@ -795,7 +938,7 @@ fun GatewayApp(vm: GatewayViewModel = viewModel()) {
 
     // 尚未完成建连（冷启动自动重连中 / 重试 / 无设备）：同样直接停留在主聊天界面，设置仍在左侧边栏内原位替换展开
     var offlineInput by remember { mutableStateOf("") }
-    var offlineMode by remember { mutableStateOf(ChatMode.BOT) }
+    var offlineMode by remember { mutableStateOf(ChatMode.HARNESS) }
     var offlineAccountExpanded by remember { mutableStateOf(false) }
     val selectedIdx = vm.registry.entries.indexOfFirst { it.name == vm.activeEntryName }.coerceAtLeast(0)
     val offlineAccounts = remember(vm.registry, vm.activeEntryName, vm.connectionBannerBusy, vm.connectionBannerError) {
@@ -835,6 +978,8 @@ fun GatewayApp(vm: GatewayViewModel = viewModel()) {
                 offlineInput = ""
             }
             override fun onModeToggle() { offlineMode = offlineMode.toggle() }
+            override fun onSelectMode(mode: ChatMode) { offlineMode = mode }
+            override fun onRefreshBotMode() { vm.retryConnection() }
             override fun onNewSession() { offlineAccountExpanded = false }
             override fun onCloseSidebar() { offlineAccountExpanded = false }
             override fun onFolderToggle(folderId: String) {}
@@ -921,6 +1066,40 @@ fun GatewayApp(vm: GatewayViewModel = viewModel()) {
                 onOpenKeyManager = { showKeyManager = true },
             )
         },
+        rightSidebarContent = if (offlineMode == ChatMode.BOT) {
+            {
+                BotVirtualScreenSidebar(
+                    bot = null,
+                    screen = null,
+                    screenGateway = BotModeModels.BotScreenGatewayInfo(),
+                    routines = emptyList(),
+                    screenFiles = emptyList(),
+                    screenHelps = emptyList(),
+                    approvals = emptyList(),
+                    actionBusy = false,
+                    errorMessage = null,
+                    fetchPreview = { _, _ -> Result.failure(IllegalStateException("未连接网关")) },
+                    onStartScreen = {},
+                    onFreezeScreen = {},
+                    onThawScreen = {},
+                    onTakeoverScreen = {},
+                    onReleaseScreen = {},
+                    onBrakeScreen = {},
+                    onSendScreenInput = { _, _ -> },
+                    onRefreshFiles = {},
+                    onPickUploadFile = {},
+                    onDownloadFile = { _, _ -> },
+                    onDeleteFile = { _, _ -> },
+                    onSaveRoutine = { _, _, _, _ -> },
+                    onToggleRoutine = { _, _ -> },
+                    onRunRoutine = {},
+                    onDeleteRoutine = {},
+                    onDecideScreenHelp = { _, _, _ -> },
+                    onDecideApproval = { _, _ -> },
+                    onRefreshBotMode = { vm.retryConnection() },
+                )
+            }
+        } else null,
     ) { _, bottomPadding ->
         Box(
             contentAlignment = Alignment.Center,

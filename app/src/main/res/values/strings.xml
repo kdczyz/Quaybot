@@ -1,5 +1,5 @@
 <resources>
-    <string name="app_name">DSH Remote</string>
+    <string name="app_name">QuayBot</string>
     <string name="gateway_list_title">网关</string>
     <string name="add_ssh_connection">添加 SSH 连接</string>
     <string name="add_gateway_connection">添加 Remote Gateway</string>

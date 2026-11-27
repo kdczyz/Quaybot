@@ -14,5 +14,5 @@ dependencyResolutionManagement {
     }
 }
 
-rootProject.name = "DshRemote"
+rootProject.name = "QuayBot"
 include(":app")

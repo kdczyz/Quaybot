@@ -1,0 +1,14 @@
+{
+  "version": 1,
+  "id": "shape-circle",
+  "name": "Circle",
+  "body": {
+    "path": "M11 50A39 39 0 1 1 89 50A39 39 0 1 1 11 50Z"
+  },
+  "eyes": {
+    "x": 50,
+    "y": 48,
+    "spacing": 18,
+    "scale": 1.15
+  }
+}

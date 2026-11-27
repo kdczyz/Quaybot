@@ -10,5 +10,6 @@ build/
 .kotlin/
 dist/
 *.pkg
+.buildlogs/
 # OS
 .DS_Store

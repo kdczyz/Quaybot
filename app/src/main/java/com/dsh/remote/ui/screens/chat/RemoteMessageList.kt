@@ -123,6 +123,17 @@ internal fun RemoteMessageList(
     onBrowseHostDirectory: (String?) -> Unit = {},
     onCreateHostDirectory: (parentPath: String, name: String) -> Unit = { _, _ -> },
     sidebarMoving: Boolean = com.dsh.remote.ui.screens.LocalSidebarMoving.current,
+    isBotMode: Boolean = false,
+    activeBot: com.dsh.remote.gateway.BotModeModels.BotInfo? = null,
+    activeRoom: com.dsh.remote.gateway.BotModeModels.BotRoomInfo? = null,
+    botScreenHelps: List<com.dsh.remote.gateway.BotModeModels.BotScreenHelp> = emptyList(),
+    botApprovals: List<com.dsh.remote.gateway.BotModeModels.BotApproval> = emptyList(),
+    botQuestions: List<com.dsh.remote.gateway.BotModeModels.BotQuestion> = emptyList(),
+    onDecideBotScreenHelp: (helpId: String, decision: String, note: String) -> Unit = { _, _, _ -> },
+    onDecideBotApproval: (approvalId: String, decision: String) -> Unit = { _, _ -> },
+    onDecideBotQuestion: (questionId: String, answers: kotlinx.serialization.json.JsonObject) -> Unit = { _, _ -> },
+    onOpenVirtualScreenTakeover: (botId: String) -> Unit = {},
+    onControlRoom: (roomId: String, action: String) -> Unit = { _, _ -> },
 ) {
     val uiPrefs = DshTheme.prefs
     val textSp = DshTheme.textFontSizeSp
@@ -185,6 +196,17 @@ internal fun RemoteMessageList(
                 onBrowseHostDirectory = onBrowseHostDirectory,
                 onCreateHostDirectory = onCreateHostDirectory,
                 sidebarMoving = sidebarMoving,
+                isBotMode = isBotMode,
+                activeBot = activeBot,
+                activeRoom = activeRoom,
+                botScreenHelps = botScreenHelps,
+                botApprovals = botApprovals,
+                botQuestions = botQuestions,
+                onDecideBotScreenHelp = onDecideBotScreenHelp,
+                onDecideBotApproval = onDecideBotApproval,
+                onDecideBotQuestion = onDecideBotQuestion,
+                onOpenVirtualScreenTakeover = onOpenVirtualScreenTakeover,
+                onControlRoom = onControlRoom,
             )
         }
     }
@@ -218,6 +240,17 @@ private fun RemoteMessageListContent(
     onBrowseHostDirectory: (String?) -> Unit = {},
     onCreateHostDirectory: (parentPath: String, name: String) -> Unit = { _, _ -> },
     sidebarMoving: Boolean = com.dsh.remote.ui.screens.LocalSidebarMoving.current,
+    isBotMode: Boolean = false,
+    activeBot: com.dsh.remote.gateway.BotModeModels.BotInfo? = null,
+    activeRoom: com.dsh.remote.gateway.BotModeModels.BotRoomInfo? = null,
+    botScreenHelps: List<com.dsh.remote.gateway.BotModeModels.BotScreenHelp> = emptyList(),
+    botApprovals: List<com.dsh.remote.gateway.BotModeModels.BotApproval> = emptyList(),
+    botQuestions: List<com.dsh.remote.gateway.BotModeModels.BotQuestion> = emptyList(),
+    onDecideBotScreenHelp: (helpId: String, decision: String, note: String) -> Unit = { _, _, _ -> },
+    onDecideBotApproval: (approvalId: String, decision: String) -> Unit = { _, _ -> },
+    onDecideBotQuestion: (questionId: String, answers: kotlinx.serialization.json.JsonObject) -> Unit = { _, _ -> },
+    onOpenVirtualScreenTakeover: (botId: String) -> Unit = {},
+    onControlRoom: (roomId: String, action: String) -> Unit = { _, _ -> },
 ) {
     val rawItems by live.itemsFlow.collectAsState()
     var frozenItems by remember(live) { mutableStateOf(rawItems) }
@@ -234,6 +267,33 @@ private fun RemoteMessageListContent(
     var previewPresented by remember(live, activeSessionId) { mutableStateOf<DshDeliverables.PresentedFile?>(null) }
     var previewDiffTarget by remember(live, activeSessionId) { mutableStateOf<Triple<Int, Int, DshDeliverables.ChangedFile>?>(null) }
     val msgScope = rememberCoroutineScope()
+
+    if (isBotMode && activeRoom != null) {
+        val roomHelps = remember(botScreenHelps, activeRoom.id) {
+            botScreenHelps.filter { it.roomId == activeRoom.id || it.botId in activeRoom.memberIds }
+        }
+        val roomApprovals = remember(botApprovals, activeRoom.id) {
+            botApprovals.filter { it.roomId == activeRoom.id }
+        }
+        val roomQuestions = remember(botQuestions, activeRoom.id) {
+            botQuestions.filter { it.roomId == activeRoom.id }
+        }
+        BotRoomTranscriptView(
+            room = activeRoom,
+            helps = roomHelps,
+            approvals = roomApprovals,
+            questions = roomQuestions,
+            light = light,
+            contentPadding = contentPadding,
+            modifier = modifier,
+            onDecideScreenHelp = onDecideBotScreenHelp,
+            onDecideApproval = onDecideBotApproval,
+            onDecideQuestion = onDecideBotQuestion,
+            onOpenVirtualScreenTakeover = onOpenVirtualScreenTakeover,
+            onControlRoom = onControlRoom,
+        )
+        return
+    }
 
     val flowEntries = remember(items, running, transcriptView, foldedReplies) {
         DshChatModel.buildFlowEntries(items, running, transcriptView, foldedReplies)
@@ -460,22 +520,29 @@ private fun RemoteMessageListContent(
     }
 
     if (flowEntries.isEmpty() && !running && cards.isEmpty() && approvals.isEmpty()) {
-        DshEmptyHero(
-            sessionReady = activeSessionId.isNotBlank(),
-            cwd = live.sessionCwd,
-            light = light,
-            workspaces = workspaces,
-            agentPresets = agentPresets,
-            selectedPresetId = selectedPresetId,
-            onSelectWorkspace = onSelectWorkspace,
-            onSelectPreset = onSelectPreset,
-            hostDirectoryListing = hostDirectoryListing,
-            hostDirectoryLoading = hostDirectoryLoading,
-            hostDirectoryError = hostDirectoryError,
-            onBrowseHostDirectory = onBrowseHostDirectory,
-            onCreateHostDirectory = onCreateHostDirectory,
-            modifier = modifier.padding(contentPadding),
-        )
+        if (isBotMode) {
+            BotEmptyHero(
+                bot = activeBot,
+                modifier = modifier.padding(contentPadding),
+            )
+        } else {
+            DshEmptyHero(
+                sessionReady = activeSessionId.isNotBlank(),
+                cwd = live.sessionCwd,
+                light = light,
+                workspaces = workspaces,
+                agentPresets = agentPresets,
+                selectedPresetId = selectedPresetId,
+                onSelectWorkspace = onSelectWorkspace,
+                onSelectPreset = onSelectPreset,
+                hostDirectoryListing = hostDirectoryListing,
+                hostDirectoryLoading = hostDirectoryLoading,
+                hostDirectoryError = hostDirectoryError,
+                onBrowseHostDirectory = onBrowseHostDirectory,
+                onCreateHostDirectory = onCreateHostDirectory,
+                modifier = modifier.padding(contentPadding),
+            )
+        }
         return
     }
 
@@ -605,6 +672,36 @@ private fun RemoteMessageListContent(
                 onAct = { verb -> onCardAct(card.callId, verb) },
                 light = light,
             )
+        }
+
+        if (isBotMode && activeBot != null) {
+            val activeBotHelps = botScreenHelps.filter { it.botId == activeBot.id && it.roomId.isBlank() }
+            val activeBotApprovals = botApprovals.filter { it.botId == activeBot.id && it.roomId.isBlank() }
+            val activeBotQuestions = botQuestions.filter { it.botId == activeBot.id && it.roomId.isBlank() }
+
+            itemsIndexed(activeBotHelps, key = { idx, h -> "bot-help-${h.id}#$idx" }) { _, help ->
+                BotScreenHelpSessionCard(
+                    help = help,
+                    light = light,
+                    onOpenTakeover = { onOpenVirtualScreenTakeover(help.botId) },
+                    onRelease = { note -> onDecideBotScreenHelp(help.id, "release", note) },
+                    onCancel = { note -> onDecideBotScreenHelp(help.id, "cancel", note) },
+                )
+            }
+            itemsIndexed(activeBotApprovals, key = { idx, ap -> "bot-ap-${ap.id}#$idx" }) { _, ap ->
+                BotApprovalSessionCard(
+                    approval = ap,
+                    light = light,
+                    onDecide = { dec -> onDecideBotApproval(ap.id, dec) },
+                )
+            }
+            itemsIndexed(activeBotQuestions, key = { idx, q -> "bot-q-${q.id}#$idx" }) { _, q ->
+                BotQuestionSessionCard(
+                    question = q,
+                    light = light,
+                    onSubmit = { answers -> onDecideBotQuestion(q.id, answers) },
+                )
+            }
         }
     }
 
@@ -1319,6 +1416,528 @@ private fun MarkdownBlock(text: String, streaming: Boolean) {
         Column(Modifier.fillMaxWidth()) {
             MarkdownBody(text, streaming = streaming)
             if (streaming) Text("▍", color = MaterialTheme.colorScheme.primary, fontSize = 15.sp)
+        }
+    }
+}
+
+@Composable
+private fun BotEmptyHero(
+    bot: com.dsh.remote.gateway.BotModeModels.BotInfo?,
+    modifier: Modifier = Modifier,
+) {
+    Box(
+        contentAlignment = Alignment.Center,
+        modifier = modifier.fillMaxSize().padding(horizontal = 24.dp),
+    ) {
+        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+            if (bot == null) {
+                Text(
+                    text = "BOT 模式已就绪",
+                    color = TextWhite,
+                    fontSize = 18.sp,
+                    fontWeight = FontWeight.SemiBold,
+                )
+                Spacer(Modifier.height(8.dp))
+                Text(
+                    text = "向右滑动打开左侧侧边栏，选择一个 BOT 或点击「新建 BOT」开始对话。",
+                    color = TextGray,
+                    fontSize = 13.sp,
+                    lineHeight = 19.sp,
+                )
+            } else {
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier
+                        .size(56.dp)
+                        .clip(CircleShape)
+                        .background(parseBotColor(bot.color)),
+                ) {
+                    Text(
+                        text = bot.name.take(1).uppercase(),
+                        color = Color.White,
+                        fontSize = 22.sp,
+                        fontWeight = FontWeight.Bold,
+                    )
+                }
+                Spacer(Modifier.height(12.dp))
+                Text(
+                    text = bot.name,
+                    color = TextWhite,
+                    fontSize = 19.sp,
+                    fontWeight = FontWeight.SemiBold,
+                )
+                if (bot.role.isNotBlank()) {
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        text = bot.role,
+                        color = LinkBlue,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Medium,
+                    )
+                }
+                if (bot.instructions.isNotBlank()) {
+                    Spacer(Modifier.height(10.dp))
+                    Surface(
+                        shape = RoundedCornerShape(14.dp),
+                        color = SurfaceWhite.copy(alpha = 0.7f),
+                        border = BorderStroke(1.dp, BorderLight.copy(alpha = 0.5f)),
+                    ) {
+                        Text(
+                            text = bot.instructions,
+                            color = TextGray,
+                            fontSize = 12.5.sp,
+                            lineHeight = 18.sp,
+                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                        )
+                    }
+                }
+                Spacer(Modifier.height(14.dp))
+                Text(
+                    text = "向左滑动或点击右上角屏幕图标，可查看与接管「${bot.name}」的虚拟屏幕。",
+                    color = TextGray.copy(alpha = 0.85f),
+                    fontSize = 12.sp,
+                    lineHeight = 17.sp,
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun BotRoomTranscriptView(
+    room: com.dsh.remote.gateway.BotModeModels.BotRoomInfo,
+    helps: List<com.dsh.remote.gateway.BotModeModels.BotScreenHelp>,
+    approvals: List<com.dsh.remote.gateway.BotModeModels.BotApproval>,
+    questions: List<com.dsh.remote.gateway.BotModeModels.BotQuestion>,
+    light: Boolean,
+    contentPadding: PaddingValues,
+    modifier: Modifier = Modifier,
+    onDecideScreenHelp: (helpId: String, decision: String, note: String) -> Unit,
+    onDecideApproval: (approvalId: String, decision: String) -> Unit,
+    onDecideQuestion: (questionId: String, answers: kotlinx.serialization.json.JsonObject) -> Unit,
+    onOpenVirtualScreenTakeover: (botId: String) -> Unit,
+    onControlRoom: (roomId: String, action: String) -> Unit,
+) {
+    val listState = androidx.compose.foundation.lazy.rememberLazyListState()
+    val totalCount = room.transcript.size + helps.size + approvals.size + questions.size
+    LaunchedEffect(room.id, totalCount) {
+        if (totalCount > 0) {
+            runCatching { listState.scrollToItem(totalCount) }
+        }
+    }
+
+    LazyColumn(
+        state = listState,
+        contentPadding = contentPadding,
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+        modifier = modifier
+            .fillMaxSize()
+            .padding(horizontal = 16.dp),
+    ) {
+        item(key = "room-header-${room.id}") {
+            val roomColor = parseBotColor(room.color)
+            Surface(
+                shape = RoundedCornerShape(16.dp),
+                color = SurfaceWhite.copy(alpha = 0.85f),
+                border = BorderStroke(1.dp, BorderLight.copy(alpha = 0.6f)),
+                modifier = Modifier.fillMaxWidth().padding(bottom = 4.dp),
+            ) {
+                Column(modifier = Modifier.padding(14.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Box(
+                            contentAlignment = Alignment.Center,
+                            modifier = Modifier
+                                .size(36.dp)
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(roomColor.copy(alpha = 0.2f)),
+                        ) {
+                            Text(room.name.take(1).uppercase(), color = roomColor, fontWeight = FontWeight.Bold, fontSize = 15.sp)
+                        }
+                        Spacer(Modifier.width(10.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(room.name, color = TextWhite, fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
+                            val names = room.members.joinToString(" · ") { it.name }.ifBlank { "${room.memberIds.size} 位 BOT 成员" }
+                            Text(names, color = TextGray, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        }
+                        if (room.running) {
+                            TextButton(onClick = { onControlRoom(room.id, "stop") }) {
+                                Text("停止", color = Color(0xFFEF4444), fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                            }
+                        } else if (room.needsYou || room.status == "paused" || room.status == "stalled" || room.status == "capped") {
+                            TextButton(onClick = { onControlRoom(room.id, "continue") }) {
+                                Text("继续讨论", color = LinkBlue, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                            }
+                        }
+                    }
+                    if (room.purpose.isNotBlank()) {
+                        Spacer(Modifier.height(6.dp))
+                        Text(room.purpose, color = TextGray, fontSize = 12.sp, lineHeight = 17.sp)
+                    }
+                }
+            }
+        }
+
+        if (room.transcript.isEmpty()) {
+            item(key = "room-empty-${room.id}") {
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier.fillMaxWidth().padding(vertical = 32.dp),
+                ) {
+                    Text(
+                        text = "在下方输入目标或问题，群内 BOT 将协同讨论并回复。",
+                        color = TextGray,
+                        fontSize = 13.sp,
+                    )
+                }
+            }
+        } else {
+            itemsIndexed(room.transcript, key = { idx, m -> "rmsg-${m.id}#$idx" }) { _, msg ->
+                when (msg.kind) {
+                    "user" -> {
+                        Row(
+                            horizontalArrangement = Arrangement.End,
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Surface(
+                                shape = RoundedCornerShape(16.dp),
+                                color = LinkBlue.copy(alpha = if (light) 0.14f else 0.24f),
+                                border = BorderStroke(1.dp, LinkBlue.copy(alpha = 0.35f)),
+                                modifier = Modifier.widthIn(max = 310.dp),
+                            ) {
+                                Text(
+                                    text = msg.text,
+                                    color = TextWhite,
+                                    fontSize = 14.sp,
+                                    lineHeight = 20.sp,
+                                    modifier = Modifier.padding(horizontal = 13.dp, vertical = 9.dp),
+                                )
+                            }
+                        }
+                    }
+                    "system" -> {
+                        Box(
+                            contentAlignment = Alignment.Center,
+                            modifier = Modifier.fillMaxWidth().padding(vertical = 2.dp),
+                        ) {
+                            Text(
+                                text = msg.text,
+                                color = TextGray,
+                                fontSize = 11.5.sp,
+                            )
+                        }
+                    }
+                    else -> {
+                        val bColor = parseBotColor(msg.color)
+                        Column(modifier = Modifier.fillMaxWidth()) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Box(
+                                    contentAlignment = Alignment.Center,
+                                    modifier = Modifier
+                                        .size(22.dp)
+                                        .clip(CircleShape)
+                                        .background(bColor),
+                                ) {
+                                    Text(
+                                        text = msg.botName.ifBlank { "B" }.take(1).uppercase(),
+                                        color = Color.White,
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.Bold,
+                                    )
+                                }
+                                Spacer(Modifier.width(7.dp))
+                                Text(
+                                    text = msg.botName.ifBlank { msg.botId.ifBlank { "BOT" } },
+                                    color = TextWhite,
+                                    fontSize = 13.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                )
+                            }
+                            Spacer(Modifier.height(5.dp))
+                            SelectionContainer {
+                                MarkdownBody(md = msg.text)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if (room.running) {
+            item(key = "room-running-${room.id}") {
+                val speakerName = room.members.firstOrNull { it.id == room.currentSpeakerId }?.name
+                Text(
+                    text = if (!speakerName.isNullOrBlank()) "「$speakerName」正在思考并回复…" else "群内 BOT 正在协作讨论…",
+                    color = LinkBlue,
+                    fontSize = 12.5.sp,
+                    fontWeight = FontWeight.Medium,
+                    modifier = Modifier.padding(vertical = 4.dp),
+                )
+            }
+        }
+
+        itemsIndexed(helps, key = { idx, h -> "room-help-${h.id}#$idx" }) { _, help ->
+            BotScreenHelpSessionCard(
+                help = help,
+                light = light,
+                onOpenTakeover = { onOpenVirtualScreenTakeover(help.botId) },
+                onRelease = { note -> onDecideScreenHelp(help.id, "release", note) },
+                onCancel = { note -> onDecideScreenHelp(help.id, "cancel", note) },
+            )
+        }
+        itemsIndexed(approvals, key = { idx, ap -> "room-ap-${ap.id}#$idx" }) { _, ap ->
+            BotApprovalSessionCard(
+                approval = ap,
+                light = light,
+                onDecide = { dec -> onDecideApproval(ap.id, dec) },
+            )
+        }
+        itemsIndexed(questions, key = { idx, q -> "room-q-${q.id}#$idx" }) { _, q ->
+            BotQuestionSessionCard(
+                question = q,
+                light = light,
+                onSubmit = { answers -> onDecideQuestion(q.id, answers) },
+            )
+        }
+    }
+}
+
+@Composable
+private fun BotScreenHelpSessionCard(
+    help: com.dsh.remote.gateway.BotModeModels.BotScreenHelp,
+    light: Boolean,
+    onOpenTakeover: () -> Unit,
+    onRelease: (String) -> Unit,
+    onCancel: (String) -> Unit,
+) {
+    var note by remember(help.id) { mutableStateOf("") }
+    val accent = Color(0xFFF59E0B)
+    val categoryLabel = when (help.category.lowercase()) {
+        "captcha" -> "验证码验证"
+        "login" -> "登录授权"
+        "mfa" -> "二次验证 (MFA)"
+        "payment" -> "支付确认"
+        "confirm" -> "高风险确认"
+        else -> "人工接管"
+    }
+    Surface(
+        shape = RoundedCornerShape(16.dp),
+        color = if (light) Color(0xFFFFFBEB) else accent.copy(alpha = 0.12f),
+        border = BorderStroke(1.dp, accent.copy(alpha = 0.45f)),
+        modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp),
+    ) {
+        Column(modifier = Modifier.padding(14.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Surface(
+                    shape = RoundedCornerShape(999.dp),
+                    color = accent.copy(alpha = 0.18f),
+                ) {
+                    Text(
+                        text = categoryLabel,
+                        color = accent,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+                    )
+                }
+                Spacer(Modifier.width(8.dp))
+                Text(
+                    text = "${help.botName.ifBlank { "BOT" }} 请求人工介入",
+                    color = TextWhite,
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier.weight(1f),
+                )
+            }
+            if (help.reason.isNotBlank()) {
+                Spacer(Modifier.height(8.dp))
+                Text(
+                    text = help.reason,
+                    color = TextWhite.copy(alpha = 0.92f),
+                    fontSize = 13.sp,
+                    lineHeight = 19.sp,
+                )
+            }
+            Spacer(Modifier.height(10.dp))
+            OutlinedTextField(
+                value = note,
+                onValueChange = { note = it },
+                singleLine = true,
+                placeholder = { Text("可选：交还时附带说明（如已登录/已完成验证）", color = TextGray, fontSize = 12.sp) },
+                modifier = Modifier.fillMaxWidth(),
+            )
+            Spacer(Modifier.height(10.dp))
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = LinkBlue,
+                    modifier = Modifier
+                        .weight(1f)
+                        .clip(RoundedCornerShape(10.dp))
+                        .clickable { onOpenTakeover() },
+                ) {
+                    Box(contentAlignment = Alignment.Center, modifier = Modifier.padding(vertical = 9.dp)) {
+                        Text("打开虚拟屏接管", color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                    }
+                }
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = Color(0xFF10B981).copy(alpha = 0.18f),
+                    border = BorderStroke(1.dp, Color(0xFF10B981).copy(alpha = 0.5f)),
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(10.dp))
+                        .clickable { onRelease(note.trim()) },
+                ) {
+                    Box(contentAlignment = Alignment.Center, modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp)) {
+                        Text("已完成交还", color = Color(0xFF10B981), fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                    }
+                }
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = ChipBg,
+                    border = BorderStroke(1.dp, BorderLight.copy(alpha = 0.6f)),
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(10.dp))
+                        .clickable { onCancel(note.trim()) },
+                ) {
+                    Box(contentAlignment = Alignment.Center, modifier = Modifier.padding(horizontal = 10.dp, vertical = 9.dp)) {
+                        Text("取消", color = TextGray, fontSize = 13.sp)
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun BotApprovalSessionCard(
+    approval: com.dsh.remote.gateway.BotModeModels.BotApproval,
+    light: Boolean,
+    onDecide: (String) -> Unit,
+) {
+    Surface(
+        shape = RoundedCornerShape(16.dp),
+        color = if (light) Color(0xFFEFF6FF) else LinkBlue.copy(alpha = 0.12f),
+        border = BorderStroke(1.dp, LinkBlue.copy(alpha = 0.45f)),
+        modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp),
+    ) {
+        Column(modifier = Modifier.padding(14.dp)) {
+            Text(
+                text = "工具审批 · ${approval.toolName}",
+                color = TextWhite,
+                fontSize = 14.sp,
+                fontWeight = FontWeight.SemiBold,
+            )
+            if (approval.reason.isNotBlank()) {
+                Spacer(Modifier.height(6.dp))
+                Text(approval.reason, color = TextGray, fontSize = 12.5.sp, lineHeight = 18.sp)
+            }
+            Spacer(Modifier.height(10.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = LinkBlue,
+                    modifier = Modifier.clip(RoundedCornerShape(10.dp)).clickable { onDecide("once") },
+                ) {
+                    Text("允许一次", color = Color.White, fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp))
+                }
+                if (approval.roomId.isBlank()) {
+                    Surface(
+                        shape = RoundedCornerShape(10.dp),
+                        color = ChipBg,
+                        border = BorderStroke(1.dp, BorderLight.copy(alpha = 0.6f)),
+                        modifier = Modifier.clip(RoundedCornerShape(10.dp)).clickable { onDecide("session") },
+                    ) {
+                        Text("本会话允许", color = TextWhite, fontSize = 12.5.sp, modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp))
+                    }
+                }
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = Color(0xFFEF4444).copy(alpha = 0.15f),
+                    border = BorderStroke(1.dp, Color(0xFFEF4444).copy(alpha = 0.5f)),
+                    modifier = Modifier.clip(RoundedCornerShape(10.dp)).clickable { onDecide("deny") },
+                ) {
+                    Text("拒绝", color = Color(0xFFEF4444), fontSize = 12.5.sp, fontWeight = FontWeight.Medium, modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp))
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun BotQuestionSessionCard(
+    question: com.dsh.remote.gateway.BotModeModels.BotQuestion,
+    light: Boolean,
+    onSubmit: (kotlinx.serialization.json.JsonObject) -> Unit,
+) {
+    val selected = remember(question.id) { mutableStateMapOf<String, String>() }
+    Surface(
+        shape = RoundedCornerShape(16.dp),
+        color = if (light) Color(0xFFF5F3FF) else Color(0xFF8B5CF6).copy(alpha = 0.12f),
+        border = BorderStroke(1.dp, Color(0xFF8B5CF6).copy(alpha = 0.45f)),
+        modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp),
+    ) {
+        Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text(
+                text = "${question.botName.ifBlank { "BOT" }} 需要你确认",
+                color = TextWhite,
+                fontSize = 14.sp,
+                fontWeight = FontWeight.SemiBold,
+            )
+            question.questions.forEach { item ->
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    if (item.header.isNotBlank()) {
+                        Text(item.header, color = LinkBlue, fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold)
+                    }
+                    Text(item.question, color = TextWhite, fontSize = 13.sp, lineHeight = 18.sp)
+                    if (item.options.isNotEmpty()) {
+                        item.options.forEach { opt ->
+                            val isSel = selected[item.id] == opt.label
+                            Surface(
+                                shape = RoundedCornerShape(10.dp),
+                                color = if (isSel) LinkBlue.copy(alpha = 0.18f) else ChipBg,
+                                border = BorderStroke(1.dp, if (isSel) LinkBlue else BorderLight.copy(alpha = 0.5f)),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .clickable { selected[item.id] = opt.label },
+                            ) {
+                                Column(modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp)) {
+                                    Text(opt.label, color = if (isSel) LinkBlue else TextWhite, fontSize = 12.5.sp, fontWeight = FontWeight.Medium)
+                                    if (opt.description.isNotBlank()) {
+                                        Text(opt.description, color = TextGray, fontSize = 11.sp)
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        OutlinedTextField(
+                            value = selected[item.id].orEmpty(),
+                            onValueChange = { selected[item.id] = it },
+                            singleLine = true,
+                            placeholder = { Text("输入你的回答…", color = TextGray, fontSize = 12.sp) },
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                    }
+                }
+            }
+            Surface(
+                shape = RoundedCornerShape(10.dp),
+                color = LinkBlue,
+                modifier = Modifier
+                    .align(Alignment.End)
+                    .clip(RoundedCornerShape(10.dp))
+                    .clickable {
+                        val obj = kotlinx.serialization.json.buildJsonObject {
+                            selected.forEach { (k, v) -> put(k, kotlinx.serialization.json.JsonPrimitive(v)) }
+                        }
+                        onSubmit(obj)
+                    },
+            ) {
+                Text("提交回答", color = Color.White, fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp))
+            }
         }
     }
 }

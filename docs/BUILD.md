@@ -1,4 +1,4 @@
-# DSH Remote — Android 端构建与部署
+# QuayBot — Android 端构建与部署
 
 > 对应 SSH / Remote Gateway 两种连接形态。跨端契约是 `GatewayRegistry.encode()` 的 JSON。
 

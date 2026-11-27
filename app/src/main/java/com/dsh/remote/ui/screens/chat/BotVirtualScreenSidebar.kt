@@ -1,0 +1,1629 @@
+package com.dsh.remote.ui.screens.chat
+
+import android.app.Activity
+import android.content.Context
+import android.content.ContextWrapper
+import android.content.pm.ActivityInfo
+import android.graphics.BitmapFactory
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.wrapContentHeight
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.DesktopWindows
+import androidx.compose.material.icons.filled.Fullscreen
+import androidx.compose.material.icons.filled.Keyboard
+import androidx.compose.material.icons.filled.MoreHoriz
+import androidx.compose.material.icons.filled.PanTool
+import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.ScreenRotation
+import androidx.compose.material.icons.filled.Stop
+import androidx.compose.material.icons.filled.Terminal
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.drawscope.Fill
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
+import androidx.compose.ui.window.DialogWindowProvider
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
+import com.dsh.remote.gateway.BotModeModels
+import com.dsh.remote.ui.screens.LocalSidebarMoving
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
+import kotlin.math.abs
+import kotlin.math.hypot
+import kotlin.math.roundToInt
+import kotlin.math.sqrt
+
+/**
+ * 虚拟屏缩放与镜头边缘跟随数学模型（Windows App 风格）：
+ * - 当 zoom == 1f 时画面完整适配视口居中，pan == (0, 0)
+ * - 当 zoom > 1f 时画面放大，移动鼠标指针靠近视口边缘（默认 16% 安全区）时，
+ *   镜头自动跟随鼠标平移，保证指针始终处于视野安全区且画面不越界留白。
+ */
+internal object VirtualScreenCameraMath {
+    const val MIN_ZOOM = 1f
+    const val MAX_ZOOM = 4f
+    const val DEFAULT_EDGE_MARGIN_FRACTION = 0.16f
+
+    data class ViewportMetrics(
+        val drawWidth: Float,
+        val drawHeight: Float,
+        val left: Float,
+        val top: Float,
+        val maxPanX: Float,
+        val maxPanY: Float,
+    )
+
+    fun computeMetrics(
+        viewportW: Float,
+        viewportH: Float,
+        screenW: Int,
+        screenH: Int,
+        zoom: Float,
+        panX: Float,
+        panY: Float,
+    ): ViewportMetrics {
+        val vw = viewportW.coerceAtLeast(1f)
+        val vh = viewportH.coerceAtLeast(1f)
+        val sw = screenW.coerceAtLeast(1).toFloat()
+        val sh = screenH.coerceAtLeast(1).toFloat()
+        val z = zoom.coerceIn(MIN_ZOOM, MAX_ZOOM)
+        val baseScale = minOf(vw / sw, vh / sh)
+        val drawW = sw * baseScale * z
+        val drawH = sh * baseScale * z
+        val maxPanX = ((drawW - vw) / 2f).coerceAtLeast(0f)
+        val maxPanY = ((drawH - vh) / 2f).coerceAtLeast(0f)
+        val clampedX = panX.coerceIn(-maxPanX, maxPanX)
+        val clampedY = panY.coerceIn(-maxPanY, maxPanY)
+        val left = (vw - drawW) / 2f + clampedX
+        val top = (vh - drawH) / 2f + clampedY
+        return ViewportMetrics(
+            drawWidth = drawW,
+            drawHeight = drawH,
+            left = left,
+            top = top,
+            maxPanX = maxPanX,
+            maxPanY = maxPanY,
+        )
+    }
+
+    fun clampPan(
+        viewportW: Float,
+        viewportH: Float,
+        screenW: Int,
+        screenH: Int,
+        zoom: Float,
+        panX: Float,
+        panY: Float,
+    ): Pair<Float, Float> {
+        val m = computeMetrics(viewportW, viewportH, screenW, screenH, zoom, panX, panY)
+        return panX.coerceIn(-m.maxPanX, m.maxPanX) to panY.coerceIn(-m.maxPanY, m.maxPanY)
+    }
+
+    fun cursorToViewport(
+        metrics: ViewportMetrics,
+        screenW: Int,
+        screenH: Int,
+        cursorX: Float,
+        cursorY: Float,
+    ): Offset {
+        val sw = screenW.coerceAtLeast(1).toFloat()
+        val sh = screenH.coerceAtLeast(1).toFloat()
+        val vx = metrics.left + (cursorX / sw) * metrics.drawWidth
+        val vy = metrics.top + (cursorY / sh) * metrics.drawHeight
+        return Offset(vx, vy)
+    }
+
+    /**
+     * 当画面放大（zoom > 1）且鼠标指针进入视口边缘安全区时，平滑推镜头跟随鼠标。
+     */
+    fun followCursorEdgePan(
+        viewportW: Float,
+        viewportH: Float,
+        screenW: Int,
+        screenH: Int,
+        zoom: Float,
+        panX: Float,
+        panY: Float,
+        cursorX: Float,
+        cursorY: Float,
+        marginFraction: Float = DEFAULT_EDGE_MARGIN_FRACTION,
+    ): Pair<Float, Float> {
+        val m = computeMetrics(viewportW, viewportH, screenW, screenH, zoom, panX, panY)
+        if (m.maxPanX <= 0f && m.maxPanY <= 0f) return 0f to 0f
+
+        val vw = viewportW.coerceAtLeast(1f)
+        val vh = viewportH.coerceAtLeast(1f)
+        val marginX = (vw * marginFraction).coerceIn(24f, vw * 0.35f)
+        val marginY = (vh * marginFraction).coerceIn(24f, vh * 0.35f)
+        val pos = cursorToViewport(m, screenW, screenH, cursorX, cursorY)
+
+        var nextPanX = panX.coerceIn(-m.maxPanX, m.maxPanX)
+        var nextPanY = panY.coerceIn(-m.maxPanY, m.maxPanY)
+
+        if (m.maxPanX > 0f) {
+            if (pos.x < marginX) {
+                nextPanX += (marginX - pos.x)
+            } else if (pos.x > vw - marginX) {
+                nextPanX -= (pos.x - (vw - marginX))
+            }
+            nextPanX = nextPanX.coerceIn(-m.maxPanX, m.maxPanX)
+        }
+        if (m.maxPanY > 0f) {
+            if (pos.y < marginY) {
+                nextPanY += (marginY - pos.y)
+            } else if (pos.y > vh - marginY) {
+                nextPanY -= (pos.y - (vh - marginY))
+            }
+            nextPanY = nextPanY.coerceIn(-m.maxPanY, m.maxPanY)
+        }
+        return nextPanX to nextPanY
+    }
+}
+
+private enum class FullscreenGestureMode {
+    NONE,
+    MOVE_CURSOR,
+    LONG_PRESS_READY,
+    DRAGGING,
+    TWO_FINGER_DECIDING,
+    TWO_FINGER_SCROLL,
+    TWO_FINGER_ZOOM,
+}
+
+private enum class PointerVisualState {
+    IDLE,
+    LEFT_CLICK,
+    RIGHT_CLICK,
+    LONG_PRESS_READY,
+    DRAGGING,
+}
+
+/**
+ * BOT 模式右侧边栏：极简单模块设计，仅保留当前 BOT 的虚拟屏幕卡片，
+ * 屏幕下方只有「全屏」与「终端」两个按钮（不强行占满侧边栏高度）。
+ * 侧边栏缩略图仅做预览；只有展开全屏并点击「接管」后才启用全屏触控板鼠标操控。
+ */
+@Composable
+internal fun BotVirtualScreenSidebar(
+    modifier: Modifier = Modifier,
+    bot: BotModeModels.BotInfo?,
+    screen: BotModeModels.BotScreenStatus?,
+    screenGateway: BotModeModels.BotScreenGatewayInfo,
+    routines: List<BotModeModels.BotRoutine> = emptyList(),
+    screenFiles: List<BotModeModels.BotScreenFile> = emptyList(),
+    screenHelps: List<BotModeModels.BotScreenHelp> = emptyList(),
+    approvals: List<BotModeModels.BotApproval> = emptyList(),
+    actionBusy: Boolean,
+    errorMessage: String?,
+    fetchPreview: suspend (botId: String, cached: Boolean) -> Result<BotModeModels.BotScreenPreviewFrame>,
+    onStartScreen: (String) -> Unit,
+    onFreezeScreen: (String) -> Unit = {},
+    onThawScreen: (String) -> Unit = {},
+    onTakeoverScreen: (String) -> Unit,
+    onReleaseScreen: (String) -> Unit,
+    onBrakeScreen: (String) -> Unit,
+    onSendScreenInput: (String, JsonObject) -> Unit,
+    onRefreshFiles: (String) -> Unit = {},
+    onPickUploadFile: (String) -> Unit = {},
+    onDownloadFile: (String, String) -> Unit = { _, _ -> },
+    onDeleteFile: (String, String) -> Unit = { _, _ -> },
+    onSaveRoutine: (botId: String, name: String, cron: String, prompt: String) -> Unit = { _, _, _, _ -> },
+    onToggleRoutine: (routineId: String, enabled: Boolean) -> Unit = { _, _ -> },
+    onRunRoutine: (routineId: String) -> Unit = {},
+    onDeleteRoutine: (routineId: String) -> Unit = {},
+    onDecideScreenHelp: (helpId: String, decision: String, note: String) -> Unit = { _, _, _ -> },
+    onDecideApproval: (approvalId: String, decision: String) -> Unit = { _, _ -> },
+    onRefreshBotMode: () -> Unit,
+    autoOpenFullscreen: Boolean = false,
+    onConsumedAutoFullscreen: () -> Unit = {},
+) {
+    val sidebarMoving = LocalSidebarMoving.current
+    val scope = rememberCoroutineScope()
+
+    var previewBitmap by remember(bot?.id) { mutableStateOf<ImageBitmap?>(null) }
+    var screenWidth by remember(bot?.id) { mutableIntStateOf(1280) }
+    var screenHeight by remember(bot?.id) { mutableIntStateOf(720) }
+    var pointerX by remember(bot?.id) { mutableStateOf<Int?>(null) }
+    var pointerY by remember(bot?.id) { mutableStateOf<Int?>(null) }
+    var localCursorX by remember(bot?.id) { mutableFloatStateOf(640f) }
+    var localCursorY by remember(bot?.id) { mutableFloatStateOf(360f) }
+    var lastCursorMoveMs by remember(bot?.id) { mutableStateOf(0L) }
+    var refreshNonce by remember { mutableIntStateOf(0) }
+    var fullscreenOpen by remember(bot?.id) { mutableStateOf(false) }
+
+    val screenState = screen?.state ?: "STOPPED"
+    val isRunning = screen?.isRunning == true
+    val isFrozen = screen?.isFrozen == true
+
+    LaunchedEffect(autoOpenFullscreen, bot?.id) {
+        if (autoOpenFullscreen && bot != null) {
+            onConsumedAutoFullscreen()
+            if (!isRunning) onStartScreen(bot.id)
+            fullscreenOpen = true
+        }
+    }
+
+    // 定时轮询虚拟屏预览帧
+    LaunchedEffect(bot?.id, isRunning, isFrozen, sidebarMoving, refreshNonce, fullscreenOpen) {
+        val targetBot = bot ?: return@LaunchedEffect
+        if (!isRunning) {
+            previewBitmap = null
+            return@LaunchedEffect
+        }
+        while (isActive) {
+            if (!sidebarMoving) {
+                fetchPreview(targetBot.id, true).onSuccess { frame ->
+                    val bmp = withContext(Dispatchers.Default) {
+                        BitmapFactory.decodeByteArray(frame.bytes, 0, frame.bytes.size)?.asImageBitmap()
+                    }
+                    if (bmp != null) {
+                        previewBitmap = bmp
+                        screenWidth = frame.width.coerceAtLeast(1)
+                        screenHeight = frame.height.coerceAtLeast(1)
+                        pointerX = frame.pointerX
+                        pointerY = frame.pointerY
+                        if (System.currentTimeMillis() - lastCursorMoveMs > 900L) {
+                            frame.pointerX?.let { localCursorX = it.toFloat() }
+                            frame.pointerY?.let { localCursorY = it.toFloat() }
+                        }
+                    }
+                }
+            }
+            if (isFrozen) break
+            delay(if (fullscreenOpen) 360L else 1200L)
+        }
+    }
+
+    val burstRefresh: () -> Unit = {
+        refreshNonce++
+        scope.launch {
+            delay(180)
+            refreshNonce++
+        }
+    }
+
+    // 仅保留一个精致的虚拟屏幕模块，不必强行撑满侧边栏高度
+    Box(
+        contentAlignment = Alignment.TopCenter,
+        modifier = modifier
+            .fillMaxWidth(0.84f)
+            .fillMaxHeight()
+            .navigationBarsPadding()
+            .padding(start = 10.dp, end = 14.dp, top = 14.dp, bottom = 14.dp),
+    ) {
+        if (bot == null) {
+            Surface(
+                shape = RoundedCornerShape(20.dp),
+                color = SurfaceWhite.copy(alpha = 0.94f),
+                border = BorderStroke(1.dp, BorderLight.copy(alpha = 0.6f)),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .wrapContentHeight(),
+            ) {
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    modifier = Modifier.padding(horizontal = 20.dp, vertical = 28.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.DesktopWindows,
+                        contentDescription = null,
+                        tint = LinkBlue,
+                        modifier = Modifier.size(32.dp),
+                    )
+                    Spacer(Modifier.height(10.dp))
+                    Text("虚拟屏幕", color = TextWhite, fontSize = 15.5.sp, fontWeight = FontWeight.SemiBold)
+                    Spacer(Modifier.height(6.dp))
+                    Text(
+                        text = "请先在左侧选择一个 BOT，即可预览并全屏操控它的专属虚拟桌面。",
+                        color = TextGray,
+                        fontSize = 12.sp,
+                        lineHeight = 17.sp,
+                    )
+                }
+            }
+            return@Box
+        }
+
+        val statusDotColor = when {
+            !isRunning -> TextGray
+            isFrozen -> Color(0xFF60A5FA)
+            screenState == "HUMAN_TAKEOVER" -> Color(0xFFF59E0B)
+            screenState == "NEED_HUMAN" -> Color(0xFFF59E0B)
+            else -> Color(0xFF22C55E)
+        }
+        val statusLabel = when {
+            !isRunning -> "未启动"
+            isFrozen -> "已冻结"
+            screenState == "HUMAN_TAKEOVER" -> "人工接管中"
+            screenState == "NEED_HUMAN" -> "等待人工接管"
+            else -> "在线"
+        }
+
+        Surface(
+            shape = RoundedCornerShape(20.dp),
+            color = SurfaceWhite.copy(alpha = 0.96f),
+            border = BorderStroke(1.dp, BorderLight.copy(alpha = 0.6f)),
+            modifier = Modifier
+                .fillMaxWidth()
+                .wrapContentHeight(),
+        ) {
+            Column(modifier = Modifier.fillMaxWidth()) {
+                // 极简顶栏：Bot 名称 + 在线状态 + 刷新
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(start = 12.dp, end = 6.dp, top = 10.dp, bottom = 8.dp),
+                ) {
+                    Box(
+                        contentAlignment = Alignment.Center,
+                        modifier = Modifier
+                            .size(28.dp)
+                            .clip(CircleShape)
+                            .background(parseBotColor(bot.color)),
+                    ) {
+                        Text(
+                            text = bot.name.take(1).uppercase(),
+                            color = Color.White,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Bold,
+                        )
+                    }
+                    Spacer(Modifier.width(9.dp))
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = bot.name,
+                            color = TextWhite,
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Box(
+                                modifier = Modifier
+                                    .size(6.5.dp)
+                                    .clip(CircleShape)
+                                    .background(statusDotColor),
+                            )
+                            Spacer(Modifier.width(5.dp))
+                            Text(
+                                text = statusLabel,
+                                color = TextGray,
+                                fontSize = 11.sp,
+                            )
+                        }
+                    }
+                    IconButton(
+                        onClick = {
+                            onRefreshBotMode()
+                            refreshNonce++
+                        },
+                        modifier = Modifier.size(32.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.Refresh,
+                            contentDescription = "刷新屏幕",
+                            tint = TextGray,
+                            modifier = Modifier.size(17.dp),
+                        )
+                    }
+                }
+
+                // 虚拟屏幕预览画布（侧边栏仅预览，不支持触控；点击运行中画面可展开全屏）
+                SidebarScreenPreview(
+                    bitmap = previewBitmap,
+                    isRunning = isRunning,
+                    isFrozen = isFrozen,
+                    screenWidth = screenWidth,
+                    screenHeight = screenHeight,
+                    pointerX = if (isRunning) localCursorX.roundToInt() else pointerX,
+                    pointerY = if (isRunning) localCursorY.roundToInt() else pointerY,
+                    actionBusy = actionBusy,
+                    onStartRequested = { onStartScreen(bot.id) },
+                    onExpandFullscreen = { if (isRunning) fullscreenOpen = true },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .aspectRatio(16f / 9f),
+                )
+
+                if (!errorMessage.isNullOrBlank()) {
+                    Text(
+                        text = errorMessage,
+                        color = Color(0xFFEF4444),
+                        fontSize = 11.sp,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                    )
+                } else if (!screenGateway.available && screenGateway.error.isNotBlank()) {
+                    Text(
+                        text = screenGateway.error,
+                        color = TextGray,
+                        fontSize = 11.sp,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                    )
+                }
+
+                // 屏幕下方仅保留两个按钮：「全屏」与「终端」
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 12.dp, vertical = 12.dp),
+                ) {
+                    SidebarActionPill(
+                        label = "全屏",
+                        icon = Icons.Filled.Fullscreen,
+                        primary = true,
+                        enabled = !actionBusy,
+                        onClick = {
+                            if (!isRunning) {
+                                onStartScreen(bot.id)
+                            }
+                            fullscreenOpen = true
+                        },
+                        modifier = Modifier.weight(1f),
+                    )
+                    SidebarActionPill(
+                        label = "终端",
+                        icon = Icons.Filled.Terminal,
+                        primary = false,
+                        enabled = !actionBusy,
+                        onClick = {
+                            if (!isRunning) {
+                                onStartScreen(bot.id)
+                                scope.launch {
+                                    delay(900)
+                                    onSendScreenInput(bot.id, buildJsonObject {
+                                        put("kind", "open_app")
+                                        put("app", "terminal")
+                                    })
+                                    burstRefresh()
+                                }
+                            } else {
+                                onSendScreenInput(bot.id, buildJsonObject {
+                                    put("kind", "open_app")
+                                    put("app", "terminal")
+                                })
+                                burstRefresh()
+                            }
+                        },
+                        modifier = Modifier.weight(1f),
+                    )
+                }
+            }
+        }
+    }
+
+    val targetBot = bot
+    if (fullscreenOpen && targetBot != null) {
+        BotScreenFullscreenDialog(
+            bot = targetBot,
+            screen = screen,
+            bitmap = previewBitmap,
+            screenWidth = screenWidth,
+            screenHeight = screenHeight,
+            cursorX = localCursorX,
+            cursorY = localCursorY,
+            onCursorChange = { nx, ny ->
+                localCursorX = nx
+                localCursorY = ny
+                lastCursorMoveMs = System.currentTimeMillis()
+            },
+            actionBusy = actionBusy,
+            onStartScreen = { onStartScreen(targetBot.id) },
+            onSendInput = { input ->
+                onSendScreenInput(targetBot.id, input)
+                val k = input["kind"]?.toString().orEmpty()
+                if (!k.contains("move")) burstRefresh()
+            },
+            onTakeover = { onTakeoverScreen(targetBot.id) },
+            onRelease = { onReleaseScreen(targetBot.id) },
+            onBrake = { onBrakeScreen(targetBot.id) },
+            onDismiss = { fullscreenOpen = false },
+        )
+    }
+}
+
+@Composable
+private fun SidebarActionPill(
+    label: String,
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    primary: Boolean,
+    enabled: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val bg = when {
+        !enabled -> ChipBg.copy(alpha = 0.45f)
+        primary -> LinkBlue.copy(alpha = 0.16f)
+        else -> ChipBg
+    }
+    val border = when {
+        !enabled -> BorderLight.copy(alpha = 0.35f)
+        primary -> LinkBlue.copy(alpha = 0.5f)
+        else -> BorderLight.copy(alpha = 0.65f)
+    }
+    val fg = when {
+        !enabled -> TextGray
+        primary -> LinkBlue
+        else -> TextWhite
+    }
+    Surface(
+        shape = RoundedCornerShape(12.dp),
+        color = bg,
+        border = BorderStroke(1.dp, border),
+        modifier = modifier
+            .clip(RoundedCornerShape(12.dp))
+            .clickable(enabled = enabled, onClick = onClick),
+    ) {
+        Row(
+            horizontalArrangement = Arrangement.Center,
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+        ) {
+            Icon(icon, contentDescription = null, tint = fg, modifier = Modifier.size(16.dp))
+            Spacer(Modifier.width(6.dp))
+            Text(label, color = fg, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
+        }
+    }
+}
+
+@Composable
+private fun SidebarScreenPreview(
+    bitmap: ImageBitmap?,
+    isRunning: Boolean,
+    isFrozen: Boolean,
+    screenWidth: Int,
+    screenHeight: Int,
+    pointerX: Int?,
+    pointerY: Int?,
+    actionBusy: Boolean,
+    onStartRequested: () -> Unit,
+    onExpandFullscreen: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    BoxWithConstraints(
+        contentAlignment = Alignment.Center,
+        modifier = modifier.background(Color(0xFF0A0D14)),
+    ) {
+        when {
+            !isRunning -> {
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.Center,
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .clickable(enabled = !actionBusy) { onStartRequested() }
+                        .padding(12.dp),
+                ) {
+                    if (actionBusy) {
+                        CircularProgressIndicator(modifier = Modifier.size(24.dp), strokeWidth = 2.2.dp, color = LinkBlue)
+                        Spacer(Modifier.height(8.dp))
+                        Text("正在启动虚拟屏幕…", color = TextGray, fontSize = 12.sp)
+                    } else {
+                        Icon(Icons.Filled.PlayArrow, contentDescription = null, tint = LinkBlue, modifier = Modifier.size(30.dp))
+                        Spacer(Modifier.height(4.dp))
+                        Text("虚拟屏幕未启动 · 点击启动", color = TextGray, fontSize = 12.sp)
+                    }
+                }
+            }
+            bitmap == null -> {
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.Center,
+                    modifier = Modifier.fillMaxSize(),
+                ) {
+                    CircularProgressIndicator(modifier = Modifier.size(22.dp), strokeWidth = 2.dp, color = LinkBlue)
+                    Spacer(Modifier.height(8.dp))
+                    Text("正在连接画面…", color = TextGray, fontSize = 11.5.sp)
+                }
+            }
+            else -> {
+                val boxW = constraints.maxWidth.toFloat().coerceAtLeast(1f)
+                val boxH = constraints.maxHeight.toFloat().coerceAtLeast(1f)
+                val metrics = VirtualScreenCameraMath.computeMetrics(boxW, boxH, screenWidth, screenHeight, 1f, 0f, 0f)
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .clickable { onExpandFullscreen() },
+                ) {
+                    Image(
+                        bitmap = bitmap,
+                        contentDescription = "BOT 虚拟屏幕预览",
+                        contentScale = ContentScale.Fit,
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .alpha(if (isFrozen) 0.55f else 1f),
+                    )
+                    if (pointerX != null && pointerY != null) {
+                        Canvas(modifier = Modifier.fillMaxSize()) {
+                            val pt = VirtualScreenCameraMath.cursorToViewport(
+                                metrics, screenWidth, screenHeight, pointerX.toFloat(), pointerY.toFloat(),
+                            )
+                            drawClassicMouseCursor(pt, scale = 0.72f, visualState = PointerVisualState.IDLE)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/**
+ * 全屏沉浸式虚拟屏幕：
+ * - 纯黑全屏画布，无底部键鼠托盘
+ * - 顶栏：左侧关闭 ×，中间 Bot 名称 + 在线/接管状态，右侧「接管/交还」按钮 + 横竖屏切换按钮 + 更多 •••
+ * - 未点击「接管」前仅可预览与双指缩放/平移查看；点击「接管」后全手机屏作为触控板：
+ *   - 单指滑动：移动指针（放大后指针靠近边缘自动推镜头跟随，类似 Windows App）
+ *   - 单击：左键选中（连点两下：双击打开）
+ *   - 长按（松手）：右键单击
+ *   - 长按后滑动：按住左键拖拽
+ *   - 二指上下滑动：页面滚动
+ *   - 二指捏合：放大/缩小屏幕（1x ~ 4x）
+ */
+@Composable
+private fun BotScreenFullscreenDialog(
+    bot: BotModeModels.BotInfo,
+    screen: BotModeModels.BotScreenStatus?,
+    bitmap: ImageBitmap?,
+    screenWidth: Int,
+    screenHeight: Int,
+    cursorX: Float,
+    cursorY: Float,
+    onCursorChange: (Float, Float) -> Unit,
+    actionBusy: Boolean,
+    onStartScreen: () -> Unit,
+    onSendInput: (JsonObject) -> Unit,
+    onTakeover: () -> Unit,
+    onRelease: () -> Unit,
+    onBrake: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val context = LocalContext.current
+    val activity = remember(context) { context.findActivity() }
+    val haptic = LocalHapticFeedback.current
+    val scope = rememberCoroutineScope()
+
+    val isRunning = screen?.isRunning == true
+    val isFrozen = screen?.isFrozen == true
+    val serverTakenOver = screen?.state == "HUMAN_TAKEOVER"
+
+    // 只有点击「接管」按钮（或服务端已处于 HUMAN_TAKEOVER）后才允许触控操作
+    var takenOver by remember(bot.id) { mutableStateOf(serverTakenOver) }
+    LaunchedEffect(serverTakenOver) {
+        if (serverTakenOver) takenOver = true
+    }
+
+    // 横竖屏切换（关闭全屏自动还原）
+    var isLandscape by remember { mutableStateOf(false) }
+    DisposableEffect(activity) {
+        val originalOrientation = activity?.requestedOrientation ?: ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+        onDispose {
+            activity?.requestedOrientation = originalOrientation
+        }
+    }
+    LaunchedEffect(isLandscape, activity) {
+        if (activity != null) {
+            activity.requestedOrientation = if (isLandscape) {
+                ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+            } else {
+                ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+            }
+        }
+    }
+
+    // 缩放与镜头平移状态
+    var zoom by remember(bot.id) { mutableFloatStateOf(1f) }
+    var panX by remember(bot.id) { mutableFloatStateOf(0f) }
+    var panY by remember(bot.id) { mutableFloatStateOf(0f) }
+    var pointerVisual by remember { mutableStateOf(PointerVisualState.IDLE) }
+    var hintToast by remember { mutableStateOf<String?>(null) }
+    var moreMenuExpanded by remember { mutableStateOf(false) }
+    var showTextInputDialog by remember { mutableStateOf(false) }
+    var textInputDraft by remember { mutableStateOf("") }
+
+    LaunchedEffect(hintToast) {
+        if (hintToast != null) {
+            delay(1800)
+            hintToast = null
+        }
+    }
+
+    val curXState by rememberUpdatedState(cursorX)
+    val curYState by rememberUpdatedState(cursorY)
+    val swState by rememberUpdatedState(screenWidth)
+    val shState by rememberUpdatedState(screenHeight)
+    val takenOverState by rememberUpdatedState(takenOver && isRunning && !isFrozen)
+    val isRunningState by rememberUpdatedState(isRunning)
+    val zoomState by rememberUpdatedState(zoom)
+    val panXState by rememberUpdatedState(panX)
+    val panYState by rememberUpdatedState(panY)
+
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(
+            usePlatformDefaultWidth = false,
+            decorFitsSystemWindows = false,
+        ),
+    ) {
+        // 横屏时隐藏系统状态栏/导航栏实现真正沉浸全屏，竖屏保持沉浸黑底
+        val dialogWindow = (LocalView.current.parent as? DialogWindowProvider)?.window
+        DisposableEffect(dialogWindow, isLandscape) {
+            if (dialogWindow != null) {
+                WindowCompat.setDecorFitsSystemWindows(dialogWindow, false)
+                val controller = WindowInsetsControllerCompat(dialogWindow, dialogWindow.decorView)
+                controller.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+                if (isLandscape) {
+                    controller.hide(WindowInsetsCompat.Type.systemBars())
+                } else {
+                    controller.show(WindowInsetsCompat.Type.systemBars())
+                    controller.isAppearanceLightStatusBars = false
+                    controller.isAppearanceLightNavigationBars = false
+                }
+            }
+            onDispose {
+                if (dialogWindow != null) {
+                    val controller = WindowInsetsControllerCompat(dialogWindow, dialogWindow.decorView)
+                    controller.show(WindowInsetsCompat.Type.systemBars())
+                }
+            }
+        }
+
+        Surface(
+            color = Color.Black,
+            modifier = Modifier.fillMaxSize(),
+        ) {
+            BoxWithConstraints(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(Color.Black),
+            ) {
+                val viewportW = constraints.maxWidth.toFloat().coerceAtLeast(1f)
+                val viewportH = constraints.maxHeight.toFloat().coerceAtLeast(1f)
+                val vpWState by rememberUpdatedState(viewportW)
+                val vpHState by rememberUpdatedState(viewportH)
+
+                // 横竖屏变化时重新钳制镜头偏移，避免越界
+                LaunchedEffect(viewportW, viewportH, screenWidth, screenHeight, zoom) {
+                    val (cx, cy) = VirtualScreenCameraMath.clampPan(
+                        viewportW, viewportH, screenWidth, screenHeight, zoom, panX, panY,
+                    )
+                    panX = cx
+                    panY = cy
+                }
+
+                // 全屏主交互画布（整块手机屏即触控板）
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .pointerInput(bot.id) {
+                            var lastTapUpMs = 0L
+                            awaitEachGesture {
+                                val firstDown = awaitFirstDown(requireUnconsumed = false)
+                                val downPos = firstDown.position
+                                val downTimeMs = System.currentTimeMillis()
+
+                                var mode = FullscreenGestureMode.NONE
+                                var longPressJob: Job? = null
+                                var totalSingleMovePx = 0f
+                                var lastSendMs = 0L
+                                var localX = curXState
+                                var localY = curYState
+                                var localZoom = zoomState
+                                var localPanX = panXState
+                                var localPanY = panYState
+
+                                // 双指追踪变量
+                                var initSpan = 0f
+                                var prevSpan = 0f
+                                var initCentroid = Offset.Zero
+                                var prevCentroid = Offset.Zero
+                                var scrollAccum = 0f
+                                var maxPointers = 1
+
+                                fun cancelLongPress() {
+                                    longPressJob?.cancel()
+                                    longPressJob = null
+                                }
+
+                                if (takenOverState) {
+                                    longPressJob = scope.launch {
+                                        delay(320L)
+                                        if (mode == FullscreenGestureMode.NONE) {
+                                            mode = FullscreenGestureMode.LONG_PRESS_READY
+                                            pointerVisual = PointerVisualState.LONG_PRESS_READY
+                                            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                        }
+                                    }
+                                }
+
+                                try {
+                                    while (true) {
+                                        val event = awaitPointerEvent()
+                                        val pressed = event.changes.filter { it.pressed }
+                                        if (pressed.size > maxPointers) maxPointers = pressed.size
+                                        if (pressed.isEmpty()) break
+
+                                        if (pressed.size >= 2) {
+                                            cancelLongPress()
+                                            if (mode == FullscreenGestureMode.DRAGGING) {
+                                                onSendInput(buildJsonObject {
+                                                    put("kind", "mouseup")
+                                                    put("x", localX.roundToInt())
+                                                    put("y", localY.roundToInt())
+                                                    put("button", 1)
+                                                })
+                                                pointerVisual = PointerVisualState.IDLE
+                                            }
+                                            val p0 = pressed[0].position
+                                            val p1 = pressed[1].position
+                                            val curSpan = hypot((p1.x - p0.x).toDouble(), (p1.y - p0.y).toDouble()).toFloat()
+                                            val curCentroid = Offset((p0.x + p1.x) / 2f, (p0.y + p1.y) / 2f)
+
+                                            if (mode != FullscreenGestureMode.TWO_FINGER_DECIDING &&
+                                                mode != FullscreenGestureMode.TWO_FINGER_SCROLL &&
+                                                mode != FullscreenGestureMode.TWO_FINGER_ZOOM
+                                            ) {
+                                                mode = FullscreenGestureMode.TWO_FINGER_DECIDING
+                                                initSpan = curSpan
+                                                prevSpan = curSpan
+                                                initCentroid = curCentroid
+                                                prevCentroid = curCentroid
+                                                scrollAccum = 0f
+                                            } else {
+                                                if (mode == FullscreenGestureMode.TWO_FINGER_DECIDING) {
+                                                    val spanDiff = abs(curSpan - initSpan)
+                                                    val spanRatio = if (initSpan > 1f) abs(curSpan / initSpan - 1f) else 0f
+                                                    val dyFromInit = abs(curCentroid.y - initCentroid.y)
+                                                    if (!takenOverState || spanDiff > 22f || spanRatio > 0.08f) {
+                                                        mode = FullscreenGestureMode.TWO_FINGER_ZOOM
+                                                    } else if (dyFromInit > 18f) {
+                                                        mode = FullscreenGestureMode.TWO_FINGER_SCROLL
+                                                    }
+                                                }
+
+                                                when (mode) {
+                                                    FullscreenGestureMode.TWO_FINGER_ZOOM -> {
+                                                        val factor = if (prevSpan > 1f) (curSpan / prevSpan) else 1f
+                                                        val newZoom = (localZoom * factor).coerceIn(
+                                                            VirtualScreenCameraMath.MIN_ZOOM,
+                                                            VirtualScreenCameraMath.MAX_ZOOM,
+                                                        )
+                                                        val zoomScaleRatio = if (localZoom > 0.001f) newZoom / localZoom else 1f
+                                                        val centerOffsetX = curCentroid.x - vpWState / 2f
+                                                        val centerOffsetY = curCentroid.y - vpHState / 2f
+                                                        val panDelta = curCentroid - prevCentroid
+                                                        val rawPanX = localPanX * zoomScaleRatio + centerOffsetX * (1f - zoomScaleRatio) + panDelta.x
+                                                        val rawPanY = localPanY * zoomScaleRatio + centerOffsetY * (1f - zoomScaleRatio) + panDelta.y
+                                                        val (clampedX, clampedY) = VirtualScreenCameraMath.clampPan(
+                                                            vpWState, vpHState, swState, shState, newZoom, rawPanX, rawPanY,
+                                                        )
+                                                        localZoom = newZoom
+                                                        localPanX = clampedX
+                                                        localPanY = clampedY
+                                                        zoom = newZoom
+                                                        panX = clampedX
+                                                        panY = clampedY
+                                                    }
+                                                    FullscreenGestureMode.TWO_FINGER_SCROLL -> {
+                                                        val dy = curCentroid.y - prevCentroid.y
+                                                        scrollAccum += dy
+                                                        val now = System.currentTimeMillis()
+                                                        if (abs(scrollAccum) >= 24f && now - lastSendMs >= 75L) {
+                                                            // 自然滚动：双指向上滑 (dy < 0) 查看下方内容 -> clicks > 0 (X11 button 5)
+                                                            val clicks = if (scrollAccum < 0f) 2 else -2
+                                                            scrollAccum = 0f
+                                                            lastSendMs = now
+                                                            onSendInput(buildJsonObject {
+                                                                put("kind", "scroll")
+                                                                put("x", localX.roundToInt())
+                                                                put("y", localY.roundToInt())
+                                                                put("clicks", clicks)
+                                                            })
+                                                        }
+                                                    }
+                                                    else -> {}
+                                                }
+                                                prevSpan = curSpan
+                                                prevCentroid = curCentroid
+                                            }
+                                            pressed.forEach { it.consume() }
+                                        } else {
+                                            // 单指事件处理
+                                            if (mode == FullscreenGestureMode.TWO_FINGER_DECIDING ||
+                                                mode == FullscreenGestureMode.TWO_FINGER_SCROLL ||
+                                                mode == FullscreenGestureMode.TWO_FINGER_ZOOM
+                                            ) {
+                                                // 双指刚抬起一根，避免误触发单指漂移
+                                                pressed.first().consume()
+                                                continue
+                                            }
+
+                                            val ch = pressed.first()
+                                            val delta = ch.position - ch.previousPosition
+                                            if (delta != Offset.Zero) {
+                                                val stepDist = delta.getDistance()
+                                                totalSingleMovePx += stepDist
+
+                                                if (!takenOverState) {
+                                                    // 未接管：仅允许放大后的画面平移浏览，不发送任何鼠标指令
+                                                    if (localZoom > 1.01f) {
+                                                        val (cx, cy) = VirtualScreenCameraMath.clampPan(
+                                                            vpWState, vpHState, swState, shState,
+                                                            localZoom, localPanX + delta.x, localPanY + delta.y,
+                                                        )
+                                                        localPanX = cx
+                                                        localPanY = cy
+                                                        panX = cx
+                                                        panY = cy
+                                                    }
+                                                    ch.consume()
+                                                    continue
+                                                }
+
+                                                if (mode == FullscreenGestureMode.NONE && totalSingleMovePx > 10f) {
+                                                    cancelLongPress()
+                                                    mode = FullscreenGestureMode.MOVE_CURSOR
+                                                } else if (mode == FullscreenGestureMode.LONG_PRESS_READY &&
+                                                    (ch.position - downPos).getDistance() > 10f
+                                                ) {
+                                                    // 长按后滑动 -> 拖拽（先发左键按下 mousedown）
+                                                    mode = FullscreenGestureMode.DRAGGING
+                                                    pointerVisual = PointerVisualState.DRAGGING
+                                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                                    onSendInput(buildJsonObject {
+                                                        put("kind", "mousedown")
+                                                        put("x", localX.roundToInt())
+                                                        put("y", localY.roundToInt())
+                                                        put("button", 1)
+                                                    })
+                                                }
+
+                                                if (mode == FullscreenGestureMode.MOVE_CURSOR || mode == FullscreenGestureMode.DRAGGING) {
+                                                    // 放大时按缩放比自适应微调灵敏度，越放大越精准
+                                                    val sens = (1.45f / sqrt(localZoom)).coerceIn(0.65f, 1.55f)
+                                                    localX = (localX + delta.x * sens).coerceIn(0f, (swState - 1).coerceAtLeast(1).toFloat())
+                                                    localY = (localY + delta.y * sens).coerceIn(0f, (shState - 1).coerceAtLeast(1).toFloat())
+                                                    onCursorChange(localX, localY)
+
+                                                    // Windows App 风格：放大状态下指针靠近视口边缘时，镜头自动跟随指针移动
+                                                    if (localZoom > 1.01f) {
+                                                        val (nextPanX, nextPanY) = VirtualScreenCameraMath.followCursorEdgePan(
+                                                            viewportW = vpWState,
+                                                            viewportH = vpHState,
+                                                            screenW = swState,
+                                                            screenH = shState,
+                                                            zoom = localZoom,
+                                                            panX = localPanX,
+                                                            panY = localPanY,
+                                                            cursorX = localX,
+                                                            cursorY = localY,
+                                                        )
+                                                        localPanX = nextPanX
+                                                        localPanY = nextPanY
+                                                        panX = nextPanX
+                                                        panY = nextPanY
+                                                    }
+
+                                                    val now = System.currentTimeMillis()
+                                                    if (now - lastSendMs >= 50L) {
+                                                        lastSendMs = now
+                                                        onSendInput(buildJsonObject {
+                                                            put("kind", "move")
+                                                            put("x", localX.roundToInt())
+                                                            put("y", localY.roundToInt())
+                                                        })
+                                                    }
+                                                }
+                                                ch.consume()
+                                            }
+                                        }
+                                    }
+                                } finally {
+                                    cancelLongPress()
+                                }
+
+                                // 所有手指均已抬起：收尾动作
+                                if (!takenOverState) {
+                                    val elapsed = System.currentTimeMillis() - downTimeMs
+                                    if (maxPointers == 1 && totalSingleMovePx < 12f && elapsed < 320L && isRunningState) {
+                                        hintToast = "请先点击右上角「接管」后再触控操作"
+                                    }
+                                    firstDown.consume()
+                                    return@awaitEachGesture
+                                }
+
+                                val cx = localX.roundToInt()
+                                val cy = localY.roundToInt()
+                                when (mode) {
+                                    FullscreenGestureMode.DRAGGING -> {
+                                        // 拖拽结束：先同步最终落点再释放左键
+                                        onSendInput(buildJsonObject {
+                                            put("kind", "move")
+                                            put("x", cx)
+                                            put("y", cy)
+                                        })
+                                        onSendInput(buildJsonObject {
+                                            put("kind", "mouseup")
+                                            put("x", cx)
+                                            put("y", cy)
+                                            put("button", 1)
+                                        })
+                                        pointerVisual = PointerVisualState.IDLE
+                                    }
+                                    FullscreenGestureMode.LONG_PRESS_READY -> {
+                                        // 长按未滑动直接松手 -> 右键单击
+                                        pointerVisual = PointerVisualState.RIGHT_CLICK
+                                        onSendInput(buildJsonObject {
+                                            put("kind", "click")
+                                            put("x", cx)
+                                            put("y", cy)
+                                            put("button", 3)
+                                        })
+                                        scope.launch {
+                                            delay(260)
+                                            if (pointerVisual == PointerVisualState.RIGHT_CLICK) {
+                                                pointerVisual = PointerVisualState.IDLE
+                                            }
+                                        }
+                                    }
+                                    FullscreenGestureMode.MOVE_CURSOR -> {
+                                        // 移动指针结束：补发最终精确坐标
+                                        onSendInput(buildJsonObject {
+                                            put("kind", "move")
+                                            put("x", cx)
+                                            put("y", cy)
+                                        })
+                                    }
+                                    FullscreenGestureMode.NONE -> {
+                                        val elapsed = System.currentTimeMillis() - downTimeMs
+                                        if (maxPointers == 1 && totalSingleMovePx < 12f && elapsed < 320L) {
+                                            // 单击（选中）/ 连点两下（双击）
+                                            val now = System.currentTimeMillis()
+                                            val isDouble = now - lastTapUpMs < 260L
+                                            lastTapUpMs = if (isDouble) 0L else now
+                                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                            pointerVisual = PointerVisualState.LEFT_CLICK
+                                            onSendInput(buildJsonObject {
+                                                put("kind", if (isDouble) "dblclick" else "click")
+                                                put("x", cx)
+                                                put("y", cy)
+                                                put("button", 1)
+                                            })
+                                            scope.launch {
+                                                delay(220)
+                                                if (pointerVisual == PointerVisualState.LEFT_CLICK) {
+                                                    pointerVisual = PointerVisualState.IDLE
+                                                }
+                                            }
+                                        }
+                                    }
+                                    else -> {
+                                        pointerVisual = PointerVisualState.IDLE
+                                    }
+                                }
+                                firstDown.consume()
+                            }
+                        },
+                ) {
+                    if (!isRunning) {
+                        Column(
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.Center,
+                            modifier = Modifier
+                                .align(Alignment.Center)
+                                .clickable(enabled = !actionBusy) { onStartScreen() }
+                                .padding(24.dp),
+                        ) {
+                            if (actionBusy) {
+                                CircularProgressIndicator(modifier = Modifier.size(30.dp), strokeWidth = 2.4.dp, color = LinkBlue)
+                                Spacer(Modifier.height(10.dp))
+                                Text("正在启动虚拟屏幕…", color = Color(0xFFB4BDCB), fontSize = 13.sp)
+                            } else {
+                                Icon(Icons.Filled.PlayArrow, contentDescription = null, tint = LinkBlue, modifier = Modifier.size(38.dp))
+                                Spacer(Modifier.height(6.dp))
+                                Text("点击启动虚拟屏幕", color = Color.White, fontSize = 14.sp, fontWeight = FontWeight.Medium)
+                            }
+                        }
+                    } else if (bitmap == null) {
+                        Column(
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.Center,
+                            modifier = Modifier.align(Alignment.Center),
+                        ) {
+                            CircularProgressIndicator(modifier = Modifier.size(28.dp), strokeWidth = 2.2.dp, color = LinkBlue)
+                            Spacer(Modifier.height(10.dp))
+                            Text("正在获取画面…", color = Color(0xFFB4BDCB), fontSize = 12.5.sp)
+                        }
+                    } else {
+                        // 画面图层（随 zoom 和 pan 实时变换）
+                        Image(
+                            bitmap = bitmap,
+                            contentDescription = "BOT 全屏虚拟桌面",
+                            contentScale = ContentScale.Fit,
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .alpha(if (isFrozen) 0.55f else 1f)
+                                .graphicsLayer {
+                                    scaleX = zoom
+                                    scaleY = zoom
+                                    translationX = panX
+                                    translationY = panY
+                                },
+                        )
+
+                        // 鼠标指针叠加层（始终保持清晰锐利大小，不受缩放模糊影响）
+                        val metrics = VirtualScreenCameraMath.computeMetrics(
+                            viewportW, viewportH, screenWidth, screenHeight, zoom, panX, panY,
+                        )
+                        Canvas(modifier = Modifier.fillMaxSize()) {
+                            val pt = VirtualScreenCameraMath.cursorToViewport(
+                                metrics, screenWidth, screenHeight, cursorX, cursorY,
+                            )
+                            drawClassicMouseCursor(
+                                tip = pt,
+                                scale = if (takenOver) 1.05f else 0.85f,
+                                visualState = pointerVisual,
+                            )
+                        }
+                    }
+                }
+
+                // 顶部悬浮栏（参考图极简黑色半透明设计：左 ×、中标题+状态、右 接管 + 横竖屏 + •••）
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier
+                        .align(Alignment.TopCenter)
+                        .fillMaxWidth()
+                        .then(if (isLandscape) Modifier.padding(top = 10.dp) else Modifier.statusBarsPadding().padding(top = 8.dp))
+                        .padding(horizontal = 14.dp),
+                ) {
+                    // 左侧关闭按钮
+                    Surface(
+                        shape = CircleShape,
+                        color = Color(0x991C1F26),
+                        border = BorderStroke(1.dp, Color.White.copy(alpha = 0.12f)),
+                        modifier = Modifier
+                            .size(40.dp)
+                            .clip(CircleShape)
+                            .clickable { onDismiss() },
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
+                            Icon(Icons.Filled.Close, contentDescription = "关闭全屏", tint = Color.White, modifier = Modifier.size(20.dp))
+                        }
+                    }
+
+                    // 中间居中标题 + 状态点 + 缩放重置胶囊
+                    Column(
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        modifier = Modifier
+                            .weight(1f)
+                            .padding(horizontal = 8.dp),
+                    ) {
+                        Text(
+                            text = bot.name,
+                            color = Color.White,
+                            fontSize = 15.5.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(5.dp),
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(7.dp)
+                                    .clip(CircleShape)
+                                    .background(
+                                        when {
+                                            !isRunning -> Color(0xFF9CA3AF)
+                                            takenOver -> Color(0xFFF59E0B)
+                                            else -> Color(0xFF22C55E)
+                                        },
+                                    ),
+                            )
+                            Text(
+                                text = when {
+                                    !isRunning -> "离线"
+                                    takenOver -> "已接管"
+                                    else -> "在线"
+                                },
+                                color = Color(0xFFB4BDCB),
+                                fontSize = 11.5.sp,
+                            )
+                            if (zoom > 1.04f) {
+                                Surface(
+                                    shape = RoundedCornerShape(999.dp),
+                                    color = Color(0xAA2563EB),
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(999.dp))
+                                        .clickable {
+                                            zoom = 1f
+                                            panX = 0f
+                                            panY = 0f
+                                        },
+                                ) {
+                                    Text(
+                                        text = String.format("%.1fx 重置", zoom),
+                                        color = Color.White,
+                                        fontSize = 10.sp,
+                                        fontWeight = FontWeight.Medium,
+                                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp),
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    // 右侧操作区：「接管 / 交还」 + 「横竖屏」 + 「•••」
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        // 接管 / 交还按钮（只有展开全屏后才显示）
+                        Surface(
+                            shape = RoundedCornerShape(999.dp),
+                            color = if (takenOver) Color(0xCC22C55E) else Color(0xE62563EB),
+                            border = BorderStroke(1.dp, Color.White.copy(alpha = 0.2f)),
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(999.dp))
+                                .clickable(enabled = !actionBusy && isRunning) {
+                                    if (!takenOver) {
+                                        takenOver = true
+                                        onTakeover()
+                                        hintToast = "已接管：单击选中 · 长按右键 · 长按滑动拖拽 · 双指滚动/缩放"
+                                    } else {
+                                        takenOver = false
+                                        onRelease()
+                                        hintToast = "已交还控制权给 BOT"
+                                    }
+                                },
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Filled.PanTool,
+                                    contentDescription = null,
+                                    tint = Color.White,
+                                    modifier = Modifier.size(14.dp),
+                                )
+                                Spacer(Modifier.width(5.dp))
+                                Text(
+                                    text = if (takenOver) "交还" else "接管",
+                                    color = Color.White,
+                                    fontSize = 12.5.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                )
+                            }
+                        }
+
+                        // 横竖屏切换按钮
+                        Surface(
+                            shape = CircleShape,
+                            color = if (isLandscape) Color(0xCC2563EB) else Color(0x991C1F26),
+                            border = BorderStroke(1.dp, Color.White.copy(alpha = 0.12f)),
+                            modifier = Modifier
+                                .size(38.dp)
+                                .clip(CircleShape)
+                                .clickable { isLandscape = !isLandscape },
+                        ) {
+                            Box(contentAlignment = Alignment.Center) {
+                                Icon(
+                                    imageVector = Icons.Filled.ScreenRotation,
+                                    contentDescription = if (isLandscape) "切换竖屏" else "切换横屏",
+                                    tint = Color.White,
+                                    modifier = Modifier.size(18.dp),
+                                )
+                            }
+                        }
+
+                        // 更多菜单（收纳文字输入/打开终端/紧急制动，绝不在底部占托盘空间）
+                        Box {
+                            Surface(
+                                shape = CircleShape,
+                                color = Color(0x991C1F26),
+                                border = BorderStroke(1.dp, Color.White.copy(alpha = 0.12f)),
+                                modifier = Modifier
+                                    .size(38.dp)
+                                    .clip(CircleShape)
+                                    .clickable { moreMenuExpanded = true },
+                            ) {
+                                Box(contentAlignment = Alignment.Center) {
+                                    Icon(
+                                        imageVector = Icons.Filled.MoreHoriz,
+                                        contentDescription = "更多操作",
+                                        tint = Color.White,
+                                        modifier = Modifier.size(20.dp),
+                                    )
+                                }
+                            }
+                            DropdownMenu(
+                                expanded = moreMenuExpanded,
+                                onDismissRequest = { moreMenuExpanded = false },
+                                containerColor = SurfaceWhite,
+                            ) {
+                                DropdownMenuItem(
+                                    text = { Text("输入文字 / 密码", color = TextWhite, fontSize = 13.sp) },
+                                    leadingIcon = { Icon(Icons.Filled.Keyboard, contentDescription = null, tint = LinkBlue, modifier = Modifier.size(18.dp)) },
+                                    enabled = takenOver && isRunning && !isFrozen,
+                                    onClick = {
+                                        moreMenuExpanded = false
+                                        showTextInputDialog = true
+                                    },
+                                )
+                                DropdownMenuItem(
+                                    text = { Text("打开终端", color = TextWhite, fontSize = 13.sp) },
+                                    leadingIcon = { Icon(Icons.Filled.Terminal, contentDescription = null, tint = TextWhite, modifier = Modifier.size(18.dp)) },
+                                    enabled = isRunning && !isFrozen,
+                                    onClick = {
+                                        moreMenuExpanded = false
+                                        onSendInput(buildJsonObject { put("kind", "open_app"); put("app", "terminal") })
+                                    },
+                                )
+                                DropdownMenuItem(
+                                    text = { Text("重置缩放 (1.0x)", color = TextWhite, fontSize = 13.sp) },
+                                    leadingIcon = { Icon(Icons.Filled.Refresh, contentDescription = null, tint = TextWhite, modifier = Modifier.size(18.dp)) },
+                                    onClick = {
+                                        moreMenuExpanded = false
+                                        zoom = 1f
+                                        panX = 0f
+                                        panY = 0f
+                                    },
+                                )
+                                DropdownMenuItem(
+                                    text = { Text("紧急制动", color = Color(0xFFEF4444), fontSize = 13.sp) },
+                                    leadingIcon = { Icon(Icons.Filled.Stop, contentDescription = null, tint = Color(0xFFEF4444), modifier = Modifier.size(18.dp)) },
+                                    onClick = {
+                                        moreMenuExpanded = false
+                                        takenOver = false
+                                        onBrake()
+                                    },
+                                )
+                            }
+                        }
+                    }
+                }
+
+                // 轻提示胶囊（自动淡出，不常驻遮挡画面）
+                AnimatedVisibility(
+                    visible = !hintToast.isNullOrBlank(),
+                    enter = fadeIn(),
+                    exit = fadeOut(),
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .navigationBarsPadding()
+                        .padding(bottom = 26.dp, start = 20.dp, end = 20.dp),
+                ) {
+                    Surface(
+                        shape = RoundedCornerShape(999.dp),
+                        color = Color(0xCC1E2430),
+                        border = BorderStroke(1.dp, Color.White.copy(alpha = 0.14f)),
+                    ) {
+                        Text(
+                            text = hintToast.orEmpty(),
+                            color = Color.White,
+                            fontSize = 12.sp,
+                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 7.dp),
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    if (showTextInputDialog) {
+        AlertDialog(
+            onDismissRequest = { showTextInputDialog = false },
+            containerColor = SurfaceWhite,
+            titleContentColor = TextWhite,
+            textContentColor = TextWhite,
+            title = { Text("发送到虚拟屏", fontSize = 15.5.sp, fontWeight = FontWeight.SemiBold) },
+            text = {
+                OutlinedTextField(
+                    value = textInputDraft,
+                    onValueChange = { textInputDraft = it },
+                    singleLine = true,
+                    placeholder = { Text("输入文本或验证码…", color = TextGray, fontSize = 13.sp) },
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedTextColor = TextWhite,
+                        unfocusedTextColor = TextWhite,
+                        focusedBorderColor = LinkBlue,
+                        unfocusedBorderColor = BorderLight,
+                    ),
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    enabled = textInputDraft.isNotEmpty(),
+                    onClick = {
+                        val txt = textInputDraft
+                        textInputDraft = ""
+                        showTextInputDialog = false
+                        onSendInput(buildJsonObject {
+                            put("kind", "type")
+                            put("text", txt)
+                            put("press_enter", true)
+                        })
+                    },
+                ) {
+                    Text("发送并回车", color = LinkBlue, fontWeight = FontWeight.SemiBold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showTextInputDialog = false }) {
+                    Text("取消", color = TextGray)
+                }
+            },
+        )
+    }
+}
+
+/**
+ * 绘制经典桌面鼠标箭头指针（黑芯白描边，尖端精确落在 [tip]），
+ * 并根据点击 / 右键 / 长按 / 拖拽状态呈现轻反馈光环。
+ */
+private fun androidx.compose.ui.graphics.drawscope.DrawScope.drawClassicMouseCursor(
+    tip: Offset,
+    scale: Float = 1f,
+    visualState: PointerVisualState = PointerVisualState.IDLE,
+) {
+    when (visualState) {
+        PointerVisualState.LEFT_CLICK -> {
+            drawCircle(
+                color = Color(0xFF38BDF8).copy(alpha = 0.55f),
+                radius = 18f * scale,
+                center = tip,
+                style = Stroke(width = 2.6f),
+            )
+        }
+        PointerVisualState.RIGHT_CLICK -> {
+            drawCircle(
+                color = Color(0xFFF59E0B).copy(alpha = 0.7f),
+                radius = 20f * scale,
+                center = tip,
+                style = Stroke(width = 3f),
+            )
+        }
+        PointerVisualState.LONG_PRESS_READY -> {
+            drawCircle(
+                color = Color(0xFFF59E0B).copy(alpha = 0.35f),
+                radius = 18f * scale,
+                center = tip,
+            )
+            drawCircle(
+                color = Color(0xFFF59E0B),
+                radius = 18f * scale,
+                center = tip,
+                style = Stroke(width = 2.5f),
+            )
+        }
+        PointerVisualState.DRAGGING -> {
+            drawCircle(
+                color = Color(0xFF3B82F6).copy(alpha = 0.35f),
+                radius = 16f * scale,
+                center = tip,
+            )
+            drawCircle(
+                color = Color(0xFF60A5FA),
+                radius = 16f * scale,
+                center = tip,
+                style = Stroke(width = 2.2f),
+            )
+        }
+        PointerVisualState.IDLE -> {}
+    }
+
+    val s = 15f * scale
+    val path = Path().apply {
+        moveTo(tip.x, tip.y)
+        lineTo(tip.x, tip.y + 1.55f * s)
+        lineTo(tip.x + 0.42f * s, tip.y + 1.18f * s)
+        lineTo(tip.x + 0.72f * s, tip.y + 1.72f * s)
+        lineTo(tip.x + 0.96f * s, tip.y + 1.58f * s)
+        lineTo(tip.x + 0.66f * s, tip.y + 1.04f * s)
+        lineTo(tip.x + 1.15f * s, tip.y + 1.02f * s)
+        close()
+    }
+    val fillColor = when (visualState) {
+        PointerVisualState.DRAGGING -> Color(0xFF2563EB)
+        PointerVisualState.LONG_PRESS_READY -> Color(0xFFD97706)
+        else -> Color(0xFF111827)
+    }
+    drawPath(path = path, color = Color.White, style = Stroke(width = 3.2f * scale))
+    drawPath(path = path, color = fillColor, style = Fill)
+}
+
+private tailrec fun Context.findActivity(): Activity? = when (this) {
+    is Activity -> this
+    is ContextWrapper -> baseContext.findActivity()
+    else -> null
+}

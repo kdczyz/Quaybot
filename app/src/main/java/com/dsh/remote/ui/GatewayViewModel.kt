@@ -12,6 +12,8 @@ import androidx.core.content.FileProvider
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.dsh.remote.SshKeyStore
+import com.dsh.remote.gateway.BotModeClient
+import com.dsh.remote.gateway.BotModeModels
 import com.dsh.remote.gateway.ConnectionKind
 import com.dsh.remote.gateway.ConnectionTester
 import com.dsh.remote.gateway.detectConnectionKind
@@ -31,6 +33,7 @@ import com.dsh.remote.ssh.KnownHostsStore
 import com.dsh.remote.ssh.SshTunnelConnector
 import com.dsh.remote.store.SecureGatewayStore
 import com.dsh.remote.ui.screens.chat.AttachmentUploadStatus
+import com.dsh.remote.ui.screens.chat.ChatMode
 import com.dsh.remote.ui.screens.chat.PendingComposerAttachment
 import com.dsh.remote.ui.screens.chat.SlashDispatch
 import com.dsh.remote.ui.screens.chat.SlashRoute
@@ -41,7 +44,11 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -710,6 +717,7 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
         if (gatewayRestarting) return
         gatewayRestarting = true
         connectJob?.cancel()
+        resetBotModeState()
         activeLive?.close()
         activeLive = null
         showConnectingBanner("正在重启 DSH 网关…")
@@ -849,6 +857,7 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
         syncingUserPlugins.clear()
         accountPollJob?.cancel()
         accountPollJob = null
+        resetBotModeState()
         accountSignOutJob?.cancel()
         accountSignOutJob = null
         accountAuthBusy = false
@@ -3111,4 +3120,749 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     private fun persist() { store.save(registry) }
+
+    // =========================================================================
+    // BOT 模式（通过 DSH 网关 /botmode/api/* 转发控制、消息与虚拟屏幕）
+    // =========================================================================
+
+    var selectedMode by mutableStateOf(ChatMode.HARNESS)
+        private set
+    var botModeState by mutableStateOf<BotModeModels.BotModeSnapshot?>(null)
+        private set
+    var botModeLoading by mutableStateOf(false)
+        private set
+    var botModeError by mutableStateOf<String?>(null)
+        private set
+    var activeBotId by mutableStateOf<String?>(null)
+        private set
+    var activeRoomId by mutableStateOf<String?>(null)
+        private set
+    var openRightSidebarNonce by mutableStateOf(0)
+        private set
+    var pendingAutoFullscreenScreen by mutableStateOf(false)
+        private set
+
+    fun requestOpenRightSidebar(autoFullscreen: Boolean = false) {
+        if (autoFullscreen) pendingAutoFullscreenScreen = true
+        openRightSidebarNonce++
+    }
+
+    fun consumeAutoFullscreenScreen() {
+        pendingAutoFullscreenScreen = false
+    }
+    var botModelCatalog by mutableStateOf<BotModeModels.BotModelCatalog?>(null)
+        private set
+    var botScreenFiles by mutableStateOf<List<BotModeModels.BotScreenFile>>(emptyList())
+        private set
+    var botScreenActionBusy by mutableStateOf(false)
+        private set
+    var botScreenError by mutableStateOf<String?>(null)
+        private set
+
+    private var botModePollJob: Job? = null
+    private var lastHarnessSessionId: String? = null
+    private var botClientCache: Pair<LiveSession, BotModeClient>? = null
+
+    private fun botClient(): BotModeClient? {
+        val live = activeLive ?: return null
+        val cached = botClientCache
+        if (cached != null && cached.first === live) return cached.second
+        val created = BotModeClient(live.rpc)
+        botClientCache = live to created
+        return created
+    }
+
+    private fun resetBotModeState() {
+        botModePollJob?.cancel()
+        botModePollJob = null
+        selectedMode = ChatMode.HARNESS
+        botModeState = null
+        botModeLoading = false
+        botModeError = null
+        activeBotId = null
+        activeRoomId = null
+        botModelCatalog = null
+        botScreenFiles = emptyList()
+        botScreenActionBusy = false
+        botScreenError = null
+        lastHarnessSessionId = null
+        botClientCache = null
+    }
+
+    fun activeBot(): BotModeModels.BotInfo? {
+        if (activeRoomId != null) return null
+        val bots = botModeState?.visibleBots.orEmpty()
+        val id = activeBotId ?: return bots.firstOrNull()
+        return bots.firstOrNull { it.id == id } ?: bots.firstOrNull()
+    }
+
+    fun activeRoom(): BotModeModels.BotRoomInfo? {
+        val rid = activeRoomId ?: return null
+        return botModeState?.rooms?.firstOrNull { it.id == rid }
+    }
+
+    fun setChatMode(mode: ChatMode) {
+        if (selectedMode == mode) return
+        val live = activeLive
+        if (mode == ChatMode.BOT) {
+            if (live != null) {
+                val curSid = live.sessionId
+                val knownBotSids = botModeState?.bots?.map { it.sessionId }.orEmpty().toSet()
+                if (curSid.isNotBlank() && curSid !in knownBotSids) {
+                    lastHarnessSessionId = curSid
+                }
+            }
+            selectedMode = ChatMode.BOT
+            clearPendingAttachments()
+            startBotModePolling()
+            refreshBotMode(autoOpenFirstBot = true)
+            refreshBotModels(force = false)
+        } else {
+            selectedMode = ChatMode.HARNESS
+            botModePollJob?.cancel()
+            botModePollJob = null
+            botScreenError = null
+            clearPendingAttachments()
+            val restoreSid = lastHarnessSessionId?.takeIf { it.isNotBlank() }
+                ?: live?.let { prefs.getString("lastSessionId_${it.entryId}", null) }
+            if (live != null && !restoreSid.isNullOrBlank() && live.sessionId != restoreSid) {
+                openHistorical(restoreSid)
+            }
+        }
+    }
+
+    fun toggleChatMode() {
+        setChatMode(selectedMode.toggle())
+    }
+
+    private fun startBotModePolling() {
+        botModePollJob?.cancel()
+        botModePollJob = viewModelScope.launch(Dispatchers.IO) {
+            while (isActive && selectedMode == ChatMode.BOT) {
+                delay(3_000L)
+                if (selectedMode != ChatMode.BOT || activeLive == null) break
+                val client = botClient() ?: break
+                client.fetchState().onSuccess { snap ->
+                    withContext(Dispatchers.Main) {
+                        botModeState = snap
+                        botModeError = if (snap.supported) null else snap.error
+                        val roomStillExists = activeRoomId != null && snap.rooms.any { it.id == activeRoomId }
+                        if (!roomStillExists) {
+                            if (activeRoomId != null) activeRoomId = null
+                            if (activeBotId == null || snap.visibleBots.none { it.id == activeBotId }) {
+                                val savedBotId = activeLive?.let { prefs.getString("lastBotId_${it.entryId}", null) }
+                                val chosen = snap.visibleBots.firstOrNull { it.id == savedBotId }
+                                    ?: snap.visibleBots.firstOrNull()
+                                if (chosen != null) {
+                                    activeBotId = chosen.id
+                                    if (chosen.sessionId.isNotBlank() && activeLive?.sessionId != chosen.sessionId) {
+                                        openBotSession(chosen)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fun refreshBotMode(autoOpenFirstBot: Boolean = false) {
+        val client = botClient() ?: run {
+            botModeError = "请先连接 DSH 网关"
+            return
+        }
+        botModeLoading = true
+        botModeError = null
+        viewModelScope.launch(Dispatchers.IO) {
+            client.fetchState().onSuccess { snap ->
+                withContext(Dispatchers.Main) {
+                    botModeState = snap
+                    botModeLoading = false
+                    botModeError = if (snap.supported) null else snap.error
+                    if (snap.supported && selectedMode == ChatMode.BOT) {
+                        val roomStillExists = activeRoomId != null && snap.rooms.any { it.id == activeRoomId }
+                        if (!roomStillExists) {
+                            if (activeRoomId != null) activeRoomId = null
+                            val bots = snap.visibleBots
+                            val savedBotId = activeLive?.let { prefs.getString("lastBotId_${it.entryId}", null) }
+                            val target = bots.firstOrNull { it.id == activeBotId }
+                                ?: bots.firstOrNull { it.id == savedBotId }
+                                ?: bots.firstOrNull()
+                            if (target != null) {
+                                val changed = activeBotId != target.id
+                                activeBotId = target.id
+                                if ((autoOpenFirstBot || changed || activeLive?.sessionId != target.sessionId) &&
+                                    target.sessionId.isNotBlank()
+                                ) {
+                                    openBotSession(target)
+                                }
+                            } else {
+                                activeBotId = null
+                            }
+                        }
+                    }
+                }
+            }.onFailure { err ->
+                withContext(Dispatchers.Main) {
+                    botModeLoading = false
+                    botModeError = err.message ?: "读取 BOT 列表失败"
+                }
+            }
+        }
+    }
+
+    fun refreshBotModels(force: Boolean = false) {
+        val client = botClient() ?: return
+        viewModelScope.launch(Dispatchers.IO) {
+            client.fetchModels(force).onSuccess { catalog ->
+                withContext(Dispatchers.Main) {
+                    botModelCatalog = catalog
+                }
+            }
+        }
+    }
+
+    fun selectBot(botId: String) {
+        val bot = botModeState?.visibleBots?.firstOrNull { it.id == botId } ?: return
+        activeRoomId = null
+        activeBotId = bot.id
+        botScreenError = null
+        botScreenFiles = emptyList()
+        clearPendingAttachments()
+        activeLive?.let { prefs.edit().putString("lastBotId_${it.entryId}", bot.id).apply() }
+        if (bot.sessionId.isNotBlank()) {
+            openBotSession(bot)
+        } else {
+            actionMessage = "该 BOT 尚未分配会话，请稍后刷新"
+            actionUndo = null
+        }
+    }
+
+    fun selectRoom(roomId: String) {
+        val room = botModeState?.rooms?.firstOrNull { it.id == roomId } ?: return
+        activeRoomId = room.id
+        activeBotId = null
+        botScreenError = null
+        botScreenFiles = emptyList()
+        clearPendingAttachments()
+    }
+
+    fun saveRoom(
+        roomId: String? = null,
+        draft: BotModeModels.BotRoomDraft,
+        onDone: () -> Unit = {},
+    ) {
+        val client = botClient() ?: return
+        viewModelScope.launch(Dispatchers.IO) {
+            client.saveRoom(roomId, draft).onSuccess { res ->
+                withContext(Dispatchers.Main) {
+                    botModeState = res.state
+                    botModeError = null
+                    val createdId = res.result?.get("id")?.let { (it as? kotlinx.serialization.json.JsonPrimitive)?.content }
+                        ?: res.state.rooms.lastOrNull { it.name == draft.name.trim() }?.id
+                    val targetId = roomId ?: createdId
+                    if (!targetId.isNullOrBlank()) {
+                        activeRoomId = targetId
+                        activeBotId = null
+                    }
+                    actionMessage = if (roomId.isNullOrBlank()) "已创建群聊「${draft.name.trim()}」" else "已保存群聊设置"
+                    actionUndo = null
+                    onDone()
+                }
+            }.onFailure { err ->
+                withContext(Dispatchers.Main) {
+                    actionMessage = err.message ?: "保存群聊失败"
+                    actionUndo = null
+                }
+            }
+        }
+    }
+
+    fun deleteRoom(roomId: String) {
+        val client = botClient() ?: return
+        viewModelScope.launch(Dispatchers.IO) {
+            client.deleteRoom(roomId).onSuccess { res ->
+                withContext(Dispatchers.Main) {
+                    botModeState = res.state
+                    if (activeRoomId == roomId) {
+                        activeRoomId = null
+                        val nextBot = res.state.visibleBots.firstOrNull()
+                        activeBotId = nextBot?.id
+                        if (nextBot != null && nextBot.sessionId.isNotBlank()) {
+                            openBotSession(nextBot)
+                        }
+                    }
+                    actionMessage = "已删除群聊"
+                    actionUndo = null
+                }
+            }.onFailure { err ->
+                withContext(Dispatchers.Main) {
+                    actionMessage = "删除群聊失败：${err.message ?: "未知错误"}"
+                    actionUndo = null
+                }
+            }
+        }
+    }
+
+    fun controlRoom(roomId: String, action: String) {
+        val client = botClient() ?: return
+        viewModelScope.launch(Dispatchers.IO) {
+            client.controlRoom(roomId, action).onSuccess { res ->
+                withContext(Dispatchers.Main) { botModeState = res.state }
+            }.onFailure { err ->
+                withContext(Dispatchers.Main) {
+                    actionMessage = err.message ?: "群聊控制失败"
+                    actionUndo = null
+                }
+            }
+        }
+    }
+
+    private fun openBotSession(bot: BotModeModels.BotInfo) {
+        val live = activeLive ?: return
+        val sid = bot.sessionId
+        if (sid.isBlank()) return
+        val gen = ++switchGeneration
+        switchingSessionId = sid
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                val ok = withTimeoutOrNull(45_000) {
+                    live.openSession(sid, onLocalReady = {
+                        if (gen == switchGeneration) switchingSessionId = null
+                    })
+                } ?: false
+                if (gen == switchGeneration) {
+                    switchingSessionId = null
+                    if (ok) refreshPermission()
+                }
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                if (gen == switchGeneration) {
+                    switchingSessionId = null
+                    actionMessage = "打开 BOT 对话失败：${e.message ?: e.javaClass.simpleName}"
+                    actionUndo = null
+                }
+            }
+        }
+    }
+
+    fun saveBot(
+        botId: String? = null,
+        draft: BotModeModels.BotDraft,
+        onDone: () -> Unit = {},
+    ) {
+        val client = botClient() ?: return
+        viewModelScope.launch(Dispatchers.IO) {
+            client.saveBot(botId, draft).onSuccess { res ->
+                withContext(Dispatchers.Main) {
+                    botModeState = res.state
+                    botModeError = null
+                    val savedBot = res.bot ?: res.state.visibleBots.lastOrNull { it.name == draft.name.trim() }
+                    if (savedBot != null) {
+                        activeBotId = savedBot.id
+                        activeLive?.let { prefs.edit().putString("lastBotId_${it.entryId}", savedBot.id).apply() }
+                        if (savedBot.sessionId.isNotBlank() && activeLive?.sessionId != savedBot.sessionId) {
+                            openBotSession(savedBot)
+                        }
+                    }
+                    actionMessage = if (botId.isNullOrBlank()) "已创建 BOT「${draft.name.trim()}」" else "已保存 BOT 设置"
+                    actionUndo = null
+                    onDone()
+                }
+            }.onFailure { err ->
+                withContext(Dispatchers.Main) {
+                    actionMessage = err.message ?: "保存 BOT 失败"
+                    actionUndo = null
+                }
+            }
+        }
+    }
+
+    fun deleteBot(botId: String) {
+        val client = botClient() ?: return
+        viewModelScope.launch(Dispatchers.IO) {
+            client.deleteBot(botId).onSuccess { res ->
+                withContext(Dispatchers.Main) {
+                    botModeState = res.state
+                    if (activeBotId == botId) {
+                        val next = res.state.visibleBots.firstOrNull()
+                        activeBotId = next?.id
+                        if (next != null && next.sessionId.isNotBlank()) {
+                            openBotSession(next)
+                        }
+                    }
+                    actionMessage = "已删除 BOT"
+                    actionUndo = null
+                }
+            }.onFailure { err ->
+                withContext(Dispatchers.Main) {
+                    actionMessage = "删除 BOT 失败：${err.message ?: "未知错误"}"
+                    actionUndo = null
+                }
+            }
+        }
+    }
+
+    fun sendBotMessage(
+        rawText: String,
+        onPickFile: () -> Unit,
+        onOpenModel: () -> Unit,
+        onOpenPermission: () -> Unit,
+        onOpenFeedback: () -> Unit,
+    ): Boolean {
+        val live = activeLive ?: return false
+        val client = botClient() ?: return false
+        val room = activeRoom()
+        if (room != null) {
+            val trimmedRoom = rawText.trim()
+            if (trimmedRoom.isEmpty()) return false
+            clearPendingAttachments()
+            viewModelScope.launch(Dispatchers.IO) {
+                client.sendRoom(room.id, trimmedRoom).onSuccess { res ->
+                    withContext(Dispatchers.Main) { botModeState = res.state }
+                }.onFailure { err ->
+                    withContext(Dispatchers.Main) {
+                        actionMessage = "发送群消息失败：${err.message ?: "未知错误"}"
+                        actionUndo = null
+                    }
+                }
+            }
+            return true
+        }
+        val bot = activeBot()
+        if (bot == null) {
+            actionMessage = "请先新建或选择一个 BOT"
+            actionUndo = null
+            return false
+        }
+        val trimmed = rawText.trim()
+        val images = stagedAttachments.mapNotNull { it.image }
+        val files = stagedAttachments.mapNotNull { it.file }
+
+        if (trimmed.startsWith("/")) {
+            val decision = SlashDispatch.classify(trimmed, live.commandNames(), live.skillNames())
+            if (decision.route == SlashRoute.LOCAL_UI && !decision.hasArgs) {
+                when (decision.name) {
+                    "file" -> { onPickFile(); return true }
+                    "model" -> { onOpenModel(); return true }
+                    "permission" -> { onOpenPermission(); return true }
+                    "feedback" -> { onOpenFeedback(); return true }
+                }
+            }
+            if (decision.route == SlashRoute.LOCAL_UI || decision.route == SlashRoute.COMMAND) {
+                clearPendingAttachments()
+                viewModelScope.launch(Dispatchers.IO) {
+                    if (bot.sessionId.isNotBlank() && live.sessionId != bot.sessionId) {
+                        live.openSession(bot.sessionId)
+                    }
+                    live.executeCommand(decision.line, files)
+                        .onSuccess { msg -> if (msg.isNotBlank()) { actionMessage = msg; actionUndo = null } }
+                        .onFailure { err -> actionMessage = commandFailureMessage(err); actionUndo = null }
+                }
+                return true
+            }
+        }
+
+        if (trimmed.isEmpty() && images.isEmpty()) {
+            if (files.isNotEmpty()) {
+                actionMessage = "BOT 对话当前仅支持文本与图片附件"
+                actionUndo = null
+            }
+            return false
+        }
+        clearPendingAttachments()
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                if (bot.sessionId.isNotBlank() && live.sessionId != bot.sessionId) {
+                    live.openSession(bot.sessionId)
+                }
+                val uploadedImages = mutableListOf<BotModeModels.UploadedBotImage>()
+                for (img in images) {
+                    val up = client.uploadImage(img.bytes, img.mediaType, img.name ?: "image.jpg").getOrThrow()
+                    uploadedImages.add(up)
+                }
+                val res = client.dispatchBot(bot.id, trimmed, uploadedImages).getOrThrow()
+                withContext(Dispatchers.Main) {
+                    botModeState = res.state
+                }
+            } catch (e: Exception) {
+                withContext(Dispatchers.Main) {
+                    actionMessage = "发送给 ${bot.name} 失败：${e.message ?: "未知错误"}"
+                    actionUndo = null
+                }
+            }
+        }
+        return true
+    }
+
+    fun cancelBotRun() {
+        val room = activeRoom()
+        val bot = activeBot()
+        val client = botClient()
+        val live = activeLive
+        viewModelScope.launch(Dispatchers.IO) {
+            if (room != null && client != null) {
+                client.controlRoom(room.id, "stop").onSuccess { res ->
+                    withContext(Dispatchers.Main) { botModeState = res.state }
+                }
+            } else if (bot != null && client != null) {
+                client.stopBot(bot.id).onSuccess { res ->
+                    withContext(Dispatchers.Main) { botModeState = res.state }
+                }
+            }
+            if (live != null && room == null) {
+                runCatching { live.cancel() }
+            }
+        }
+    }
+
+    // ---- 虚拟屏幕与 BOT 例程 / 审批 / 文件 ----
+
+    private fun runScreenCommand(
+        botId: String,
+        action: suspend (BotModeClient) -> Result<BotModeModels.BotCommandResult>,
+    ) {
+        val client = botClient() ?: return
+        botScreenActionBusy = true
+        botScreenError = null
+        viewModelScope.launch(Dispatchers.IO) {
+            action(client).onSuccess { res ->
+                withContext(Dispatchers.Main) {
+                    botModeState = res.state
+                    botScreenActionBusy = false
+                }
+            }.onFailure { err ->
+                withContext(Dispatchers.Main) {
+                    botScreenActionBusy = false
+                    botScreenError = err.message ?: "虚拟屏幕操作失败"
+                    actionMessage = botScreenError
+                    actionUndo = null
+                }
+            }
+        }
+    }
+
+    fun startBotScreen(botId: String) = runScreenCommand(botId) { it.screenStart(botId) }
+    fun stopBotScreen(botId: String) = runScreenCommand(botId) { it.screenStop(botId) }
+    fun freezeBotScreen(botId: String) = runScreenCommand(botId) { it.screenFreeze(botId) }
+    fun thawBotScreen(botId: String) = runScreenCommand(botId) { it.screenThaw(botId) }
+    fun takeoverBotScreen(botId: String, reason: String = "human") =
+        runScreenCommand(botId) { it.screenTakeover(botId, reason) }
+    fun releaseBotScreen(botId: String) = runScreenCommand(botId) { it.screenRelease(botId) }
+    fun brakeBotScreen(botId: String) = runScreenCommand(botId) { it.screenBrake(botId) }
+
+    suspend fun fetchBotScreenPreview(botId: String, cached: Boolean = true): Result<BotModeModels.BotScreenPreviewFrame> {
+        val client = botClient() ?: return Result.failure(IllegalStateException("未连接网关"))
+        return client.screenPreview(botId, cached)
+    }
+
+    fun sendBotScreenInput(botId: String, input: JsonObject) {
+        val client = botClient() ?: return
+        viewModelScope.launch(Dispatchers.IO) {
+            client.screenHumanInput(botId, input).onFailure { err ->
+                withContext(Dispatchers.Main) {
+                    botScreenError = err.message ?: "发送屏幕交互失败"
+                }
+            }
+        }
+    }
+
+    fun refreshBotScreenFiles(botId: String) {
+        val client = botClient() ?: return
+        viewModelScope.launch(Dispatchers.IO) {
+            client.screenListFiles(botId).onSuccess { list ->
+                withContext(Dispatchers.Main) { botScreenFiles = list }
+            }.onFailure { err ->
+                withContext(Dispatchers.Main) {
+                    botScreenError = err.message ?: "读取屏内文件失败"
+                }
+            }
+        }
+    }
+
+    fun uploadUriToBotScreen(botId: String, uri: Uri) {
+        val client = botClient() ?: return
+        viewModelScope.launch(Dispatchers.IO) {
+            val ctx = getApplication<Application>()
+            val mime = ctx.contentResolver.getType(uri) ?: "application/octet-stream"
+            val name = resolveDisplayName(uri) ?: "upload_${System.currentTimeMillis()}"
+            val bytes = runCatching {
+                ctx.contentResolver.openInputStream(uri)?.use { it.readBytes() }
+            }.getOrNull()
+            if (bytes == null || bytes.isEmpty()) {
+                withContext(Dispatchers.Main) {
+                    actionMessage = "读取文件失败或文件为空"
+                    actionUndo = null
+                }
+                return@launch
+            }
+            client.screenUploadFile(botId, name, bytes, mime).onSuccess {
+                client.screenListFiles(botId).onSuccess { list ->
+                    withContext(Dispatchers.Main) {
+                        botScreenFiles = list
+                        actionMessage = "已上传到虚拟屏：$name"
+                        actionUndo = null
+                    }
+                }
+            }.onFailure { err ->
+                withContext(Dispatchers.Main) {
+                    actionMessage = "上传到虚拟屏失败：${err.message ?: "未知错误"}"
+                    actionUndo = null
+                }
+            }
+        }
+    }
+
+    fun deleteBotScreenFile(botId: String, name: String) {
+        val client = botClient() ?: return
+        viewModelScope.launch(Dispatchers.IO) {
+            client.screenDeleteFile(botId, name).onSuccess {
+                client.screenListFiles(botId).onSuccess { list ->
+                    withContext(Dispatchers.Main) { botScreenFiles = list }
+                }
+            }.onFailure { err ->
+                withContext(Dispatchers.Main) {
+                    actionMessage = "删除文件失败：${err.message ?: "未知错误"}"
+                    actionUndo = null
+                }
+            }
+        }
+    }
+
+    fun downloadAndShareBotScreenFile(botId: String, name: String) {
+        val client = botClient() ?: return
+        viewModelScope.launch(Dispatchers.IO) {
+            client.screenDownloadFile(botId, name).onSuccess { bytes ->
+                val app = getApplication<Application>()
+                val dir = File(app.cacheDir, "botscreen-downloads").apply { mkdirs() }
+                val safeName = name.substringAfterLast('/').ifBlank { "download.bin" }
+                val out = File(dir, safeName)
+                out.writeBytes(bytes)
+                val uri = FileProvider.getUriForFile(app, "${app.packageName}.fileprovider", out)
+                withContext(Dispatchers.Main) {
+                    val intent = Intent(Intent.ACTION_VIEW).apply {
+                        setDataAndType(uri, app.contentResolver.getType(uri) ?: "*/*")
+                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+                    }
+                    runCatching { app.startActivity(intent) }.onFailure {
+                        actionMessage = "已保存到缓存：${out.name}"
+                        actionUndo = null
+                    }
+                }
+            }.onFailure { err ->
+                withContext(Dispatchers.Main) {
+                    actionMessage = "下载失败：${err.message ?: "未知错误"}"
+                    actionUndo = null
+                }
+            }
+        }
+    }
+
+    fun saveBotRoutine(botId: String, name: String, cron: String, prompt: String) {
+        val client = botClient() ?: return
+        viewModelScope.launch(Dispatchers.IO) {
+            client.routineSave(botId, name, cron, prompt, enabled = true).onSuccess { res ->
+                withContext(Dispatchers.Main) {
+                    botModeState = res.state
+                    actionMessage = "已保存定时任务"
+                    actionUndo = null
+                }
+            }.onFailure { err ->
+                withContext(Dispatchers.Main) {
+                    actionMessage = "保存定时任务失败：${err.message ?: "未知错误"}"
+                    actionUndo = null
+                }
+            }
+        }
+    }
+
+    fun toggleBotRoutine(routineId: String, enabled: Boolean) {
+        val client = botClient() ?: return
+        viewModelScope.launch(Dispatchers.IO) {
+            client.routineToggle(routineId, enabled).onSuccess { res ->
+                withContext(Dispatchers.Main) { botModeState = res.state }
+            }.onFailure { err ->
+                withContext(Dispatchers.Main) {
+                    actionMessage = err.message ?: "操作失败"
+                    actionUndo = null
+                }
+            }
+        }
+    }
+
+    fun runBotRoutine(routineId: String) {
+        val client = botClient() ?: return
+        viewModelScope.launch(Dispatchers.IO) {
+            client.routineRun(routineId).onSuccess { res ->
+                withContext(Dispatchers.Main) {
+                    botModeState = res.state
+                    actionMessage = "已触发定时任务"
+                    actionUndo = null
+                }
+            }.onFailure { err ->
+                withContext(Dispatchers.Main) {
+                    actionMessage = err.message ?: "触发失败"
+                    actionUndo = null
+                }
+            }
+        }
+    }
+
+    fun deleteBotRoutine(routineId: String) {
+        val client = botClient() ?: return
+        viewModelScope.launch(Dispatchers.IO) {
+            client.routineDelete(routineId).onSuccess { res ->
+                withContext(Dispatchers.Main) { botModeState = res.state }
+            }.onFailure { err ->
+                withContext(Dispatchers.Main) {
+                    actionMessage = err.message ?: "删除失败"
+                    actionUndo = null
+                }
+            }
+        }
+    }
+
+    fun decideBotApproval(approvalId: String, decision: String) {
+        val client = botClient() ?: return
+        viewModelScope.launch(Dispatchers.IO) {
+            client.decideApproval(approvalId, decision).onSuccess { res ->
+                withContext(Dispatchers.Main) { botModeState = res.state }
+            }.onFailure { err ->
+                withContext(Dispatchers.Main) {
+                    actionMessage = err.message ?: "审批操作失败"
+                    actionUndo = null
+                }
+            }
+        }
+    }
+
+    fun decideBotQuestion(questionId: String, answers: JsonObject) {
+        val client = botClient() ?: return
+        viewModelScope.launch(Dispatchers.IO) {
+            client.decideQuestion(questionId, answers).onSuccess { res ->
+                withContext(Dispatchers.Main) { botModeState = res.state }
+            }.onFailure { err ->
+                withContext(Dispatchers.Main) {
+                    actionMessage = err.message ?: "提交回答失败"
+                    actionUndo = null
+                }
+            }
+        }
+    }
+
+    fun decideBotScreenHelp(helpId: String, decision: String = "release", note: String = "") {
+        val client = botClient() ?: return
+        viewModelScope.launch(Dispatchers.IO) {
+            client.decideScreenHelp(helpId, decision, note).onSuccess { res ->
+                withContext(Dispatchers.Main) { botModeState = res.state }
+            }.onFailure { err ->
+                withContext(Dispatchers.Main) {
+                    actionMessage = err.message ?: "操作失败"
+                    actionUndo = null
+                }
+            }
+        }
+    }
 }

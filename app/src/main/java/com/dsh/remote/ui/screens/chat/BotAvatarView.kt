@@ -2,6 +2,8 @@ package com.dsh.remote.ui.screens.chat
 
 import android.graphics.Paint
 import android.graphics.Path
+import android.graphics.RadialGradient
+import android.graphics.Shader
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -18,6 +20,9 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Text
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.mutableStateOf
@@ -30,171 +35,137 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
 import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.graphics.toArgb
-import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import androidx.core.graphics.PathParser
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
-import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
+import java.util.Random
 import kotlin.math.PI
 import kotlin.math.cos
-import kotlin.math.exp
-import kotlin.math.max
-import kotlin.math.min
 import kotlin.math.sin
-import java.util.Random
 
 /**
  * Bot 形象渲染（原生 Compose，不依赖 WebView）。
  *
- * 形象定义与「表情/动作」取自 Desktop/Image-bot（Avatar Forge）：
- *  - 定义仍是 v1 契约（body.path + eyes{x,y,spacing,scale}），见 [BotAvatarCatalog]；
- *  - 眼睛是六参数形变（arc / slit / wide / star / lid + tilt），逐点混合后画成平滑路径；
- *  - 表情由 [BotScheduler] **自动轮询**：按状态的表情池 + 随机间隔切换，并独立调度眨眼与
- *    随机「逗一下」瞬时表情；身体姿态按上游 pose.ts 的状态节拍呼吸/弹跳/倾斜。
+ * 对接 Image-bot 当前主线（Grok 引擎）：
+ *  - 48 点闭合眼环 + SpringEyeEngine（三缓冲弹簧）→ 表情形变、眨眼、视线；
+ *  - BotScheduler 双节奏状态机自动轮询表情 + 独立眨眼 + poke 瞬时反应；
+ *  - 12 套黏土色板 / OKLCH 派生、左上高光 + 右下内阴影（clay）；
+ *  - 轨道粒子（orbit）/ 通知角标（badge）扁平近似；
+ *  - 身体节拍 420ms 过渡的扁平近似（状态切换由平滑插值承担）。
  *
- * 上游的 3D 体积投影/彩带/粒子在此只做扁平近似（Compose Canvas），但表情轮询与动作节奏一致。
+ * 形象仍是 v1 契约 body.path + eyes，复合路径按子路径拆分避免绕数抵消穿模。
  */
 
 private data class ParsedAvatar(
-    val bodyPath: Path?,
+    val bodyPaths: List<Path>,
     val eyeX: Float,
     val eyeY: Float,
     val spacing: Float,
     val scale: Float,
 )
 
-private fun JsonPrimitive.floatOrNull(): Float? = runCatching { content.toFloat() }.getOrNull()
+private fun JsonString.floatOrNull(): Float? = runCatching { toFloat() }.getOrNull()
+private typealias JsonString = String
 
 private fun parseAvatar(json: String): ParsedAvatar? {
     val obj = runCatching { Json.parseToJsonElement(json).jsonObject }.getOrNull() ?: return null
     val d = (obj["body"] as? JsonObject)?.get("path")?.jsonPrimitive?.content ?: return null
     val eyes = obj["eyes"] as? JsonObject ?: return null
-    val x = eyes["x"]?.jsonPrimitive?.floatOrNull() ?: 50f
-    val y = eyes["y"]?.jsonPrimitive?.floatOrNull() ?: 50f
-    val spacing = eyes["spacing"]?.jsonPrimitive?.floatOrNull() ?: 16f
-    val scale = eyes["scale"]?.jsonPrimitive?.floatOrNull() ?: 1f
-    val path = runCatching { PathParser.createPathFromPathData(d) }.getOrNull()
-    return ParsedAvatar(path, x, y, spacing, scale)
+    val x = eyes["x"]?.jsonPrimitive?.content?.floatOrNull() ?: 50f
+    val y = eyes["y"]?.jsonPrimitive?.content?.floatOrNull() ?: 50f
+    val spacing = eyes["spacing"]?.jsonPrimitive?.content?.floatOrNull() ?: 16f
+    val scale = eyes["scale"]?.jsonPrimitive?.content?.floatOrNull() ?: 1f
+    // 穿模修复：复合 path 拆成子路径分别填充（对齐上游 splitSubpaths）。
+    val bodyPaths = d.split(Regex("(?=[Mm])"))
+        .map { it.trim() }
+        .filter { it.isNotEmpty() && it.any { c -> c.isLetter() && c != 'z' && c != 'Z' } }
+        .mapNotNull { runCatching { PathParser.createPathFromPathData(it) }.getOrNull() }
+    return ParsedAvatar(bodyPaths, x, y, spacing, scale)
 }
 
 private fun parseHexColor(hex: String, fallback: Color): Color =
     runCatching { Color(android.graphics.Color.parseColor(hex.trim())) }.getOrDefault(fallback)
 
-/** 调度器：状态 → 表情池自动轮询 + 眨眼 + 随机瞬时表情（对应上游 BotScheduler）。 */
-private class BotScheduler(private val seed: Int, private val rnd: Random = Random()) {
+/** 双节奏调度器（对齐上游 scheduler.ts）。 */
+private class GrokScheduler(private val rnd: Random = Random()) {
     var stateKey: String = "idle"; private set
     var stateAge: Float = 0f; private set
-    var t: Float = 0f; private set
+    var time: Float = 0f; private set
+    var eyes = SpringEyeEngine(); private set
     var activeMood: AvatarMood = AvatarMood.NEUTRAL; private set
-    var look: EyeLook = EyeLook(); private set
 
     private var locked: AvatarMood? = null
-    private var moodTimer: Float = 0f
-    private var blinkTimer: Float = 0f
-    private var blinkStart: Float = -1f
-    private var blinkDur: Float = 0.15f
-    private var blinkDouble: Boolean = false
-    private var burst: AvatarMood? = null
-    private var burstRemain: Float = 0f
-    private var nextPoke: Float = 8f
+    private var moodTimer = 0f
+    private var blinkTimer = 0f
+    private var nextPoke = 9f
+    private var burstRemain = 0f
 
-    private fun randRange(lo: Float, hi: Float) = lo + (hi - lo) * rnd.nextFloat()
-
-    private fun refreshTimers() {
+    private fun rr(lo: Float, hi: Float) = lo + (hi - lo) * rnd.nextFloat()
+    private fun resetTimers() {
         val c = cadenceOf(stateKey)
-        moodTimer = randRange(c.moodLo, c.moodHi)
-        blinkTimer = randRange(c.blinkLo, c.blinkHi)
+        moodTimer = rr(c.moodLo, c.moodHi)
+        blinkTimer = rr(c.blinkLo, c.blinkHi)
     }
 
-    fun setState(next: String, lockedMood: AvatarMood?, immediate: Boolean) {
+    fun setState(next: String, lockedMood: AvatarMood?) {
         locked = lockedMood
         if (next != stateKey) {
-            stateKey = next
-            stateAge = 0f
-            refreshTimers()
-            burst = null
-            burstRemain = 0f
-            val c = cadenceOf(next)
-            val pick = lockedMood ?: c.pool[0]
-            activeMood = pick
-            if (immediate) look = moodLook(pick)
-        } else if (lockedMood != null) {
+            stateKey = next; stateAge = 0f; burstRemain = 0f
+            resetTimers()
+            activeMood = lockedMood ?: cadenceOf(next).pool[0]
+            eyes.setExpression(activeMood)
+        } else if (lockedMood != null && lockedMood != activeMood) {
             activeMood = lockedMood
-            if (immediate) look = moodLook(lockedMood)
+            eyes.setExpression(activeMood)
+        } else if (lockedMood == null) {
+            activeMood = cadenceOf(next).pool[0]
+            eyes.setExpression(activeMood)
         }
     }
 
-    /** 每帧推进：表情池轮询、随机逗弄、眨眼。 */
     fun advance(dt: Float) {
-        t += dt
-        stateAge += dt
+        time += dt; stateAge += dt
         val c = cadenceOf(stateKey)
-
-        if (burst != null) {
+        if (burstRemain > 0f) {
             burstRemain -= dt
-            if (burstRemain <= 0f) burst = null
+            if (burstRemain <= 0f && locked == null) {
+                activeMood = c.pool[rnd.nextInt(c.pool.size)]
+                eyes.setExpression(activeMood)
+            }
         } else if (locked == null) {
             moodTimer -= dt
             if (moodTimer <= 0f) {
-                moodTimer = randRange(c.moodLo, c.moodHi)
+                moodTimer = rr(c.moodLo, c.moodHi)
                 val pool = c.pool
                 var next = pool[rnd.nextInt(pool.size)]
-                if (pool.size > 1 && next == activeMood) {
-                    next = pool[(pool.indexOf(next) + 1) % pool.size]
-                }
+                if (pool.size > 1 && next == activeMood) next = pool[(pool.indexOf(next) + 1) % pool.size]
                 activeMood = next
+                eyes.setExpression(next)
             }
-            // 随机「逗一下」：短暂换一个表情再弹回（让待机更像有生命）
             nextPoke -= dt
             if (nextPoke <= 0f) {
-                nextPoke = randRange(7f, 14f)
-                if (rnd.nextFloat() > 0.45f) {
+                nextPoke = rr(7f, 14f)
+                if (rnd.nextFloat() > 0.5f) {
                     val pokePool = listOf(
                         AvatarMood.SURPRISED, AvatarMood.LOVE, AvatarMood.SHY,
-                        AvatarMood.CURIOUS, AvatarMood.WINK, AvatarMood.JOY, AvatarMood.ANGRY,
+                        AvatarMood.CURIOUS, AvatarMood.JOY, AvatarMood.ANGRY,
                     )
-                    burst = pokePool[rnd.nextInt(pokePool.size)]
+                    activeMood = pokePool[rnd.nextInt(pokePool.size)]
+                    eyes.setExpression(activeMood)
                     burstRemain = 1.6f
                 }
             }
         }
-
-        // 眨眼
         blinkTimer -= dt
         if (blinkTimer <= 0f) {
-            blinkTimer = randRange(c.blinkLo, c.blinkHi)
-            blinkStart = t
-            blinkDur = c.blinkDur
-            blinkDouble = rnd.nextFloat() > 0.82f
+            blinkTimer = rr(c.blinkLo, c.blinkHi)
+            eyes.triggerBlink(rnd.nextFloat() > 0.82f, c.blinkDur)
         }
-
-        // 目标表情（burst 优先）
-        val target = moodLook(burst ?: locked ?: activeMood)
-        // 420ms 指数缓动（先快后慢）
-        val k = (1f - exp(-9f * dt)).coerceIn(0f, 1f)
-        look = look.lerp(target, k)
-    }
-
-    /** 当前眨眼闭合度（含偶发连眨）。 */
-    fun blinkValue(): Float {
-        if (blinkStart < 0f) return 0f
-        val d = t - blinkStart
-        var v = 0f
-        if (d < blinkDur) v = sin((PI * d / blinkDur).toFloat())
-        if (blinkDouble) {
-            val d2 = d - blinkDur * 1.8f
-            if (d2 > 0f && d2 < blinkDur) v = max(v, sin((PI * d2 / blinkDur).toFloat()))
-        }
-        if (d > blinkDur * 3.4f) blinkStart = -1f
-        return v.coerceIn(0f, 1f)
+        eyes.update(dt)
     }
 }
-
-internal fun staticPose(): BodyPose = computePose(0, 0f, "idle", AvatarMood.NEUTRAL, EyeLook(), 0f)
 
 @Composable
 internal fun BotAvatarView(
@@ -203,23 +174,32 @@ internal fun BotAvatarView(
     modifier: Modifier = Modifier,
     animated: Boolean = true,
     lockedMood: AvatarMood? = null,
+    viewYaw: Float? = null,
+    viewPitch: Float? = null,
     onReady: (Boolean) -> Unit = {},
 ) {
     val avatar = remember(prefs.definitionJson) { parseAvatar(prefs.definitionJson) }
-    val bodyColor = remember(prefs.color) { parseHexColor(prefs.color, Color(0xFFFF8A1F)) }
-    val eyeColor = remember(prefs.eyeColor) { parseHexColor(prefs.eyeColor, Color(0xFF1B1B1B)) }
+    // 色板：优先按已保存颜色匹配 12 套预设，未命中用主色（clay 高光/阴影走 render 内派生）。
+    val palette = remember(prefs.color) { findPalette(prefs.color) }
+    val bodyColor = remember(prefs.color) { parseHexColor(prefs.color, Color(0xFFFF6A1A)) }
+    val eyeColor = parseHexColor(prefs.eyeColor, Color(0xFF141622))
     val seed = remember(prefs.definitionJson) { hashString(prefs.definitionJson) }
 
     LaunchedEffect(avatar) { onReady(avatar != null) }
 
-    val frame = remember { mutableStateOf(staticPose()) }
-    val scheduler = remember(seed) { BotScheduler(seed) }
+    val scheduler = remember { GrokScheduler() }
+    val frame = remember { mutableStateOf<RenderFrame?>(null) }
 
     LaunchedEffect(stateKey, animated, lockedMood) {
-        scheduler.setState(stateKey, lockedMood, immediate = false)
+        scheduler.setState(stateKey, lockedMood)
         if (!animated) {
-            val mood = lockedMood ?: AvatarMood.NEUTRAL
-            frame.value = staticPose().copy(eyes = moodLook(mood), blink = 0f)
+            frame.value = RenderFrame(
+                body = staticBodyPose(),
+                rings = expressionRings(AvatarMood.NEUTRAL),
+                blink = 1f,
+                look = P2(0f, 0f),
+                time = 0f,
+            )
             return@LaunchedEffect
         }
         var last = withFrameNanos { it }
@@ -228,89 +208,180 @@ internal fun BotAvatarView(
                 val dt = ((now - last) / 1_000_000_000f).coerceIn(0f, 0.05f)
                 last = now
                 scheduler.advance(dt)
-                val blink = scheduler.blinkValue()
-                val mood = lockedMood ?: scheduler.activeMood
-                // burst 表情在 advance 里已并入 look 目标；这里用 activeMood 作为状态节拍基调
-                val pose = computePose(seed, scheduler.t, stateKey, mood, scheduler.look, scheduler.stateAge)
-                frame.value = pose.copy(blink = blink)
+                frame.value = RenderFrame(
+                    body = computeBodyPose(seed, scheduler.time, stateKey, scheduler.activeMood, scheduler.stateAge),
+                    rings = scheduler.eyes.rings(),
+                    blink = scheduler.eyes.blink(),
+                    look = scheduler.eyes.look(),
+                    time = scheduler.time,
+                )
             }
         }
     }
 
     Canvas(modifier = modifier) {
         val parsed = avatar ?: return@Canvas
+        val f = frame.value ?: return@Canvas
         val box = minOf(size.width, size.height)
         if (box <= 0f) return@Canvas
         val s = box / 100f
         val offX = (size.width - box) / 2f
         val offY = (size.height - box) / 2f
-        val p = frame.value
 
         drawIntoCanvas { canvas ->
             val nc = canvas.nativeCanvas
             val save = nc.save()
             nc.translate(offX, offY)
             nc.scale(s, s)
-            nc.translate(0f, p.lift)
-            if (p.roll != 0f) nc.rotate(p.roll, 50f, 50f)
-            if (p.sx != 1f || p.sy != 1f) nc.scale(p.sx, p.sy, 50f, 50f)
+            nc.translate(0f, f.body.lift)
+            if (f.body.roll != 0f) nc.rotate(f.body.roll, 50f, 50f)
+            if (f.body.sx != 1f || f.body.sy != 1f) nc.scale(f.body.sx, f.body.sy, 50f, 50f)
+
+            // 手动 3D 转动（扁平透视近似，与设置页 graphicsLayer 叠加）
+            val yaw = viewYaw ?: prefs.yaw
+            val pitch = viewPitch ?: prefs.pitch
+            if (yaw != 0f || pitch != 0f) {
+                nc.translate(50f, 50f)
+                nc.scale(1f - kotlin.math.abs(yaw) * 0.18f, 1f - kotlin.math.abs(pitch) * 0.14f)
+                nc.translate(-50f + yaw * 3f, -50f + pitch * 2f)
+            }
 
             val bodyPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
                 style = Paint.Style.FILL
                 color = bodyColor.toArgb()
             }
-            parsed.bodyPath?.let { nc.drawPath(it, bodyPaint) }
+            parsed.bodyPaths.forEach { nc.drawPath(it, bodyPaint) }
 
-            drawEyes(nc, parsed, p, eyeColor, bodyColor)
-            drawFx(nc, parsed, p, bodyColor)
+            // 橡皮泥质感：左上高光 + 右下内阴影（对齐 upstream clay.ts）
+            if (prefs.clay) applyClay(nc, parsed.bodyPaths, bodyColor)
+
+            // 轨道粒子（orbit）：12 色板 accent 色的 6 颗小点绕行
+            if (prefs.orbit) drawOrbit(nc, parsed, f.time, stateKey, palette?.accent ?: "#ffaa66")
+
+            // 48 点眼环（弹簧插值后的当前帧）+ 眨眼缩放 + 视线位移
+            drawRingEyes(nc, parsed, f, eyeColor, bodyColor)
+
+            // 通知角标（badge）
+            if (prefs.badge) drawBadge(nc, parsed, f.time)
+
+            // 状态标记：思考三圆点 / 阻塞感叹号 / 完成粒子绽放
+            drawFx(nc, parsed, f.body, bodyColor)
             nc.restoreToCount(save)
         }
     }
 }
 
-private fun drawEyes(
+private data class RenderFrame(
+    val body: BodyPose,
+    val rings: EyePair,
+    val blink: Float,
+    val look: P2,
+    val time: Float,
+)
+
+/** 橡皮泥质感：裁剪到身体后叠左上径向高光 + 右下内阴影。 */
+private fun applyClay(canvas: android.graphics.Canvas, bodyPaths: List<Path>, bodyColor: Color) {
+    val clip = Path().apply { bodyPaths.forEach { addPath(it) } }
+    val layer = canvas.save()
+    canvas.clipPath(clip)
+    val hi = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        shader = RadialGradient(
+            34f, 30f, 2f, 42f, 40f, 62f,
+            longArrayOf(
+                android.graphics.Color.argb(120, 255, 255, 255).toLong(),
+                android.graphics.Color.argb(28, 255, 255, 255).toLong(),
+                android.graphics.Color.TRANSPARENT.toLong(),
+            ),
+            floatArrayOf(0f, 0.48f, 1f), Shader.TileMode.CLAMP,
+        )
+    }
+    canvas.drawPaint(hi)
+    val sh = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        shader = RadialGradient(
+            68f, 70f, 4f, 52f, 52f, 60f,
+            longArrayOf(
+                android.graphics.Color.argb(0, 0, 0, 0).toLong(),
+                android.graphics.Color.argb(20, 0, 0, 0).toLong(),
+                android.graphics.Color.argb(92, 0, 0, 0).toLong(),
+            ),
+            floatArrayOf(0f, 0.55f, 1f), Shader.TileMode.CLAMP,
+        )
+    }
+    canvas.drawPaint(sh)
+    canvas.restoreToCount(layer)
+}
+
+/** 用 48 点眼环绘制两只眼睛（环坐标以眼睛中心为原点，已含表情形变）。 */
+private fun drawRingEyes(
     canvas: android.graphics.Canvas,
     def: ParsedAvatar,
-    pose: BodyPose,
+    f: RenderFrame,
     eyeColor: Color,
     bodyColor: Color,
 ) {
-    val w = EYE_W * def.scale
-    val h = EYE_H * def.scale
-    val dx = pose.gazeX * GAZE_X * def.scale
-    val dy = pose.gazeY * GAZE_Y * def.scale
-    val half = def.spacing / 2f
     val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.FILL
         color = eyeColor.toArgb()
     }
-    val glintPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+    val glint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.FILL
-        color = bodyColor.toArgb()
+        color = Color(0xFFFFFFFF).toArgb()
+        alpha = 130
     }
-    for (i in 0 until 2) {
-        val cx = if (i == 0) def.eyeX - half else def.eyeX + half
-        val cy = def.eyeY
-        val squint = if (i == 0) pose.squintL else pose.squintR
-        val lid = (pose.eyes.lid * 0.82f + squint * 0.4f).coerceIn(0f, 1f)
-        val openness = (1f - pose.blink) * (1f - lid)
-        val closed = pose.blink > 0.92f || (i == 0 && pose.winkL > 0.6f)
-        val open = max(h * max(0.09f, openness), w * 0.55f)
-        val spot = EyeSpot(
-            x = cx + dx, y = cy + dy, w = w, h = h,
-            open = open, shift = (h - open) * 0.18f, closed = closed,
-        )
-        val outline = eyeOutline(pose.eyes, spot)
-        canvas.drawPath(outlineAndroidPath(outline), paint)
-        if (!closed) {
-            glintOf(spot, pose.eyes.glint)?.let { (gx, gy, gr) ->
-                canvas.drawCircle(gx, gy, gr, glintPaint)
-            }
+    val scale = def.scale
+    val dx = f.look.x * GAZE_X * scale
+    val dy = f.look.y * GAZE_Y * scale
+    val half = def.spacing / 2f
+    val centers = listOf(def.eyeX - half, def.eyeX + half)
+    for (i in 0..1) {
+        val ring = f.rings.getOrNull(i) ?: continue
+        val cx = centers[i] + dx
+        val cy = def.eyeY + dy
+        canvas.drawPath(ringPath(ring, cx, cy, scale, f.blink), paint)
+        if (f.blink > 0.6f) {
+            canvas.drawCircle(cx - scale * 0.9f, cy - scale * 1.6f, scale * 0.5f, glint)
         }
     }
 }
 
-/** 状态标记：思考三圆点 / 阻塞感叹号 / 完成粒子绽放（扁平近似）。 */
+/** 轨道粒子（6 颗，两条倾斜椭圆轨道，扁平近似）。 */
+private fun drawOrbit(
+    canvas: android.graphics.Canvas,
+    def: ParsedAvatar,
+    time: Float,
+    stateKey: String,
+    accentHex: String,
+) {
+    val speed = when (stateKey) {
+        "working" -> 1.55f; "thinking" -> 0.95f; "alert" -> 1.8f; else -> 0.65f
+    }
+    val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = parseHexColor(accentHex, Color(0xFFFFAA66)).toArgb()
+    }
+    val r = 40f
+    for (i in 0 until 6) {
+        val track = i % 2
+        val tilt = if (track == 0) 0.34f else -0.42f
+        val phase = i / 6f * (2f * kotlin.math.PI).toFloat() + noise(hashString(def.eyeY.toString()), 840 + i) * 0.8f
+        val theta = phase + time * speed * (if (track == 0) 1f else -0.82f)
+        val x = 50f + r * cos(theta)
+        val y = 50f + r * sin(theta) * cos(tilt)
+        val rr = 1.6f + (i % 3) * 0.5f
+        canvas.drawCircle(x, y, rr, paint)
+    }
+}
+
+/** 通知角标（右上红/蓝点，带浅色外环）。 */
+private fun drawBadge(canvas: android.graphics.Canvas, def: ParsedAvatar, time: Float) {
+    val pulse = 1 + 0.09f * sin(time * 4.2f)
+    val ring = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color(0xFFFFFCF7).toArgb() }
+    val dot = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color(0xFFEF4444).toArgb() }
+    val x = 86f; val y = 14f
+    canvas.drawCircle(x, y, 7f * pulse, ring)
+    canvas.drawCircle(x, y, 5f * pulse, dot)
+}
+
+/** 状态标记：思考三圆点 / 阻塞感叹号 / 完成粒子绽放。 */
 private fun drawFx(
     canvas: android.graphics.Canvas,
     def: ParsedAvatar,
@@ -322,36 +393,25 @@ private fun drawFx(
             color = bodyColor.toArgb()
             alpha = (255 * pose.dots).toInt().coerceIn(0, 255)
         }
-        val cx = def.eyeX
-        val cy = def.eyeY - 17f
-        for (k in -1..1) {
-            canvas.drawCircle(cx + k * 5f, cy - k.toFloat() * 1.2f, 1.5f, paint)
-        }
+        val cx = def.eyeX; val cy = def.eyeY - 17f
+        for (k in -1..1) canvas.drawCircle(cx + k * 5f, cy - k.toFloat() * 1.2f, 1.5f, paint)
     }
     if (pose.bang > 0.01f) {
         val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = bodyColor.toArgb()
             alpha = (255 * pose.bang).toInt().coerceIn(0, 255)
         }
-        val cx = def.eyeX
-        val cy = def.eyeY - 20f
+        val cx = def.eyeX; val cy = def.eyeY - 20f
         canvas.drawRoundRect(cx - 1.2f, cy - 2f, cx + 1.2f, cy + 3.5f, 1.2f, 1.2f, paint)
         canvas.drawCircle(cx, cy + 6f, 1.2f, paint)
     }
     if (pose.bloom > 0.01f) {
-        val n = 14
-        val age = pose.bloomAge
-        val alphaBase = (pose.bloom * (1f - (age / 2.4f).coerceIn(0f, 1f)) * 255).toInt().coerceIn(0, 255)
-        val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = bodyColor.toArgb()
-            alpha = alphaBase
-        }
-        for (k in 0 until n) {
-            val a = k * (2 * PI / n).toFloat()
-            val r = 4f + age * 22f + (k % 3) * 2f
-            val px = 50f + cos(a) * r
-            val py = 50f + sin(a) * r * 0.85f
-            canvas.drawCircle(px, py, 1.4f + (k % 2) * 0.6f, paint)
+        val alpha = (pose.bloom * (1 - (pose.bloomAge / 2.4f).coerceIn(0f, 1f)) * 255).toInt().coerceIn(0, 255)
+        val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = bodyColor.toArgb(); this.alpha = alpha }
+        for (k in 0 until 14) {
+            val a = k * (2 * PI / 14).toFloat()
+            val r = 4f + pose.bloomAge * 22f + (k % 3) * 2f
+            canvas.drawCircle(50f + cos(a) * r, 50f + sin(a) * r * 0.85f, 1.4f + (k % 2) * 0.6f, paint)
         }
     }
 }
@@ -374,11 +434,7 @@ internal fun BotAvatarGalleryGrid(
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 rowItems.forEach { item ->
                     val selected = !prefs.isCustom && prefs.avatarId == item.id
-                    val itemPrefs = BotAvatarPrefs(
-                        avatarId = item.id,
-                        color = prefs.color,
-                        eyeColor = prefs.eyeColor,
-                    )
+                    val itemPrefs = BotAvatarPrefs(avatarId = item.id, color = prefs.color, eyeColor = prefs.eyeColor)
                     Column(
                         horizontalAlignment = Alignment.CenterHorizontally,
                         modifier = Modifier
@@ -394,22 +450,10 @@ internal fun BotAvatarGalleryGrid(
                             .padding(vertical = 6.dp, horizontal = 2.dp),
                     ) {
                         Box(modifier = Modifier.size(50.dp)) {
-                            BotAvatarView(
-                                prefs = itemPrefs,
-                                stateKey = "idle",
-                                animated = false,
-                                lockedMood = AvatarMood.NEUTRAL,
-                                modifier = Modifier.fillMaxSize(),
-                            )
+                            BotAvatarView(prefs = itemPrefs, stateKey = "idle", animated = false, modifier = Modifier.fillMaxSize())
                         }
                         Spacer(Modifier.size(2.dp))
-                        Text(
-                            text = item.name,
-                            fontSize = 9.sp,
-                            color = TextGray,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
+                        Text(text = item.name, fontSize = 9.sp, color = TextGray, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     }
                 }
                 repeat(4 - rowItems.size) { Spacer(Modifier.weight(1f)) }

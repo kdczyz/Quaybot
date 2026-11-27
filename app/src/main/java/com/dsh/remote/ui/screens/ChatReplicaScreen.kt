@@ -306,6 +306,13 @@ fun ChatReplicaScreen(
         LocalConfiguration.current.screenWidthDp.dp.toPx() * 0.82f
     }
     val rightSidebarWidthPx = sidebarWidthPx
+    LaunchedEffect(state.openRightSidebarNonce) {
+        if (state.openRightSidebarNonce > 0) {
+            showSidebar = false
+            showRightSidebar = true
+            animateOffsetTo(-rightSidebarWidthPx)
+        }
+    }
 
     BoxWithConstraints(
         modifier = Modifier
@@ -440,6 +447,37 @@ fun ChatReplicaScreen(
                 modifier = Modifier.statusBarsPadding(),
                 selectedMode = state.selectedMode,
                 onModeToggle = { actions.onModeToggle() },
+                onSelectMode = { actions.onSelectMode(it) },
+                botModeState = state.botModeState,
+                botModeLoading = state.botModeLoading,
+                botModeError = state.botModeError,
+                activeBotId = state.activeBotId,
+                activeRoomId = state.activeRoomId,
+                botModelCatalog = state.botModelCatalog,
+                onSelectBot = { botId ->
+                    actions.onSelectBot(botId)
+                    showSidebar = false
+                    animateOffsetTo(0f)
+                },
+                onSaveBot = { botId, draft ->
+                    actions.onSaveBot(botId, draft)
+                    showSidebar = false
+                    animateOffsetTo(0f)
+                },
+                onDeleteBot = { actions.onDeleteBot(it) },
+                onStopBot = { actions.onStopBot(it) },
+                onRefreshBotMode = { actions.onRefreshBotMode() },
+                onSelectRoom = { roomId ->
+                    actions.onSelectRoom(roomId)
+                    showSidebar = false
+                    animateOffsetTo(0f)
+                },
+                onSaveRoom = { roomId, draft ->
+                    actions.onSaveRoom(roomId, draft)
+                    showSidebar = false
+                    animateOffsetTo(0f)
+                },
+                onDeleteRoom = { actions.onDeleteRoom(it) },
                 onNewSession = {
                     actions.onNewSession()
                     showSidebar = false
@@ -671,6 +709,7 @@ fun ChatReplicaScreen(
         // 悬浮顶栏：独立覆盖层，头像/胶囊的点击是 tap，不会被根容器的横向拖动手势吞掉；
         // statusBarsPadding 给系统状态栏留出空间（MainActivity 是 edge-to-edge）
         ReplicaTopBar(
+            isBotMode = state.selectedMode == ChatMode.BOT,
             modifier = Modifier
                 .graphicsLayer {
                     val total = offsetAnim.value + dragOffsetPx

@@ -497,30 +497,198 @@ class DshRpc(
         return -1
     }
 
-    /** webServer 普通路由 GET：成功返回 body，其它情况返回 null。 */
-    suspend fun httpGet(path: String, accept: String = "application/json"): String? = withContext(Dispatchers.IO) {
-        val req = Request.Builder()
-            .url(httpUrl(path))
-            .get()
-            .header("Accept", accept)
-            .auth()
+    data class HttpResult(
+        val code: Int,
+        val bodyBytes: ByteArray,
+        val contentType: String = "",
+        val headers: Map<String, String> = emptyMap(),
+    ) {
+        fun bodyString(): String = bodyBytes.toString(Charsets.UTF_8)
+        fun header(name: String): String? = headers[name.lowercase()]
+        val isSuccessful: Boolean get() = code in 200..299
+    }
+
+    private fun inflateBytes(compressed: ByteArray): ByteArray {
+        val inf = java.util.zip.Inflater()
+        inf.setInput(compressed)
+        val out = java.io.ByteArrayOutputStream(compressed.size * 4)
+        val buf = ByteArray(4096)
+        try {
+            while (!inf.finished()) {
+                val n = inf.inflate(buf)
+                if (n == 0 && inf.needsInput()) break
+                if (n > 0) out.write(buf, 0, n)
+            }
+        } finally {
+            inf.end()
+        }
+        return out.toByteArray()
+    }
+
+    /**
+     * 通用 DSH webServer HTTP 调用（支持 GET / POST / DELETE 及二进制响应、LAN Bridge 透传与自动链路恢复）。
+     * 用于 `/botmode/api/...`、`/open-in-app/...` 等挂载在 DSH 网关同源下的 HTTP 端点。
+     */
+    suspend fun httpCall(
+        method: String,
+        path: String,
+        body: ByteArray? = null,
+        contentType: String? = null,
+        extraHeaders: Map<String, String> = emptyMap(),
+        accept: String = "*/*",
+        timeoutMs: Long = 25_000,
+        retryOnTransportError: Boolean = true,
+    ): HttpResult = withContext(Dispatchers.IO) {
+        val upperMethod = method.uppercase()
+        val effectiveTimeout = timeoutMs.coerceAtLeast(2_000L)
+        val callClient = client.newBuilder()
+            .callTimeout(effectiveTimeout, TimeUnit.MILLISECONDS)
+            .readTimeout(effectiveTimeout, TimeUnit.MILLISECONDS)
+            .writeTimeout(effectiveTimeout, TimeUnit.MILLISECONDS)
             .build()
-        runCatching {
-            client.newCall(req).execute().use { r -> if (r.isSuccessful) r.body?.string() else null }
-        }.getOrNull()
+
+        suspend fun attempt(allowRetry: Boolean): HttpResult {
+            val lan = lanBridgeProvider?.invoke()
+            if (lan != null) {
+                val lanBody = buildJsonObject {
+                    put("targetPort", lan.targetPort)
+                    put("path", path)
+                    put("method", upperMethod)
+                    put("cookie", cookieProvider().orEmpty())
+                    put("binary", true)
+                    val hdrsObj = buildJsonObject {
+                        put("Accept", accept)
+                        if (contentType != null) put("Content-Type", contentType)
+                        extraHeaders.forEach { (k, v) -> put(k, v) }
+                    }
+                    put("headers", hdrsObj)
+                    if (body != null) {
+                        put("bodyB64", android.util.Base64.encodeToString(body, android.util.Base64.NO_WRAP))
+                    }
+                }.toString()
+                val lanReq = Request.Builder()
+                    .url("${lan.baseUrl}/rpc")
+                    .header("Authorization", "Bearer ${lan.token}")
+                    .header("Connection", "close")
+                    .post(lanBody.toRequestBody("application/json; charset=utf-8".toMediaType()))
+                    .build()
+                val lanCallClient = lanClient.newBuilder()
+                    .callTimeout(effectiveTimeout, TimeUnit.MILLISECONDS)
+                    .readTimeout(effectiveTimeout, TimeUnit.MILLISECONDS)
+                    .writeTimeout(effectiveTimeout, TimeUnit.MILLISECONDS)
+                    .build()
+                val res = try {
+                    lanCallClient.newCall(lanReq).execute().use { r ->
+                        val raw = r.body?.string() ?: ""
+                        if (!r.isSuccessful) {
+                            HttpResult(r.code, raw.toByteArray(Charsets.UTF_8))
+                        } else {
+                            val obj = json.parseToJsonElement(raw).jsonObject
+                            val st = obj["status"]?.jsonPrimitive?.content?.toIntOrNull() ?: 502
+                            val hdrs = (obj["headers"] as? JsonObject)?.entries?.associate { (k, v) ->
+                                k.lowercase() to (runCatching { v.jsonPrimitive.content }.getOrNull() ?: "")
+                            }.orEmpty()
+                            val bytes = when {
+                                obj["zb64"] != null -> inflateBytes(
+                                    android.util.Base64.decode(obj["zb64"]!!.jsonPrimitive.content, android.util.Base64.DEFAULT),
+                                )
+                                obj["b64"] != null -> android.util.Base64.decode(
+                                    obj["b64"]!!.jsonPrimitive.content,
+                                    android.util.Base64.DEFAULT,
+                                )
+                                obj["z"] != null -> inflateBytes(
+                                    android.util.Base64.decode(obj["z"]!!.jsonPrimitive.content, android.util.Base64.DEFAULT),
+                                )
+                                else -> (obj["body"]?.jsonPrimitive?.content ?: "").toByteArray(Charsets.UTF_8)
+                            }
+                            HttpResult(
+                                code = st,
+                                bodyBytes = bytes,
+                                contentType = hdrs["content-type"].orEmpty(),
+                                headers = hdrs,
+                            )
+                        }
+                    }
+                } catch (e: java.io.IOException) {
+                    if (allowRetry && retryOnTransportError && onRecoverLink != null && onRecoverLink.invoke()) {
+                        return attempt(allowRetry = false)
+                    }
+                    return HttpResult(0, (e.message ?: "IO error").toByteArray(Charsets.UTF_8))
+                }
+                val isAuthErr = res.code == 401 || res.code == 403
+                val isGatewayErr = res.code == 502 || res.code == 504
+                if ((isAuthErr || (isGatewayErr && retryOnTransportError)) &&
+                    allowRetry && onRecoverLink != null && onRecoverLink.invoke()
+                ) {
+                    return attempt(allowRetry = false)
+                }
+                return res
+            }
+
+            val reqBuilder = Request.Builder()
+                .url(httpUrl(path))
+                .header("Accept", accept)
+                .auth()
+            extraHeaders.forEach { (k, v) -> reqBuilder.header(k, v) }
+            val mediaType = contentType?.toMediaType()
+            when (upperMethod) {
+                "GET" -> reqBuilder.get()
+                "DELETE" -> reqBuilder.delete(body?.toRequestBody(mediaType))
+                "POST" -> reqBuilder.post((body ?: ByteArray(0)).toRequestBody(mediaType ?: "application/json; charset=utf-8".toMediaType()))
+                else -> reqBuilder.method(upperMethod, body?.toRequestBody(mediaType))
+            }
+            val resp = try {
+                callClient.newCall(reqBuilder.build()).execute()
+            } catch (e: java.io.IOException) {
+                if (allowRetry && retryOnTransportError && onRecoverLink != null && onRecoverLink.invoke()) {
+                    return attempt(allowRetry = false)
+                }
+                return HttpResult(0, (e.message ?: "IO error").toByteArray(Charsets.UTF_8))
+            }
+            return resp.use { r ->
+                val bytes = r.body?.bytes() ?: ByteArray(0)
+                val hdrs = LinkedHashMap<String, String>()
+                for (i in 0 until r.headers.size) {
+                    hdrs[r.headers.name(i).lowercase()] = r.headers.value(i)
+                }
+                val isAuthErr = r.code == 401 || r.code == 403
+                val isGatewayErr = r.code == 502 || r.code == 504
+                if ((isAuthErr || (isGatewayErr && retryOnTransportError)) &&
+                    allowRetry && onRecoverLink != null
+                ) {
+                    r.close()
+                    if (onRecoverLink.invoke()) {
+                        return@use attempt(allowRetry = false)
+                    }
+                }
+                HttpResult(
+                    code = r.code,
+                    bodyBytes = bytes,
+                    contentType = hdrs["content-type"].orEmpty(),
+                    headers = hdrs,
+                )
+            }
+        }
+
+        attempt(allowRetry = true)
+    }
+
+    /** webServer 普通路由 GET：成功返回 body，其它情况返回 null。 */
+    suspend fun httpGet(path: String, accept: String = "application/json"): String? {
+        val res = httpCall("GET", path, accept = accept)
+        return if (res.isSuccessful) res.bodyString() else null
     }
 
     /** webServer 普通路由 POST(JSON)：返回状态码与响应体。 */
-    suspend fun httpPostJson(path: String, body: String): Pair<Int, String?> = withContext(Dispatchers.IO) {
-        val req = Request.Builder()
-            .url(httpUrl(path))
-            .auth()
-            .header("Content-Type", "application/json")
-            .post(body.toRequestBody("application/json; charset=utf-8".toMediaType()))
-            .build()
-        runCatching {
-            client.newCall(req).execute().use { r -> r.code to r.body?.string() }
-        }.getOrDefault(0 to null)
+    suspend fun httpPostJson(path: String, body: String): Pair<Int, String?> {
+        val res = httpCall(
+            method = "POST",
+            path = path,
+            body = body.toByteArray(Charsets.UTF_8),
+            contentType = "application/json; charset=utf-8",
+            accept = "application/json",
+        )
+        return res.code to if (res.code == 0) null else res.bodyString()
     }
 
     companion object {

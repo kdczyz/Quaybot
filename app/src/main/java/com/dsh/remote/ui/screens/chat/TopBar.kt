@@ -21,6 +21,7 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.DesktopWindows
 import androidx.compose.material.icons.filled.Menu
 import androidx.compose.material.icons.filled.MoreHoriz
 import androidx.compose.material3.CircularProgressIndicator
@@ -56,6 +57,7 @@ internal fun ReplicaTopBar(
     connectionBannerSuccess: Boolean = false,
     connectionBannerError: Boolean = false,
     onBannerClick: () -> Unit = {},
+    isBotMode: Boolean = false,
     onMenuClick: () -> Unit,
     onInviteClick: () -> Unit,
 ) {
@@ -136,7 +138,12 @@ internal fun ReplicaTopBar(
                 .clip(CircleShape)
                 .background(SurfaceWhite),
         ) {
-            Icon(Icons.Filled.MoreHoriz, contentDescription = "更多", tint = TextWhite, modifier = Modifier.size(24.dp))
+            Icon(
+                imageVector = if (isBotMode) Icons.Filled.DesktopWindows else Icons.Filled.MoreHoriz,
+                contentDescription = if (isBotMode) "虚拟屏幕" else "更多",
+                tint = if (isBotMode) LinkBlue else TextWhite,
+                modifier = Modifier.size(if (isBotMode) 21.dp else 24.dp),
+            )
         }
     }
 }

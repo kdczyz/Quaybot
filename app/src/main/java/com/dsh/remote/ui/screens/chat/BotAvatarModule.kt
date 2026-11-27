@@ -7,7 +7,10 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -32,6 +35,7 @@ import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.OutlinedTextField
@@ -50,11 +54,20 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import android.graphics.Color as AndroidColor
 import androidx.compose.ui.zIndex
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
@@ -327,11 +340,6 @@ private fun BotAvatarCustomizerDialog(
                 Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
                     Column(Modifier.weight(1f)) {
                         Text("Bot 形象", fontSize = 20.sp, fontWeight = FontWeight.Bold, color = TextWhite)
-                        Text(
-                            "开源形象引擎 open-bot-avatar · 动作随 agent 回复轨迹实时切换",
-                            fontSize = 11.5.sp,
-                            color = TextGray,
-                        )
                     }
                     Surface(
                         shape = CircleShape,
@@ -350,22 +358,50 @@ private fun BotAvatarCustomizerDialog(
 
                 Spacer(Modifier.height(12.dp))
 
-                // 实时预览
+                // 实时预览：可拖动手动 3D 转动（yaw / pitch）
+                var dragYaw by remember { mutableStateOf(prefs.yaw) }
+                var dragPitch by remember { mutableStateOf(prefs.pitch) }
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(150.dp),
+                        .height(160.dp)
+                        .clip(RoundedCornerShape(16.dp))
+                        .background(ChipBg.copy(alpha = 0.45f))
+                        .pointerInput(Unit) {
+                            detectDragGestures { change, dragAmount ->
+                                change.consume()
+                                dragYaw = (dragYaw + dragAmount.x / 220f).coerceIn(-0.9f, 0.9f)
+                                dragPitch = (dragPitch - dragAmount.y / 260f).coerceIn(-0.6f, 0.6f)
+                                prefsState.setView(dragYaw, dragPitch)
+                            }
+                        },
                     contentAlignment = Alignment.Center,
                 ) {
-                    Box(modifier = Modifier.size(140.dp)) {
+                    Box(
+                        modifier = Modifier
+                            .size(140.dp)
+                            .graphicsLayer {
+                                rotationY = Math.toDegrees(dragYaw.toDouble()).toFloat()
+                                rotationX = Math.toDegrees(dragPitch.toDouble()).toFloat()
+                                cameraDistance = 14f * density
+                            },
+                    ) {
                         BotAvatarView(
                             prefs = prefs,
                             stateKey = AvatarState.IDLE.key,
                             lockedMood = null,
+                            viewYaw = dragYaw,
+                            viewPitch = dragPitch,
                             modifier = Modifier.fillMaxSize(),
                         )
                     }
                 }
+                Text(
+                    text = "拖动形象可 3D 转动",
+                    fontSize = 10.5.sp,
+                    color = TextGray,
+                    modifier = Modifier.align(Alignment.CenterHorizontally),
+                )
                 Text(
                     text = "当前：${prefs.displayName}",
                     fontSize = 12.5.sp,
@@ -392,26 +428,25 @@ private fun BotAvatarCustomizerDialog(
                     prefsState.setColor(hex); colorText = hex
                 }
                 Spacer(Modifier.height(8.dp))
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    OutlinedTextField(
-                        value = colorText,
-                        onValueChange = { colorText = it },
-                        label = { Text("自定义色值") },
-                        placeholder = { Text("#ff6a1a") },
-                        singleLine = true,
-                        shape = RoundedCornerShape(12.dp),
-                        colors = fieldColors,
-                        modifier = Modifier.weight(1f),
+                var showPalette by remember { mutableStateOf(false) }
+                OutlinedButton(
+                    onClick = { showPalette = !showPalette },
+                    shape = RoundedCornerShape(12.dp),
+                    border = BorderStroke(1.dp, BorderLight),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text(
+                        text = if (showPalette) "收起调色盘" else "自定义颜色（打开调色盘）",
+                        color = LinkBlue,
+                        fontSize = 12.5.sp,
                     )
-                    Spacer(Modifier.width(8.dp))
-                    Button(
-                        onClick = {
-                            val v = colorText.trim()
-                            if (v.matches(Regex("^#([0-9a-fA-F]{3}|[0-9a-fA-F]{6})$"))) prefsState.setColor(v)
-                        },
-                        colors = ButtonDefaults.buttonColors(containerColor = LinkBlue),
-                        shape = RoundedCornerShape(12.dp),
-                    ) { Text("应用", color = Color.White, fontSize = 12.5.sp) }
+                }
+                androidx.compose.animation.AnimatedVisibility(visible = showPalette) {
+                    Spacer(Modifier.height(8.dp))
+                    ColorPicker(
+                        current = try { Color(AndroidColor.parseColor(prefs.color)) } catch (e: Exception) { Color(0xFFFF8A1F) },
+                        onColor = { hex -> prefsState.setColor(hex); colorText = hex },
+                    )
                 }
 
                 Spacer(Modifier.height(12.dp))
@@ -425,6 +460,14 @@ private fun BotAvatarCustomizerDialog(
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     ChoiceChip("平面", prefs.material == "flat") { prefsState.setMaterial("flat") }
                     ChoiceChip("毛绒", prefs.material == "fluffy") { prefsState.setMaterial("fluffy") }
+                }
+                Spacer(Modifier.height(6.dp))
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f)) {
+                        Text("橡皮泥质感", fontSize = 13.sp, color = TextWhite)
+                        Text("左上高光 + 右下内阴影（参考 Image-bot）", fontSize = 11.sp, color = TextGray)
+                    }
+                    Switch(checked = prefs.clay, onCheckedChange = { prefsState.setClay(it) })
                 }
                 Spacer(Modifier.height(6.dp))
                 Row(verticalAlignment = Alignment.CenterVertically) {
@@ -443,12 +486,26 @@ private fun BotAvatarCustomizerDialog(
                     }
                     Switch(checked = prefs.followPointer, onCheckedChange = { prefsState.setFollowPointer(it) })
                 }
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f)) {
+                        Text("轨道粒子", fontSize = 13.sp, color = TextWhite)
+                        Text("环绕身体的动态粒子（Grok 引擎）", fontSize = 11.sp, color = TextGray)
+                    }
+                    Switch(checked = prefs.orbit, onCheckedChange = { prefsState.setOrbit(it) })
+                }
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f)) {
+                        Text("通知角标", fontSize = 13.sp, color = TextWhite)
+                        Text("右上角红点提醒", fontSize = 11.sp, color = TextGray)
+                    }
+                    Switch(checked = prefs.badge, onCheckedChange = { prefsState.setBadge(it) })
+                }
 
                 Spacer(Modifier.height(16.dp))
                 SectionLabel("导入自定义形象 JSON")
                 Spacer(Modifier.height(4.dp))
                 Text(
-                    "粘贴 open-bot-avatar 的 version:1 定义（可在官方编辑器生成），应用后优先于内置形象。",
+                    "粘贴 version:1 形象定义（body.path + eyes），应用后优先于内置形象。",
                     fontSize = 11.sp,
                     color = TextGray,
                 )
@@ -494,6 +551,8 @@ private fun BotAvatarCustomizerDialog(
                 Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
                     TextButton(onClick = {
                         prefsState.reset()
+                        dragYaw = 0f
+                        dragPitch = 0f
                         customText = ""
                         customError = null
                         colorText = BotAvatarCatalog.DEFAULT_COLOR
@@ -558,6 +617,129 @@ private fun ChoiceChip(label: String, selected: Boolean, onClick: () -> Unit) {
             fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
             color = if (selected) Color.White else TextGray,
             modifier = Modifier.padding(horizontal = 14.dp, vertical = 7.dp),
+        )
+    }
+}
+
+/**
+ * 调色盘：HSV 色相条 + 饱和度/明度面板 + 实时 HEX 输出。
+ * 点击主体配色的「自定义颜色」按钮后展开，选色即应用（onColor 回调）。
+ */
+@Composable
+private fun ColorPicker(
+    current: Color,
+    onColor: (String) -> Unit,
+) {
+    var hue by remember { mutableStateOf(0f) }
+    var sat by remember { mutableStateOf(1f) }
+    var value by remember { mutableStateOf(1f) }
+    LaunchedEffect(current) {
+        val hsv = FloatArray(3)
+        AndroidColor.colorToHSV(current.toArgb(), hsv)
+        hue = hsv[0]; sat = hsv[1]; value = hsv[2]
+    }
+    fun emit(h: Float, s: Float, v: Float) {
+        val argb = AndroidColor.HSVToColor(floatArrayOf(h, s, v))
+        val hex = String.format("#%06X", argb and 0xFFFFFF)
+        onColor(hex)
+    }
+    val selected = Color(AndroidColor.HSVToColor(floatArrayOf(hue, sat, value)))
+    var svWidth by remember { mutableStateOf(1f) }
+    var hueWidth by remember { mutableStateOf(1f) }
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(14.dp))
+            .background(ChipBg.copy(alpha = 0.6f))
+            .padding(12.dp),
+    ) {
+        // SV 面板：横轴饱和度、纵轴明度
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(130.dp)
+                .clip(RoundedCornerShape(10.dp))
+                .onSizeChanged { svWidth = it.width.toFloat() }
+                .drawBehind {
+                    drawRect(
+                        brush = Brush.linearGradient(
+                            colors = listOf(Color.White, Color(AndroidColor.HSVToColor(floatArrayOf(hue, 1f, 1f)))),
+                        ),
+                    )
+                    drawRect(
+                        brush = Brush.verticalGradient(
+                            colors = listOf(Color.Transparent, Color.Black),
+                        ),
+                    )
+                }
+                .pointerInput(hue) {
+                    detectTapGestures { offset ->
+                        sat = (offset.x / size.width).coerceIn(0f, 1f)
+                        value = 1f - (offset.y / size.height).coerceIn(0f, 1f)
+                        emit(hue, sat, value)
+                    }
+                    detectDragGestures { change, _ ->
+                        change.consume()
+                        sat = (change.position.x / size.width).coerceIn(0f, 1f)
+                        value = 1f - (change.position.y / size.height).coerceIn(0f, 1f)
+                        emit(hue, sat, value)
+                    }
+                },
+        ) {
+            Box(
+                modifier = Modifier
+                    .offset(
+                        x = androidx.compose.ui.platform.LocalDensity.current.let { d -> (sat * svWidth / d.density).dp } - 6.dp,
+                        y = (130.dp * (1f - value)) - 6.dp,
+                    )
+                    .size(12.dp)
+                    .clip(CircleShape)
+                    .background(selected)
+                    .border(2.dp, Color.White, CircleShape),
+            )
+        }
+        Spacer(Modifier.height(10.dp))
+        // 色相条
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(22.dp)
+                .clip(RoundedCornerShape(11.dp))
+                .onSizeChanged { hueWidth = it.width.toFloat() }
+                .drawBehind {
+                    val hueColors = (0..12).map { i ->
+                        Color(AndroidColor.HSVToColor(floatArrayOf(i * 30f, 1f, 1f)))
+                    }
+                    drawRect(brush = Brush.horizontalGradient(hueColors))
+                }
+                .pointerInput(Unit) {
+                    detectDragGestures { change, _ ->
+                        change.consume()
+                        hue = (change.position.x / size.width * 360f).coerceIn(0f, 359f)
+                        emit(hue, sat, value)
+                    }
+                    detectTapGestures { offset ->
+                        hue = (offset.x / size.width * 360f).coerceIn(0f, 359f)
+                        emit(hue, sat, value)
+                    }
+                },
+        ) {
+            Box(
+                modifier = Modifier
+                    .offset(x = androidx.compose.ui.platform.LocalDensity.current.let { d -> (hue / 360f * hueWidth / d.density).dp } - 4.dp, y = 0.dp)
+                    .size(width = 8.dp, height = 22.dp)
+                    .clip(RoundedCornerShape(4.dp))
+                    .background(Color.White)
+                    .border(2.dp, Color.Black, RoundedCornerShape(4.dp)),
+            )
+        }
+        Spacer(Modifier.height(10.dp))
+        Text(
+            text = "当前颜色：${String.format("#%06X", selected.toArgb() and 0xFFFFFF)}",
+            fontSize = 11.5.sp,
+            color = TextWhite,
+            modifier = Modifier.align(Alignment.CenterHorizontally),
         )
     }
 }

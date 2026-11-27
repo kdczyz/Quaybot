@@ -289,7 +289,7 @@ class LanMuxSocket(
               OLD_PORT=$(sed -n 's/.*"port": *\([0-9]*\).*/\1/p' "${'$'}INFO" 2>/dev/null)
               OLD_TOK=$(sed -n 's/.*"token": *"\([^"]*\)".*/\1/p' "${'$'}INFO" 2>/dev/null)
               OLD_VER=$(sed -n 's/.*"ver": *\([0-9]*\).*/\1/p' "${'$'}INFO" 2>/dev/null)
-              if [ "${'$'}OLD_VER" = "2" ] && [ -n "${'$'}OLD_PID" ] && kill -0 "${'$'}OLD_PID" 2>/dev/null && [ -n "${'$'}OLD_PORT" ] && [ -n "${'$'}OLD_TOK" ]; then
+              if [ "${'$'}OLD_VER" = "3" ] && [ -n "${'$'}OLD_PID" ] && kill -0 "${'$'}OLD_PID" 2>/dev/null && [ -n "${'$'}OLD_PORT" ] && [ -n "${'$'}OLD_TOK" ]; then
                 echo "LAN_BRIDGE=${'$'}OLD_PORT:${'$'}OLD_TOK"
                 exit 0
               fi
@@ -543,17 +543,39 @@ class LanMuxSocket(
                             req = json.loads(body.decode("utf-8"))
                             tp = int(req["targetPort"])
                             path = req["path"]
+                            method = str(req.get("method", "POST")).upper()
                             cookie = req.get("cookie", "")
-                            payload = req.get("body", "").encode("utf-8")
+                            extra_hdrs = req.get("headers") or {}
+                            body_b64 = req.get("bodyB64")
+                            if body_b64 is not None:
+                                payload = base64.b64decode(body_b64)
+                            else:
+                                raw_body = req.get("body")
+                                payload = raw_body.encode("utf-8") if isinstance(raw_body, str) and raw_body != "" else (b"" if method == "POST" else None)
+                            binary_mode = bool(req.get("binary", False))
                             conn = http.client.HTTPConnection("127.0.0.1", tp, timeout=30)
-                            hdrs = {"Host": f"127.0.0.1:{tp}", "Content-Type": "application/json"}
+                            hdrs = {"Host": f"127.0.0.1:{tp}"}
+                            if isinstance(extra_hdrs, dict):
+                                for hk, hv in extra_hdrs.items():
+                                    if hk and hv is not None and str(hk).lower() not in ("host", "cookie"):
+                                        hdrs[str(hk)] = str(hv)
+                            if payload is not None and "content-type" not in {k.lower() for k in hdrs}:
+                                hdrs["Content-Type"] = "application/json"
                             if cookie:
                                 hdrs["Cookie"] = cookie
-                            conn.request("POST", path, body=payload, headers=hdrs)
+                            conn.request(method, path, body=payload, headers=hdrs)
                             r = conn.getresponse()
                             raw = r.read()
+                            resp_hdrs = {str(k).lower(): str(v) for k, v in r.getheaders()}
                             conn.close()
-                            if len(raw) > 12000:
+                            if binary_mode:
+                                out_obj = {"status": r.status, "headers": resp_hdrs}
+                                if len(raw) > 12000:
+                                    out_obj["zb64"] = base64.b64encode(zlib.compress(raw, 6)).decode("ascii")
+                                else:
+                                    out_obj["b64"] = base64.b64encode(raw).decode("ascii")
+                                self._reply(200, out_obj)
+                            elif len(raw) > 12000:
                                 z = base64.b64encode(zlib.compress(raw, 6)).decode("ascii")
                                 self._reply(200, {"status": r.status, "z": z})
                             else:
@@ -571,7 +593,7 @@ class LanMuxSocket(
             port = srv.server_address[1]
             tmp = INFO_PATH + ".tmp"
             with open(tmp, "w") as f:
-                json.dump({"ver": 2, "pid": os.getpid(), "port": port, "token": TOKEN}, f)
+                json.dump({"ver": 3, "pid": os.getpid(), "port": port, "token": TOKEN}, f)
             os.chmod(tmp, 0o600)
             os.replace(tmp, INFO_PATH)
             srv.serve_forever()

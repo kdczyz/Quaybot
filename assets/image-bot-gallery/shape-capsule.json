@@ -1,0 +1,14 @@
+{
+  "version": 1,
+  "id": "shape-capsule",
+  "name": "Capsule",
+  "body": {
+    "path": "M43 17H57A33 33 0 0 1 90 50A33 33 0 0 1 57 83H43A33 33 0 0 1 10 50A33 33 0 0 1 43 17Z"
+  },
+  "eyes": {
+    "x": 50,
+    "y": 49,
+    "spacing": 18,
+    "scale": 1.1
+  }
+}

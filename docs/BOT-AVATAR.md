@@ -1,9 +1,10 @@
-# Bot 形象模块（open-bot-avatar）
+# Bot 形象模块（Image-bot / Grok 引擎）
 
 对话页顶部居中悬浮一个 bot 形象（无边框、无文字，只有形象本身，大小约为原卡片的 2/3），
-形象定义与表情/动作取自桌面端 **Desktop/Image-bot（Avatar Forge）** 项目
-（open-bot-avatar 的独立复刻实现，MIT，同一条 `body.path + eyes` 契约）；
-在 Compose 里**原生绘制**（不走 WebView），并移植了它的**六参数眼睛形变 + 表情池自动轮询**。
+形象定义与表情/动作取自桌面端 **Desktop/Image-bot（Avatar Forge，Grok 引擎主线）** 项目
+（MIT，同一条 `body.path + eyes` 契约），已按上游 `c17c85f` + `152dd3c` 两次提交重新对接；
+在 Compose 里**原生绘制**（不走 WebView），移植了它的 **48 点闭合眼环 + 三缓冲弹簧 +
+15 表情库 + 12 黏土色板 + 双节奏状态机 + 轨道粒子/通知角标**。
 它的**动作状态由 agent 回复轨迹驱动**，空闲时由状态表情池自动轮换表情（详见下文）。
 
 ![悬浮形象](assets-bot-avatar-module.png)
@@ -13,16 +14,30 @@
 
 ## 动画与表情
 
-原生动画引擎（`AvatarPose` + 每帧 `withFrameNanos`，只触发重绘、不触发重组）：
+渲染循环每帧 `withFrameNanos` 推进 `GrokScheduler` + `SpringEyeEngine`，只触发重绘、不触发重组：
 
-- **待机**：呼吸式上下漂浮（约 0.9Hz）+ 随机眨眼（每 2~3.5s）+ **随机小动作**：
-  左右看 / 点头 / 弹跳 / 歪头 / 抖一抖 / 拉伸 / 开心一下，每 2.5~6.5s 随机触发一次。
-- **思考**：漂浮加快 + 眼睛上抬并左右扫视；**执行**：更快的漂浮 + 轻微摆动。
-- **等待 / 确认**：眼睛压成细缝、几乎不动；**完成**：开心弧眼 + 快速弹跳回弹。
-- **眼睛表情**：胶囊（中性）、开心弧 `∩`（happy/done）、细缝（waiting/blocked）、眨眼线、
-  视线偏移（lookX/lookY）、睁大（thinking）；几何与上游一致（EYE_W=4、EYE_H=11×scale、HAPPY_ARC）。
+- **待机**：呼吸式漂浮 + 表情池自动轮换（neutral/happy/curious/shy/sleepy）+ 独立眨眼 + 随机 poke；
+- **思考 / 执行 / 等待 / 阻塞 / 完成 / 警觉**：各自的表情池 + 身体节拍（弹跳、歪头、粒子绽放等）；
+- **眼睛**：48 点闭合眼环逐点形变（含爱心眼 heartRing），三缓冲弹簧过渡（k=220, c=18），
+  独立眨眼（含连眨 1→0.08→1），视线低通滤波；不再是旧的六参数 pill/arc/slit 拼合。
 
-![表情与动作](assets-bot-avatar-expressions.png)
+## Grok 引擎主线（2026-11-26 重新对接）
+
+上游两次提交（`c17c85f` 同步 Grok 引擎、`152dd3c` 清理 + 接口文档）后，主线已完全切换为
+`src/bot/` 的 Grok 引擎。Android 端相应重写（`BotAvatarRender.kt` / `BotAvatarView.kt`）：
+
+| 上游模块 | Kotlin 对应 | 实现 |
+|---|---|---|
+| `ring.ts` | `createEyeRing` / `expressionRings` / `lerpPair` / `ringPath` | 48 点闭合眼环，超椭圆 + squint/bend/lid/floor/shear/tilt，15 表情库（含爱心眼 heartRing），逐点插值成平滑 Path |
+| `spring.ts` | `SpringEyeEngine` | 三缓冲（source/target/display）+ 二阶阻尼弹簧（k=220 c=18，子步积分）+ 独立眨眼（含连眨）+ 视线低通 |
+| `scheduler.ts` | `GrokScheduler` / `cadenceOf` | 双节奏状态机：表情池按状态间隔轮询、独立眨眼定时器、7–14s 随机 poke |
+| `palettes.ts` | `BotPalette` / `PALETTES` | 12 套黏土色板（coral/cobalt/emerald/…），按主色匹配 |
+| `effects.ts` | `drawOrbit` / `drawBadge` | 6 颗轨道粒子（工作/思考/警觉速度不同）+ 右上通知角标 |
+| `pose.ts` | `computeBodyPose` / `noise` | 无状态噪声 + 身体节拍（呼吸/弹跳/歪头/粒子绽放）扁平近似 |
+
+眼环 15 表情（用上游 ring.ts 渲染核对）：
+
+![Grok 眼环表情](assets-bot-avatar-grok.png)
 
 ## 自动轮询表情 / 动作（Image-bot）
 
@@ -30,20 +45,45 @@
 
 | 状态 | 表情池 | 轮换间隔 | 眨眼间隔 |
 |---|---|---|---|
-| idle | neutral / happy / curious / wink / shy / sleepy | 3.2–6.8s | 2.2–3.8s |
+| idle | neutral / happy / curious / shy / sleepy | 3.2–6.8s | 2.2–3.8s |
 | thinking | curious / skeptical / focused / confused | 3.5–7.0s | 2.4–4.2s |
 | working | focused / smug / joy / neutral | 2.8–5.5s | 1.9–3.2s |
 | waiting | bored / sleepy / shy / curious | 3.8–7.2s | 2.8–4.8s |
 | blocked | sad / confused / angry | 2.4–4.8s | 2.2–3.6s |
-| done | joy / love / happy / wink | 2.0–4.2s | 2.0–3.4s |
+| done | joy / love / happy | 2.0–4.2s | 2.0–3.4s |
 
 - 表情切换走 **420ms 指数缓动**（先快后慢），中途再切从当前形变继续；
 - 另有独立眨眼定时器（偶发连眨）与 7–14s 一次的随机「逗一下」瞬时表情（1.6s 后弹回）；
-- 16 种表情（neutral/happy/joy/love/surprised/curious/skeptical/wink/sleepy/bored/sad/angry/focused/confused/shy/smug）
-  全部是**六参数眼睛形变**（arc / slit / wide / star / lid + tilt + wink + glint），不是换图；
+- 15 种表情（neutral/happy/joy/love/surprised/curious/skeptical/sleepy/bored/sad/angry/focused/confused/shy/smug）
+  全部是 **48 点闭合眼环逐点形变**（含爱心眼 heartRing），由弹簧插值过渡，不是换图；
 - 身体另有状态节拍：呼吸、开心弹跳、爱心心跳、思考歪头、工作视线跳动、等待叹气、阻塞感叹号、完成粒子绽放。
 
 ![Image-bot 表情](assets-bot-avatar-moods.png)
+
+## 设置页（Bot 形象自定义）
+
+- 顶部预览区**可拖动手动 3D 转动**（yaw ±0.9rad / pitch ±0.6rad），角度会保存到本地；
+- **橡皮泥质感**开关：开启后叠加上游 Image-bot `clay.ts` 同款「左上高光 + 右下内阴影」，
+  Compose 侧用 `RadialGradient` + `clipPath` 实现，点击即真实生效；
+- **主体配色**：预设色板 + 「自定义颜色」按钮展开 **HSV 调色盘**（SV 面板 + 色相条，点击/拖动选色），
+  替代原来手填 HEX 输入框；
+- 移除了设置页里所有外部开源声明文字，只保留形象本身与操作项；
+- 修复默认黑色：偏好加载时对非法/过暗 HEX 与已删除的形象 id 做迁移回落，
+  默认形象为 mochi、默认色 `#ff8a1f`。
+
+![橡皮泥质感](assets-bot-avatar-clay.png)
+
+## 穿模修复（2026-11-26）
+
+上游 `body.path` 是**复合路径**（头 + 耳朵/附件，多个子路径绕向相反）。若把整条路径当作一个
+`android.graphics.Path` 用 nonzero 填充，子路径之间绕数抵消会产生白孔 —— Neko 右耳曾出现一个
+白色椭圆（穿模）。
+
+修复：`BotAvatarView.parseAvatar()` 按 `M/m` 把复合 path **拆成多个子路径分别填充**，与上游
+Image-bot 的 `splitSubpaths()` 行为一致。已用浏览器逐 avatar 对比验证（10 个 gallery + 9 个标准躯干全部正常），
+并加了 `BotAvatarClippingTest` 回归测试（Neko 必为 3 个子路径、全部闭合）。
+
+![穿模修复前后](assets-bot-avatar-clipfix.png)
 
 ## 轨迹胶囊与顶部渐变
 
@@ -81,22 +121,22 @@
 
 | 位置 | 作用 |
 |---|---|
-| `ui/screens/chat/BotAvatarCatalog.kt` | 从 `Desktop/Image-bot/gallery` 生成的 16 个内置定义（自动生成，勿手改） |
+| `assets/image-bot-gallery/*.json` | 19 个定义：10 gallery + 9 标准躯干（上游 shapes.ts 导出） |
+| `ui/screens/chat/BotAvatarCatalog.kt` | 19 个内置定义 = 上游 gallery 10 + `shapes.ts` 9 种标准躯干（circle/sphere/squircle/hexagon/cloud/capsule/droplet/star/blob，由 tsx 导出精确 path）（自动生成，勿手改） |
 | `ui/screens/chat/BotAvatarModel.kt` | 轨迹信号 → 状态映射、配色/材质/体积偏好、SharedPreferences 持久化 |
-| `ui/screens/chat/BotAvatarRender.kt` | Image-bot `pose.ts / eyes.ts / scheduler.ts` 的 Kotlin 移植：16 种表情配方、六参数眼睛轮廓、状态节拍、表情池节奏 |
-| `ui/screens/chat/BotAvatarView.kt` | **原生 Compose 渲染器 + 调度器**：六参数眼睛逐点混合、自动轮询表情/眨眼/随机逗弄、身体呼吸弹跳；画廊原生网格 |
+| `ui/screens/chat/BotAvatarRender.kt` | Grok 引擎 Kotlin 移植：`ring.ts` 48 点眼环 + `spring.ts` 弹簧 + `scheduler.ts` 状态机 + `palettes.ts` 12 色板 + `pose.ts` 身体节拍 |
+| `ui/screens/chat/BotAvatarView.kt` | **原生 Compose 渲染器 + 调度器**：眼环 Path 绘制、弹簧形变、橡皮泥(clay)、轨道粒子/角标、3D 转动；画廊原生网格 |
 | `ui/screens/chat/BotAvatarModule.kt` | 顶部居中悬浮形象 + 自定义面板 |
-| `ui/screens/chat/BotAvatarStateTest.kt` | 轨迹→状态映射与自定义 JSON 校验单测 |
+| `ui/screens/chat/BotAvatarGeometryTest.kt` | 48 点眼环/弹簧/镜像/眨眼/色板/状态机/穿模回归单测 |
 
-> 早期版本用 WebView 跑上游 canvas 渲染器（`assets/web/open-bot-avatar.js`），但真机上该机的
-> System WebView 无法执行脚本、形象与画廊全白。现改为原生绘制，**彻底不依赖 WebView / JS / canvas**，
-> 任何设备都能显示；形象仍是 open-bot-avatar 的定义与眼睛几何（EYE_W=4、EYE_H=11×scale、HAPPY_ARC）。
-> `assets/web/*` 与 `tools/build-bot-avatar-bundle.sh` 仅为历史/参考保留，运行时不再加载。
+> **彻底不依赖 WebView / JS / canvas**：形象是纯 Compose Canvas 绘制。早期 WebView 方案
+> 因部分机型 System WebView 无法执行脚本导致空白，相关 `assets/web/` 资产与工具脚本已删除，
+> APK 不再打包这些死资源。
 
 ## 轨迹 → 动作映射
 
 `BotAvatarSignals` 由 `LiveSession` 的实时投影推导（`GatewayApp` 里组装），
-`deriveAvatarState()` 映射到 open-bot-avatar 的六个状态：
+`deriveAvatarState()` 映射到 Image-bot/Grok 的七个状态：
 
 | agent 轨迹 | 信号 | 形象状态 |
 |---|---|---|
@@ -114,18 +154,17 @@
 
 点击悬浮形象打开自定义面板：
 
-- **内置形象**：23 个（上游 examples + gallery），原生网格缩略图点选即切换；
+- **内置形象**：19 个（10 gallery + 9 标准躯干），原生网格缩略图点选即切换；
 - **主体 / 眼睛配色**：预设色板 + 十六进制自定义；
-- **材质**（flat / fluffy）、**体积**（depth 0–14）、**跟随视线**；
-- **导入自定义 JSON**：粘贴 open-bot-avatar `version:1` 定义（可在官方编辑器
-  https://dominikscholz.github.io/open-bot-avatar/ 生成），应用后优先于内置形象。
+- **橡皮泥质感**（clay，左上高光 + 右下内阴影）、**体积**（depth 0–14）、**跟随视线**、**轨道粒子**、**通知角标**、**手动 3D 转动**；
+- **导入自定义 JSON**：粘贴 `version:1` 定义（`body.path` + `eyes`），应用后优先于内置形象。
 
 偏好存 `SharedPreferences("dsh_bot_avatar")`，明文（非敏感）。
 
 ## 渲染与安全
 
 形象是纯 Compose `Canvas` 原生绘制：`androidx.core.graphics.PathParser` 把 `body.path` 解析成
-`android.graphics.Path` 后填充，眼睛按上游几何（竖胶囊 / 开心弧）用 `Canvas` 画；不涉及
+`android.graphics.Path` 后填充，眼睛按上游 48 点眼环形变用 `Canvas` 画；不涉及
 WebView、JS、网络或本地文件访问，天然离线、无额外攻击面。偏好只存本地 `SharedPreferences`。
 
 ## 重新生成（上游更新后）
@@ -133,18 +172,17 @@ WebView、JS、网络或本地文件访问，天然离线、无额外攻击面�
 只需重新生成内置定义（原生渲染不再需要打包 JS 渲染器）：
 
 ```sh
-# 拉取上游并构建，然后重生成 23 个内置定义
-OPEN_BOT_AVATAR_DIR=/path/to/open-bot-avatar node tools/gen-bot-avatar-catalog.mjs
+# 1) 从上游 Image-bot 导出 9 个标准躯干定义（需 npx tsx）
+npx tsx tools/export-shapes.ts        # 见 scripts 说明，输出 assets/image-bot-gallery/shape-*.json
+# 2) 复制上游 gallery/*.json 到 assets/image-bot-gallery/
+# 3) 重新生成 BotAvatarCatalog.kt
+node tools/gen-image-bot-catalog.mjs
 ```
 
 上游新增/修改画廊后，`BotAvatarCatalog.kt` 会自动带上新定义。
 
 ## 排障：形象/画廊一片空白（已解决）
 
-真机上曾出现形象与画廊全白：该机的 Android System WebView 无法执行打包后的
-`open-bot-avatar.js`（画布渲染器），`window.BotAvatarHost` 从未定义 —— 无论用外部
-`file://` 脚本还是内联脚本都一样（页面本身能加载但脚本不跑）。
-
-最终改为**原生 Compose 绘制**（见 `BotAvatarView.kt`）：不再加载任何 WebView 内容，
-用 open-bot-avatar 的定义与眼睛几何直接画布绘制，彻底规避 WebView 兼容性，形象必定显示。
-几何与上游一致（`renderAvatarSvg` / `HAPPY_ARC` / `EYE_W·EYE_H`），外观与官方静态 SVG 基本一致。
+早期 WebView 方案中，部分机型的 System WebView 无法执行打包后的 canvas 渲染器脚本，
+`window.BotAvatarHost` 从未定义导致空白。现已彻底改为**原生 Compose 绘制**
+（见 `BotAvatarView.kt`），不加载任何 WebView 内容，形象必定显示，且相关死资产已从 APK 移除。
