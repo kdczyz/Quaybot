@@ -1,87 +1,188 @@
 <div align="center">
-  <img src="./docs/images/logo.png" alt="QuayBot" width="220" />
+
+<img src="./docs/images/logo.png" alt="QuayBot Logo" width="160" />
+
+<h1>QuayBot</h1>
+
+<p><strong>Carry your DeepSeek Harness (DSH) everywhere you go.</strong><br/>
+A native, security-first Android client for orchestrating remote AI agents—with zero-exposure SSH tunnels, Remote Gateway muxing, multi-bot workspaces, virtual screen control, and live host telemetry.</p>
+
+<p>
+  <a href="https://github.com/kdczyz/Quaybot/releases"><img src="https://img.shields.io/badge/version-0.1.1-2563EB?style=flat-square" alt="Version" /></a>
+  <img src="https://img.shields.io/badge/platform-Android%208.0%2B-3DDC84?style=flat-square&logo=android&logoColor=white" alt="Platform" />
+  <img src="https://img.shields.io/badge/Kotlin-2.0.20-7F52FF?style=flat-square&logo=kotlin&logoColor=white" alt="Kotlin" />
+  <img src="https://img.shields.io/badge/Jetpack%20Compose-Material%203-4285F4?style=flat-square&logo=jetpackcompose&logoColor=white" alt="Jetpack Compose" />
+  <img src="https://img.shields.io/badge/SDK-26%20~%2034-F97316?style=flat-square" alt="Android SDK" />
+  <a href="./LICENSE"><img src="https://img.shields.io/badge/license-MIT-10B981?style=flat-square" alt="License" /></a>
+</p>
+
+<p>
+  <strong>English</strong> ·
+  <a href="./README.zh-CN.md">简体中文</a> ·
+  <a href="./README.ja.md">日本語</a>
+</p>
+
+<p>
+  <a href="#why-quaybot">Why QuayBot</a> •
+  <a href="#key-features">Features</a> •
+  <a href="#connection-modes">Connections</a> •
+  <a href="#architecture">Architecture</a> •
+  <a href="#getting-started">Getting Started</a> •
+  <a href="#security-model">Security</a> •
+  <a href="#documentation">Docs</a>
+</p>
+
 </div>
 
-# QuayBot（Android）
-
-把你的 **DeepSeek Harness（DSH）** 装进口袋：通过 SSH 隧道或 Remote Gateway 直连，在手机上复刻官方对话页的会话、流式回复、工具轨迹、交互卡片、设置与插件管理。
-
-<div align="center">
-
-![Platform](https://img.shields.io/badge/platform-Android-green.svg)
-![Version](https://img.shields.io/badge/version-0.1.1-blue.svg)
-![Kotlin](https://img.shields.io/badge/Kotlin-2.0.20-7F52FF.svg?logo=kotlin&logoColor=white)
-![SDK](https://img.shields.io/badge/SDK-34-orange.svg)
-![License](https://img.shields.io/badge/license-MIT-blue.svg)
-
-</div>
+---
 
 > [!NOTE]
-> 本项目仅用于连接你自有或已获授权的 DSH 主机。
+> QuayBot is designed exclusively for connecting to DeepSeek Harness (DSH) hosts that you own or are explicitly authorized to operate.
 
-## 效果展示
+## Why QuayBot?
 
-<table>
-  <tr>
-    <td align="center"><b>会话列表</b><br><img src="./docs/images/sessions.jpg" alt="会话列表" width="200"></td>
-    <td align="center"><b>主机监控与 Token 统计</b><br><img src="./docs/images/host-monitor.jpg" alt="主机监控" width="200"></td>
-  </tr>
-  <tr>
-    <td align="center"><b>BOT 团队与群聊</b><br><img src="./docs/images/bot-team.jpg" alt="BOT 团队" width="200"></td>
-    <td align="center"><b>Markdown 渲染</b><br><img src="./docs/images/markdown.jpg" alt="Markdown 渲染" width="200"></td>
-  </tr>
-</table>
+Running autonomous coding and research agents on a workstation is great—until you step away from your desk. Mobile browsers drop WebSockets in the background, struggle with complex tool trajectories, and force you to expose ports just to check progress.
 
-## 核心特性
+**QuayBot** solves this by putting a full, native Android control plane in your pocket:
 
-- **两种连接形态**：SSH 托管隧道（自动探测并幂等拉起远端 `dsh web`）或 Remote Gateway 直连（HTTP + WebSocket + Host fence），断线自动重连。
-- **官方对话页一比一**：会话列表 / 文件夹 / 置顶 / 归档 / 搜索，流式文本、思考块、工具调用轨迹、交付卡片、斜杠指令与 Skill 浮层，切换会话 0ms 秒开。
-- **会呼吸的 Bot 形象**：Compose 原生绘制（不依赖 WebView），48 点眼环 + 15 种表情 + 弹簧形变，随 agent 轨迹自动切换思考 / 执行 / 等待 / 完成状态；支持内置画廊与自定义 JSON 导入。
-- **完整设置与插件**：DSH Schemastery schema 动态渲染，模型发现、凭据、插件市场、账号登录、Agent 预设一应俱全。
-- **安全优先**：Keystore 加密存储凭据与会话缓存、SSH 主机密钥 TOFU、自签 TLS 按网关显式授权、Markdown / Mermaid / KaTeX 全离线渲染。
+- **Stay in the loop away from your desk** — Approve tool calls, inspect code diffs, steer running agents via interject/queue, and receive push alerts when long-running tasks finish or need input.
+- **No public ports required** — Connect over an SSH-managed tunnel that automatically bootstraps `dsh web` and routes traffic strictly through `127.0.0.1`, or pair directly with a TLS-protected Remote Gateway.
+- **Built for reliability and privacy** — Keystore-encrypted credentials and caches, TOFU SSH host-key pinning, foreground keep-alive, and 100% offline Markdown / Mermaid / KaTeX rendering.
 
-## 快速开始
+---
 
-### 环境要求
+## Key Features
 
-- JDK 17+（CI 使用 21）
-- Android SDK 34
-- Gradle Wrapper（仓库已内置，无需单独安装 Gradle）
+### Agent Chat & Session Control
+- **Desktop-Parity Workspace**: Manage sessions with folders, pinning, archiving, and search—backed by an encrypted local cache for instant (`0 ms`) session switching.
+- **Rich Streaming & Steering**: Follow real-time text streams, reasoning blocks with adjustable thinking effort, tool execution traces, code-change diff & deliverable cards, slash commands (`/`), and Skill overlays.
+- **Live Intervention**: Send **interject** or **queued** follow-ups while an agent is actively running, stop runaway tasks in one tap, or browse remote host directories directly from the chat screen.
 
-### 安装与构建
+### BOT Mode, Virtual Screen & Artifacts
+- **Multi-BOT Workspaces**: Integrates with the `dsh-botmode` plugin via the same-origin `/botmode/api/...` channel to organize bot teams, group rooms, custom roles, and per-bot model bindings.
+- **Interactive Remote Virtual Screen**: Monitor and operate remote GUI sessions from a dedicated sidebar with landscape support, touch gestures, and keyboard input.
+- **Artifact Exchange**: Preview text, Markdown, code, and images inline; stream single-file downloads; export multi-file ZIP bundles (with `manifest.json`); or upload files from your phone directly to a bot.
 
-```bash
-git clone https://github.com/kdczyz/public-bot.git
-cd public-bot
-echo "sdk.dir=$HOME/android-sdk" > local.properties
+### Host Telemetry & Background Keep-Alive
+- **Live System Monitoring**: Inspect remote host CPU, memory, disk usage, uptime, token consumption, and live execution trajectories in the right sidebar.
+- **Uninterrupted Background Sessions**: A lightweight foreground keep-alive service (`DshKeepAliveService`) prevents Android from freezing active WebSockets when the screen turns off, ensuring timely notifications for task completion, approvals, questions, and errors.
 
-./gradlew :app:assembleDebug      # 生成 app/build/outputs/apk/debug/app-debug.apk
-./gradlew :app:testDebugUnitTest  # 运行纯逻辑单元测试
+### Native Animated Bot Avatar
+- **Pure Compose Rendering**: Drawn 100% natively on Jetpack Compose `Canvas` (no WebView overhead or blank-frame glitches), porting the Grok avatar engine—48-point closed eye rings, triple-buffered damped springs, 15 procedural expressions, 12 clay palettes, and orbital particles.
+- **Trajectory-Driven Presence**: Automatically transitions across `idle`, `thinking`, `working`, `waiting`, `blocked`, and `done` states based on live agent signals.
+- **Deep Customization**: Ships with 19 built-in gallery avatars, interactive 3D drag rotation, HSV color picker, clay shading toggle, and custom JSON import.
+
+### Complete Settings & Offline Rendering
+- **Dynamic DSH Control Panel**: Renders DSH Schemastery settings natively—covering model discovery, provider credentials, plugin marketplace, account login, and agent presets.
+- **100% Offline Rich Text**: Bundled Markdown, Mermaid diagram, and KaTeX math rendering with zero external network dependencies.
+
+---
+
+## Connection Modes
+
+Choose the transport that best matches your network topology:
+
+| Mode | Best For | Public Port Needed? | Transport & Auth | Diagnostics |
+|---|---|---|---|---|
+| **SSH Managed Tunnel** | Home servers, workstations behind NAT, zero-trust setups | **No** (SSH only) | JSch SSH + local loopback forward (`127.0.0.1:<localPort>`); auto-probes & idempotently starts/adopts `dsh web` | 5-leg per-stage test |
+| **Remote Gateway** | Reverse-proxied or internal TLS deployments (e.g., Caddy) | Optional (LAN or TLS proxy) | Direct HTTP + WebSocket (`/api/remote.mux`) with Host Fence; launch token exchanged for cookie (never saved to disk) | 3-leg per-stage test |
+
+Both modes support automatic exponential-backoff reconnection and seamless switching between multiple saved hosts.
+
+---
+
+## Architecture
+
+```mermaid
+flowchart LR
+    subgraph Android["QuayBot (Android / Jetpack Compose)"]
+        UI["Compose UI\nChat · BOT Teams · Virtual Screen · Settings"]
+        VM["GatewayViewModel & LiveSession\nTranscript Reducer · SessionCache"]
+        NET["Transport Layer\nDshMux (WS) · DshRpc (HTTP) · BotModeClient"]
+        SEC["Security Store\nAndroid Keystore (AES256-GCM) · TOFU known_hosts"]
+        UI <--> VM
+        VM <--> NET
+        VM <--> SEC
+    end
+
+    subgraph Transport["Connection Path"]
+        SSH["SSH Managed Tunnel\nJSch + LocalForwarder -> 127.0.0.1"]
+        GW["Remote Gateway\nTLS / Reverse Proxy + Host Fence"]
+    end
+
+    subgraph Host["Remote DSH Host"]
+        DSH["dsh web\n/api/remote.mux · /api/*"]
+        BOT["dsh-botmode Plugin\n/botmode/api/* · Telemetry · Artifacts"]
+        DSH <--> BOT
+    end
+
+    NET --> SSH --> DSH
+    NET --> GW --> DSH
 ```
 
-### 连接 DSH
+<details>
+<summary><strong>Source Layout & Wire Protocol</strong></summary>
 
-1. 安装 APK 并打开 QuayBot，进入 **设置 → DSH 网关** 添加连接。
-2. 选择连接形态：
-   - **SSH**：填写主机、端口、用户与私钥；App 会自动探测并幂等拉起远端 `dsh web`，流量走 `127.0.0.1:<localPort>`。
-   - **Remote Gateway**：填写网关地址与 token；token 仅用于兑换 cookie，不落盘。
-3. 点击「测试连接」逐项查看 SSH 5 腿 / Gateway 3 腿的诊断结果，通过后返回会话页即可开始对话。
+```text
+app/src/main/java/com/dsh/remote/
+├── net/        DshMux (/api/remote.mux multiplexing), DshRpc (Typert RPC),
+│               GatewayHttpClient (token -> cookie), MemoryCookieJar, LanBridgeClient (optional)
+├── ssh/        SshSession (JSch), SshTunnelConnector, LocalForwarder, RemoteDshBootstrap,
+│               KnownHostsStore (TOFU host-key pinning)
+├── gateway/    LiveSession (connection/session/projection orchestration), ChatTranscript (event reducer),
+│               BotModeClient, DshCards, DshSettingsSnapshot, DshDeliverables, SessionCache
+├── notify/     DshKeepAliveService (foreground keep-alive), DshNotificationManager
+├── ui/         GatewayViewModel, Compose screens (Chat, Sidebars, Bot Avatar, Virtual Screen, Settings)
+└── store/      SecureGatewayStore (EncryptedFile + Android Keystore)
+```
+
+**Wire Protocol**: WebSocket multiplexing frames use `open` / `item` / `end` / `cancel`. Each connection generation is anchored by the `$events` `ready` frame. Transcripts stream over `session/follow` (`snapshot` / `event` / `assistant-stream`), interactive cards over `session/projections`, and control operations over Typert envelopes on `POST /api/<endpoint>`.
+
+</details>
+
+---
+
+## Getting Started
+
+### Prerequisites
+
+- **JDK 17+** (CI uses JDK 21)
+- **Android SDK 34** (`minSdk 26` / Android 8.0+)
+- **Gradle Wrapper** (bundled in the repository; no separate Gradle install needed)
+
+### Build from Source
+
+```bash
+git clone https://github.com/kdczyz/Quaybot.git
+cd Quaybot
+echo "sdk.dir=$HOME/android-sdk" > local.properties
+
+# Build debug APK -> app/build/outputs/apk/debug/app-debug.apk
+./gradlew :app:assembleDebug
+
+# Run unit tests
+./gradlew :app:testDebugUnitTest
+```
+
+### Quick Setup
+
+1. Install the APK, open **QuayBot**, and go to **Settings → DSH Gateway** to add a host.
+2. Select **SSH** (host, port, user, private key) or **Remote Gateway** (URL, launch token).
+3. Tap **Test Connection** to verify each stage of the link, then return to the chat screen.
 
 > [!TIP]
-> 首次连接成功后，App 会自动同步 DSH 设置与会话列表；凭据、私钥与会话缓存均使用 Android Keystore 加密落盘。
+> On the first successful connection, QuayBot automatically syncs your DSH settings and session history. Credentials, SSH keys, and cached transcripts are encrypted at rest with Android Keystore.
 
-## 进阶配置
+---
 
-### 构建变体
+## Build Variants & Release Signing
 
-| 变体 | 命令 | 说明 |
+| Variant | Command | Details |
 |---|---|---|
-| Debug | `./gradlew :app:assembleDebug` | 日常开发，约 22MB（含离线 Mermaid 3.2MB / KaTeX 0.6MB） |
-| Release | `./gradlew :app:assembleRelease` | 开启 R8 `minify` + `shrinkResources`；缺省回退 debug 签名 |
+| **Debug** | `./gradlew :app:assembleDebug` | Development build (~22 MB, including offline Mermaid 3.2 MB & KaTeX 0.6 MB assets) |
+| **Release** | `./gradlew :app:assembleRelease` | Enables R8 `minify` + `shrinkResources` and strips `Log.d/v/i`; falls back to debug signing when no keystore is provided |
 
-### Release 正式签名
-
-在项目根目录放 `keystore.properties`（已 gitignore）：
+For signed release builds, add a git-ignored `keystore.properties` in the repository root:
 
 ```properties
 storeFile=/absolute/path/release.jks
@@ -90,70 +191,73 @@ keyAlias=...
 keyPassword=...
 ```
 
-### 安全模型
+> [!NOTE]
+> Setting up a remote host? Ready-to-use initialization scripts, `systemd` / `launchd` units, and a `Caddyfile` reverse-proxy template live in [`server/`](./server/).
 
-| 面 | 现状 |
+---
+
+## Security Model
+
+| Surface | Protection |
 |---|---|
-| 网关注册表 / token / 密码 | `EncryptedFile`（Android Keystore AES256-GCM） |
-| SSH 私钥 | 加密落盘；连接时解密到私有 cache 同名临时文件，认证后立即删除 |
-| SSH 主机密钥 | TOFU：首次写入私有 `known_hosts`，之后公钥变化即拒绝；设置页可重置 |
-| 会话缓存 | 加密落盘；单会话 800 行 / 目录总 64MB 上限，超出按时间淘汰 |
-| 自签 / 内网 CA | 仅对连接里显式勾选「允许自签名 TLS 证书」的网关放松校验 |
-| 桌面会话 `secret_*` | 只在内存使用，**绝不落盘**（不写注册表、不写 cookie 快照） |
-| LAN 分片桥接 | 默认关闭（设置页可开）；桥接为明文 HTTP 且转发会话 cookie，仅限完全可信内网 |
-| WebView（Mermaid/KaTeX） | 完全离线资源 + CSP + `securityLevel:'strict'`，无 JS bridge，禁止网络/file/content 访问与混合内容 |
-| 日志 | release 移除 `Log.d/v/i`；token 在诊断输出中打码 |
+| **Gateway Registry / Tokens / Passwords** | Stored in `EncryptedFile` backed by Android Keystore (`AES256-GCM`). |
+| **SSH Private Keys** | Encrypted on disk; decrypted to a private cache temp file solely during handshake and deleted immediately afterward. |
+| **SSH Host Keys** | **TOFU** (Trust On First Use) pinned in a private `known_hosts` store; mismatched keys are rejected and resettable in Settings. |
+| **Session Cache** | Encrypted at rest; bounded to 800 lines per session and 64 MB total with oldest-first eviction. |
+| **Self-Signed / Internal CA** | Relaxed TLS verification is strictly isolated to gateways with *"Allow self-signed TLS certificates"* explicitly checked. |
+| **Desktop `secret_*` Keys** | Strictly in-memory—**never persisted** to the gateway registry or cookie snapshots. |
+| **LAN Chunked Bridge** | Opt-in experimental feature (off by default); uses plaintext HTTP with forwarded cookies and is intended only for fully trusted LANs. |
+| **WebView (Mermaid / KaTeX)** | 100% offline assets + strict CSP + `securityLevel: 'strict'`, no JS bridge, zero network / file / content / mixed-content access. |
+| **Logging** | Release builds strip `Log.d/v/i`; diagnostic outputs automatically redact tokens. |
 
-<details>
-<summary>项目架构</summary>
+---
 
-```text
-app/src/main/java/com/dsh/remote/
-├── net/        DshMux（/api/remote.mux 多路复用）、DshRpc（Typert RPC）、
-│               GatewayHttpClient（token→cookie）、MemoryCookieJar、LanBridgeClient（可选）
-├── ssh/        SshSession（jsch）、SshTunnelConnector、LocalForwarder、RemoteDshBootstrap、
-│               KnownHostsStore（主机密钥固定）
-├── gateway/    LiveSession（连接/会话/投影编排）、ChatTranscript（事件 reducer）、
-│               DshCards、DshSettingsSnapshot、DshDeliverables、SessionCache
-├── ui/         GatewayViewModel、Compose 屏幕（会话栏/对话页/输入栏/设置/卡片）
-└── store/      SecureGatewayStore（EncryptedFile + Keystore）
-```
+## Tech Stack
 
-协议：WS 帧 `open/item/end/cancel`；每个连接代际以 `$events` 的 `ready` 帧确立；会话走 `session/follow`（snapshot / event / assistant-stream）；卡片走 `session/projections`；其余为 `POST /api/<endpoint>` 的 Typert 信封。
+- **Language & UI**: Kotlin `2.0.20`, Jetpack Compose (BOM `2024.09.02`), Material 3
+- **Networking & SSH**: OkHttp `4.12.0` (HTTP + WebSocket), JSch (`com.github.mwiede:jsch:0.2.17`)
+- **Concurrency & Serialization**: Kotlinx Coroutines `1.8.1`, Kotlinx Serialization JSON `1.7.2`
+- **Security**: AndroidX Security Crypto (`EncryptedFile` / Android Keystore)
 
-</details>
+---
 
-## 文档
+## Documentation
 
-- [构建与部署](./docs/BUILD.md)
-- [Bot 形象模块（Image-bot / Grok 引擎）](./docs/BOT-AVATAR.md)
-- [逐轮故障复盘（真机日志 → 根因 → 修法）](./docs/DELIVERY.md)
-- [会话菜单 API 映射](./docs/SESSION-MENU-API-MAPPING.md) / [设置 API 映射](./docs/SETTINGS-API-MAPPING.md)
-- `server/`：远端初始化脚本、launchd/systemd 单元、Caddyfile
+- [Build & Deployment Guide](./docs/BUILD.md)
+- [Bot Avatar Engine (Image-bot / Grok)](./docs/BOT-AVATAR.md)
+- [Troubleshooting & Post-Mortems](./docs/DELIVERY.md)
+- [Session Menu API Mapping](./docs/SESSION-MENU-API-MAPPING.md) & [Settings API Mapping](./docs/SETTINGS-API-MAPPING.md)
+- [`server/`](./server/) — Remote bootstrap script, `launchd` / `systemd` units, and `Caddyfile`
 
-## CI
+### Continuous Integration
 
-`ci/github-actions-android.yml` 是 Actions 配置模板；复制到 `.github/workflows/android.yml` 即可启用。推送 workflow 文件需要给 gh token 追加 `workflow` 权限：
+Copy [`ci/github-actions-android.yml`](./ci/github-actions-android.yml) to `.github/workflows/android.yml` to enable automated unit tests and APK builds on GitHub Actions. When pushing workflow files via `gh`, make sure the `workflow` scope is enabled:
 
 ```bash
 gh auth refresh -s workflow
 ```
 
-## 已知限制
+---
 
-- 协议对齐 DSH `0.2.2-rc.2` 的 Typert/projection schema，无版本协商；服务端升级可能造成部分面板解析失败。
-- 局域网桥接为可选实验能力（默认关闭）；默认路径是 SSH 隧道或 TLS 直连。
-- 仅 `zh` 文案，尚未接入 Android 资源本地化。
-- 单元测试集中在解析 / 合并层；网络层（mux / RPC / 桥接）仍以真机回放验证为主。
+## Known Limitations
 
-## 贡献指南
+- **Schema Alignment**: Targets DSH `0.2.2-rc.2` Typert and projection schemas without runtime version negotiation; upstream server updates may require client adjustments for specific panels.
+- **LAN Bridge**: Experimental and disabled by default; prefer SSH tunneling or TLS-backed gateways.
+- **In-App Localization**: UI strings inside the Android app are currently Simplified Chinese (`zh`) only; multi-language Android string resources are not yet wired up.
+- **Test Scope**: Automated unit tests cover reducers, parsers, avatar geometry, and state logic; transport layers (mux / RPC / bridge) are primarily validated via on-device replay.
 
-欢迎提 Issue 描述复现步骤（附上 DSH 版本与连接形态），或直接提交 PR：
+---
 
-1. Fork 仓库并创建特性分支；
-2. 保持 `./gradlew :app:testDebugUnitTest` 全部通过；
-3. 在 PR 中说明改动动机与验证方式。
+## Contributing
 
-## 开源协议
+Issues and pull requests are always welcome. When reporting a bug, please share your DSH version, connection mode (SSH / Gateway), and reproduction steps.
 
-本项目基于 MIT 协议开源，详见 [LICENSE](./LICENSE)。
+1. Fork the repository and create a feature branch.
+2. Verify all unit tests pass: `./gradlew :app:testDebugUnitTest`.
+3. Submit a Pull Request clearly describing your changes and how they were tested.
+
+---
+
+## License
+
+Licensed under the **MIT License**. See [LICENSE](./LICENSE) for the full text.
