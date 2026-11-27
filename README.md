@@ -1,5 +1,5 @@
 <div align="center">
-  <img src="./docs/images/logo.jpg" alt="QuayBot" width="220" />
+  <img src="./docs/images/logo.png" alt="QuayBot" width="220" />
 </div>
 
 # QuayBot（Android）
@@ -23,14 +23,12 @@
 
 <table>
   <tr>
-    <td align="center"><b>对话页</b><br><img src="./docs/images/chat.png" alt="对话页" width="200"></td>
-    <td align="center"><b>工具轨迹</b><br><img src="./docs/images/traces.png" alt="工具轨迹" width="200"></td>
-    <td align="center"><b>主机监控</b><br><img src="./docs/images/host-stats.png" alt="主机监控" width="200"></td>
+    <td align="center"><b>会话列表</b><br><img src="./docs/images/sessions.jpg" alt="会话列表" width="200"></td>
+    <td align="center"><b>主机监控与 Token 统计</b><br><img src="./docs/images/host-monitor.jpg" alt="主机监控" width="200"></td>
   </tr>
   <tr>
-    <td align="center"><b>设置中心</b><br><img src="./docs/images/settings.png" alt="设置中心" width="200"></td>
-    <td align="center"><b>Bot 表情（15 种）</b><br><img src="./docs/images/bot-avatar-moods.png" alt="Bot 表情" width="200"></td>
-    <td align="center"><b>Grok 眼环引擎</b><br><img src="./docs/images/bot-avatar-grok.png" alt="Grok 眼环引擎" width="260"></td>
+    <td align="center"><b>BOT 团队与群聊</b><br><img src="./docs/images/bot-team.jpg" alt="BOT 团队" width="200"></td>
+    <td align="center"><b>Markdown 渲染</b><br><img src="./docs/images/markdown.jpg" alt="Markdown 渲染" width="200"></td>
   </tr>
 </table>
 
