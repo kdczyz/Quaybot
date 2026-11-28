@@ -87,6 +87,7 @@ import androidx.compose.material3.TextField
 import androidx.compose.ui.window.Dialog
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.State
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -399,19 +400,124 @@ private fun presetShortLabel(preset: com.dsh.remote.gateway.LiveSession.AgentPre
 }
 
 /**
+ * 横滑切换模式的进度提示胶囊（叶子节点）：
+ * - progress / armed / visible 以 State 传入，只有本节点会随手势每帧重组；
+ * - 进度条用 animateFloatAsState 平滑过渡，配色用 animateColorAsState，
+ *   显隐用 expand/shrink + fade，整体动画顺滑不跳变。
+ */
+@Composable
+private fun ModeSwipeHint(
+    isBotMode: Boolean,
+    progressState: State<Float>?,
+    armedState: State<Boolean>?,
+    visibleState: State<Boolean>?,
+) {
+    // 默认State始终创建（Compose 要求 remember 无条件调用）；外部传入时优先用外部 State。
+    val defaultProgress = remember { mutableStateOf(0f) }
+    val defaultArmed = remember { mutableStateOf(false) }
+    val defaultVisible = remember { mutableStateOf(false) }
+    // 进度条直接用阻尼后的 progress（dampedVisualOffset 本身已是平滑渐近曲线）。
+    // 绝不能对每帧变化的 progress 再套 animateFloatAsState —— 那会每帧重启动画、
+    // 双重插值，是横滑越滑越卡的根源。只在 armed/显隐这类低频布尔上做过渡动画。
+    val progressRaw by (progressState ?: defaultProgress)
+    val armed by (armedState ?: defaultArmed)
+    val visible by (visibleState ?: defaultVisible)
+    val progress = progressRaw.coerceIn(0f, 1f)
+    val accent by animateColorAsState(
+        targetValue = if (armed) LinkBlue else TextGray,
+        animationSpec = tween(150, easing = FastOutSlowInEasing),
+        label = "modeSwipeAccent",
+    )
+    val capsuleBg by animateColorAsState(
+        targetValue = if (armed) LinkBlue.copy(alpha = 0.14f) else SurfaceWhite.copy(alpha = 0.9f),
+        animationSpec = tween(150, easing = FastOutSlowInEasing),
+        label = "modeSwipeCapsuleBg",
+    )
+    val borderColor by animateColorAsState(
+        targetValue = if (armed) LinkBlue.copy(alpha = 0.55f) else BorderLight.copy(alpha = 0.7f),
+        animationSpec = tween(150, easing = FastOutSlowInEasing),
+        label = "modeSwipeBorder",
+    )
+    AnimatedVisibility(
+        visible = visible,
+        enter = expandVertically(tween(180, easing = FastOutSlowInEasing)) + fadeIn(tween(150)),
+        exit = shrinkVertically(tween(190, easing = FastOutSlowInEasing)) + fadeOut(tween(140)),
+    ) {
+        val targetModeLabel = if (isBotMode) "标准模式" else "BOT 模式"
+        val targetIcon = if (isBotMode) Icons.Filled.Hub else Icons.Filled.SmartToy
+        Surface(
+            shape = RoundedCornerShape(12.dp),
+            color = capsuleBg,
+            border = BorderStroke(1.dp, borderColor),
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(top = 8.dp),
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 10.dp, vertical = 7.dp),
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.Center,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Icon(
+                        imageVector = targetIcon,
+                        contentDescription = null,
+                        tint = accent,
+                        modifier = Modifier.size(14.dp),
+                    )
+                    Spacer(Modifier.width(6.dp))
+                    Text(
+                        text = if (armed) "松手切换至 $targetModeLabel" else "继续滑动切换至 $targetModeLabel",
+                        color = if (armed) LinkBlue else TextWhite.copy(alpha = 0.85f),
+                        fontSize = 11.5.sp,
+                        fontWeight = if (armed) FontWeight.SemiBold else FontWeight.Medium,
+                        maxLines = 1,
+                    )
+                }
+                Spacer(Modifier.height(5.dp))
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(3.dp)
+                        .clip(CircleShape)
+                        .background(BorderLight.copy(alpha = 0.5f)),
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth(progress.coerceIn(0.05f, 1f))
+                            .fillMaxHeight()
+                            .clip(CircleShape)
+                            .background(if (armed) LinkBlue else LinkBlue.copy(alpha = 0.6f)),
+                    )
+                }
+            }
+        }
+    }
+}
+
+/**
  * 左侧边栏：顶栏（动态 Agent 预设选择 + 新建会话）→ 搜索条 → 工作区 + 会话分组列表 → 底部液态融合胶囊 Dock。
  */
 @Composable
 internal fun ReplicaLeftSidebar(
     modifier: Modifier = Modifier,
     selectedMode: ChatMode,
-    modeSwipeProgress: Float = 0f,
-    modeSwipeArmed: Boolean = false,
+    // 过拉横滑的高频状态以 State 传入，只在 ModeSwipeHint 叶子节点读取，
+    // 每帧变化不会重组整个侧栏（会话多时是主要掉帧来源）。
+    modeSwipeProgressState: State<Float>? = null,
+    modeSwipeVisibleState: State<Boolean>? = null,
+    modeSwipeArmedState: State<Boolean>? = null,
     onModeToggle: () -> Unit,
     onSelectMode: (ChatMode) -> Unit = { _ -> onModeToggle() },
     botModeState: com.dsh.remote.gateway.BotModeModels.BotModeSnapshot? = null,
     botModeLoading: Boolean = false,
     botModeError: String? = null,
+    botPluginInstall: com.dsh.remote.gateway.BotModeModels.BotPluginInstall =
+        com.dsh.remote.gateway.BotModeModels.BotPluginInstall(),
     activeBotId: String? = null,
     activeRoomId: String? = null,
     botModelCatalog: com.dsh.remote.gateway.BotModeModels.BotModelCatalog? = null,
@@ -424,6 +530,7 @@ internal fun ReplicaLeftSidebar(
     onDeleteBot: (String) -> Unit = {},
     onStopBot: (String) -> Unit = {},
     onRefreshBotMode: () -> Unit = {},
+    onInstallBotPlugin: () -> Unit = {},
     onSelectRoom: (String) -> Unit = {},
     onSaveRoom: (String?, com.dsh.remote.gateway.BotModeModels.BotRoomDraft) -> Unit = { _, _ -> },
     onDeleteRoom: (String) -> Unit = {},
@@ -438,6 +545,8 @@ internal fun ReplicaLeftSidebar(
     onAccountCollapse: () -> Unit = { if (accountPanelExpanded) onAccountToggle() },
     accounts: List<ReplicaAccount>,
     selectedAccount: Int,
+    /** 主机胶囊左侧头像：该机默认 BOT 形象（无则黑色 neko 白眼）。 */
+    hostBotAvatarPrefs: BotAvatarPrefs? = null,
     onAccountSelect: (Int) -> Unit,
     onAccountEdit: (Int) -> Unit = {},
     onAccountShowQr: (Int) -> Unit = {},
@@ -494,12 +603,14 @@ internal fun ReplicaLeftSidebar(
 
     val clipboard = LocalClipboardManager.current
 
-    // 相对时间每 30 秒轻微滴答一次，确保“刚刚 -> 1分钟前”自然更新
-    var timeTick by remember { mutableStateOf(System.currentTimeMillis()) }
+    // 相对时间每 30 秒轻微滴答一次，确保“刚刚 -> 1分钟前”自然更新。
+    // 用 State 对象而非直接读取：ReplicaLeftSidebar 本体不读 .value，tick 时不会重组整个侧栏，
+    // 只有 SessionRow 里那个极小的 RelativeTimeText 叶子节点会更新（会话多时避免整列表重排）。
+    val timeTickState = remember { mutableStateOf(System.currentTimeMillis()) }
     LaunchedEffect(Unit) {
         while (true) {
             kotlinx.coroutines.delay(30_000L)
-            timeTick = System.currentTimeMillis()
+            timeTickState.value = System.currentTimeMillis()
         }
     }
 
@@ -517,6 +628,20 @@ internal fun ReplicaLeftSidebar(
     val activePresetLabel = presetDisplayName(currentPresetItem, activePresetId)
     val activePresetShortLabel = presetShortLabel(currentPresetItem, activePresetId)
     val haptic = LocalHapticFeedback.current
+
+    // 顶部 BOT 段用内置 bot 形象替代 SVG 机器人图标：优先当前 BOT / 群聊当前发言者的形象，
+    // 否则给一个确定性的内置形象。remember 只在身份变化时重算，不随流式刷新抖动。
+    val headerBotAvatarPrefs = remember(botModeState, activeBotId, activeRoomId) {
+        val bots = botModeState?.bots.orEmpty()
+        val room = botModeState?.rooms?.firstOrNull { it.id == activeRoomId }
+        val speakerId = room?.currentSpeakerId
+        val chosen = when {
+            activeBotId != null -> bots.firstOrNull { it.id == activeBotId }
+            speakerId != null -> bots.firstOrNull { it.id == speakerId }
+            else -> bots.firstOrNull()
+        }
+        chosen?.effectiveAvatarPrefs() ?: BotAvatarPrefs()
+    }
 
     val displayedFolders = remember(folders, searchOpen, searchQuery) {
         if (searchOpen && searchQuery.isNotBlank()) filterSidebarFolders(folders, searchQuery)
@@ -591,6 +716,7 @@ internal fun ReplicaLeftSidebar(
                     SidebarTopHeaderBar(
                         isBotMode = isBotMode,
                         activePresetShortLabel = activePresetShortLabel,
+                        botAvatarPrefs = headerBotAvatarPrefs,
                         onSelectStandard = {
                             if (isBotMode) {
                                 haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
@@ -613,70 +739,15 @@ internal fun ReplicaLeftSidebar(
                         },
                     )
 
-                    // 左侧边栏继续滑动切换模式时的实时阻尼进度提示胶囊
-                    AnimatedVisibility(
-                        visible = modeSwipeProgress > 0.04f,
-                        enter = expandVertically(tween(140, easing = FastOutSlowInEasing)) + fadeIn(tween(120)),
-                        exit = shrinkVertically(tween(160, easing = FastOutSlowInEasing)) + fadeOut(tween(120)),
-                    ) {
-                        val targetModeLabel = if (isBotMode) "标准模式" else "BOT 模式"
-                        val targetIcon = if (isBotMode) Icons.Filled.Hub else Icons.Filled.SmartToy
-                        val accentColor = if (modeSwipeArmed) LinkBlue else TextGray
-                        Surface(
-                            shape = RoundedCornerShape(12.dp),
-                            color = if (modeSwipeArmed) LinkBlue.copy(alpha = 0.14f) else SurfaceWhite.copy(alpha = 0.9f),
-                            border = BorderStroke(
-                                1.dp,
-                                if (modeSwipeArmed) LinkBlue.copy(alpha = 0.55f) else BorderLight.copy(alpha = 0.7f),
-                            ),
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(top = 8.dp),
-                        ) {
-                            Column(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(horizontal = 10.dp, vertical = 7.dp),
-                            ) {
-                                Row(
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.Center,
-                                    modifier = Modifier.fillMaxWidth(),
-                                ) {
-                                    Icon(
-                                        imageVector = targetIcon,
-                                        contentDescription = null,
-                                        tint = accentColor,
-                                        modifier = Modifier.size(14.dp),
-                                    )
-                                    Spacer(Modifier.width(6.dp))
-                                    Text(
-                                        text = if (modeSwipeArmed) "松手切换至 $targetModeLabel" else "继续滑动切换至 $targetModeLabel",
-                                        color = if (modeSwipeArmed) LinkBlue else TextWhite.copy(alpha = 0.85f),
-                                        fontSize = 11.5.sp,
-                                        fontWeight = if (modeSwipeArmed) FontWeight.SemiBold else FontWeight.Medium,
-                                        maxLines = 1,
-                                    )
-                                }
-                                Spacer(Modifier.height(5.dp))
-                                Box(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .height(3.dp)
-                                        .clip(CircleShape)
-                                        .background(BorderLight.copy(alpha = 0.5f)),
-                                ) {
-                                    Box(
-                                        modifier = Modifier
-                                            .fillMaxWidth(modeSwipeProgress.coerceIn(0.05f, 1f))
-                                            .fillMaxHeight()
-                                            .clip(CircleShape)
-                                            .background(if (modeSwipeArmed) LinkBlue else LinkBlue.copy(alpha = 0.6f)),
-                                    )
-                                }
-                            }
-                        }
-                    }
+                    // 左侧边栏继续滑动切换模式时的实时阻尼进度提示胶囊。
+                    // 独立叶子节点读取高频 progress/armed/visible 状态，配平滑过渡动画，
+                    // 每帧只重组这一个胶囊，不牵动下面的会话列表。
+                    ModeSwipeHint(
+                        isBotMode = isBotMode,
+                        progressState = modeSwipeProgressState,
+                        armedState = modeSwipeArmedState,
+                        visibleState = modeSwipeVisibleState,
+                    )
 
                     Spacer(modifier = Modifier.height(10.dp))
 
@@ -853,6 +924,8 @@ internal fun ReplicaLeftSidebar(
                                     }
                                 }
                                 botModeState?.supported == false || !botModeError.isNullOrBlank() -> {
+                                    val pluginMissing = botModeState?.supported == false
+                                    val botPluginPackage = com.dsh.remote.gateway.BotModeModels.PLUGIN_PACKAGE
                                     Surface(
                                         shape = RoundedCornerShape(14.dp),
                                         color = SurfaceWhite.copy(alpha = 0.7f),
@@ -861,18 +934,107 @@ internal fun ReplicaLeftSidebar(
                                     ) {
                                         Column(modifier = Modifier.padding(14.dp)) {
                                             Text(
-                                                text = if (botModeState?.supported == false) "网关未启用 BOT 模式" else "加载 BOT 失败",
+                                                text = when {
+                                                    botPluginInstall.done -> "BOT 插件已安装"
+                                                    pluginMissing -> "网关未启用 BOT 模式"
+                                                    else -> "加载 BOT 失败"
+                                                },
                                                 color = TextWhite,
                                                 fontSize = 13.5.sp,
                                                 fontWeight = FontWeight.SemiBold,
                                             )
                                             Spacer(Modifier.height(4.dp))
                                             Text(
-                                                text = botModeError ?: botModeState?.error ?: "请检查网关 dsh-botmode 插件状态",
+                                                text = when {
+                                                    botPluginInstall.done ->
+                                                        "插件已装到网关宿主机，正在重新连接 BOT 服务。"
+                                                    pluginMissing -> botModeError ?: botModeState?.error ?: "当前 DSH 网关未安装或未启用 $botPluginPackage 插件"
+                                                    else -> botModeError ?: botModeState?.error ?: "请检查网关 $botPluginPackage 插件状态"
+                                                },
                                                 color = TextGray,
                                                 fontSize = 12.sp,
                                                 lineHeight = 17.sp,
                                             )
+                                            if (pluginMissing) {
+                                                Spacer(Modifier.height(10.dp))
+                                                Text(
+                                                    text = "一键安装会通过 npm（pnpm）在网关宿主机下载并启用最新版插件，无需登录服务器或开放新端口。",
+                                                    color = TextGray,
+                                                    fontSize = 11.5.sp,
+                                                    lineHeight = 16.sp,
+                                                )
+                                                Spacer(Modifier.height(8.dp))
+                                                Surface(
+                                                    shape = RoundedCornerShape(10.dp),
+                                                    color = if (botPluginInstall.busy) {
+                                                        LinkBlue.copy(alpha = 0.55f)
+                                                    } else {
+                                                        LinkBlue
+                                                    },
+                                                    modifier = Modifier
+                                                        .fillMaxWidth()
+                                                        .clip(RoundedCornerShape(10.dp))
+                                                        .clickable(enabled = !botPluginInstall.busy) {
+                                                            if (botPluginInstall.done) onRefreshBotMode() else onInstallBotPlugin()
+                                                        },
+                                                ) {
+                                                    Row(
+                                                        horizontalArrangement = Arrangement.Center,
+                                                        verticalAlignment = Alignment.CenterVertically,
+                                                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp),
+                                                    ) {
+                                                        if (botPluginInstall.busy) {
+                                                            CircularProgressIndicator(
+                                                                modifier = Modifier.size(13.dp),
+                                                                strokeWidth = 1.8.dp,
+                                                                color = Color.White,
+                                                            )
+                                                            Spacer(Modifier.width(7.dp))
+                                                        } else {
+                                                            Icon(
+                                                                imageVector = if (botPluginInstall.done) Icons.Filled.Check else Icons.Filled.Add,
+                                                                contentDescription = null,
+                                                                tint = Color.White,
+                                                                modifier = Modifier.size(14.dp),
+                                                            )
+                                                            Spacer(Modifier.width(5.dp))
+                                                        }
+                                                        Text(
+                                                            text = botPluginInstall.buttonLabel,
+                                                            color = Color.White,
+                                                            fontSize = 12.5.sp,
+                                                            fontWeight = FontWeight.SemiBold,
+                                                        )
+                                                    }
+                                                }
+                                                val progress = botPluginInstall.message
+                                                if (botPluginInstall.busy && !progress.isNullOrBlank()) {
+                                                    Spacer(Modifier.height(7.dp))
+                                                    Text(progress, color = LinkBlue, fontSize = 11.5.sp, lineHeight = 16.sp)
+                                                }
+                                                val installError = botPluginInstall.error
+                                                if (!botPluginInstall.busy && !installError.isNullOrBlank()) {
+                                                    Spacer(Modifier.height(7.dp))
+                                                    Text(
+                                                        text = installError,
+                                                        color = Color(0xFFEF4444),
+                                                        fontSize = 11.5.sp,
+                                                        lineHeight = 16.sp,
+                                                    )
+                                                }
+                                                if (botPluginInstall.done) {
+                                                    val okText = botPluginInstall.message
+                                                    if (!okText.isNullOrBlank()) {
+                                                        Spacer(Modifier.height(7.dp))
+                                                        Text(
+                                                            text = okText,
+                                                            color = Color(0xFF22C55E),
+                                                            fontSize = 11.5.sp,
+                                                            lineHeight = 16.sp,
+                                                        )
+                                                    }
+                                                }
+                                            }
                                             Spacer(Modifier.height(8.dp))
                                             TextButton(onClick = onRefreshBotMode) {
                                                 Text("重试连接", color = LinkBlue)
@@ -1132,7 +1294,7 @@ internal fun ReplicaLeftSidebar(
                                                 item = item,
                                                 isActive = item.id == currentSessionId,
                                                 isSwitching = item.id == switchingSessionId,
-                                                nowMs = timeTick,
+                                                nowMsState = timeTickState,
                                                 onClick = {
                                                     searchOpen = false
                                                     onSessionClick(item.id)
@@ -1186,6 +1348,7 @@ internal fun ReplicaLeftSidebar(
             chevronRotationProvider = { chevronRotation },
             accounts = accounts,
             selectedAccount = selectedAccount,
+            hostBotAvatarPrefs = hostBotAvatarPrefs,
             onSearchClick = {
                 if (!accountPanelExpanded && expandProgress < 0.2f) {
                     if (showingSettings) {
@@ -1588,6 +1751,7 @@ private fun LiquidAccountDock(
     chevronRotationProvider: () -> Float,
     accounts: List<ReplicaAccount>,
     selectedAccount: Int,
+    hostBotAvatarPrefs: BotAvatarPrefs? = null,
     onSearchClick: () -> Unit,
     onAccountToggle: () -> Unit,
     onSettingsClick: () -> Unit,
@@ -1850,7 +2014,19 @@ private fun LiquidAccountDock(
                         .clip(CircleShape)
                         .background(if (selectedOnline) Color(0xFF1E7A4C) else Color(0xFF4B5563)),
                 ) {
-                    Icon(Icons.Filled.Terminal, contentDescription = null, tint = Color.White, modifier = Modifier.size(16.dp))
+                    // 主机头像：该机默认 BOT 形象（无则黑色 neko 白眼兜底），替代原终端图标。
+                    val hostAvatar = hostBotAvatarPrefs ?: BotAvatarPrefs(
+                        avatarId = "neko", color = "#111111", eyeColor = "#FFFFFF",
+                    )
+                    BotAvatarView(
+                        prefs = hostAvatar,
+                        stateKey = "idle",
+                        // 静态渲染：主机胶囊长期驻留，绝不能开 animated（那会常驻逐帧循环 + 每帧重组）
+                        animated = false,
+                        modifier = Modifier
+                            .size(30.dp)
+                            .clip(CircleShape),
+                    )
                 }
                 Spacer(modifier = Modifier.width(8.dp))
                 Column(modifier = Modifier.weight(1f)) {
@@ -2030,7 +2206,7 @@ private fun SessionRow(
     item: ReplicaSession,
     isActive: Boolean,
     isSwitching: Boolean = false,
-    nowMs: Long = System.currentTimeMillis(),
+    nowMsState: State<Long>? = null,
     onClick: () -> Unit,
     onLongClick: () -> Unit,
 ) {
@@ -2046,10 +2222,8 @@ private fun SessionRow(
         com.dsh.remote.gateway.LiveSession.SessionStatusKind.UNREAD_DONE -> Color(0xFF22C55E)
         com.dsh.remote.gateway.LiveSession.SessionStatusKind.IDLE -> null
     }
-    val trailingText = when {
-        item.statusKind == com.dsh.remote.gateway.LiveSession.SessionStatusKind.WAITING_INPUT && !item.waitingLabel.isNullOrBlank() ->
-            item.waitingLabel
-        else -> formatRelativeTimeZh(item.endedAt, nowMs)
+    val waitingLabel = item.waitingLabel?.takeIf {
+        item.statusKind == com.dsh.remote.gateway.LiveSession.SessionStatusKind.WAITING_INPUT && it.isNotBlank()
     }
     val trailingColor = when (item.statusKind) {
         com.dsh.remote.gateway.LiveSession.SessionStatusKind.WAITING_INPUT -> Color(0xFFF59E0B)
@@ -2093,15 +2267,13 @@ private fun SessionRow(
                 color = LinkBlue,
             )
         }
-        if (trailingText.isNotBlank()) {
-            Spacer(modifier = Modifier.width(7.dp))
-            Text(
-                text = trailingText,
-                color = trailingColor,
-                fontSize = 12.sp,
-                maxLines = 1,
-            )
-        }
+        // 时间文本下沉到叶子节点：30s tick 只更新这一小块，不重组整行/整个侧栏。
+        SessionTrailingText(
+            endedAt = item.endedAt,
+            waitingLabel = waitingLabel,
+            color = trailingColor,
+            nowMsState = nowMsState,
+        )
         if (item.pinned) {
             Spacer(modifier = Modifier.width(6.dp))
             Icon(
@@ -2111,6 +2283,26 @@ private fun SessionRow(
                 modifier = Modifier.size(14.dp),
             )
         }
+    }
+}
+
+/** 会话行尾的相对时间 / 等待标签：唯一读取 30s tick State 的叶子节点。 */
+@Composable
+private fun SessionTrailingText(
+    endedAt: Long,
+    waitingLabel: String?,
+    color: Color,
+    nowMsState: State<Long>?,
+) {
+    val defaultNow = remember { mutableStateOf(System.currentTimeMillis()) }
+    val text = if (!waitingLabel.isNullOrBlank()) {
+        waitingLabel
+    } else {
+        formatRelativeTimeZh(endedAt, (nowMsState ?: defaultNow).value)
+    }
+    if (text.isNotBlank()) {
+        Spacer(modifier = Modifier.width(7.dp))
+        Text(text = text, color = color, fontSize = 12.sp, maxLines = 1)
     }
 }
 
@@ -2636,6 +2828,7 @@ private fun RoomEditorDialog(
 private fun SidebarTopHeaderBar(
     isBotMode: Boolean,
     activePresetShortLabel: String,
+    botAvatarPrefs: BotAvatarPrefs,
     onSelectStandard: () -> Unit,
     onSelectBot: () -> Unit,
     onNewSession: () -> Unit,
@@ -2762,12 +2955,20 @@ private fun SidebarTopHeaderBar(
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.Center,
                         ) {
-                            Icon(
-                                imageVector = Icons.Filled.SmartToy,
-                                contentDescription = "BOT 模式",
-                                tint = if (isBotMode) Color.White else TextGray,
-                                modifier = Modifier.size(14.dp),
-                            )
+                            // 用内置 bot 形象替代原 SVG 机器人图标（同一形象模块顶部展示的渲染器）。
+                            // 非 BOT 模式时降透明度作弱化，选中时全彩显示。
+                            Box(
+                                modifier = Modifier
+                                    .size(18.dp)
+                                    .graphicsLayer { alpha = if (isBotMode) 1f else 0.55f },
+                            ) {
+                                BotAvatarView(
+                                    prefs = botAvatarPrefs,
+                                    stateKey = "idle",
+                                    animated = false,
+                                    modifier = Modifier.fillMaxSize(),
+                                )
+                            }
                             Spacer(Modifier.width(4.dp))
                             Text(
                                 text = "BOT",

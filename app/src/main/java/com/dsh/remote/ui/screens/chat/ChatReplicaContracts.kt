@@ -188,12 +188,17 @@ data class ChatReplicaUiState(
     val botModeState: com.dsh.remote.gateway.BotModeModels.BotModeSnapshot? = null,
     val botModeLoading: Boolean = false,
     val botModeError: String? = null,
+    // BOT 模式插件（dsh-quay-bot）缺失时的一键安装进度
+    val botPluginInstall: com.dsh.remote.gateway.BotModeModels.BotPluginInstall =
+        com.dsh.remote.gateway.BotModeModels.BotPluginInstall(),
     val activeBotId: String? = null,
     val activeRoomId: String? = null,
     val openRightSidebarNonce: Int = 0,
     val botModelCatalog: com.dsh.remote.gateway.BotModeModels.BotModelCatalog? = null,
     val botAvatarCatalog: com.dsh.remote.gateway.BotModeModels.BotAvatarCatalogInfo? = null,
     val botAvatarSyncing: Boolean = false,
+    /** 侧栏主机胶囊左侧头像：该机默认 BOT 形象；无默认 BOT 时为黑色 neko 白眼兜底。 */
+    val hostBotAvatarPrefs: BotAvatarPrefs? = null,
 )
 
 // ---- UI 动作：各叶子组件的回调收拢到这里 ----
@@ -230,6 +235,7 @@ interface ChatReplicaActions {
     fun onDeleteBot(botId: String) {}
     fun onStopBot(botId: String) {}
     fun onRefreshBotMode() {}
+    fun onInstallBotPlugin() {}
     fun onSelectRoom(roomId: String) {}
     fun onSaveRoom(roomId: String?, draft: com.dsh.remote.gateway.BotModeModels.BotRoomDraft) {}
     fun onDeleteRoom(roomId: String) {}

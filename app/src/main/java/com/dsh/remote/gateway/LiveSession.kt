@@ -311,9 +311,15 @@ class LiveSession(
         // 卡顿重连时同一条消息可能先以乐观项存在、再由 snapshot 回灌成真实行；
         // 即便配对清理因时序漏掉，这里也能保证 UI 上只出现一条。
         val confirmedRpcIds = base.mapNotNull { it.rpcId.takeIf(String::isNotBlank) }.toSet()
+        // 已被 Host 收进排队收件箱（inbox）的同一条消息：它在 QueueDock 里有一条状态行，
+        // 聊天流里不该再画一个气泡，否则用户看到的就是「一次发送、两条内容」。
+        val queuedRpcIds = projectedInboxItems.mapNotNullTo(HashSet()) { it.requestId }
         // 乐观 User 气泡：紧跟在最后一条真实 User 之后（视觉上就是“刚发出去的最后一句”）
         val extra = optimistic.mapNotNull { o ->
             if (shouldSuppressOptimistic(o.failed, o.requestId, confirmedRpcIds)) {
+                return@mapNotNull null
+            }
+            if (o.failed == null && o.requestId.isNotBlank() && o.requestId in queuedRpcIds) {
                 return@mapNotNull null
             }
             if (o.failed != null) {
@@ -1683,6 +1689,12 @@ class LiveSession(
                 publishApprovals()
                 _runningFlow.value = false
                 _turnStartTimeFlow.value = null
+                // 交付产物 / 改动摘要缓存必须随会话一起清空：它们是按「事件 seq」缓存的，
+                // 不同会话的 seq 会撞号，残留下来就会把上一会话的产物卡片、文件差异显示到新会话。
+                _deliverablesFlow.value = emptyMap()
+                _changesSummaryFlow.value = emptyMap()
+                pendingSummarySeqs.clear()
+                lastDeliverablesVersion = -1
                 transcript.reset()
 
                 val hasPreloaded = when {
@@ -3046,6 +3058,16 @@ class LiveSession(
             "permission" -> "网关宿主机目录无写入权限"
             else -> null
         }
+        // 源仓库配置为空（JSON null 被读成 "null"）时 pnpm 只会回一句
+        // `a registry must be an http(s) URL: null`，这里翻成能直接照做的提示。
+        val registryProblem = listOfNotNull(
+            errObj?.str("diagnostic"),
+            pkgRes?.str("error"),
+            pkgRes?.str("output"),
+        ).firstOrNull { it.contains("must be an http(s) URL") }
+        if (registryProblem != null) {
+            return "插件源仓库地址无效（网关 registry 配置为空或不是 http(s) URL），请在网关的插件设置里选择 npm 源后重试"
+        }
         return errObj?.str("diagnostic")?.takeIf { it.isNotBlank() }
             ?: pkgRes?.str("error")?.takeIf { it.isNotBlank() }
             ?: pkgRes?.str("output")?.takeIf { it.isNotBlank() }?.lines()?.lastOrNull { it.isNotBlank() }
@@ -3154,6 +3176,20 @@ class LiveSession(
     }
 
     /**
+     * 解析插件在注册表中的最新版本（对齐 DSH `pluginManager/inspect`）。
+     * 供 BOT 页「一键安装 dsh-quay-bot 最新版」展示版本号并优选源仓库。
+     * 只有包名非法、不是插件包这类结构性问题才失败；注册表/旧网关探测不可用时
+     * 返回不带版本号的 spec，调用方照旧可以装上最新版。
+     */
+    suspend fun resolvePluginSpec(packageName: String, timeoutMs: Long = 25_000): Result<PluginBootstrap.ResolvedSpec> {
+        if (!::rpc.isInitialized) {
+            val name = packageName.trim()
+            return Result.success(PluginBootstrap.ResolvedSpec(packageName = name, spec = name))
+        }
+        return PluginBootstrap(rpc).resolveLatest(packageName, timeoutMs)
+    }
+
+    /**
      * 下载并安装插件包（对齐 DSH `pluginManager/installBundle`）：
      * - 自动探测 `pluginManager/registries` + `pluginRegistryProbe/fastest`（国内自动优选 npmmirror）；
      * - 完整透传 180s HTTP 读写超时（避免被旧 35s readTimeout 误杀），若网关反代超时则通过 `waitForInstall(requestId)` 无缝恢复结果；
@@ -3170,16 +3206,18 @@ class LiveSession(
         val spec = packageSpec.replace(Regex("[\\u200B-\\u200D\\uFEFF]"), "").trim()
         if (spec.isBlank()) return Result.failure(IllegalArgumentException("插件名称不能为空"))
 
-        val explicitRegistry = preferredRegistry?.trim()?.takeIf { it.isNotBlank() }
+        // 源仓库必须是 http(s) URL：DSH 用 JSON null 表示「交给 pnpm 自己的配置」，
+        // 这类值（包括被读成字符串 "null" 的 null）绝不能透传给 `--registry`。
+        val explicitRegistry = preferredRegistry?.trim()?.takeIf { isHttpRegistryUrl(it) }
         val fastestRegistry = explicitRegistry ?: runCatching {
             val regInfo = rpc.call("pluginManager/registries", buildJsonObject {}, timeoutMs = 4_000)
             val configured = regInfo.str("registry") ?: regInfo.str("configured")
             val resolved = regInfo.str("resolved")
             if (configured == null && resolved == "https://registry.npmjs.org/") {
                 val probe = rpc.call("pluginRegistryProbe/fastest", buildJsonObject {}, timeoutMs = 4_000)
-                probe.str("fastest")?.takeIf { it.isNotBlank() }
+                probe.str("fastest")?.takeIf { isHttpRegistryUrl(it) }
             } else null
-        }.getOrNull()
+        }.getOrNull()?.takeIf { isHttpRegistryUrl(it) }
 
         val requestId = UUID.randomUUID().toString()
         fun buildInstallArgs(approvedBuilds: List<String> = emptyList(), minimal: Boolean = false): JsonObject = buildJsonObject {
@@ -3189,7 +3227,7 @@ class LiveSession(
                     put("enabled", enabled)
                     if (saveExact) put("saveExact", true)
                     put("requestId", requestId)
-                    if (!fastestRegistry.isNullOrBlank()) put("registry", fastestRegistry)
+                    if (isHttpRegistryUrl(fastestRegistry)) put("registry", fastestRegistry)
                     if (approvedBuilds.isNotEmpty()) {
                         put("approvedBuilds", buildJsonArray { approvedBuilds.forEach { add(JsonPrimitive(it)) } })
                     }
@@ -4330,14 +4368,27 @@ class LiveSession(
         files: List<OutFile> = emptyList(),
         modeOverride: String? = null,
     ): String {
+        // 目标会话在进入本函数时固定：发送链路里有多处挂起（openSession / awaitReady / 重连），
+        // 期间用户可能已经切到别的会话；若在真正发 RPC 时再读 sessionId，消息会串到新会话里。
+        var boundSessionId = sessionId
         val isBusy = _runningFlow.value || transcript.running
         val rawMode = (modeOverride ?: promptMode).let { if (it == "steer") "steer" else "queue" }
         val effectiveMode = if (isBusy) rawMode else "queue"
         val id = "req-${seq.incrementAndGet()}-${UUID.randomUUID()}"
         val localKey = "opt-${UUID.randomUUID()}"
-
         // 空闲态立即渲染乐观 User 气泡（0ms 响应）；运行中排队/插话先进入 QueueDock 状态条，避免聊天末尾卡着重复气泡
         var addedToQueue = false
+
+        /** 发送未成功时统一回滚本次本地回显（队列占位 / 乐观气泡），避免留下“幽灵消息”。 */
+        fun abandonBeforeSend() {
+            if (addedToQueue) {
+                pendingQueueSubmissions.removeAll { it.requestId == id }
+                publishQueue()
+            }
+            optimistic.removeAll { it.localKey == localKey }
+            emitItemsChanged(force = true)
+        }
+
         if (isBusy) {
             addedToQueue = true
             pendingQueueSubmissions.add(
@@ -4359,24 +4410,20 @@ class LiveSession(
             emitItemsChanged(force = true)
         }
 
-        if (sessionId.isBlank()) {
+        if (boundSessionId.isBlank()) {
             val opened = openSession(null, clearOptimistic = false)
             if (!opened || sessionId.isBlank()) {
-                if (addedToQueue) {
-                    pendingQueueSubmissions.removeAll { it.requestId == id }
-                    publishQueue()
-                }
+                abandonBeforeSend()
                 throw IllegalStateException("未打开会话且新建会话失败")
             }
+            // 新建出来的会话就是本次发送的目标；此后任何再次切换都应视为失败，绝不改投别的会话。
+            boundSessionId = sessionId
         }
 
         // 发送前确认链路与 follow 存活：若退后台或网络切换导致 WS 假连，先温和唤醒自愈再重挂 follow
         if (!::mux.isInitialized || !::rpc.isInitialized) {
             if (!startReady()) {
-                if (addedToQueue) {
-                    pendingQueueSubmissions.removeAll { it.requestId == id }
-                    publishQueue()
-                }
+                abandonBeforeSend()
                 throw IllegalStateException("网关连接尚未就绪")
             }
         }
@@ -4385,20 +4432,22 @@ class LiveSession(
             awaitReady(12_000)
         }
         if (!::rpc.isInitialized) {
-            if (addedToQueue) {
-                pendingQueueSubmissions.removeAll { it.requestId == id }
-                publishQueue()
-            }
+            abandonBeforeSend()
             throw IllegalStateException("RPC 通道尚未初始化")
         }
-        if (sessionId.isNotBlank() && followJobs.none { it.isActive }) {
+        // 会话已切换：这条消息既不能发给新会话，也不能留在队列/乐观层里冒充本会话内容。
+        if (sessionId != boundSessionId) {
+            abandonBeforeSend()
+            throw IllegalStateException("会话已切换，消息未发送")
+        }
+        if (boundSessionId.isNotBlank() && followJobs.none { it.isActive }) {
             runCatching { resyncFollow(force = false) }
         }
         val b64 = java.util.Base64.getEncoder()
         val args = buildJsonObject {
             put("request", buildJsonObject {
                 put("requestId", id)
-                put("sessionId", sessionId)
+                put("sessionId", boundSessionId)
                 put("mode", effectiveMode)
                 put("content", buildJsonArray {
                     if (text.isNotBlank()) add(buildJsonObject { put("type", "text"); put("text", text) })
@@ -4420,12 +4469,12 @@ class LiveSession(
             })
         }
         try {
-            rpc.call("session/prompt", args)
+            // 禁止传输层自动重发：session/prompt 不是幂等操作。隧道闪断/网关 502/超时后
+            // 「原样再发一次」会让 Host 真的收到两条同 requestId 的 prompt，聊天气泡就翻倍。
+            // 失败时交给上层提示，真实结果由 follow 回灌的 source.rpcId 对账。
+            rpc.call("session/prompt", args, retryOnTransportError = false)
         } catch (t: Throwable) {
-            if (addedToQueue) {
-                pendingQueueSubmissions.removeAll { it.requestId == id }
-                publishQueue()
-            }
+            abandonBeforeSend()
             throw t
         }
         if (addedToQueue) {

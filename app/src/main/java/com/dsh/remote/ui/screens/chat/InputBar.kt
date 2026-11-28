@@ -33,6 +33,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
@@ -63,6 +64,7 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LocalMinimumInteractiveComponentSize
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
@@ -70,6 +72,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
@@ -101,6 +104,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntRect
 import androidx.compose.ui.unit.IntSize
@@ -121,15 +125,31 @@ private val SpringEase = CubicBezierEasing(0.22f, 1f, 0.36f, 1f)
 private const val SpringDurationMs = 260
 
 // ---- 底栏圆形按钮的统一几何口径（`+` / 麦克风 / 发送 / 停止共用）----
-// 折叠态输入卡片高 52dp（上下各 10dp 内边距 + 32dp 文本行），36dp 按钮 + 8dp 底边距
-// 正好落在卡片里、上下各留 8dp；这是「+ 和麦克风同高、同圆心」的唯一解。
-// 之前 `+` 单独用 40dp 却和麦克风共用 8dp 底边距：圆心高出 2dp、顶端只剩 4dp 余量，
-// 圆环被卡片圆角切掉一截，视觉上就是「左侧加号错位 / 顶着上边框」。
+// 折叠态卡片高 52dp（10dp 上内边距 + 32dp 文本行 + 10dp 下内边距）。
+// 36dp 圆按钮「由布局居中」而不是靠 bottom padding 算出来的：折叠态整行 `CenterStart` /
+// `CenterEnd` 对齐，上下自然各留 8dp；展开态才改回底部锚定 + 8dp 底边距。
+// 任何卡片高度变化（附件条、多行输入）都不会再让圆按钮偏心。
 private val ComposerCircleButtonSize = 36.dp
+// 展开态圆/胶囊按钮距卡片底边的距离。
 private val ComposerCircleButtonInset = 8.dp
-// 卡片 52dp 高时 30dp 圆角被钳到 26dp（= 半高，整张卡片成了胶囊）；胶囊左端半圆的弧线
-// 在按钮上下边缘处内收约 7dp。起点内缩给到 10dp，按钮圆才完整落在白卡里、不咬边。
-private val ComposerCircleButtonStartInset = 10.dp
+// 左右两端圆按钮距卡片左右边缘的距离（两侧同值 = 视觉对称）。胶囊左端半圆在按钮上下
+// 边缘处内收约 7dp，10dp 起点让 36dp 白底圆环完整留在卡片内、不咬住圆角。
+private val ComposerCircleButtonEdgeInset = 10.dp
+// Material3 的 IconButton 默认会给内容套一层 48dp 最小可点尺寸（minimumInteractiveComponentSize），
+// 它会在 36dp 的槽位里把「白底 + 描边」画布撑到 48dp —— 圆环因此压过卡片上下边缘、还要往左
+// 顶住胶囊圆角，就是用户截图里那个「+ 错位」。底栏所有圆按钮统一走这个封装：
+// 只在本组件内部关掉最小尺寸，IconButton 画多大就是多大（36dp）。
+@Composable
+private fun ComposerIconButton(
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    enabled: Boolean = true,
+    content: @Composable () -> Unit,
+) {
+    CompositionLocalProvider(LocalMinimumInteractiveComponentSize provides Dp.Unspecified) {
+        IconButton(onClick = onClick, modifier = modifier, enabled = enabled) { content() }
+    }
+}
 
 /**
  * 悬浮底部变形输入栏（单容器 + 四角锚点定位 + `/` 指令面板 + 附件预览条 + `+` SVG 多功能面板）。
@@ -172,6 +192,8 @@ internal fun ReplicaInputBar(
     onInterruptCommand: (LiveSession.RunningCommandItem) -> Unit = {},
     ignoreIme: Boolean = false,
     onCardHeightChanged: (Int) -> Unit = {},
+    // 仅「主输入卡片」自身高度（不含队列/待办/斜杠菜单），消息区底部渐隐遮罩靠它算卡片中线
+    onComposerHeightChanged: (Int) -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     var isFocused by remember { mutableStateOf(false) }
@@ -443,380 +465,380 @@ internal fun ReplicaInputBar(
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                .shadow(
-                    elevation = if (isLight) 4.dp else 0.dp,
-                    shape = cardShape,
-                    ambientColor = shadowColor,
-                    spotColor = shadowColor,
-                )
-                .clip(cardShape)
-                .background(SurfaceWhite)
-                .border(1.dp, cardBorderColor, cardShape)
-                .clickable(
-                    interactionSource = cardInteraction,
-                    indication = null,
-                    onClick = { focusRequester.requestFocus() },
-                ),
-        ) {
-            // 0. 待发送图片/文件附件预览条
-            AnimatedVisibility(
-                visible = hasAttachments,
-                enter = expandVertically(tween(200, easing = SpringEase)) + fadeIn(tween(180)),
-                exit = shrinkVertically(tween(180, easing = SpringEase)) + fadeOut(tween(140)),
+                    .onSizeChanged { onComposerHeightChanged(it.height) }
+                    .shadow(
+                        elevation = if (isLight) 4.dp else 0.dp,
+                        shape = cardShape,
+                        ambientColor = shadowColor,
+                        spotColor = shadowColor,
+                    )
+                    .clip(cardShape)
+                    .background(SurfaceWhite)
+                    .border(1.dp, cardBorderColor, cardShape)
+                    .clickable(
+                        interactionSource = cardInteraction,
+                        indication = null,
+                        onClick = { focusRequester.requestFocus() },
+                    ),
             ) {
-                PendingAttachmentsRail(
-                    attachments = pendingAttachments,
-                    isLight = isLight,
-                    onRemove = onRemoveAttachment,
-                    onRetry = onRetryAttachment,
-                )
-            }
-
-            Box(modifier = Modifier.fillMaxWidth()) {
-                // 1. 文本输入区域
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(
-                            start = textStartPadding,
-                            end = textEndPadding,
-                            top = textTopPadding,
-                            bottom = textBottomPadding,
-                        ),
-                    contentAlignment = if (expanded) Alignment.TopStart else Alignment.CenterStart,
+                // 0. 待发送图片/文件附件预览条
+                AnimatedVisibility(
+                    visible = hasAttachments,
+                    enter = expandVertically(tween(200, easing = SpringEase)) + fadeIn(tween(180)),
+                    exit = shrinkVertically(tween(180, easing = SpringEase)) + fadeOut(tween(140)),
                 ) {
-                    BasicTextField(
-                        value = tfv,
-                        onValueChange = { next ->
-                            tfv = next
-                            if (next.text != input) onInputChange(next.text)
-                        },
-                        cursorBrush = SolidColor(cursorColor),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .focusRequester(focusRequester)
-                            .heightIn(
-                                min = if (expanded) 72.dp else 32.dp,
-                                max = if (expanded) 132.dp else 32.dp,
-                            )
-                            .onFocusChanged { isFocused = it.isFocused }
-                            .padding(vertical = 5.dp),
-                        singleLine = !expanded,
-                        maxLines = if (expanded) 5 else 1,
-                        keyboardOptions = KeyboardOptions(
-                            imeAction = if (canSend) ImeAction.Send else ImeAction.Default,
-                        ),
-                        keyboardActions = KeyboardActions(
-                            onSend = {
-                                if (canSend) {
-                                    onSendWithMode(input.trim(), if (isRunning) promptMode else null)
-                                }
-                            },
-                        ),
-                        textStyle = TextStyle(
-                            color = TextWhite,
-                            fontSize = 15.5.sp,
-                            lineHeight = 22.sp,
-                            fontFamily = DshTheme.fontFamily,
-                        ),
-                        decorationBox = { inner ->
-                            Box(
-                                contentAlignment = if (expanded) Alignment.TopStart else Alignment.CenterStart,
-                            ) {
-                                if (tfv.text.isEmpty()) {
-                                    Text(
-                                        text = when {
-                                            isRunning && hasAttachments ->
-                                                if (promptMode == "steer") "补充说明，将立即插话…" else "补充说明，将加入排队…"
-                                            isRunning ->
-                                                if (promptMode == "steer") "AI 回复中，输入将立即插话…" else "AI 回复中，输入将加入排队…"
-                                            hasAttachments -> "补充说明，或直接发送…"
-                                            else -> "发消息…（输入 / 使用指令）"
-                                        },
-                                        color = placeholderColor,
-                                        fontSize = 15.5.sp,
-                                        lineHeight = 22.sp,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                    )
-                                }
-                                inner()
-                            }
-                        },
+                    PendingAttachmentsRail(
+                        attachments = pendingAttachments,
+                        isLight = isLight,
+                        onRemove = onRemoveAttachment,
+                        onRetry = onRetryAttachment,
                     )
                 }
 
-                // 2. 左下角锚点：+ 按钮 + 模型选择胶囊 + （无输入内容时的）排队/插话默认模式切换胶囊
-                val rightReserveDp = if (isRunning && canSend && expanded) 172.dp else 104.dp
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    modifier = Modifier
-                        .align(Alignment.BottomStart)
-                        .padding(
-                            start = ComposerCircleButtonStartInset,
-                            bottom = ComposerCircleButtonInset,
-                            end = rightReserveDp,
-                        ),
-                ) {
-                    AddButton(
-                        modelName = modelName,
-                        permissionLabel = permissionLabel,
-                        permissionValue = permissionValue,
-                        permissionOptions = permissionOptions,
-                        onModelClick = onModelClick,
-                        onSelectPermission = onSelectPermission,
-                        onPickAlbum = onPickAlbum,
-                        onTakePhoto = onTakePhoto,
-                        onPickFile = onPickFile,
-                        menuExpanded = addMenuExpanded,
-                        onMenuExpandedChange = { addMenuExpanded = it },
-                        isLight = isLight,
-                    )
-
-                    // 参考展开样式：无底色模型名文本，点击打开模型选择
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                Box(modifier = Modifier.fillMaxWidth()) {
+                    // 1. 文本输入区域
+                    Box(
                         modifier = Modifier
-                            .weight(1f, fill = false)
-                            .height(40.dp)
-                            .graphicsLayer {
-                                val p = expandProgress
-                                alpha = p
-                                val scale = 0.84f + 0.16f * p
-                                scaleX = scale
-                                scaleY = scale
-                                translationX = (-10).dp.toPx() * (1f - p)
-                                transformOrigin = TransformOrigin(0f, 0.5f)
-                            }
-                            .clip(RoundedCornerShape(12.dp))
-                            .then(if (expanded) Modifier.clickable(onClick = onModelClick) else Modifier),
+                            .fillMaxWidth()
+                            .padding(
+                                start = textStartPadding,
+                                end = textEndPadding,
+                                top = textTopPadding,
+                                bottom = textBottomPadding,
+                            ),
+                        contentAlignment = if (expanded) Alignment.TopStart else Alignment.CenterStart,
                     ) {
-                        Text(
-                            text = modelName,
-                            color = if (isLight) Color(0xFF5B6472) else TextGray,
-                            fontSize = 14.sp,
-                            fontWeight = FontWeight.Medium,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.widthIn(max = 150.dp),
+                        BasicTextField(
+                            value = tfv,
+                            onValueChange = { next ->
+                                tfv = next
+                                if (next.text != input) onInputChange(next.text)
+                            },
+                            cursorBrush = SolidColor(cursorColor),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .focusRequester(focusRequester)
+                                .heightIn(
+                                    min = if (expanded) 72.dp else 32.dp,
+                                    max = if (expanded) 132.dp else 32.dp,
+                                )
+                                .onFocusChanged { isFocused = it.isFocused }
+                                .padding(vertical = 5.dp),
+                            singleLine = !expanded,
+                            maxLines = if (expanded) 5 else 1,
+                            keyboardOptions = KeyboardOptions(
+                                imeAction = if (canSend) ImeAction.Send else ImeAction.Default,
+                            ),
+                            keyboardActions = KeyboardActions(
+                                onSend = {
+                                    if (canSend) {
+                                        onSendWithMode(input.trim(), if (isRunning) promptMode else null)
+                                    }
+                                },
+                            ),
+                            textStyle = TextStyle(
+                                color = TextWhite,
+                                fontSize = 15.5.sp,
+                                lineHeight = 22.sp,
+                                fontFamily = DshTheme.fontFamily,
+                            ),
+                            decorationBox = { inner ->
+                                Box(
+                                    contentAlignment = if (expanded) Alignment.TopStart else Alignment.CenterStart,
+                                ) {
+                                    if (tfv.text.isEmpty()) {
+                                        Text(
+                                            text = when {
+                                                isRunning && hasAttachments ->
+                                                    if (promptMode == "steer") "补充说明，将立即插话…" else "补充说明，将加入排队…"
+                                                isRunning ->
+                                                    if (promptMode == "steer") "AI 回复中，输入将立即插话…" else "AI 回复中，输入将加入排队…"
+                                                hasAttachments -> "补充说明，或直接发送…"
+                                                else -> "发消息…（输入 / 使用指令）"
+                                            },
+                                            color = placeholderColor,
+                                            fontSize = 15.5.sp,
+                                            lineHeight = 22.sp,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                    }
+                                    inner()
+                                }
+                            },
                         )
                     }
 
-                    // 无可发送草稿时展示默认繁忙模式切换胶囊；有草稿时右下角已有独立的「插话」「排队」双按钮
-                    if (expanded && isRunning && !canSend) {
-                        val isSteer = promptMode == "steer"
-                        Surface(
-                            shape = RoundedCornerShape(17.dp),
-                            color = if (isSteer) LinkBlue.copy(alpha = 0.14f) else pillBg,
-                            border = BorderStroke(
-                                1.dp,
-                                if (isSteer) LinkBlue.copy(alpha = 0.45f) else pillBorder,
-                            ),
+                    // 2. 左下角锚点：+ 按钮 + 模型选择胶囊 + （无输入内容时的）排队/插话默认模式切换胶囊
+                    // 折叠态：整行 CenterStart 居中 —— `+` 上下留白由布局保证（各 8dp），
+                    // 不再依赖「行高 40dp + bottom 8dp」的心算，行里加任何东西都不会再把加号顶偏。
+                    // 展开态：底部锚定 + 8dp 底边距，和右下角发送/停止同一水平线。
+                    val clusterAlignment = if (expanded) Alignment.BottomStart else Alignment.CenterStart
+                    val rightReserveDp = if (isRunning && canSend && expanded) 172.dp else 104.dp
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        modifier = Modifier
+                            .align(clusterAlignment)
+                            .padding(start = ComposerCircleButtonEdgeInset, end = rightReserveDp)
+                            .padding(bottom = if (expanded) ComposerCircleButtonInset else 0.dp),
+                    ) {
+                        AddButton(
+                            modelName = modelName,
+                            permissionLabel = permissionLabel,
+                            permissionValue = permissionValue,
+                            permissionOptions = permissionOptions,
+                            onModelClick = onModelClick,
+                            onSelectPermission = onSelectPermission,
+                            onPickAlbum = onPickAlbum,
+                            onTakePhoto = onTakePhoto,
+                            onPickFile = onPickFile,
+                            menuExpanded = addMenuExpanded,
+                            onMenuExpandedChange = { addMenuExpanded = it },
+                            isLight = isLight,
+                        )
+
+                        // 参考展开样式：无底色模型名文本，点击打开模型选择
+                        // 行高与圆按钮同高：整行高度 = 36dp，`+` 就是这一行的高度，
+                        // 展开态「行底 8dp 边距」= 圆按钮底边 8dp，绝不会多出 2dp 悬空。
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
                             modifier = Modifier
+                                .weight(1f, fill = false)
+                                .height(ComposerCircleButtonSize)
+                                .graphicsLayer {
+                                    val p = expandProgress
+                                    alpha = p
+                                    val scale = 0.84f + 0.16f * p
+                                    scaleX = scale
+                                    scaleY = scale
+                                    translationX = (-10).dp.toPx() * (1f - p)
+                                    transformOrigin = TransformOrigin(0f, 0.5f)
+                                }
+                                .clip(RoundedCornerShape(12.dp))
+                                .then(if (expanded) Modifier.clickable(onClick = onModelClick) else Modifier),
+                        ) {
+                            Text(
+                                text = modelName,
+                                color = if (isLight) Color(0xFF5B6472) else TextGray,
+                                fontSize = 14.sp,
+                                fontWeight = FontWeight.Medium,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.widthIn(max = 150.dp),
+                            )
+                        }
+
+                        // 无可发送草稿时展示默认繁忙模式切换胶囊；有草稿时右下角已有独立的「插话」「排队」双按钮
+                        if (expanded && isRunning && !canSend) {
+                            val isSteer = promptMode == "steer"
+                            Surface(
+                                shape = RoundedCornerShape(17.dp),
+                                color = if (isSteer) LinkBlue.copy(alpha = 0.14f) else pillBg,
+                                border = BorderStroke(
+                                    1.dp,
+                                    if (isSteer) LinkBlue.copy(alpha = 0.45f) else pillBorder,
+                                ),
+                                modifier = Modifier
+                                    .height(34.dp)
+                                    .clip(RoundedCornerShape(17.dp))
+                                    .clickable(onClick = onPromptModeToggle),
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                    modifier = Modifier.padding(horizontal = 9.dp),
+                                ) {
+                                    Icon(
+                                        imageVector = if (isSteer) Icons.Filled.Bolt else Icons.Filled.Queue,
+                                        contentDescription = "切换繁忙发送模式",
+                                        tint = if (isSteer) LinkBlue else TextGray,
+                                        modifier = Modifier.size(14.dp),
+                                    )
+                                    Text(
+                                        text = if (isSteer) "插话" else "排队",
+                                        color = if (isSteer) LinkBlue else pillTextColor,
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.Medium,
+                                        maxLines = 1,
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    // 3. 右下角锚点 A：麦克风按钮（非运行中有文字时保留麦克风；运行中有输入内容时切换为双通道发送「次选动作」）
+                    if (isRunning && expanded && canSend) {
+                        val altMode = if (promptMode == "steer") "queue" else "steer"
+                        val altIsSteer = altMode == "steer"
+                        Surface(
+                            shape = RoundedCornerShape(18.dp),
+                            color = if (altIsSteer) LinkBlue.copy(alpha = 0.14f) else pillBg,
+                            border = BorderStroke(1.dp, if (altIsSteer) LinkBlue.copy(alpha = 0.45f) else pillBorder),
+                            modifier = Modifier
+                                .align(Alignment.BottomEnd)
+                                .padding(end = 92.dp, bottom = ComposerCircleButtonInset + 1.dp)
                                 .height(34.dp)
-                                .clip(RoundedCornerShape(17.dp))
-                                .clickable(onClick = onPromptModeToggle),
+                                .clip(RoundedCornerShape(18.dp))
+                                .clickable { onSendWithMode(input.trim(), altMode) },
                         ) {
                             Row(
                                 verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(4.dp),
-                                modifier = Modifier.padding(horizontal = 9.dp),
+                                horizontalArrangement = Arrangement.spacedBy(3.dp),
+                                modifier = Modifier.padding(horizontal = 10.dp),
                             ) {
                                 Icon(
-                                    imageVector = if (isSteer) Icons.Filled.Bolt else Icons.Filled.Queue,
-                                    contentDescription = "切换繁忙发送模式",
-                                    tint = if (isSteer) LinkBlue else TextGray,
-                                    modifier = Modifier.size(14.dp),
+                                    imageVector = if (altIsSteer) Icons.Filled.Bolt else Icons.Filled.Queue,
+                                    contentDescription = null,
+                                    tint = if (altIsSteer) LinkBlue else TextGray,
+                                    modifier = Modifier.size(13.dp),
                                 )
                                 Text(
-                                    text = if (isSteer) "插话" else "排队",
-                                    color = if (isSteer) LinkBlue else pillTextColor,
+                                    text = if (altIsSteer) "插话" else "排队",
                                     fontSize = 12.sp,
                                     fontWeight = FontWeight.Medium,
-                                    maxLines = 1,
+                                    color = if (altIsSteer) LinkBlue else pillTextColor,
                                 )
                             }
                         }
-                    }
-                }
-
-                // 3. 右下角锚点 A：麦克风按钮（非运行中有文字时保留麦克风；运行中有输入内容时切换为双通道发送「次选动作」）
-                if (isRunning && expanded && canSend) {
-                    val altMode = if (promptMode == "steer") "queue" else "steer"
-                    val altIsSteer = altMode == "steer"
-                    Surface(
-                        shape = RoundedCornerShape(18.dp),
-                        color = if (altIsSteer) LinkBlue.copy(alpha = 0.14f) else pillBg,
-                        border = BorderStroke(1.dp, if (altIsSteer) LinkBlue.copy(alpha = 0.45f) else pillBorder),
-                        modifier = Modifier
-                            .align(Alignment.BottomEnd)
-                            .padding(end = 92.dp, bottom = ComposerCircleButtonInset + 1.dp)
-                            .height(34.dp)
-                            .clip(RoundedCornerShape(18.dp))
-                            .clickable { onSendWithMode(input.trim(), altMode) },
-                    ) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(3.dp),
-                            modifier = Modifier.padding(horizontal = 10.dp),
+                    } else if (isRunning && expanded && !canSend && queuedItems.any { it.placement == "queued" }) {
+                        Surface(
+                            shape = RoundedCornerShape(18.dp),
+                            color = LinkBlue.copy(alpha = 0.14f),
+                            border = BorderStroke(1.dp, LinkBlue.copy(alpha = 0.45f)),
+                            modifier = Modifier
+                                .align(Alignment.BottomEnd)
+                                .padding(end = 56.dp, bottom = ComposerCircleButtonInset + 1.dp)
+                                .height(34.dp)
+                                .clip(RoundedCornerShape(18.dp))
+                                .clickable(onClick = onSteerAllQueued),
                         ) {
-                            Icon(
-                                imageVector = if (altIsSteer) Icons.Filled.Bolt else Icons.Filled.Queue,
-                                contentDescription = null,
-                                tint = if (altIsSteer) LinkBlue else TextGray,
-                                modifier = Modifier.size(13.dp),
-                            )
-                            Text(
-                                text = if (altIsSteer) "插话" else "排队",
-                                fontSize = 12.sp,
-                                fontWeight = FontWeight.Medium,
-                                color = if (altIsSteer) LinkBlue else pillTextColor,
-                            )
-                        }
-                    }
-                } else if (isRunning && expanded && !canSend && queuedItems.any { it.placement == "queued" }) {
-                    Surface(
-                        shape = RoundedCornerShape(18.dp),
-                        color = LinkBlue.copy(alpha = 0.14f),
-                        border = BorderStroke(1.dp, LinkBlue.copy(alpha = 0.45f)),
-                        modifier = Modifier
-                            .align(Alignment.BottomEnd)
-                            .padding(end = 56.dp, bottom = ComposerCircleButtonInset + 1.dp)
-                            .height(34.dp)
-                            .clip(RoundedCornerShape(18.dp))
-                            .clickable(onClick = onSteerAllQueued),
-                    ) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(3.dp),
-                            modifier = Modifier.padding(horizontal = 10.dp),
-                        ) {
-                            Icon(
-                                imageVector = Icons.Filled.Bolt,
-                                contentDescription = "全部插话",
-                                tint = LinkBlue,
-                                modifier = Modifier.size(13.dp),
-                            )
-                            Text(
-                                text = "全部插话",
-                                fontSize = 11.5.sp,
-                                fontWeight = FontWeight.Medium,
-                                color = LinkBlue,
-                            )
-                        }
-                    }
-                } else if (expanded || !isRunning) {
-                    IconButton(
-                        onClick = {},
-                        modifier = Modifier
-                            .align(Alignment.BottomEnd)
-                            .padding(
-                                end = ComposerCircleButtonInset,
-                                bottom = ComposerCircleButtonInset,
-                            )
-                            .size(ComposerCircleButtonSize)
-                            .graphicsLayer {
-                                // 只做横向让位（给发送按钮腾位置），不再做 -2dp 纵向补偿：
-                                // 纵向一律由 padding(bottom = ComposerCircleButtonInset) 统一，
-                                // 否则展开态里麦克风会比 + 高 2dp，又是一种「错位」。
-                                translationX = (-50).dp.toPx() * expandProgress
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(3.dp),
+                                modifier = Modifier.padding(horizontal = 10.dp),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Filled.Bolt,
+                                    contentDescription = "全部插话",
+                                    tint = LinkBlue,
+                                    modifier = Modifier.size(13.dp),
+                                )
+                                Text(
+                                    text = "全部插话",
+                                    fontSize = 11.5.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    color = LinkBlue,
+                                )
                             }
-                            .clip(CircleShape)
-                            .then(
-                                if (!expanded) Modifier.drawBehind { drawCircle(micBgColorState.value) }
-                                else Modifier,
-                            ),
-                    ) {
-                        Icon(
-                            imageVector = Icons.Filled.Mic,
-                            contentDescription = "语音",
-                            tint = micIconColor,
-                            modifier = Modifier.size(18.dp),
-                        )
-                    }
-                }
-
-                // 4. 右下角锚点 B：发送 ↑ / 运行中主发送按钮（排队 / 插话）/ 停止按钮
-                if (!expanded && isRunning) {
-                    StopButton(
-                        onCancel = onCancel,
-                        isLight = isLight,
-                        modifier = Modifier
-                            .align(Alignment.BottomEnd)
-                            .padding(
-                                end = ComposerCircleButtonInset,
-                                bottom = ComposerCircleButtonInset,
-                            ),
-                    )
-                } else if (expanded && !hasText && !hasAttachments && isRunning) {
-                    StopButton(
-                        onCancel = onCancel,
-                        isLight = isLight,
-                        modifier = Modifier
-                            .align(Alignment.BottomEnd)
-                            .padding(end = 12.dp, bottom = ComposerCircleButtonInset),
-                    )
-                } else if (isRunning && canSend && expanded) {
-                    val primarySteer = promptMode == "steer"
-                    Surface(
-                        shape = RoundedCornerShape(18.dp),
-                        color = if (primarySteer) LinkBlue else sendBgColorState.value,
-                        modifier = Modifier
-                            .align(Alignment.BottomEnd)
-                            .padding(end = 12.dp, bottom = ComposerCircleButtonInset)
-                            .height(36.dp)
-                            .clip(RoundedCornerShape(18.dp))
-                            .clickable { onSendWithMode(input.trim(), promptMode) },
-                    ) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(3.dp),
-                            modifier = Modifier.padding(horizontal = 12.dp),
+                        }
+                    } else if (expanded || !isRunning) {
+                        ComposerIconButton(
+                            onClick = {},
+                            modifier = Modifier
+                                .align(if (expanded) Alignment.BottomEnd else Alignment.CenterEnd)
+                                .padding(end = ComposerCircleButtonEdgeInset)
+                                .padding(bottom = if (expanded) ComposerCircleButtonInset else 0.dp)
+                                .size(ComposerCircleButtonSize)
+                                .graphicsLayer {
+                                    // 只做横向让位（给发送按钮腾位置），不做纵向补偿：
+                                    // 折叠态由 CenterEnd 居中，展开态由 8dp 底边距统一，
+                                    // 麦克风与 `+` 永远是同一条水平线。
+                                    translationX = (-50).dp.toPx() * expandProgress
+                                }
+                                .clip(CircleShape)
+                                .then(
+                                    if (!expanded) Modifier.drawBehind { drawCircle(micBgColorState.value) }
+                                    else Modifier,
+                                ),
                         ) {
-                            Text(
-                                text = if (primarySteer) "插话" else "排队",
-                                fontSize = 12.5.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                color = if (primarySteer) Color.White else sendIconColor,
-                            )
                             Icon(
-                                imageVector = if (primarySteer) Icons.Filled.Bolt else Icons.Filled.ArrowUpward,
-                                contentDescription = if (primarySteer) "立即插话" else "加入排队",
-                                tint = if (primarySteer) Color.White else sendIconColor,
-                                modifier = Modifier.size(15.dp),
+                                imageVector = Icons.Filled.Mic,
+                                contentDescription = "语音",
+                                tint = micIconColor,
+                                modifier = Modifier.size(18.dp),
                             )
                         }
                     }
-                } else {
-                    IconButton(
-                        onClick = { if (canSend && expanded) onSendWithMode(input.trim(), null) },
-                        enabled = canSend && expanded,
-                        modifier = Modifier
-                            .align(Alignment.BottomEnd)
-                            .padding(end = 12.dp, bottom = ComposerCircleButtonInset)
-                            .size(ComposerCircleButtonSize)
-                            .graphicsLayer {
-                                val p = expandProgress
-                                alpha = p
-                                val s = 0.5f + 0.5f * p
-                                scaleX = s
-                                scaleY = s
-                            }
-                            .clip(CircleShape)
-                            .drawBehind { drawCircle(sendBgColorState.value) },
-                    ) {
-                        Icon(
-                            imageVector = Icons.Filled.ArrowUpward,
-                            contentDescription = "发送",
-                            tint = sendIconColor,
-                            modifier = Modifier.size(18.dp),
+
+                    // 4. 右下角锚点 B：发送 ↑ / 运行中主发送按钮（排队 / 插话）/ 停止按钮
+                    if (!expanded && isRunning) {
+                        StopButton(
+                            onCancel = onCancel,
+                            isLight = isLight,
+                            modifier = Modifier
+                                .align(Alignment.CenterEnd)
+                                .padding(end = ComposerCircleButtonEdgeInset),
                         )
+                    } else if (expanded && !hasText && !hasAttachments && isRunning) {
+                        StopButton(
+                            onCancel = onCancel,
+                            isLight = isLight,
+                            modifier = Modifier
+                                .align(Alignment.BottomEnd)
+                                .padding(end = 12.dp, bottom = ComposerCircleButtonInset),
+                        )
+                    } else if (isRunning && canSend && expanded) {
+                        val primarySteer = promptMode == "steer"
+                        Surface(
+                            shape = RoundedCornerShape(18.dp),
+                            color = if (primarySteer) LinkBlue else sendBgColorState.value,
+                            modifier = Modifier
+                                .align(Alignment.BottomEnd)
+                                .padding(end = 12.dp, bottom = ComposerCircleButtonInset)
+                                .height(36.dp)
+                                .clip(RoundedCornerShape(18.dp))
+                                .clickable { onSendWithMode(input.trim(), promptMode) },
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(3.dp),
+                                modifier = Modifier.padding(horizontal = 12.dp),
+                            ) {
+                                Text(
+                                    text = if (primarySteer) "插话" else "排队",
+                                    fontSize = 12.5.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = if (primarySteer) Color.White else sendIconColor,
+                                )
+                                Icon(
+                                    imageVector = if (primarySteer) Icons.Filled.Bolt else Icons.Filled.ArrowUpward,
+                                    contentDescription = if (primarySteer) "立即插话" else "加入排队",
+                                    tint = if (primarySteer) Color.White else sendIconColor,
+                                    modifier = Modifier.size(15.dp),
+                                )
+                            }
+                        }
+                    } else {
+                        ComposerIconButton(
+                            onClick = { if (canSend && expanded) onSendWithMode(input.trim(), null) },
+                            enabled = canSend && expanded,
+                            modifier = Modifier
+                                .align(if (expanded) Alignment.BottomEnd else Alignment.CenterEnd)
+                                .padding(end = if (expanded) 12.dp else ComposerCircleButtonEdgeInset)
+                                .padding(bottom = if (expanded) ComposerCircleButtonInset else 0.dp)
+                                .size(ComposerCircleButtonSize)
+                                .graphicsLayer {
+                                    val p = expandProgress
+                                    alpha = p
+                                    val s = 0.5f + 0.5f * p
+                                    scaleX = s
+                                    scaleY = s
+                                }
+                                .clip(CircleShape)
+                                .drawBehind { drawCircle(sendBgColorState.value) },
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.ArrowUpward,
+                                contentDescription = "发送",
+                                tint = sendIconColor,
+                                modifier = Modifier.size(18.dp),
+                            )
+                        }
                     }
                 }
             }
-        }
         }
     }
 }
@@ -963,10 +985,10 @@ private fun StopButton(
 ) {
     val bg = if (isLight) Color(0xFF1F2329) else Color(0xFFECEEF4)
     val tint = if (isLight) Color.White else Color(0xFF141519)
-    IconButton(
+    ComposerIconButton(
         onClick = onCancel,
         modifier = modifier
-            .size(36.dp)
+            .size(ComposerCircleButtonSize)
             .clip(CircleShape)
             .background(bg),
     ) {
@@ -1032,7 +1054,8 @@ private fun AddButton(
     val shadowColor = if (isLight) Color(0xFF0F172A).copy(alpha = 0.14f) else Color.Black.copy(alpha = 0.45f)
 
     Box {
-        IconButton(
+        // 36dp 白底圆环 + 1dp 细描边，画布尺寸就是 36dp（不再被 48dp 最小可点尺寸撑开）
+        ComposerIconButton(
             onClick = { onMenuExpandedChange(!menuExpanded) },
             modifier = Modifier
                 .size(ComposerCircleButtonSize)
@@ -1812,11 +1835,15 @@ private fun TodoDockCard(
             ) {
                 Column(modifier = Modifier.fillMaxWidth()) {
                     HorizontalDivider(thickness = 0.5.dp, color = dividerColor)
+                    // 展开后的任务列表必须自己可滚动：高度被 heightIn 限制后，
+                    // 纯 Column 只会裁掉超出部分且手势无法滚动（表现为“任务列表滑不动”）。
+                    val listScrollState = rememberScrollState()
                     Column(
                         verticalArrangement = Arrangement.spacedBy(6.dp),
                         modifier = Modifier
                             .fillMaxWidth()
                             .heightIn(max = 180.dp)
+                            .verticalScroll(listScrollState)
                             .padding(horizontal = 12.dp, vertical = 8.dp),
                     ) {
                         todos.forEach { todo ->

@@ -482,11 +482,9 @@ private fun RemoteMessageListContent(
         autoFollow = true
         enterJumpPending = true
         rememberedCount = 0
-        // 这里手上可能还是上一会话的条目（itemsFlow 尚未换血），先瞬时贴一次底，
-        // 真正的落地由下面按 totalRenderCount 重跑的进会话贴底协程完成。
-        if (flowEntries.isNotEmpty()) {
-            safeScrollTo(listState, flowEntries.lastIndex, animate = false)
-        }
+        // 切会话只标记一次「待贴底」，真正的贴底统一由下方单一协程完成。
+        // 旧实现在这里额外 scrollToItem 一次（对变高行是 O(n) 全量 measure），
+        // 与下方 while+另两个 effect 抢同一个 MutatorMutex，反复取消、反复重排 → 切会话卡顿。
     }
 
     val lastOptKey = items.lastOrNull()
@@ -499,49 +497,66 @@ private fun RemoteMessageListContent(
     val totalRenderCount = flowEntries.size +
         (if (running) 1 else 0) +
         cards.size +
-        approvals.size
-    val tailTextLen = items.lastOrNull()?.text?.length ?: 0
-
-    // 进会话贴底（与 autoFollow 独立）：只要标记还在、用户没上手拖动，
-    // 每条新抵达的行都瞬时贴底，直到真正落在最下面才把标记交给常规柔和跟随。
-    // 加 12 帧重试是因为缓存快照 / follow 增量可能分片抵达，也可能正好撞上一段旧惯性滑动 ——
-    // 这些情况下 scrollToItem 会被跳过，必须下一帧再补，否则进会话就停在半空。
-    LaunchedEffect(activeSessionId, totalRenderCount, enterJumpPending, sidebarMoving) {
-        if (!enterJumpPending || totalRenderCount <= 0 || sidebarMoving) return@LaunchedEffect
-        var frames = 0
-        while (enterJumpPending && frames < 12) {
-            // 布局里真的排了行才可信：空 layoutInfo 的「贴底」是真空态语义（total<=0 → true），
-            // 拿它清标记会让还没测量的新列表被误判成「已经贴底」，进会话贴底就废了
-            val laidOut = listState.layoutInfo.totalItemsCount
-            if (laidOut > 0 && !listState.isScrollInProgress) {
-                autoFollow = true
-                rememberedCount = totalRenderCount
-                safeScrollTo(listState, laidOut - 1, animate = false)
-                // 只有「条目已全部排进来」且「确实落在最下面」才算完成，否则下一轮/下一帧再补
-                if (enterJumpLanded(
-                        laidOutCount = laidOut,
-                        totalRenderCount = totalRenderCount,
-                        nearBottom = isLazyListNearBottom(listState.layoutInfo, bottomThresholdPx),
-                    )
-                ) {
+        approvals.size +
+        // BOT 单聊的求助/审批/提问卡片同样占 LazyColumn 条目，必须计入，
+        // 否则贴底判定会漏算它们，过早结束进会话贴底、误判「新增消息」。
+        (if (isBotMode && activeBot != null) {
+            botScreenHelps.count { it.botId == activeBot.id && it.roomId.isBlank() } +
+                botApprovals.count { it.botId == activeBot.id && it.roomId.isBlank() } +
+                botQuestions.count { it.botId == activeBot.id && it.roomId.isBlank() }
+        } else 0)
+    // 统一的贴底调度：一个协程接管「进会话贴底」+「新消息/流式跟随」。
+    // 关键修复：切会话不再 while 循环 12 次 scrollToItem（每次都对变高行做 O(n) 全量 measure），
+    // 也不再与另外两个 effect 抢 MutatorMutex。改为监听 layoutInfo，布局稳定后只发一次 scroll。
+    LaunchedEffect(listState, activeSessionId, bottomThresholdPx) {
+        var lastScrolledTotal = -1
+        var lastOverflowKey = -1L
+        data class ScrollSnap(val total: Int, val nearBottom: Boolean, val scrolling: Boolean, val lastSize: Int)
+        snapshotFlow {
+            val info = listState.layoutInfo
+            val total = info.totalItemsCount
+            ScrollSnap(total, isLazyListNearBottom(info, bottomThresholdPx), listState.isScrollInProgress, info.visibleItemsInfo.lastOrNull()?.size ?: 0)
+        }.collect { snap ->
+            val (total, nearBottom, scrolling, lastSize) = snap
+            if (total <= 0 || scrolling) return@collect
+            if (enterJumpPending) {
+                // 进会话：条目排齐且确实到底才算完成；scrollToItem 只发一次，不循环。
+                if (total >= totalRenderCount && nearBottom) {
                     enterJumpPending = false
-                    return@LaunchedEffect
+                    autoFollow = true
+                    rememberedCount = totalRenderCount
+                    lastScrolledTotal = total
+                } else if (lastScrolledTotal != total) {
+                    lastScrolledTotal = total
+                    safeJumpScroll(listState, total - 1, animate = false)
                 }
+                return@collect
             }
-            frames++
-            withFrameNanos { }
+            if (!autoFollow) return@collect
+            when {
+                // 新增独立消息：柔和滚动一次（按 total 去重）
+                total > rememberedCount && total > 1 && !running -> {
+                    rememberedCount = total
+                    lastScrolledTotal = total
+                    safeJumpScroll(listState, total - 1, animate = true)
+                }
+                // 流式变高（同一条末项变长）：只补溢出像素，幂等、不占 scroll 互斥锁。
+                // 用 (total,lastSize) 去重，避免每个 layoutInfo 抖动都重复 dispatch。
+                !nearBottom -> {
+                    val overflowKey = total * 1_000_000L + lastSize
+                    if (overflowKey != lastOverflowKey && lastScrolledTotal == total) {
+                        lastOverflowKey = overflowKey
+                        val info = listState.layoutInfo
+                        val lastVis = info.visibleItemsInfo.lastOrNull()
+                        if (lastVis != null && lastVis.index == total - 1) {
+                            val overflow = (lastVis.offset + lastVis.size) - info.viewportEndOffset
+                            if (overflow > 0) listState.dispatchRawDelta(overflow.toFloat())
+                        }
+                    }
+                }
+                else -> rememberedCount = total
+            }
         }
-    }
-
-    LaunchedEffect(totalRenderCount, tailTextLen, autoFollow, sidebarMoving) {
-        if (!autoFollow || totalRenderCount <= 0 || sidebarMoving || listState.isScrollInProgress) return@LaunchedEffect
-        val last = totalRenderCount - 1
-        val isNewRow = totalRenderCount > rememberedCount
-        rememberedCount = totalRenderCount
-        // 新增一条独立消息时柔和滚动；流式逐字变长时用 dispatchRawDelta 仅推进换行溢出像素，零打断手势。
-        // 进会话贴底期间一律瞬时（`enterJumpPending`），且不做提前 return ——
-        // 万一进会话协程没能在窗口内落地，这里的流式跟随也不能被饿死。
-        safeScrollTo(listState, last, animate = isNewRow && rememberedCount > 1 && !running && !enterJumpPending)
     }
 
     // 追踪主聊天视口当前停留的消息轮次与 seq，供右侧轨迹侧边栏打开时自动定位（不以 flowEntries 为 key，避免流式每 50ms 重启协程）
@@ -904,6 +919,22 @@ internal suspend fun scrollToLatest(listState: LazyListState, animate: Boolean =
             if (overflow <= 0) return
             listState.scrollBy(overflow.toFloat())
         }
+    } catch (e: CancellationException) {
+        throw e
+    } catch (_: Throwable) {
+        // 列表尚未完成首次布局或并发缩短时忽略滚动异常
+    }
+}
+
+/**
+ * 贴底跳转：与 [safeScrollTo] 同样必须把 CancellationException 原样抛出，
+ * 否则 runCatching 会吞掉协程取消信号，切会话/离屏取消后协程还会多跑一段、
+ * 与 DragInteraction 抢同一个 MutatorMutex，造成滚动错乱甚至 ANR。
+ */
+private suspend fun safeJumpScroll(listState: LazyListState, index: Int, animate: Boolean) {
+    val target = index.coerceAtLeast(0)
+    try {
+        if (animate) listState.animateScrollToItem(target) else listState.scrollToItem(target)
     } catch (e: CancellationException) {
         throw e
     } catch (_: Throwable) {

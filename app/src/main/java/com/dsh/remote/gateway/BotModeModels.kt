@@ -7,6 +7,9 @@ import kotlinx.serialization.json.JsonObject
  * 所有内容均经 DSH 网关 `/botmode/api/...` 同源鉴权通道转发。
  */
 object BotModeModels {
+    /** BOT 模式的网关插件包名（npm），BOT 页缺少它时可一键安装最新版。 */
+    const val PLUGIN_PACKAGE = "dsh-quay-bot"
+
     val PRESET_COLORS = listOf(
         "#4d6bfe",
         "#2f9e6e",
@@ -362,4 +365,63 @@ object BotModeModels {
         val result: JsonObject? = null,
         val bot: BotInfo? = null,
     )
+
+    /** BOT 模式插件一键安装的阶段（BOT 页「网关未启用 BOT 模式」卡片内展示）。 */
+    enum class BotPluginInstallPhase {
+        /** 尚未发起安装。 */
+        Idle,
+
+        /** 正在向网关查询注册表最新版本。 */
+        Checking,
+
+        /** 网关宿主机正在下载并安装插件包。 */
+        Installing,
+
+        /** 安装完成，正在等待网关加载 `/botmode/api/…` 服务。 */
+        Verifying,
+
+        /** 已安装且网关已开始提供 BOT 服务。 */
+        Done,
+
+        /** 安装或生效失败。 */
+        Failed,
+    }
+
+    /**
+     * `dsh-quay-bot` 插件的一键安装状态：
+     * 从「未安装」到「已生效」的完整进度，全部由 BOT 页的安装按钮驱动。
+     */
+    data class BotPluginInstall(
+        val phase: BotPluginInstallPhase = BotPluginInstallPhase.Idle,
+        val packageName: String = PLUGIN_PACKAGE,
+        /** 解析到的注册表最新版本；旧网关不支持 inspect 时为空。 */
+        val latestVersion: String? = null,
+        /** 当前阶段的说明文字。 */
+        val message: String? = null,
+        /** 失败原因。 */
+        val error: String? = null,
+    ) {
+        val busy: Boolean
+            get() = phase == BotPluginInstallPhase.Checking ||
+                phase == BotPluginInstallPhase.Installing ||
+                phase == BotPluginInstallPhase.Verifying
+
+        val done: Boolean get() = phase == BotPluginInstallPhase.Done
+
+        val failed: Boolean get() = phase == BotPluginInstallPhase.Failed
+
+        /** 按钮文案：未安装时点一次即装上最新版。 */
+        val buttonLabel: String
+            get() = when (phase) {
+                BotPluginInstallPhase.Idle ->
+                    if (latestVersion.isNullOrBlank()) "一键从 npm 安装 $packageName 最新版"
+                    else "一键从 npm 安装 $packageName v$latestVersion"
+                BotPluginInstallPhase.Checking -> "正在向 npm 查询最新版本…"
+                BotPluginInstallPhase.Installing ->
+                    if (latestVersion.isNullOrBlank()) "正在从 npm 安装 $packageName…" else "正在从 npm 安装 $packageName v$latestVersion…"
+                BotPluginInstallPhase.Verifying -> "正在等待网关加载 BOT 服务…"
+                BotPluginInstallPhase.Done -> "重新连接 BOT 服务"
+                BotPluginInstallPhase.Failed -> "重新从 npm 安装 $packageName 最新版"
+            }
+    }
 }

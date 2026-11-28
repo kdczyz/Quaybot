@@ -98,7 +98,7 @@ internal fun isValidHex(hex: String): Boolean =
     hex.trim().matches(Regex("^#([0-9a-fA-F]{3}|[0-9a-fA-F]{6})$"))
 
 /** 本地形象偏好（持久化在 SharedPreferences，非敏感数据明文存储）。 */
-internal data class BotAvatarPrefs(
+data class BotAvatarPrefs(
     val avatarId: String = BotAvatarCatalog.DEFAULT_ID,
     /** 非空时优先生效，表示用户导入的自定义定义 JSON。 */
     val customJson: String = "",
