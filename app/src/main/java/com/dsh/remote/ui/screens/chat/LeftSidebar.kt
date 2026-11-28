@@ -400,117 +400,12 @@ private fun presetShortLabel(preset: com.dsh.remote.gateway.LiveSession.AgentPre
 }
 
 /**
- * 横滑切换模式的进度提示胶囊（叶子节点）：
- * - progress / armed / visible 以 State 传入，只有本节点会随手势每帧重组；
- * - 进度条用 animateFloatAsState 平滑过渡，配色用 animateColorAsState，
- *   显隐用 expand/shrink + fade，整体动画顺滑不跳变。
- */
-@Composable
-private fun ModeSwipeHint(
-    isBotMode: Boolean,
-    progressState: State<Float>?,
-    armedState: State<Boolean>?,
-    visibleState: State<Boolean>?,
-) {
-    // 默认State始终创建（Compose 要求 remember 无条件调用）；外部传入时优先用外部 State。
-    val defaultProgress = remember { mutableStateOf(0f) }
-    val defaultArmed = remember { mutableStateOf(false) }
-    val defaultVisible = remember { mutableStateOf(false) }
-    // 进度条直接用阻尼后的 progress（dampedVisualOffset 本身已是平滑渐近曲线）。
-    // 绝不能对每帧变化的 progress 再套 animateFloatAsState —— 那会每帧重启动画、
-    // 双重插值，是横滑越滑越卡的根源。只在 armed/显隐这类低频布尔上做过渡动画。
-    val progressRaw by (progressState ?: defaultProgress)
-    val armed by (armedState ?: defaultArmed)
-    val visible by (visibleState ?: defaultVisible)
-    val progress = progressRaw.coerceIn(0f, 1f)
-    val accent by animateColorAsState(
-        targetValue = if (armed) LinkBlue else TextGray,
-        animationSpec = tween(150, easing = FastOutSlowInEasing),
-        label = "modeSwipeAccent",
-    )
-    val capsuleBg by animateColorAsState(
-        targetValue = if (armed) LinkBlue.copy(alpha = 0.14f) else SurfaceWhite.copy(alpha = 0.9f),
-        animationSpec = tween(150, easing = FastOutSlowInEasing),
-        label = "modeSwipeCapsuleBg",
-    )
-    val borderColor by animateColorAsState(
-        targetValue = if (armed) LinkBlue.copy(alpha = 0.55f) else BorderLight.copy(alpha = 0.7f),
-        animationSpec = tween(150, easing = FastOutSlowInEasing),
-        label = "modeSwipeBorder",
-    )
-    AnimatedVisibility(
-        visible = visible,
-        enter = expandVertically(tween(180, easing = FastOutSlowInEasing)) + fadeIn(tween(150)),
-        exit = shrinkVertically(tween(190, easing = FastOutSlowInEasing)) + fadeOut(tween(140)),
-    ) {
-        val targetModeLabel = if (isBotMode) "标准模式" else "BOT 模式"
-        val targetIcon = if (isBotMode) Icons.Filled.Hub else Icons.Filled.SmartToy
-        Surface(
-            shape = RoundedCornerShape(12.dp),
-            color = capsuleBg,
-            border = BorderStroke(1.dp, borderColor),
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(top = 8.dp),
-        ) {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 10.dp, vertical = 7.dp),
-            ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.Center,
-                    modifier = Modifier.fillMaxWidth(),
-                ) {
-                    Icon(
-                        imageVector = targetIcon,
-                        contentDescription = null,
-                        tint = accent,
-                        modifier = Modifier.size(14.dp),
-                    )
-                    Spacer(Modifier.width(6.dp))
-                    Text(
-                        text = if (armed) "松手切换至 $targetModeLabel" else "继续滑动切换至 $targetModeLabel",
-                        color = if (armed) LinkBlue else TextWhite.copy(alpha = 0.85f),
-                        fontSize = 11.5.sp,
-                        fontWeight = if (armed) FontWeight.SemiBold else FontWeight.Medium,
-                        maxLines = 1,
-                    )
-                }
-                Spacer(Modifier.height(5.dp))
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(3.dp)
-                        .clip(CircleShape)
-                        .background(BorderLight.copy(alpha = 0.5f)),
-                ) {
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth(progress.coerceIn(0.05f, 1f))
-                            .fillMaxHeight()
-                            .clip(CircleShape)
-                            .background(if (armed) LinkBlue else LinkBlue.copy(alpha = 0.6f)),
-                    )
-                }
-            }
-        }
-    }
-}
-
-/**
  * 左侧边栏：顶栏（动态 Agent 预设选择 + 新建会话）→ 搜索条 → 工作区 + 会话分组列表 → 底部液态融合胶囊 Dock。
  */
 @Composable
 internal fun ReplicaLeftSidebar(
     modifier: Modifier = Modifier,
     selectedMode: ChatMode,
-    // 过拉横滑的高频状态以 State 传入，只在 ModeSwipeHint 叶子节点读取，
-    // 每帧变化不会重组整个侧栏（会话多时是主要掉帧来源）。
-    modeSwipeProgressState: State<Float>? = null,
-    modeSwipeVisibleState: State<Boolean>? = null,
-    modeSwipeArmedState: State<Boolean>? = null,
     onModeToggle: () -> Unit,
     onSelectMode: (ChatMode) -> Unit = { _ -> onModeToggle() },
     botModeState: com.dsh.remote.gateway.BotModeModels.BotModeSnapshot? = null,
@@ -737,16 +632,6 @@ internal fun ReplicaLeftSidebar(
                             editingBot = null
                             showBotEditor = true
                         },
-                    )
-
-                    // 左侧边栏继续滑动切换模式时的实时阻尼进度提示胶囊。
-                    // 独立叶子节点读取高频 progress/armed/visible 状态，配平滑过渡动画，
-                    // 每帧只重组这一个胶囊，不牵动下面的会话列表。
-                    ModeSwipeHint(
-                        isBotMode = isBotMode,
-                        progressState = modeSwipeProgressState,
-                        armedState = modeSwipeArmedState,
-                        visibleState = modeSwipeVisibleState,
                     )
 
                     Spacer(modifier = Modifier.height(10.dp))

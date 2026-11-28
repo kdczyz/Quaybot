@@ -1,6 +1,5 @@
 package com.dsh.remote.ui.screens.chat
 
-import com.dsh.remote.ui.screens.LeftSidebarModeSwipeMath
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -130,24 +129,5 @@ class VirtualScreenCameraMathTest {
                 userManuallyReleased = false,
             ),
         )
-    }
-
-    @Test
-    fun `left sidebar over-pull math applies rubber damping hysteresis and release toggle`() {
-        val d0 = LeftSidebarModeSwipeMath.dampedVisualOffsetPx(0f, 100f)
-        val d1 = LeftSidebarModeSwipeMath.dampedVisualOffsetPx(80f, 100f)
-        val d2 = LeftSidebarModeSwipeMath.dampedVisualOffsetPx(400f, 100f)
-        assertEquals(0f, d0, 0.001f)
-        assertTrue(d1 > 0f && d1 < d2 && d2 < 100f)
-
-        assertFalse(LeftSidebarModeSwipeMath.nextArmedState(false, 120f, triggerThresholdPx = 180f))
-        assertTrue(LeftSidebarModeSwipeMath.nextArmedState(false, 185f, triggerThresholdPx = 180f))
-        // 迟滞回差：略微拉回仍在 72% 以上不解除，低于 72% 才解除
-        assertTrue(LeftSidebarModeSwipeMath.nextArmedState(true, 150f, triggerThresholdPx = 180f))
-        assertFalse(LeftSidebarModeSwipeMath.nextArmedState(true, 120f, triggerThresholdPx = 180f))
-
-        assertTrue(LeftSidebarModeSwipeMath.shouldToggleModeOnRelease(armed = true, rawOverPullPx = 10f, velocityPx = 0f, quickFlingMinPullPx = 60f))
-        assertTrue(LeftSidebarModeSwipeMath.shouldToggleModeOnRelease(armed = false, rawOverPullPx = 70f, velocityPx = 800f, quickFlingMinPullPx = 60f))
-        assertFalse(LeftSidebarModeSwipeMath.shouldToggleModeOnRelease(armed = false, rawOverPullPx = 40f, velocityPx = 200f, quickFlingMinPullPx = 60f))
     }
 }

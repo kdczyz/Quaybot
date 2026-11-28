@@ -65,7 +65,6 @@ import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlin.math.absoluteValue
-import kotlin.math.exp
 import kotlin.math.roundToInt
 import com.dsh.remote.ui.screens.chat.BgBlack
 import com.dsh.remote.ui.screens.chat.BorderLight
@@ -159,45 +158,6 @@ import kotlinx.coroutines.launch
 // v8：侧边栏显隐看总偏移（收起动画里主页面完全盖住前不卸载，侧边栏不再先消失）；
 // draggable 从主页面盒子移到根容器，全屏任意位置都能左右滑开/收起侧边栏
 // （顶栏、输入框、侧边栏区域都行；竖向滑动、点按不受影响）。
-/**
- * 左侧边栏展开状态下继续滑动切换模式（标准模式 <-> BOT 模式）的纯数学与阈值模型。
- */
-internal object LeftSidebarModeSwipeMath {
-    /** 将超过侧边栏宽度的原始拉动距离映射为柔和渐近的橡胶阻尼视觉位移。 */
-    fun dampedVisualOffsetPx(rawOverPullPx: Float, maxVisualPx: Float): Float {
-        if (rawOverPullPx <= 0f || maxVisualPx <= 0f) return 0f
-        val norm = rawOverPullPx / (maxVisualPx * 2.2f)
-        return maxVisualPx * (1f - exp(-norm.toDouble()).toFloat())
-    }
-
-    /** 归一化拉动进度（0f..1f），用于驱动提示胶囊与进度条。 */
-    fun progress(rawOverPullPx: Float, triggerThresholdPx: Float): Float {
-        if (triggerThresholdPx <= 0f) return 0f
-        return (rawOverPullPx / triggerThresholdPx).coerceIn(0f, 1f)
-    }
-
-    /** 带迟滞回差的武装判定：达到触发阈值时武装，拉回低于解除阈值时解除，避免边界反复震动。 */
-    fun nextArmedState(
-        currentlyArmed: Boolean,
-        rawOverPullPx: Float,
-        triggerThresholdPx: Float,
-        disarmThresholdPx: Float = triggerThresholdPx * 0.72f,
-    ): Boolean = when {
-        !currentlyArmed && rawOverPullPx >= triggerThresholdPx -> true
-        currentlyArmed && rawOverPullPx < disarmThresholdPx -> false
-        else -> currentlyArmed
-    }
-
-    /** 松手时是否应切换模式（已武装，或短距离继续快速甩动）。 */
-    fun shouldToggleModeOnRelease(
-        armed: Boolean,
-        rawOverPullPx: Float,
-        velocityPx: Float,
-        quickFlingMinPullPx: Float,
-        quickFlingMinVelocityPx: Float = 680f,
-    ): Boolean = armed || (rawOverPullPx >= quickFlingMinPullPx && velocityPx >= quickFlingMinVelocityPx)
-}
-
 @Composable
 fun ChatReplicaScreen(
     state: ChatReplicaUiState,
@@ -236,11 +196,6 @@ fun ChatReplicaScreen(
     // 不能一次滑到另一侧；想去另一侧必须再滑一次（中间页 → 另一侧）
     var dragStartOffsetPx by remember { mutableFloatStateOf(0f) }
     var dragExpandHapticFired by remember { mutableStateOf(false) }
-    // 左侧边栏展开状态下继续拉动切换模式（标准 <-> BOT）的过拉状态与回弹动画
-    var leftOverPullRawPx by remember { mutableFloatStateOf(0f) }
-    var leftOverPullArmed by remember { mutableStateOf(false) }
-    val leftOverPullAnim = remember { Animatable(0f) }
-    var overPullSnapJob by remember { mutableStateOf<Job?>(null) }
     val offsetAnim = remember { Animatable(0f) }
     val haptic = LocalHapticFeedback.current
     // 会话栏列表状态按会话重建：切会话绝不能继承上一会话的像素位置（否则进新会话先闪在旧位置，
@@ -345,38 +300,6 @@ fun ChatReplicaScreen(
         LocalConfiguration.current.screenWidthDp.dp.toPx() * 0.82f
     }
     val rightSidebarWidthPx = sidebarWidthPx
-    val modeSwipeTriggerPx = with(density) { 64.dp.toPx() }
-    val modeSwipeMaxVisualPx = with(density) { 38.dp.toPx() }
-    val modeSwipeQuickFlingPx = with(density) { 22.dp.toPx() }
-    // 过拉进度是每帧变化的高频状态：放进独立 State，只在横滑手势的 lambda 里写，
-    // 由 LeftSidebar 内部的叶子节点读取，避免每帧重组整个左栏（会话多时尤其卡）。
-    // 显示与否另用派生布尔，只在越过可见阈值的边界变化时重组。
-    val leftModeSwipeProgressState = remember { mutableStateOf(0f) }
-    val leftModeSwipeVisibleState = remember { mutableStateOf(false) }
-    val visualLeftOverPullPx by remember {
-        derivedStateOf {
-            if (isDragging) LeftSidebarModeSwipeMath.dampedVisualOffsetPx(leftOverPullRawPx, modeSwipeMaxVisualPx)
-            else leftOverPullAnim.value
-        }
-    }
-    // 武装状态每帧最多翻转一次，用独立 state 隔离，配合进度条做平滑过渡动画。
-    val leftArmedState = remember { mutableStateOf(false) }
-    LaunchedEffect(leftOverPullArmed) { leftArmedState.value = leftOverPullArmed }
-    fun releaseLeftOverPull() {
-        val currentVisual = LeftSidebarModeSwipeMath.dampedVisualOffsetPx(leftOverPullRawPx, modeSwipeMaxVisualPx)
-        leftOverPullRawPx = 0f
-        leftOverPullArmed = false
-        leftModeSwipeProgressState.value = 0f
-        leftModeSwipeVisibleState.value = false
-        leftArmedState.value = false
-        overPullSnapJob?.cancel()
-        if (currentVisual > 0.5f) {
-            overPullSnapJob = scope.launch {
-                leftOverPullAnim.snapTo(currentVisual)
-                leftOverPullAnim.animateTo(0f, tween(durationMillis = 220, easing = FastOutSlowInEasing))
-            }
-        }
-    }
     LaunchedEffect(state.openRightSidebarNonce) {
         if (state.openRightSidebarNonce > 0) {
             showSidebar = false
@@ -394,48 +317,6 @@ fun ChatReplicaScreen(
             // 之前挂在主页面盒子上，只有主页面区域能滑，顶栏和侧边栏区域滑不动。
             .draggable(
                 state = rememberDraggableState { deltaPx ->
-                    // 左侧边栏已展开（且未打开内嵌设置页）时：
-                    // 往展开方向继续滑动（突破 sidebarWidthPx）进入橡胶阻尼过拉，达到阈值震动并在松手时切换标准/BOT模式
-                    val canOverPullSwitchMode = dragStartOffsetPx > 0f && !state.leftSidebarSettingsOpen
-                    if (canOverPullSwitchMode) {
-                        val currentTotal = offsetAnim.value + dragOffsetPx
-                        val atLeftEdge = currentTotal >= sidebarWidthPx - 0.5f
-                        if (leftOverPullRawPx > 0f || (atLeftEdge && deltaPx > 0f)) {
-                            val nextRaw = leftOverPullRawPx + deltaPx
-                            if (nextRaw >= 0f) {
-                                leftOverPullRawPx = nextRaw
-                                dragOffsetPx = sidebarWidthPx - offsetAnim.value
-                                val nextArmed = LeftSidebarModeSwipeMath.nextArmedState(
-                                    currentlyArmed = leftOverPullArmed,
-                                    rawOverPullPx = leftOverPullRawPx,
-                                    triggerThresholdPx = modeSwipeTriggerPx,
-                                )
-                                if (nextArmed && !leftOverPullArmed) {
-                                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                                }
-                                leftOverPullArmed = nextArmed
-                                // 写独立 state：只让左栏横滑提示胶囊叶子节点重组，不牵动整个左栏。
-                                val p = LeftSidebarModeSwipeMath.progress(leftOverPullRawPx, modeSwipeTriggerPx)
-                                leftModeSwipeProgressState.value = p
-                                leftModeSwipeVisibleState.value = p > 0.04f
-                                leftArmedState.value = leftOverPullArmed
-                                return@rememberDraggableState
-                            } else {
-                                // 反向拉回超过 0：清零过拉，将剩余负位移用于平滑关闭左侧边栏
-                                leftOverPullRawPx = 0f
-                                leftOverPullArmed = false
-                                leftModeSwipeProgressState.value = 0f
-                                leftModeSwipeVisibleState.value = false
-                                leftArmedState.value = false
-                                dragOffsetPx = (sidebarWidthPx - offsetAnim.value + nextRaw).coerceIn(
-                                    -offsetAnim.value,
-                                    sidebarWidthPx - offsetAnim.value,
-                                )
-                                return@rememberDraggableState
-                            }
-                        }
-                    }
-
                     // 两次滑动规则：从中间页出发可去任意一侧；从左栏/右栏出发，
                     // 这一程只能回中间页（总偏移钳在 [0, +82%] 或 [-82%, 0]），
                     // 想去另一侧必须松手回到中间页后再滑一次
@@ -461,12 +342,6 @@ fun ChatReplicaScreen(
                 onDragStarted = {
                     dragStartOffsetPx = offsetAnim.value
                     dragExpandHapticFired = false
-                    overPullSnapJob?.cancel()
-                    leftOverPullRawPx = 0f
-                    leftOverPullArmed = false
-                    leftModeSwipeProgressState.value = 0f
-                    leftModeSwipeVisibleState.value = false
-                    leftArmedState.value = false
                     // 落位动画中途再上手抓：取消它，直接跟手，不跟动画较劲
                     snapJob?.cancel()
                     isDragging = true
@@ -477,28 +352,6 @@ fun ChatReplicaScreen(
                     isDragging = false
                     val startPx = dragStartOffsetPx
                     val currentPx = offsetAnim.value + dragOffsetPx
-                    val wasOverPulling = startPx > 0f && leftOverPullRawPx > 0f && !state.leftSidebarSettingsOpen
-                    if (wasOverPulling) {
-                        val shouldToggle = LeftSidebarModeSwipeMath.shouldToggleModeOnRelease(
-                            armed = leftOverPullArmed,
-                            rawOverPullPx = leftOverPullRawPx,
-                            velocityPx = velocityPx,
-                            quickFlingMinPullPx = modeSwipeQuickFlingPx,
-                        )
-                        val alreadyHaptic = leftOverPullArmed
-                        releaseLeftOverPull()
-                        if (shouldToggle) {
-                            haptic.performHapticFeedback(
-                                if (alreadyHaptic) HapticFeedbackType.TextHandleMove else HapticFeedbackType.LongPress,
-                            )
-                            actions.onModeToggle()
-                        }
-                        showSidebar = true
-                        showRightSidebar = false
-                        animateOffsetTo(sidebarWidthPx)
-                        return@draggable
-                    }
-                    releaseLeftOverPull()
                     // 注意：这里不把 dragOffsetPx 清零，留给 animateOffsetTo：
                     // 它先把静止位 snap 到 currentPx，再清手指位，松手不跳变。
                     // 之前是先清零再改布尔，松手瞬间页面先跳回静止位（回弹：关一下再展开），
@@ -585,15 +438,8 @@ fun ChatReplicaScreen(
         // ---- 左侧边栏（在主页面下层），只在左开或向右拖时渲染 ----
         if (showLeft) {
             ReplicaLeftSidebar(
-                modifier = Modifier
-                    .statusBarsPadding()
-                    .graphicsLayer {
-                        translationX = visualLeftOverPullPx * 0.35f
-                    },
+                modifier = Modifier.statusBarsPadding(),
                 selectedMode = state.selectedMode,
-                modeSwipeProgressState = leftModeSwipeProgressState,
-                modeSwipeVisibleState = leftModeSwipeVisibleState,
-                modeSwipeArmedState = leftArmedState,
                 onModeToggle = { actions.onModeToggle() },
                 onSelectMode = { actions.onSelectMode(it) },
                 botModeState = state.botModeState,
@@ -721,7 +567,7 @@ fun ChatReplicaScreen(
         Box(
             modifier = Modifier
                 .graphicsLayer {
-                    val total = offsetAnim.value + dragOffsetPx + visualLeftOverPullPx
+                    val total = offsetAnim.value + dragOffsetPx
                     val f = ((offsetAnim.value + dragOffsetPx).absoluteValue / sidebarWidthPx).coerceIn(0f, 1f)
                     translationX = total
                     if (f > 0.001f && size.height > 1f) {
@@ -917,7 +763,7 @@ fun ChatReplicaScreen(
             isBotMode = state.selectedMode == ChatMode.BOT,
             modifier = Modifier
                 .graphicsLayer {
-                    val total = offsetAnim.value + dragOffsetPx + visualLeftOverPullPx
+                    val total = offsetAnim.value + dragOffsetPx
                     val fraction = ((offsetAnim.value + dragOffsetPx).absoluteValue / sidebarWidthPx).coerceIn(0f, 1f)
                     translationX = total
                     translationY = gapPx * fraction
@@ -994,7 +840,7 @@ fun ChatReplicaScreen(
             },
             modifier = Modifier
                 .graphicsLayer {
-                    val total = offsetAnim.value + dragOffsetPx + visualLeftOverPullPx
+                    val total = offsetAnim.value + dragOffsetPx
                     translationX = total
                 }
                 .align(Alignment.TopCenter)
