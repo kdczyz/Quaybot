@@ -40,7 +40,7 @@ class BotModeClient(private val rpc: DshRpc) {
         if (res.code == 404) {
             return@runCatching BotModeModels.BotModeSnapshot(
                 supported = false,
-                error = "当前 DSH 网关未安装或未启用 dsh-botmode 插件",
+                error = "当前 DSH 网关未安装或未启用 dsh-quay-bot 插件",
             )
         }
         val text = res.bodyString()

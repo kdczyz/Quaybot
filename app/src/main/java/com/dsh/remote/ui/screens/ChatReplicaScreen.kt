@@ -36,13 +36,15 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
-import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.RectangleShape
@@ -257,6 +259,9 @@ fun ChatReplicaScreen(
     val focusManager = LocalFocusManager.current
     val keyboardController = LocalSoftwareKeyboardController.current
     var inputBarHeightPx by remember { mutableIntStateOf(0) }
+    // 「主输入卡片」自身高度（不含队列/待办 dock 与斜杠菜单）：底部渐隐遮罩按它定位
+    // 折叠态卡片中线，保证会话内容不会越过输入框的中线。
+    var composerHeightPx by remember { mutableIntStateOf(0) }
     // 输入栏整摞高度（斜杠菜单 + 队列/待办 dock + 输入卡片），只用于把「回到底部」箭头
     // 摆到整个输入栏正上方：斜杠菜单弹出时输入卡片本身高度不变，但挡住箭头的区域变高了。
     var inputStackHeightPx by remember { mutableIntStateOf(0) }
@@ -280,37 +285,24 @@ fun ChatReplicaScreen(
         }
     }
 
-    var bottomContentPaddingDp by remember {
+    // 底部内边距是高频状态（键盘 / 输入卡片展开期间每帧变化）。
+    // 关键：不要让 ChatReplicaScreen 本体直接读它，否则每帧都会重组整屏（含巨大的左侧会话栏），
+    // 表现为「会话多时展开输入框卡顿掉帧」。改为写一个独立 State，只在 MessageContentSlot 叶子节点里读取，
+    // 把每帧重组范围收敛到消息列表本身；其余顶栏 / 侧栏 / Bot 形象完全不参与。
+    val bottomContentPaddingState = remember {
         mutableStateOf(with(density) { navInsets.getBottom(density).toDp() } + 84.dp)
     }
-    // 在 snapshotFlow 中读取 imeInsets，避免键盘动画期间每帧触发整个 ChatReplicaScreen 重组
-    // listState 也进 key：会话切换时列表状态会按会话重建，协程必须跟着换到新的那一个，
-    // 否则键盘增量还会推到上一会话的旧列表上（新列表纹丝不动、旧列表被推飞）
+    // 在 snapshotFlow 中读取 imeInsets，避免键盘动画期间每帧触发整个 ChatReplicaScreen 重组。
+    // 关键修复：键盘/输入卡片展开时不再逐帧 dispatchRawDelta（那会在 260ms 动画里发 16+ 次
+    // 命令式滚动，每次强制 LazyColumn 全量 relayout，并与消息列表自己的贴底协程抢 MutatorMutex）。
+    // 现在只更新 contentPadding：LazyColumn 在贴底状态下会自动把末项顶上来，零命令式滚动。
     LaunchedEffect(density, listState) {
-        var prevInsetPx = maxOf(
-            if (sidebarActive) 0 else imeInsets.getBottom(density),
-            navInsets.getBottom(density),
-        )
-        var prevBarPx = inputBarHeightPx
         snapshotFlow {
             val imePx = if (sidebarActive) 0 else imeInsets.getBottom(density)
             val navPx = navInsets.getBottom(density)
-            maxOf(imePx, navPx) to inputBarHeightPx
-        }.collect { (insetPx, barPx) ->
-            bottomContentPaddingDp = with(density) { (insetPx + barPx).toDp() } + 16.dp
-            val insetDelta = (insetPx - prevInsetPx).coerceAtLeast(0)
-            val barDelta = if (prevBarPx > 0) (barPx - prevBarPx).coerceAtLeast(0) else 0
-            prevInsetPx = insetPx
-            if (barPx > 0) prevBarPx = barPx
-            val delta = insetDelta + barDelta
-            if (delta > 0 && listState.layoutInfo.totalItemsCount > 0) {
-                val consumed = listState.dispatchRawDelta(delta.toFloat())
-                val remaining = delta.toFloat() - consumed
-                if (remaining > 0.5f) {
-                    withFrameNanos { }
-                    listState.dispatchRawDelta(remaining)
-                }
-            }
+            maxOf(imePx, navPx) + inputBarHeightPx
+        }.collect { totalPx ->
+            bottomContentPaddingState.value = with(density) { totalPx.toDp() } + 16.dp
         }
     }
     // 落位动画的唯一入口：先取消上一次，再把静止位 snap 到当前总偏移（手指位置），
@@ -356,21 +348,27 @@ fun ChatReplicaScreen(
     val modeSwipeTriggerPx = with(density) { 64.dp.toPx() }
     val modeSwipeMaxVisualPx = with(density) { 38.dp.toPx() }
     val modeSwipeQuickFlingPx = with(density) { 22.dp.toPx() }
+    // 过拉进度是每帧变化的高频状态：放进独立 State，只在横滑手势的 lambda 里写，
+    // 由 LeftSidebar 内部的叶子节点读取，避免每帧重组整个左栏（会话多时尤其卡）。
+    // 显示与否另用派生布尔，只在越过可见阈值的边界变化时重组。
+    val leftModeSwipeProgressState = remember { mutableStateOf(0f) }
+    val leftModeSwipeVisibleState = remember { mutableStateOf(false) }
     val visualLeftOverPullPx by remember {
         derivedStateOf {
             if (isDragging) LeftSidebarModeSwipeMath.dampedVisualOffsetPx(leftOverPullRawPx, modeSwipeMaxVisualPx)
             else leftOverPullAnim.value
         }
     }
-    val leftModeSwipeProgress by remember {
-        derivedStateOf {
-            if (isDragging) LeftSidebarModeSwipeMath.progress(leftOverPullRawPx, modeSwipeTriggerPx) else 0f
-        }
-    }
+    // 武装状态每帧最多翻转一次，用独立 state 隔离，配合进度条做平滑过渡动画。
+    val leftArmedState = remember { mutableStateOf(false) }
+    LaunchedEffect(leftOverPullArmed) { leftArmedState.value = leftOverPullArmed }
     fun releaseLeftOverPull() {
         val currentVisual = LeftSidebarModeSwipeMath.dampedVisualOffsetPx(leftOverPullRawPx, modeSwipeMaxVisualPx)
         leftOverPullRawPx = 0f
         leftOverPullArmed = false
+        leftModeSwipeProgressState.value = 0f
+        leftModeSwipeVisibleState.value = false
+        leftArmedState.value = false
         overPullSnapJob?.cancel()
         if (currentVisual > 0.5f) {
             overPullSnapJob = scope.launch {
@@ -416,11 +414,19 @@ fun ChatReplicaScreen(
                                     haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                                 }
                                 leftOverPullArmed = nextArmed
+                                // 写独立 state：只让左栏横滑提示胶囊叶子节点重组，不牵动整个左栏。
+                                val p = LeftSidebarModeSwipeMath.progress(leftOverPullRawPx, modeSwipeTriggerPx)
+                                leftModeSwipeProgressState.value = p
+                                leftModeSwipeVisibleState.value = p > 0.04f
+                                leftArmedState.value = leftOverPullArmed
                                 return@rememberDraggableState
                             } else {
                                 // 反向拉回超过 0：清零过拉，将剩余负位移用于平滑关闭左侧边栏
                                 leftOverPullRawPx = 0f
                                 leftOverPullArmed = false
+                                leftModeSwipeProgressState.value = 0f
+                                leftModeSwipeVisibleState.value = false
+                                leftArmedState.value = false
                                 dragOffsetPx = (sidebarWidthPx - offsetAnim.value + nextRaw).coerceIn(
                                     -offsetAnim.value,
                                     sidebarWidthPx - offsetAnim.value,
@@ -458,6 +464,9 @@ fun ChatReplicaScreen(
                     overPullSnapJob?.cancel()
                     leftOverPullRawPx = 0f
                     leftOverPullArmed = false
+                    leftModeSwipeProgressState.value = 0f
+                    leftModeSwipeVisibleState.value = false
+                    leftArmedState.value = false
                     // 落位动画中途再上手抓：取消它，直接跟手，不跟动画较劲
                     snapJob?.cancel()
                     isDragging = true
@@ -582,13 +591,15 @@ fun ChatReplicaScreen(
                         translationX = visualLeftOverPullPx * 0.35f
                     },
                 selectedMode = state.selectedMode,
-                modeSwipeProgress = leftModeSwipeProgress,
-                modeSwipeArmed = leftOverPullArmed,
+                modeSwipeProgressState = leftModeSwipeProgressState,
+                modeSwipeVisibleState = leftModeSwipeVisibleState,
+                modeSwipeArmedState = leftArmedState,
                 onModeToggle = { actions.onModeToggle() },
                 onSelectMode = { actions.onSelectMode(it) },
                 botModeState = state.botModeState,
                 botModeLoading = state.botModeLoading,
                 botModeError = state.botModeError,
+                botPluginInstall = state.botPluginInstall,
                 activeBotId = state.activeBotId,
                 activeRoomId = state.activeRoomId,
                 botModelCatalog = state.botModelCatalog,
@@ -609,6 +620,7 @@ fun ChatReplicaScreen(
                 onDeleteBot = { actions.onDeleteBot(it) },
                 onStopBot = { actions.onStopBot(it) },
                 onRefreshBotMode = { actions.onRefreshBotMode() },
+                onInstallBotPlugin = { actions.onInstallBotPlugin() },
                 onSelectRoom = { roomId ->
                     actions.onSelectRoom(roomId)
                     showSidebar = false
@@ -635,6 +647,7 @@ fun ChatReplicaScreen(
                 onAccountCollapse = { actions.onAccountCollapse() },
                 accounts = state.accounts,
                 selectedAccount = state.selectedAccount,
+                hostBotAvatarPrefs = state.hostBotAvatarPrefs,
                 onAccountSelect = { actions.onAccountSelect(it) },
                 onAccountEdit = { actions.onAccountEdit(it) },
                 onAccountShowQr = { actions.onAccountShowQr(it) },
@@ -741,7 +754,13 @@ fun ChatReplicaScreen(
         ) {
             // 消息区：默认是 dataSource 的复刻气泡列表；接 remote 时由调用方传 RemoteMessageList
             androidx.compose.runtime.CompositionLocalProvider(LocalSidebarMoving provides sidebarMoving) {
-                messageContent(listState, bottomContentPaddingDp)
+                // 高频 bottom padding 只在 MessageContentSlot 叶子节点读取，
+                // 键盘/输入卡片展开的每帧变化不会重组本函数（顶栏 / 侧栏 / 形象保持稳定）。
+                MessageContentSlot(
+                    bottomPaddingState = bottomContentPaddingState,
+                    content = messageContent,
+                    listState = listState,
+                )
             }
 
             // 顶部渐变虚化：消息滚动到顶栏 / 形象后面时柔和消隐，形成毛玻璃式过渡
@@ -760,6 +779,48 @@ fun ChatReplicaScreen(
                             )
                         )
                     )
+            )
+
+            // 背板遮罩（按红线口径）：红线 = 收起态输入卡片的垂直中线。
+            //   · 红线以下：整片实色页面底，任何会话内容（气泡 / 工具卡片 / 代码块）都不再透出，
+            //     连卡片两侧 16dp 留白、卡片下方 16dp+导航栏那一段也一并盖掉；
+            //   · 红线以上：44dp 渐隐带，气泡是「化开」而不是被卡片上边缘切一刀。
+            // 全部在绘制阶段算（键盘/导航栏 inset、实测卡片高度）：键盘动画期间只重绘、不重组整屏。
+            Box(
+                modifier = Modifier
+                    .matchParentSize()
+                    .drawBehind {
+                        val imePx = if (sidebarActive) 0 else imeInsets.getBottom(this)
+                        val bottomPx = maxOf(imePx, navInsets.getBottom(this))
+                        val cardHalfPx = composerHeightPx / 2f
+                        // 卡片底边距屏幕底 = bottomPx + 16dp；再抬半个卡片高就是卡片中线（红线）
+                        val lineY = size.height - bottomPx - 16.dp.toPx() - cardHalfPx
+                        if (lineY < size.height) {
+                            val fadePx = ChatComposerVeilFadeDp.toPx() + cardHalfPx
+                            val fadeTop = (lineY - fadePx).coerceAtLeast(0f)
+                            if (lineY > fadeTop) {
+                                drawRect(
+                                    brush = Brush.verticalGradient(
+                                        colorStops = arrayOf(
+                                            0.00f to BgBlack.copy(alpha = 0f),
+                                            0.45f to BgBlack.copy(alpha = 0.55f),
+                                            0.78f to BgBlack.copy(alpha = 0.90f),
+                                            1.00f to BgBlack,
+                                        ),
+                                        startY = fadeTop,
+                                        endY = lineY,
+                                    ),
+                                    topLeft = Offset(0f, fadeTop),
+                                    size = Size(size.width, lineY - fadeTop),
+                                )
+                            }
+                            drawRect(
+                                color = BgBlack,
+                                topLeft = Offset(0f, lineY),
+                                size = Size(size.width, size.height - lineY),
+                            )
+                        }
+                    }
             )
 
             // 「回到底部」悬浮箭头：贴在整摞输入栏正上方（斜杠菜单弹出时自动再上抬），
@@ -824,6 +885,7 @@ fun ChatReplicaScreen(
                 onInterruptCommand = { actions.onInterruptCommand(it) },
                 ignoreIme = sidebarActive,
                 onCardHeightChanged = { inputBarHeightPx = it },
+                onComposerHeightChanged = { composerHeightPx = it },
                 modifier = Modifier
                     .fillMaxWidth()
                     .align(Alignment.BottomCenter)
@@ -940,6 +1002,21 @@ fun ChatReplicaScreen(
                 .padding(top = 8.dp),
         )
     }
+}
+
+/**
+ * 消息区插槽的叶子包装：唯一读取高频 bottom padding 状态的地方。
+ * 把状态读取下沉到这里，键盘/输入卡片展开时每帧只重组本节点及其 content 槽，
+ * 不会牵动 ChatReplicaScreen 里的顶部 Bot 形象、左右侧栏等重量级组件。
+ */
+@Composable
+private fun MessageContentSlot(
+    bottomPaddingState: androidx.compose.runtime.State<Dp>,
+    content: @Composable (LazyListState, Dp) -> Unit,
+    listState: LazyListState,
+) {
+    val bottomPadding by bottomPaddingState
+    content(listState, bottomPadding)
 }
 
 // ---- 简版入口：独立运行，数据状态归这里管，数据源是内存假实现 ----
@@ -1065,6 +1142,9 @@ fun ChatReplicaScreen(
 // 独立运行的内存数据源：send 只追加用户消息，没有后端，不编造 AI 回复。
 // 接 remote 时换成 GatewayChatReplicaDataSource（见 INTERFACE.md 第 5 节）。
 internal val LocalSidebarMoving = androidx.compose.runtime.compositionLocalOf { false }
+
+/** 红线上方渐隐带的可见高度（卡片中线之上）：会话内容柔和消隐，而不是被硬切一刀。 */
+private val ChatComposerVeilFadeDp = 44.dp
 
 internal class LocalChatReplicaDataSource(
     initial: List<ReplicaMessage> = initialMessages()

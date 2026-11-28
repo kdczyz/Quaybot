@@ -3147,6 +3147,10 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
         private set
     var botModeError by mutableStateOf<String?>(null)
         private set
+
+    /** BOT 模式插件（`dsh-quay-bot`）缺失时的一键安装进度，驱动 BOT 页安装卡片。 */
+    var botPluginInstall by mutableStateOf(BotModeModels.BotPluginInstall())
+        private set
     var activeBotId by mutableStateOf<String?>(null)
         private set
     var activeRoomId by mutableStateOf<String?>(null)
@@ -3189,6 +3193,7 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
         com.dsh.remote.ui.screens.chat.PerBotAvatarStore(getApplication())
     }
     private var botModePollJob: Job? = null
+    private var botPluginProbeJob: Job? = null
     private var lastHarnessSessionId: String? = null
     private var botClientCache: Pair<LiveSession, BotModeClient>? = null
 
@@ -3204,10 +3209,13 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
     private fun resetBotModeState() {
         botModePollJob?.cancel()
         botModePollJob = null
+        botPluginProbeJob?.cancel()
+        botPluginProbeJob = null
         selectedMode = ChatMode.HARNESS
         botModeState = null
         botModeLoading = false
         botModeError = null
+        botPluginInstall = BotModeModels.BotPluginInstall()
         activeBotId = null
         activeRoomId = null
         botModelCatalog = null
@@ -3353,6 +3361,17 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
                     applyBotModeSnapshot(snap)
                     botModeLoading = false
                     botModeError = if (snap.supported) null else snap.error
+                    if (!snap.supported) {
+                        // 插件若在安装后被卸载/停用，把「已完成」退回未安装，重新给出一键安装入口。
+                        if (botPluginInstall.phase == BotModeModels.BotPluginInstallPhase.Done) {
+                            botPluginInstall = botPluginInstall.copy(
+                                phase = BotModeModels.BotPluginInstallPhase.Idle,
+                                message = null,
+                                error = null,
+                            )
+                        }
+                        probeBotPluginLatest()
+                    }
                     if (snap.supported && selectedMode == ChatMode.BOT) {
                         val roomStillExists = activeRoomId != null && snap.rooms.any { it.id == activeRoomId }
                         if (!roomStillExists) {
@@ -3382,6 +3401,156 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
                     botModeError = err.message ?: "读取 BOT 列表失败"
                 }
             }
+        }
+    }
+
+    /**
+     * 后台解析一次 BOT 插件的最新版本，让 BOT 页的安装按钮在点击前就显示确切版本号。
+     * 仅在「插件缺失 + 尚未发起安装」时运行；探测失败静默退化为「最新版」文案，不打扰用户。
+     */
+    fun probeBotPluginLatest() {
+        if (botPluginInstall.phase != BotModeModels.BotPluginInstallPhase.Idle) return
+        if (botPluginInstall.latestVersion != null) return
+        val live = activeLive ?: return
+        if (botPluginProbeJob?.isActive == true) return
+        botPluginProbeJob = viewModelScope.launch(Dispatchers.IO) {
+            val resolved = runCatching { live.resolvePluginSpec(BotModeModels.PLUGIN_PACKAGE) }
+                .getOrNull()?.getOrNull()
+            val version = resolved?.version?.takeIf { it.isNotBlank() } ?: return@launch
+            withContext(Dispatchers.Main) {
+                if (botPluginInstall.phase == BotModeModels.BotPluginInstallPhase.Idle &&
+                    botPluginInstall.latestVersion == null
+                ) {
+                    botPluginInstall = botPluginInstall.copy(latestVersion = version)
+                }
+            }
+        }
+    }
+
+    /**
+     * 一键安装 BOT 模式插件（`dsh-quay-bot`）最新版 —— BOT 页「网关未启用 BOT 模式」卡片内的入口。
+     *
+     * 1. `pluginManager/inspect` 解析注册表最新版本并优选源仓库（旧网关不支持该端点时退化为 `latest`）；
+     * 2. 已安装却未启用时走 `setBundleEnabled`，否则 `installBundle` 下载、安装并启用；
+     * 3. 轮询 `/botmode/api/state` 直到插件生效，随后刷新 BOT 团队与插件清单。
+     *
+     * 安装全程在网关宿主机执行，手机端只发一条 RPC，无需登录宿主机或暴露额外端口。
+     */
+    fun installBotModePlugin() {
+        if (botPluginInstall.busy) return
+        val live = activeLive
+        if (live == null) {
+            botPluginInstall = BotModeModels.BotPluginInstall(
+                phase = BotModeModels.BotPluginInstallPhase.Failed,
+                error = "请先连接 DSH 网关，再安装 BOT 模式插件",
+            )
+            return
+        }
+        val packageName = BotModeModels.PLUGIN_PACKAGE
+        botPluginInstall = botPluginInstall.copy(
+            phase = BotModeModels.BotPluginInstallPhase.Checking,
+            message = "正在向网关查询 npm 上 $packageName 的最新版本…",
+            error = null,
+        )
+        viewModelScope.launch(Dispatchers.IO) {
+            val resolution = runCatching { live.resolvePluginSpec(packageName) }
+                .getOrElse { Result.failure(it) }
+            if (resolution.isFailure) {
+                val detail = resolution.exceptionOrNull()?.message?.takeIf { it.isNotBlank() }
+                withContext(Dispatchers.Main) {
+                    botPluginInstall = BotModeModels.BotPluginInstall(
+                        phase = BotModeModels.BotPluginInstallPhase.Failed,
+                        latestVersion = botPluginInstall.latestVersion,
+                        error = detail ?: "无法解析 $packageName 的安装来源",
+                    )
+                }
+                return@launch
+            }
+            val resolved = resolution.getOrNull()
+            val version = resolved?.version ?: botPluginInstall.latestVersion
+            withContext(Dispatchers.Main) {
+                botPluginInstall = BotModeModels.BotPluginInstall(
+                    phase = BotModeModels.BotPluginInstallPhase.Installing,
+                    latestVersion = version,
+                    message = if (resolved?.alreadyInstalled == true) {
+                        "$packageName 已在网关宿主机上，正在启用…"
+                    } else {
+                        "正在网关宿主机从 npm 下载并安装 $packageName 最新版…"
+                    },
+                )
+            }
+
+            val installResult = runCatching {
+                if (resolved?.alreadyInstalled == true) {
+                    live.setUserPluginEnabled(packageName, enabled = true)
+                } else {
+                    live.installUserPlugin(packageName, preferredRegistry = resolved?.registry)
+                }
+            }.getOrElse { Result.failure(it) }
+            if (installResult.isFailure) {
+                val detail = installResult.exceptionOrNull()?.message?.takeIf { it.isNotBlank() }
+                withContext(Dispatchers.Main) {
+                    botPluginInstall = BotModeModels.BotPluginInstall(
+                        phase = BotModeModels.BotPluginInstallPhase.Failed,
+                        latestVersion = version,
+                        error = detail ?: "安装 $packageName 失败",
+                    )
+                }
+                return@launch
+            }
+
+            withContext(Dispatchers.Main) {
+                botPluginInstall = BotModeModels.BotPluginInstall(
+                    phase = BotModeModels.BotPluginInstallPhase.Verifying,
+                    latestVersion = version,
+                    message = "插件已安装，正在等待网关加载 BOT 服务…",
+                )
+            }
+            val client = botClient()
+            var applied = false
+            if (client != null) {
+                for (attempt in 0 until 15) {
+                    if (attempt > 0) delay(1_500L)
+                    val snap = client.fetchState().getOrNull() ?: continue
+                    if (snap.supported) {
+                        applied = true
+                        withContext(Dispatchers.Main) { applyBotModeSnapshot(snap) }
+                        break
+                    }
+                }
+            }
+
+            // 插件清单同步：设置页的「已安装插件」与新装插件应立刻可见。
+            runCatching { live.fetchPluginBundles() }.getOrNull()?.let { bundles ->
+                withContext(Dispatchers.Main) {
+                    if (bundles.officialBundles.isNotEmpty() || officialBundles.isEmpty()) {
+                        officialBundles = bundles.officialBundles
+                    }
+                    userPlugins = bundles.userPlugins
+                }
+            }
+
+            withContext(Dispatchers.Main) {
+                if (applied) {
+                    botModeError = null
+                    botPluginInstall = BotModeModels.BotPluginInstall(
+                        phase = BotModeModels.BotPluginInstallPhase.Done,
+                        latestVersion = version,
+                        message = "已安装并启用 $packageName " + (version?.let { "v$it" } ?: "最新版"),
+                    )
+                    actionMessage = "$packageName 已安装并启用"
+                } else {
+                    botPluginInstall = BotModeModels.BotPluginInstall(
+                        phase = BotModeModels.BotPluginInstallPhase.Failed,
+                        latestVersion = version,
+                        message = "$packageName 已安装，但网关尚未提供 BOT 服务",
+                        error = "请在网关宿主机重启 dsh web（或刷新网关页面）后点「重试连接」",
+                    )
+                    actionMessage = "插件已安装，网关重启后即可使用 BOT"
+                }
+                actionUndo = null
+            }
+            refreshBotMode()
         }
     }
 

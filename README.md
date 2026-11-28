@@ -59,7 +59,7 @@ Running autonomous coding and research agents on a workstation is great—until 
 - **Live Intervention**: Send **interject** or **queued** follow-ups while an agent is actively running, stop runaway tasks in one tap, or browse remote host directories directly from the chat screen.
 
 ### BOT Mode, Virtual Screen & Artifacts
-- **Multi-BOT Workspaces**: Integrates with the `dsh-botmode` plugin via the same-origin `/botmode/api/...` channel to organize bot teams, group rooms, custom roles, and per-bot model bindings.
+- **Multi-BOT Workspaces**: Integrates with the `dsh-quay-bot` plugin via the same-origin `/botmode/api/...` channel to organize bot teams, group rooms, custom roles, and per-bot model bindings. When the gateway has no plugin yet, the BOT page installs the latest release in one tap.
 - **Interactive Remote Virtual Screen**: Monitor and operate remote GUI sessions from a dedicated sidebar with landscape support, touch gestures, and keyboard input.
 - **Artifact Exchange**: Preview text, Markdown, code, and images inline; stream single-file downloads; export multi-file ZIP bundles (with `manifest.json`); or upload files from your phone directly to a bot.
 - **Download progress & one-tap open**: Live progress bars in the UI and in the notification shade, an "Open" action on the completion notification, and a configurable download directory (SAF picker, no storage permission needed).
@@ -113,7 +113,7 @@ flowchart LR
 
     subgraph Host["Remote DSH Host"]
         DSH["dsh web\n/api/remote.mux · /api/*"]
-        BOT["dsh-botmode Plugin\n/botmode/api/* · Telemetry · Artifacts"]
+        BOT["dsh-quay-bot Plugin\n/botmode/api/* · Telemetry · Artifacts"]
         DSH <--> BOT
     end
 

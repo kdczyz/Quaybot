@@ -59,6 +59,8 @@ import com.dsh.remote.ui.qr.QrPayload
 import com.dsh.remote.ui.qr.QrScannerDialog
 import com.dsh.remote.ui.screens.chat.BgBlack
 import com.dsh.remote.ui.screens.chat.BorderLight
+import com.dsh.remote.ui.screens.chat.BotAvatarPrefs
+import com.dsh.remote.ui.screens.chat.effectiveAvatarPrefs
 import com.dsh.remote.ui.screens.chat.BotAvatarModuleReservedHeight
 import com.dsh.remote.ui.screens.chat.BotAvatarSignals
 import com.dsh.remote.ui.screens.chat.BotVirtualScreenSidebar
@@ -292,9 +294,21 @@ fun GatewayApp(vm: GatewayViewModel = viewModel()) {
         val workspaceState by live.workspaceState.collectAsState()
         val liveStatus by live.status.collectAsState()
         val sessionId by live.sessionIdFlow.collectAsState()
+        // 草稿状态的身份只跟 live 绑定，绝不能再把 sessionId 当 remember 的 key：
+        // 下面的 actions 是 remember(live, vm) 造成的「长命闭包」，它按值捕获了 input 的
+        // MutableState 引用；一旦切会话时把 sessionId 也当 key，remember 会换成一个新的
+        // MutableState，而旧闭包仍写旧 state、输入框却读新 state —— 表现就是「文字输不进去 /
+        // 每敲一个字符就被清空」。草稿的会话隔离改由下面的 LaunchedEffect 在切会话时清空完成。
         var input by remember(live) { mutableStateOf("") }
-        // 指令因缺参数失败时，VM 回填 `/名称 ` 到输入框（浮层点选 → 补参 → 回车即可发送）
-        LaunchedEffect(Unit) {
+        // 切会话（或重连换了 live）时清空草稿与待发送附件：
+        // 它们是会话级的临时暂存，绝不能把上一个会话没发出去的文字/照片带到新会话，更不能误发。
+        LaunchedEffect(live, sessionId) {
+            input = ""
+            vm.clearPendingAttachments()
+        }
+        // 指令因缺参数失败时，VM 回填 `/名称 ` 到输入框（浮层点选 → 补参 → 回车即可发送）。
+        // 按 live 重启：重连换新 LiveSession 后要重新捕获当前的 input state 引用。
+        LaunchedEffect(live) {
             vm.composerDraft.collect { draft ->
                 if (draft != null) {
                     input = draft
@@ -390,6 +404,17 @@ fun GatewayApp(vm: GatewayViewModel = viewModel()) {
                 waitingLabel = s.waitingLabel,
                 endedAt = s.endedAt,
             )
+            // 会话栏统一按「最新活动」排序：组内行按最近活动倒序，组与组之间按组内最新会话倒序。
+            // 之前组内用 createdAt（本客户端里它等于 Host 的 updatedAt）排序、组间沿用 Host 的工作区
+            // 创建顺序，导致「刚聊过的会话」被压在靠后的老工作区分组里，看不到最新会话。
+            fun recencyOf(s: LiveSession.SessionSummary): Long = maxOf(s.endedAt, s.createdAt)
+            fun List<LiveSession.SessionSummary>.newestFirst(): List<LiveSession.SessionSummary> =
+                sortedWith(
+                    compareByDescending<LiveSession.SessionSummary> { recencyOf(it) }
+                        .thenByDescending { it.sessionId },
+                )
+            fun folderNewest(folder: ReplicaFolder): Long =
+                folder.sessions.maxOfOrNull { it.endedAt } ?: Long.MIN_VALUE
             val out = mutableListOf<ReplicaFolder>()
             val visibleSummaries = summaries.filter { !it.blank || it.sessionId == sessionId }
             val active = visibleSummaries.filter { it.sessionId !in archivedIds }
@@ -402,6 +427,9 @@ fun GatewayApp(vm: GatewayViewModel = viewModel()) {
                 isSpecialGroup = true,
             )
             val unpinned = active.filter { it.sessionId !in pinnedIds }
+            // 工作区分组先收集到独立的列表，最后统一按「组内最新会话」倒序并入 out。
+            val workingFolders = mutableListOf<ReplicaFolder>()
+            var ungroupedFolder: ReplicaFolder? = null
             if (workspaces.isNotEmpty()) {
                 val allExplicitWsSessionIds = workspaces.flatMapTo(HashSet()) { it.sessionIds }
                 val accounted = HashSet<String>()
@@ -413,14 +441,14 @@ fun GatewayApp(vm: GatewayViewModel = viewModel()) {
                             s.sessionId in wsIdSet ||
                                 (s.sessionId !in allExplicitWsSessionIds && normWsPath.isNotEmpty() && s.cwd.trimEnd('/') == normWsPath)
                             )
-                    }.sortedByDescending { it.createdAt }
+                    }.newestFirst()
                     members.forEach { accounted.add(it.sessionId) }
                     val displayName = when {
                         ws.title == "default-workspace" -> "默认工作区"
                         ws.title.isNotBlank() -> ws.title
                         else -> ws.path.substringAfterLast('/').ifBlank { ws.path }
                     }
-                    out += ReplicaFolder(
+                    workingFolders += ReplicaFolder(
                         id = ws.workspaceId,
                         name = displayName,
                         sessions = members.map { toSession(it, ws.workspaceId) },
@@ -429,9 +457,9 @@ fun GatewayApp(vm: GatewayViewModel = viewModel()) {
                         isSpecialGroup = false,
                     )
                 }
-                val stray = unpinned.filter { it.sessionId !in accounted }
+                val stray = unpinned.filter { it.sessionId !in accounted }.newestFirst()
                 if (stray.isNotEmpty()) {
-                    out += ReplicaFolder(
+                    ungroupedFolder = ReplicaFolder(
                         id = "ungrouped",
                         name = "未分组",
                         sessions = stray.map { toSession(it, "ungrouped") },
@@ -443,16 +471,25 @@ fun GatewayApp(vm: GatewayViewModel = viewModel()) {
                 // workspace/follow 尚未返回或远端无工作区表：按 cwd 分组
                 val byCwd = unpinned.groupBy { it.cwd.ifBlank { "(未知目录)" } }
                 byCwd.forEach { (k, v) ->
-                    out += ReplicaFolder(
+                    workingFolders += ReplicaFolder(
                         id = k, name = k.substringAfterLast('/').ifBlank { k },
-                        sessions = v.map { toSession(it, k) },
+                        sessions = v.newestFirst().map { toSession(it, k) },
                         expanded = k !in collapsedFolders,
                         cwd = if (k == "(未知目录)") "" else k,
                         isSpecialGroup = k == "(未知目录)",
                     )
                 }
             }
-            val archived = visibleSummaries.filter { it.sessionId in archivedIds }
+            // 组间顺序：置顶 → 最近有活动的组（倒序）→ 未分组 / 其它特殊组 → 已归档
+            out += workingFolders
+                .filter { !it.isSpecialGroup }
+                .sortedWith(
+                    compareByDescending<ReplicaFolder> { folderNewest(it) }
+                        .thenBy { it.id },
+                )
+            out += workingFolders.filter { it.isSpecialGroup }
+            ungroupedFolder?.let { out += it }
+            val archived = visibleSummaries.filter { it.sessionId in archivedIds }.newestFirst()
             if (archived.isNotEmpty()) out += ReplicaFolder(
                 id = "archived", name = "已归档",
                 sessions = archived.map { toSession(it, "archived") },
@@ -588,6 +625,9 @@ fun GatewayApp(vm: GatewayViewModel = viewModel()) {
                     vm.refreshBotMode()
                     vm.refreshBotModels(force = true)
                     vm.refreshBotAvatarCatalog()
+                }
+                override fun onInstallBotPlugin() {
+                    vm.installBotModePlugin()
                 }
                 override fun onSelectRoom(roomId: String) {
                     accountPanelExpanded = false
@@ -743,6 +783,14 @@ fun GatewayApp(vm: GatewayViewModel = viewModel()) {
                 modelCatalog?.firstOrNull { it.provider == cm.provider && it.modelId == cm.model }?.contextWindow
             }
         }
+        // 侧栏主机胶囊左侧头像 = 该机默认 BOT 形象。
+        // botModeState 随所连主机实时同步，activeBot() 即当前机的默认 BOT；
+        // 无 BOT 时用黑色 neko 白眼兜底（见 blackNekoAvatarPrefs）。
+        val hostBotAvatarPrefs = remember(botModeState, vm.activeBotId, vm.activeEntryName) {
+            val defaultBot = botModeState?.bots?.firstOrNull { it.id == vm.activeBotId }
+                ?: botModeState?.visibleBots?.firstOrNull()
+            defaultBot?.effectiveAvatarPrefs() ?: blackNekoAvatarPrefs()
+        }
         val state = ChatReplicaUiState(
             input = input,
             selectedMode = selectedMode,
@@ -791,12 +839,14 @@ fun GatewayApp(vm: GatewayViewModel = viewModel()) {
             botModeState = botModeState,
             botModeLoading = vm.botModeLoading,
             botModeError = vm.botModeError,
+            botPluginInstall = vm.botPluginInstall,
             activeBotId = vm.activeBotId,
             activeRoomId = vm.activeRoomId,
             openRightSidebarNonce = vm.openRightSidebarNonce,
             botModelCatalog = vm.botModelCatalog,
             botAvatarCatalog = vm.botAvatarCatalog,
             botAvatarSyncing = vm.botAvatarSyncing,
+            hostBotAvatarPrefs = hostBotAvatarPrefs,
         )
         // 消息区与轨迹侧栏分别按需订阅 live.itemsFlow 与 live.usageFlow：流式吐字期间不再牵动顶栏/左栏/输入栏重组
         ChatReplicaScreen(
@@ -1167,6 +1217,7 @@ fun GatewayApp(vm: GatewayViewModel = viewModel()) {
             override fun onModeToggle() { offlineMode = offlineMode.toggle() }
             override fun onSelectMode(mode: ChatMode) { offlineMode = mode }
             override fun onRefreshBotMode() { vm.retryConnection() }
+            override fun onInstallBotPlugin() { vm.retryConnection() }
             override fun onNewSession() { offlineAccountExpanded = false }
             override fun onCloseSidebar() { offlineAccountExpanded = false }
             override fun onFolderToggle(folderId: String) {}
@@ -1232,6 +1283,7 @@ fun GatewayApp(vm: GatewayViewModel = viewModel()) {
             waiting = vm.connectionBannerBusy,
             error = vm.connectionBannerError,
         ),
+        hostBotAvatarPrefs = blackNekoAvatarPrefs(),
     )
     val offlinePermission by vm.permission.collectAsState()
     com.dsh.remote.ui.screens.ChatReplicaScreen(
@@ -2503,6 +2555,15 @@ private class ChatScrollAnchorHolder(
     @Volatile var turn: Int? = null,
     @Volatile var seq: Int? = null,
 )
+
+/** 侧栏主机头像兜底：黑色 body + 白眼的 neko 形象（无默认 BOT 时使用）。 */
+private fun blackNekoAvatarPrefs(): com.dsh.remote.ui.screens.chat.BotAvatarPrefs =
+    com.dsh.remote.ui.screens.chat.BotAvatarPrefs(
+        avatarId = "neko",
+        color = "#111111",
+        eyeColor = "#FFFFFF",
+        clay = false,
+    )
 
 /** DSH permission preset 值 -> 输入栏 chip 显示的中文标签 */
 private fun permissionLabelFor(value: String?): String = when (value) {

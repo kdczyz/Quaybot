@@ -8,12 +8,21 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.LocalIndication
+import androidx.compose.foundation.Indication
+import androidx.compose.foundation.IndicationNodeFactory
+import androidx.compose.foundation.interaction.InteractionSource
 import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.ui.graphics.drawscope.ContentDrawScope
+import androidx.compose.ui.node.DelegatableNode
+import androidx.compose.ui.node.DrawModifierNode
+import androidx.compose.ui.Modifier
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
-import androidx.compose.runtime.LaunchedEffect
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.ViewModelProvider
@@ -22,6 +31,21 @@ import com.dsh.remote.notify.DshNotificationManager
 import com.dsh.remote.ssh.KnownHostsStore
 import com.dsh.remote.ui.screens.GatewayApp
 import com.dsh.remote.ui.screens.chat.DshTheme
+
+/** 空点击反馈：不绘制任何按压效果，用于全局取消灰色涟漪。 */
+private object NoRippleIndication : IndicationNodeFactory {
+    override fun create(interactionSource: InteractionSource): DelegatableNode = NoRippleNode()
+    override fun hashCode(): Int = System.identityHashCode(this)
+    override fun equals(other: Any?): Boolean = other === this
+
+    // 必须是 class（每次 create 返回新实例）：Modifier.Node 有生命周期与 parent/coordinator 状态，
+    // 单例复用会被多个 clickable 同时 attach → IllegalStateException 闪退。
+    private class NoRippleNode : Modifier.Node(), DrawModifierNode {
+        override fun ContentDrawScope.draw() {
+            drawContent()
+        }
+    }
+}
 
 class MainActivity : ComponentActivity() {
     private lateinit var vm: GatewayViewModel
@@ -53,6 +77,8 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        // 冒烟闪退诊断：未捕获异常完整堆栈落盘到 files/crash/，下次闪退可直接读取定位。
+        CrashLogger.install(applicationContext)
         SshKeyStore.init(this)
         SshKeyStore.cleanupTemps()
         KnownHostsStore.init(this)
@@ -91,8 +117,12 @@ class MainActivity : ComponentActivity() {
             }
             val colorScheme = if (DshTheme.isLight) lightColorScheme() else darkColorScheme()
             MaterialTheme(colorScheme = colorScheme) {
-                Surface {
-                    GatewayApp(vm = vm)
+                // 全局取消灰色点击涟漪反馈：切换主机、按钮、列表等所有可点击组件统一无 ripple。
+                // 自实现空 Indication：不绘制任何按压效果，覆盖 Material3 默认的灰块涟漪。
+                CompositionLocalProvider(LocalIndication provides NoRippleIndication) {
+                    Surface {
+                        GatewayApp(vm = vm)
+                    }
                 }
             }
         }

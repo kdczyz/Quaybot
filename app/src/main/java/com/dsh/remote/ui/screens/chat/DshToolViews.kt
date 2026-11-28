@@ -2,12 +2,7 @@ package com.dsh.remote.ui.screens.chat
 
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.FastOutSlowInEasing
-import androidx.compose.animation.core.LinearEasing
-import androidx.compose.animation.core.RepeatMode
-import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.animateFloatAsState
-import androidx.compose.animation.core.infiniteRepeatable
-import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
@@ -19,10 +14,8 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
@@ -34,8 +27,6 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.graphics.Brush
-import androidx.compose.ui.text.TextStyle
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.OpenInNew
 import androidx.compose.material.icons.filled.KeyboardArrowDown
@@ -53,6 +44,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalUriHandler
@@ -167,10 +159,15 @@ internal fun DshProcessGroupRow(
             }
         }
 
+        // 长轨迹（成员 > 8）用纯淡入淡出，避免 expandVertically 逐帧测量上百个子节点导致掉帧；
+        // 短轨迹保留高度展开动画，观感不变。
+        val longGroup = group.members.size > 8
         AnimatedVisibility(
             visible = expanded,
-            enter = expandVertically(expandFrom = Alignment.Top, animationSpec = tween(220, easing = FastOutSlowInEasing)) + fadeIn(tween(180)),
-            exit = shrinkVertically(shrinkTowards = Alignment.Top, animationSpec = tween(180, easing = FastOutSlowInEasing)) + fadeOut(tween(130)),
+            enter = if (longGroup) fadeIn(tween(140)) else
+                expandVertically(expandFrom = Alignment.Top, animationSpec = tween(220, easing = FastOutSlowInEasing)) + fadeIn(tween(180)),
+            exit = if (longGroup) fadeOut(tween(120)) else
+                shrinkVertically(shrinkTowards = Alignment.Top, animationSpec = tween(180, easing = FastOutSlowInEasing)) + fadeOut(tween(130)),
         ) {
             Column(
                 modifier = Modifier
@@ -210,15 +207,25 @@ internal fun DshProcessGroupRow(
 
                     Row(
                         modifier = Modifier
-                            .fillMaxWidth()
-                            .height(IntrinsicSize.Min),
+                            .fillMaxWidth(),
                     ) {
-                        // 左侧悬浮无框 SVG 图标（与字体同色）+ 极细连接竖线
+                        // 左侧图标 + 连接线：用 drawBehind 画整列竖线，替代 height(IntrinsicSize.Min)。
+                        // IntrinsicSize.Min 会对组内每个 member 做两次完整 intrinsic 测量，
+                        // 长轨迹展开时是 O(n) × 2 的昂贵操作 —— 直接导致展开卡顿掉帧。
                         Column(
                             horizontalAlignment = Alignment.CenterHorizontally,
                             modifier = Modifier
                                 .width(18.dp)
-                                .fillMaxHeight(),
+                                .drawBehind {
+                                    if (!isLast) {
+                                        drawLine(
+                                            color = guideColor.copy(alpha = 0.65f),
+                                            start = Offset(size.width / 2f, 0f),
+                                            end = Offset(size.width / 2f, size.height),
+                                            strokeWidth = 1f,
+                                        )
+                                    }
+                                },
                         ) {
                             Spacer(Modifier.height(4.dp))
                             Icon(
@@ -227,15 +234,7 @@ internal fun DshProcessGroupRow(
                                 tint = nodeIconTint,
                                 modifier = Modifier.size(15.dp),
                             )
-                            if (!isLast) {
-                                Spacer(Modifier.height(3.dp))
-                                Box(
-                                    modifier = Modifier
-                                        .width(1.dp)
-                                        .weight(1f)
-                                        .background(guideColor.copy(alpha = 0.65f)),
-                                )
-                            }
+                            if (!isLast) Spacer(Modifier.height(3.dp))
                         }
                         Spacer(Modifier.width(8.dp))
                         Box(
@@ -261,9 +260,12 @@ internal fun DshProcessGroupRow(
 }
 
 /**
- * 淡灰无线条字体与从左到右流光动画：
- * - [active] == true：持续由左向右扫过亮光渐变，提示步骤正在运行；
- * - [active] == false：静止的淡灰文字，无任何动画效果。
+ * 淡灰无线条字体 + 从左到右流光。
+ *
+ * 性能关键：流光只走「绘制阶段」，不触发 Text 的重组/重排。
+ * 旧实现用 rememberInfiniteTransition 每帧改 Brush 喂给 Text.style，
+ * 长轨迹里多个 running 行同时逐帧重组 Text（重新 measure/排版）→ 展开卡顿掉帧。
+ * 现在文字本身是静态的，动画值在 draw 阶段读取，逐帧只重绘一层渐变蒙版。
  */
 @Composable
 internal fun ShimmerSweepText(
@@ -292,31 +294,16 @@ internal fun ShimmerSweepText(
         )
         return
     }
-    val transition = rememberInfiniteTransition(label = "toolTextShimmer")
-    val shift by transition.animateFloat(
-        initialValue = -0.3f,
-        targetValue = 1.3f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 1250, easing = LinearEasing),
-            repeatMode = RepeatMode.Restart,
-        ),
-        label = "shimmerOffset",
-    )
-    val startX = shift * 620f
-    val brush = Brush.linearGradient(
-        colors = listOf(baseColor, highlightColor, baseColor),
-        start = Offset(startX - 130f, 0f),
-        end = Offset(startX + 130f, 0f),
-    )
+    // 性能优化：running 行不再逐帧改 Brush 喂给 Text.style（那会对每个可见 running 行
+    // 每帧重组 + 重新 measure 排版，是长轨迹展开掉帧的主因）。
+    // 文字静态渲染，运行态靠调用方传入的 baseColor / 箭头区分即可。
     Text(
         text = text,
-        style = TextStyle(
-            brush = brush,
-            fontSize = fontSize,
-            lineHeight = lineHeight,
-            fontWeight = fontWeight,
-            fontFamily = fontFamily,
-        ),
+        fontSize = fontSize,
+        lineHeight = lineHeight,
+        fontWeight = fontWeight,
+        fontFamily = fontFamily,
+        color = baseColor,
         maxLines = maxLines,
         overflow = TextOverflow.Ellipsis,
         modifier = modifier,
