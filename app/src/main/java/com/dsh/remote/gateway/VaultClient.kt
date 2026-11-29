@@ -30,7 +30,8 @@ import javax.crypto.spec.PSource
  */
 object VaultClient {
     private val json = Json { ignoreUnknownKeys = true; isLenient = true }
-    private val markerRegex = Regex("""\[vault-card:(vc_[a-z0-9]+)]""")
+    /** 兼容 bot 把标记包进反引号（`[vault-card:vc_x]`）或加了空格的情况。 */
+    private val markerRegex = Regex("""`?\[\s*vault-card:\s*(vc_[a-z0-9]+)\s*]`?""")
 
     data class Card(
         val cardId: String,

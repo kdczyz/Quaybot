@@ -125,6 +125,8 @@ internal fun RemoteMessageList(
     onCreateHostDirectory: (parentPath: String, name: String) -> Unit = { _, _ -> },
     sidebarMoving: Boolean = com.dsh.remote.ui.screens.LocalSidebarMoving.current,
     isBotMode: Boolean = false,
+    /** 密码箱卡片用的网关句柄；群聊与 1:1 两条渲染路径共用。 */
+    vaultRpc: com.dsh.remote.net.DshRpc? = null,
     activeBot: com.dsh.remote.gateway.BotModeModels.BotInfo? = null,
     activeRoom: com.dsh.remote.gateway.BotModeModels.BotRoomInfo? = null,
     /** 全部 BOT 名单：群聊消息按 botId 回查形象与名字（成员快照缺头像 / 改名时兜底）。 */
@@ -219,6 +221,7 @@ internal fun RemoteMessageList(
                 onCreateHostDirectory = onCreateHostDirectory,
                 sidebarMoving = sidebarMoving,
                 isBotMode = isBotMode,
+                vaultRpc = live.rpc,
                 activeBot = activeBot,
                 activeRoom = activeRoom,
                 roomBots = roomBots,
@@ -278,6 +281,8 @@ private fun RemoteMessageListContent(
     onCreateHostDirectory: (parentPath: String, name: String) -> Unit = { _, _ -> },
     sidebarMoving: Boolean = com.dsh.remote.ui.screens.LocalSidebarMoving.current,
     isBotMode: Boolean = false,
+    /** 密码箱卡片用的网关句柄；群聊与 1:1 两条渲染路径共用。 */
+    vaultRpc: com.dsh.remote.net.DshRpc? = null,
     activeBot: com.dsh.remote.gateway.BotModeModels.BotInfo? = null,
     activeRoom: com.dsh.remote.gateway.BotModeModels.BotRoomInfo? = null,
     /** 全部 BOT 名单：群聊消息按 botId 回查形象与名字（成员快照缺头像 / 改名时兜底）。 */
@@ -371,6 +376,25 @@ private fun RemoteMessageListContent(
         return
     }
 
+    // Bot 单聊：同一提问/审批同时出现在通用投影与 botmode 控制面，按内容剔除通用侧重复项。
+    // botmode 卡是权威通道（与群聊视图一致），无对应物的计划审查/行动卡等原样保留。
+    val singleChatBotQuestions = remember(botQuestions, activeBot) {
+        if (isBotMode && activeBot != null) {
+            botQuestions.filter { it.botId == activeBot.id && it.roomId.isBlank() }
+        } else emptyList()
+    }
+    val singleChatBotApprovals = remember(botApprovals, activeBot) {
+        if (isBotMode && activeBot != null) {
+            botApprovals.filter { it.botId == activeBot.id && it.roomId.isBlank() }
+        } else emptyList()
+    }
+    val shownCards = remember(cards, singleChatBotQuestions) {
+        BotModeCardDedup.dedupCards(cards, singleChatBotQuestions)
+    }
+    val shownApprovals = remember(approvals, singleChatBotApprovals) {
+        BotModeCardDedup.dedupApprovals(approvals, singleChatBotApprovals)
+    }
+
     val flowEntries = remember(items, running, transcriptView, foldedReplies) {
         DshChatModel.buildFlowEntries(items, running, transcriptView, foldedReplies)
     }
@@ -423,8 +447,8 @@ private fun RemoteMessageListContent(
         } ?: 0
     }
     val entryKeys = remember(flowEntries) { uniqueKeysFor(flowEntries) { it.key } }
-    val approvalKeys = remember(approvals) { uniqueKeysFor(approvals) { "approval#${it.eventId}" } }
-    val cardKeys = remember(cards) { uniqueKeysFor(cards) { "card#${it.callId}#${it.phase}" } }
+    val approvalKeys = remember(shownApprovals) { uniqueKeysFor(shownApprovals) { "approval#${it.eventId}" } }
+    val cardKeys = remember(shownCards) { uniqueKeysFor(shownCards) { "card#${it.callId}#${it.phase}" } }
 
     val expandedGroups = remember(live, activeSessionId) { mutableStateMapOf<String, Boolean>() }
     val expandedTools = remember(live, activeSessionId) { mutableStateMapOf<String, Boolean>() }
@@ -504,8 +528,8 @@ private fun RemoteMessageListContent(
 
     val totalRenderCount = flowEntries.size +
         (if (running) 1 else 0) +
-        cards.size +
-        approvals.size +
+        shownCards.size +
+        shownApprovals.size +
         // BOT 单聊的求助/审批/提问卡片同样占 LazyColumn 条目，必须计入，
         // 否则贴底判定会漏算它们，过早结束进会话贴底、误判「新增消息」。
         (if (isBotMode && activeBot != null) {
@@ -610,7 +634,7 @@ private fun RemoteMessageListContent(
         }
     }
 
-    if (flowEntries.isEmpty() && !running && cards.isEmpty() && approvals.isEmpty()) {
+    if (flowEntries.isEmpty() && !running && shownCards.isEmpty() && shownApprovals.isEmpty()) {
         if (isBotMode) {
             BotEmptyHero(
                 bot = activeBot,
@@ -672,6 +696,7 @@ private fun RemoteMessageListContent(
                         interrupted = entry.item.interrupted,
                         assistantImages = entry.item.assistantImages,
                         light = light,
+                        vaultRpc = vaultRpc,
                     )
                     Spacer(Modifier.height(10.dp))
                 }
@@ -769,7 +794,7 @@ private fun RemoteMessageListContent(
             }
         }
 
-        itemsIndexed(approvals, key = { idx, _ -> approvalKeys[idx] }) { _, approval ->
+        itemsIndexed(shownApprovals, key = { idx, _ -> approvalKeys[idx] }) { _, approval ->
             DshApprovalCard(
                 approval = approval,
                 onRespond = { allow -> onApprovalRespond(approval.eventId, allow) },
@@ -777,7 +802,7 @@ private fun RemoteMessageListContent(
             )
         }
 
-        itemsIndexed(cards, key = { idx, _ -> cardKeys[idx] }) { _, card ->
+        itemsIndexed(shownCards, key = { idx, _ -> cardKeys[idx] }) { _, card ->
             DshCardView(
                 card = card,
                 onSubmit = { answers -> onCardAnswer(card.callId, answers) },
@@ -788,8 +813,6 @@ private fun RemoteMessageListContent(
 
         if (isBotMode && activeBot != null) {
             val activeBotHelps = botScreenHelps.filter { it.botId == activeBot.id && it.roomId.isBlank() }
-            val activeBotApprovals = botApprovals.filter { it.botId == activeBot.id && it.roomId.isBlank() }
-            val activeBotQuestions = botQuestions.filter { it.botId == activeBot.id && it.roomId.isBlank() }
 
             itemsIndexed(activeBotHelps, key = { idx, h -> "bot-help-${h.id}#$idx" }) { _, help ->
                 BotScreenHelpSessionCard(
@@ -800,14 +823,14 @@ private fun RemoteMessageListContent(
                     onCancel = { note -> onDecideBotScreenHelp(help.id, "cancel", note) },
                 )
             }
-            itemsIndexed(activeBotApprovals, key = { idx, ap -> "bot-ap-${ap.id}#$idx" }) { _, ap ->
+            itemsIndexed(singleChatBotApprovals, key = { idx, ap -> "bot-ap-${ap.id}#$idx" }) { _, ap ->
                 BotApprovalSessionCard(
                     approval = ap,
                     light = light,
                     onDecide = { dec -> onDecideBotApproval(ap.id, dec) },
                 )
             }
-            itemsIndexed(activeBotQuestions, key = { idx, q -> "bot-q-${q.id}#$idx" }) { _, q ->
+            itemsIndexed(singleChatBotQuestions, key = { idx, q -> "bot-q-${q.id}#$idx" }) { _, q ->
                 BotQuestionSessionCard(
                     question = q,
                     light = light,
@@ -857,6 +880,60 @@ internal fun <T> uniqueKeysFor(items: List<T>, baseKey: (T) -> String): List<Str
         val n = counts.getOrDefault(raw, 0)
         counts[raw] = n + 1
         if (n == 0) raw else "$raw#$n"
+    }
+}
+
+/**
+ * Bot 单聊里同一个提问/审批会走两条通道各渲染一次：
+ * - 通用 DSH 会话投影 `cards` / `approvals`（蓝色卡、发送回答）；
+ * - botmode 控制面 `botQuestions` / `botApprovals`（紫色「XX 需要你确认」）。
+ *
+ * 两套 id 体系不同，无法按 id 对齐；但 botmode 卡是权威通道（提交走 question.decide /
+ * approval.decide，且群聊视图本来只认 botmode 卡）。因此按**内容指纹**剔除通用侧的重复项，
+ * 保留 botmode 没有对应物的卡（计划审查 / 行动卡 / 无提问项的卡）。
+ */
+internal object BotModeCardDedup {
+    private val NON_TEXT = Regex("[^\\p{L}\\p{N}]")
+
+    private fun norm(s: String): String = NON_TEXT.replace(s, "").lowercase()
+
+    private fun cardFingerprint(card: DshCards.Card): String =
+        norm(card.questions.joinToString(" ") { "${it.header} ${it.question} ${it.detail}" })
+
+    private fun botFingerprint(q: com.dsh.remote.gateway.BotModeModels.BotQuestion): String =
+        norm(q.questions.joinToString(" ") { "${it.header} ${it.question} ${it.detail}" })
+
+    /** 短文本要求完全相等，长文本允许一方包含另一方（botmode 正文常带 header 前缀）。 */
+    private fun matches(a: String, b: String): Boolean {
+        if (a.length < 8 || b.length < 8) return a == b
+        return a.contains(b) || b.contains(a)
+    }
+
+    fun dedupCards(
+        cards: List<DshCards.Card>,
+        botQuestions: List<com.dsh.remote.gateway.BotModeModels.BotQuestion>,
+    ): List<DshCards.Card> {
+        if (botQuestions.isEmpty()) return cards
+        val fps = botQuestions.map(::botFingerprint)
+        return cards.filterNot { card ->
+            card.kind == DshCards.Kind.QUESTION &&
+                card.questions.isNotEmpty() &&
+                fps.any { matches(cardFingerprint(card), it) }
+        }
+    }
+
+    private fun approvalFingerprint(tool: String, reason: String): String = norm("$tool $reason")
+
+    fun dedupApprovals(
+        approvals: List<com.dsh.remote.gateway.LiveSession.PendingApproval>,
+        botApprovals: List<com.dsh.remote.gateway.BotModeModels.BotApproval>,
+    ): List<com.dsh.remote.gateway.LiveSession.PendingApproval> {
+        if (botApprovals.isEmpty()) return approvals
+        val fps = botApprovals.map { approvalFingerprint(it.toolName, it.reason) }
+        return approvals.filterNot { pa ->
+            val fp = approvalFingerprint(pa.toolName, pa.reason)
+            fps.any { matches(fp, it) }
+        }
     }
 }
 
@@ -1200,19 +1277,27 @@ private fun AssistantReplyView(
     interrupted: Boolean,
     assistantImages: Int,
     light: Boolean,
+    vaultRpc: com.dsh.remote.net.DshRpc? = null,
 ) {
+    val vaultCards = remember(text) { VaultClient.markersIn(text) }
+    val bodyText = remember(text) { VaultClient.stripMarkers(text) }
     Column(
         Modifier
             .fillMaxWidth()
             .padding(horizontal = 2.dp, vertical = 2.dp),
     ) {
-        if (text.isNotBlank()) {
+        if (bodyText.isNotBlank()) {
             if (streaming) {
-                StreamingPlainText(text)
+                StreamingPlainText(bodyText)
             } else {
                 SelectionContainer {
-                    MarkdownBlock(text, streaming = false)
+                    MarkdownBlock(bodyText, streaming = false)
                 }
+            }
+        }
+        if (!streaming) {
+            vaultCards.forEach { cardId ->
+                VaultCardView(rpc = vaultRpc, cardId = cardId, light = light)
             }
         }
         if (assistantImages > 0) {
