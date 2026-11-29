@@ -356,6 +356,10 @@ object BotModeModels {
     data class UploadedBotImage(
         val attachmentId: String,
         val mediaType: String,
+        val width: Int = 0,
+        val height: Int = 0,
+        val bytes: Long = 0L,
+        val name: String = "",
     )
 
     data class BotScreenPreviewFrame(

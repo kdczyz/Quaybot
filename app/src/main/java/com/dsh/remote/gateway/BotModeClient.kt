@@ -315,6 +315,10 @@ class BotModeClient(private val rpc: DshRpc) {
         BotModeModels.UploadedBotImage(
             attachmentId = att.str("attachmentId") ?: att.str("id").orEmpty(),
             mediaType = att.str("mediaType") ?: mediaType,
+            width = att.intAny("width") ?: 0,
+            height = att.intAny("height") ?: 0,
+            bytes = att.longAny("bytes") ?: 0L,
+            name = att.str("name") ?: name,
         )
     }
 
@@ -401,6 +405,13 @@ class BotModeClient(private val rpc: DshRpc) {
                         add(buildJsonObject {
                             put("attachmentId", img.attachmentId)
                             put("mediaType", img.mediaType)
+                            // 完整引用必须带上宽高与字节数：服务端按 ref 逐字段校验图片对象，
+                            // 缺 width/height/bytes 会被判 metadata 不一致（ATTACHMENT_CORRUPT），
+                            // 并让该消息永久污染这条会话。
+                            if (img.width > 0) put("width", img.width)
+                            if (img.height > 0) put("height", img.height)
+                            if (img.bytes > 0L) put("bytes", img.bytes)
+                            if (img.name.isNotBlank()) put("name", img.name)
                         })
                     }
                 })
@@ -1461,6 +1472,15 @@ class BotModeClient(private val rpc: DshRpc) {
             val p = this[k] as? JsonPrimitive ?: continue
             p.intOrNull?.let { return it }
             p.content.trim().toIntOrNull()?.let { return it }
+        }
+        return null
+    }
+
+    private fun JsonObject.longAny(vararg keys: String): Long? {
+        for (k in keys) {
+            val p = this[k] as? JsonPrimitive ?: continue
+            p.longOrNull?.let { return it }
+            p.content.trim().toLongOrNull()?.let { return it }
         }
         return null
     }
