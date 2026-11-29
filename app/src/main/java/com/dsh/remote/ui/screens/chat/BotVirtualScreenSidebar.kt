@@ -337,6 +337,9 @@ internal fun BotVirtualScreenSidebar(
     onDeleteArtifact: (artifactId: String, botId: String?) -> Unit = { _, _ -> },
     downloadTasks: Map<String, com.dsh.remote.download.DownloadTaskState> = emptyMap(),
     onOpenDownloaded: (String) -> Unit = {},
+    // 虚拟屏画质档位（high / balanced / low）：网关侧全局设置，与 dsh 端设置面板是同一份值
+    screenQuality: String = "high",
+    onSetScreenQuality: (String) -> Unit = {},
 ) {
     val sidebarMoving = LocalSidebarMoving.current
     val scope = rememberCoroutineScope()
@@ -881,6 +884,8 @@ internal fun BotVirtualScreenSidebar(
             onDismiss = { fullscreenOpen = false },
             streamFps = streamFps,
             gatewayLatencyMs = gatewayLatencyMs,
+            screenQuality = screenQuality,
+            onSetScreenQuality = onSetScreenQuality,
         )
     }
 
@@ -1063,6 +1068,8 @@ private fun BotScreenFullscreenDialog(
     onDismiss: () -> Unit,
     streamFps: Int = 0,
     gatewayLatencyMs: Long? = null,
+    screenQuality: String = "high",
+    onSetScreenQuality: (String) -> Unit = {},
 ) {
     val context = LocalContext.current
     val activity = remember(context) { context.findActivity() }
@@ -1805,6 +1812,40 @@ private fun BotScreenFullscreenDialog(
                                 onDismissRequest = { moreMenuExpanded = false },
                                 containerColor = SurfaceWhite,
                             ) {
+                                DropdownMenuItem(
+                                    text = {
+                                        Column {
+                                            Text("画质", color = TextWhite.copy(alpha = 0.55f), fontSize = 11.sp)
+                                            Row(
+                                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                                modifier = Modifier.padding(top = 6.dp),
+                                            ) {
+                                                listOf(
+                                                    "high" to "高清",
+                                                    "balanced" to "均衡",
+                                                    "low" to "省流",
+                                                ).forEach { (value, label) ->
+                                                    val picked = screenQuality == value
+                                                    Surface(
+                                                        shape = RoundedCornerShape(999.dp),
+                                                        color = if (picked) Color(0xFF4D6BFE) else Color(0x1FFFFFFF),
+                                                        modifier = Modifier.clickable {
+                                                            if (!picked) onSetScreenQuality(value)
+                                                        },
+                                                    ) {
+                                                        Text(
+                                                            text = label,
+                                                            color = Color.White,
+                                                            fontSize = 12.sp,
+                                                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                                                        )
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    },
+                                    onClick = {},
+                                )
                                 DropdownMenuItem(
                                     text = { Text("打开终端", color = TextWhite, fontSize = 13.sp) },
                                     leadingIcon = { Icon(Icons.Filled.Terminal, contentDescription = null, tint = TextWhite, modifier = Modifier.size(18.dp)) },

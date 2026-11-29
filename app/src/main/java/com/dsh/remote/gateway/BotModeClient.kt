@@ -1007,6 +1007,45 @@ class BotModeClient(private val rpc: DshRpc) {
         if (note.isNotBlank()) put("note", note)
     })
 
+    /**
+     * 读取虚拟屏画质档位：宿主同源代理 `/botmode/api/system/config` 里的 `quality_mode`。
+     */
+    suspend fun fetchScreenQuality(): Result<String> = runCatching {
+        val res = rpc.httpCall(
+            method = "GET",
+            path = "/botmode/api/system/config",
+            accept = "application/json",
+            timeoutMs = 8_000,
+        )
+        val text = res.bodyString()
+        if (!res.isSuccessful) {
+            throw IllegalStateException(extractApiError(text) ?: "读取画质设置失败 (HTTP ${res.code})")
+        }
+        parseScreenQuality(json.parseToJsonElement(text).jsonObject)
+    }
+
+    /**
+     * 切换虚拟屏画质（high / balanced / low）。复用 dsh 端设置面板同一条命令
+     * [system.config.save]，宿主会把它下发到网关 `/api/system/config`，下一帧起生效。
+     * @return 网关确认后的档位。
+     */
+    suspend fun setScreenQuality(mode: String): Result<String> = runCatching {
+        val normalized = normalizeScreenQuality(mode)
+        val saved = command(
+            type = "system.config.save",
+            payload = buildJsonObject {
+                put("config", buildJsonObject { put("qualityMode", normalized) })
+            },
+        ).getOrThrow()
+        val result = saved.result ?: return@runCatching normalized
+        val gatewayError = result.str("gatewayError")?.trim().orEmpty()
+        if (gatewayError.isNotEmpty()) {
+            throw IllegalStateException("网关未接受画质设置：$gatewayError")
+        }
+        val confirmed = result["gatewayConfig"] as? JsonObject
+        if (confirmed != null) parseScreenQuality(confirmed) else normalized
+    }
+
     private fun extractApiError(body: String): String? {
         if (body.isBlank()) return null
         return runCatching {
@@ -1533,6 +1572,19 @@ class BotModeClient(private val rpc: DshRpc) {
         const val DEFAULT_AVATAR_COLOR = "#ff8a1f"
         const val DEFAULT_AVATAR_EYE_COLOR = "#1b1b1b"
         const val MAX_CUSTOM_JSON_BYTES = 32 * 1024
+        /** 虚拟屏画质档位默认值（与网关 quality_mode 一致）。 */
+        const val DEFAULT_SCREEN_QUALITY = "high"
+        private val SCREEN_QUALITY_MODES = setOf("high", "balanced", "low")
+
+        /** 画质档位归一化：非法值回退 high（对齐网关 normalize_quality_mode）。 */
+        fun normalizeScreenQuality(raw: String?): String =
+            raw?.trim()?.lowercase()?.takeIf { it in SCREEN_QUALITY_MODES } ?: DEFAULT_SCREEN_QUALITY
+
+        /** 从 `{config:{quality_mode}}`（宿主包一层）或网关原始的 `{quality_mode}` 里取档位。 */
+        fun parseScreenQuality(root: JsonObject): String {
+            val cfg = (root["config"] as? JsonObject) ?: root
+            return normalizeScreenQuality(cfg["quality_mode"]?.jsonPrimitive?.content)
+        }
 
         private val BUILTIN_AVATAR_IDS = setOf(
             "droid", "ghost", "grok-pod", "guardian", "mecha",

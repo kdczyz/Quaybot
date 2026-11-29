@@ -4037,6 +4037,41 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
     fun releaseBotScreen(botId: String) = runScreenCommand(botId) { it.screenRelease(botId) }
     fun brakeBotScreen(botId: String) = runScreenCommand(botId) { it.screenBrake(botId) }
 
+    /** 虚拟屏画质档位（high / balanced / low）：网关全局设置，dsh 端设置面板与本 App 共用同一份值。 */
+    var screenQuality by mutableStateOf(BotModeClient.DEFAULT_SCREEN_QUALITY)
+        private set
+
+    /** 进入 BOT 模式时从网关拉一次当前画质档位。 */
+    fun refreshScreenQuality() {
+        val client = botClient() ?: return
+        viewModelScope.launch(Dispatchers.IO) {
+            client.fetchScreenQuality().onSuccess { mode ->
+                withContext(Dispatchers.Main) { screenQuality = mode }
+            }
+        }
+    }
+
+    /** 切换画质档位：先乐观更新，网关回包确认后校准，失败回滚并提示。 */
+    fun applyScreenQuality(mode: String) {
+        val normalized = BotModeClient.normalizeScreenQuality(mode)
+        val client = botClient() ?: return
+        val previous = screenQuality
+        if (normalized == previous) return
+        screenQuality = normalized
+        viewModelScope.launch(Dispatchers.IO) {
+            client.setScreenQuality(normalized).onSuccess { confirmed ->
+                withContext(Dispatchers.Main) { screenQuality = confirmed }
+            }.onFailure { err ->
+                withContext(Dispatchers.Main) {
+                    screenQuality = previous
+                    botScreenError = err.message ?: "切换画质失败"
+                    actionMessage = botScreenError
+                    actionUndo = null
+                }
+            }
+        }
+    }
+
     suspend fun fetchBotScreenPreview(botId: String, cached: Boolean = true): Result<BotModeModels.BotScreenPreviewFrame> {
         val client = botClient() ?: return Result.failure(IllegalStateException("未连接网关"))
         return client.screenPreview(botId, cached)

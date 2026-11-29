@@ -894,6 +894,9 @@ fun GatewayApp(vm: GatewayViewModel = viewModel()) {
                 val pingGateway = remember(vm) {
                     suspend { vm.pingGateway() }
                 }
+                LaunchedEffect(selectedMode == ChatMode.BOT) {
+                    if (selectedMode == ChatMode.BOT) vm.refreshScreenQuality()
+                }
                 if (selectedMode == ChatMode.BOT) {
                     val screensMap = botModeState?.screens.orEmpty()
                     val activeScreen = activeBot?.let { screensMap[it.id] }
@@ -999,6 +1002,8 @@ fun GatewayApp(vm: GatewayViewModel = viewModel()) {
                         onDeleteArtifact = { aid, bid -> vm.deleteBotArtifact(aid, bid) },
                         downloadTasks = vm.downloadTasks,
                         onOpenDownloaded = { key -> vm.openDownloadedFile(key) },
+                        screenQuality = vm.screenQuality,
+                        onSetScreenQuality = { vm.applyScreenQuality(it) },
                     )
                 } else {
                     ReplicaRightSidebar(
@@ -1348,6 +1353,8 @@ fun GatewayApp(vm: GatewayViewModel = viewModel()) {
                     onDecideScreenHelp = { _, _, _ -> },
                     onDecideApproval = { _, _ -> },
                     onRefreshBotMode = { vm.retryConnection() },
+                    screenQuality = vm.screenQuality,
+                    onSetScreenQuality = { vm.applyScreenQuality(it) },
                 )
             }
         } else null,
