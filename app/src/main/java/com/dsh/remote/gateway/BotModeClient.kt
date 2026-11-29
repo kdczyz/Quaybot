@@ -20,12 +20,40 @@ import kotlinx.serialization.json.longOrNull
 import kotlinx.serialization.json.put
 import java.net.URLDecoder
 import java.net.URLEncoder
+import okhttp3.Response
 import kotlin.math.roundToInt
+
+/**
+ * 群聊消息类型归一化：网关可能用 `kind` / `type` / `role`，取值可能是
+ * `assistant`、`human`、`agent` 等不同叫法，统一成渲染层认识的 `user` / `bot` / `system`。
+ */
+internal fun normalizeRoomMessageKind(raw: String?): String = when (raw?.trim()?.lowercase().orEmpty()) {
+    "user", "human", "me", "self", "operator", "owner", "you" -> "user"
+    "system", "notice", "info", "event", "status", "tool", "tool_result", "tool-result", "debug" -> "system"
+    else -> "bot"
+}
 
 /**
  * 通过 DSH 网关 `/botmode/api/...` 同源通道转发 BOT 模式全部控制面、消息派发与虚拟屏能力。
  */
 class BotModeClient(private val rpc: DshRpc) {
+
+    /** 虚拟屏流入口（由 LiveSession 按添加主机时选的连接方式给出）：
+     *  SSH 托管 → 隧道直通 BotScreen 网关；网关连接 → 填写地址 + /gw/ 前缀。
+     *  两者都是浏览器同款 `/ws/screens/{id}/stream?bin=1`；为空时退回 /botmode 代理。 */
+    @Volatile var streamUrlProvider: ((String) -> String?)? = null
+    /** 到网关的纯网络往返延迟（/api/screens 轻量探测，毫秒）；失败返回 null。 */
+    suspend fun pingGateway(): Long? = runCatching {
+        val startedNs = System.nanoTime()
+        val res = rpc.httpCall(
+            method = "GET",
+            path = "/api/screens",
+            timeoutMs = 5_000L,
+            retryOnTransportError = false,
+        )
+        if (res.code !in 200..299) return@runCatching null
+        ((System.nanoTime() - startedNs) / 1_000_000L).coerceAtLeast(0L)
+    }.getOrNull()
     private val json = Json { ignoreUnknownKeys = true }
 
     class ScreenStatusException(val statusCode: Int, message: String) : Exception(message)
@@ -463,6 +491,56 @@ class BotModeClient(private val rpc: DshRpc) {
             pointerY = res.header("x-pointer-y")?.toIntOrNull(),
             frozen = res.header("x-screen-frozen") == "true",
         )
+    }
+
+    /**
+     * 打开虚拟屏脏块增量流（`GET /botmode/api/screen/stream?botId=..&bin=1&fmt=webp`）。
+     *
+     * 服务端只推变化的 32×32 块，实测 6 秒 46 帧、平均 2.4KB/帧；整帧轮询是 60KB/帧、
+     * 受 RTT + delay 叠加只有 3fps 左右，这就是接管画面卡顿的主因。
+     * 返回的 response 是长驻的，调用方负责读 body 并 close。
+     */
+    suspend fun screenTileStream(
+        botId: String,
+        fmt: String = "webp",
+        bin: Boolean = true,
+        readTimeoutMs: Long = 20_000,
+    ): Response? {
+        val qBot = URLEncoder.encode(botId, "UTF-8")
+        val qBin = if (bin) "1" else "0"
+        return rpc.openRawStream(
+            path = "/botmode/api/screen/stream?botId=$qBot&bin=$qBin&fmt=$fmt",
+            accept = if (bin) "application/octet-stream" else "application/json",
+            readTimeoutMs = readTimeoutMs,
+        )
+    }
+
+    /**
+     * 打开虚拟屏 WebSocket 双向流（画面下行 + 输入上行同一条连接）。
+     * 服务端插件在 /botmode/api/screen/ws 提供 upgrade 代理，直连 Python 网关。
+     */
+    fun openScreenWs(
+        botId: String,
+        onFrame: (Dsh1.Frame) -> Unit,
+        onState: (Boolean) -> Unit = {},
+        onError: (String) -> Unit = {},
+    ): ScreenWsStream {
+        val qBot = URLEncoder.encode(botId, "UTF-8")
+        // 入口跟随主机连接方式：SSH → 隧道直通网关；网关 → 填写地址 + /gw/*。两者同浏览器协议。
+        val url = streamUrlProvider?.invoke(botId)
+            ?: rpc.wsUrl("/botmode/api/screen/ws?botId=$qBot&fmt=webp")
+        // Host fence + signed cookie 由 DshRpc.wsAuth 注入；这里用空 headers 占位，
+        // 实际在 ScreenWsStream.connect() 里通过 headers 传入（见下方 headersOf）。
+        val stream = ScreenWsStream(
+            client = rpc.newStreamWsClient(),
+            wsUrl = url,
+            headers = rpc.wsHeaders(),
+            onFrame = onFrame,
+            onState = onState,
+            onError = onError,
+        )
+        stream.connect()
+        return stream
     }
 
     suspend fun screenHumanInput(botId: String, input: JsonObject): Result<Unit> = runCatching {
@@ -937,11 +1015,21 @@ class BotModeClient(private val rpc: DshRpc) {
                 order = s["order"]?.jsonPrimitive?.intOrNull ?: 0,
             )
         }
-        val bots = (obj["bots"] as? JsonArray).orEmpty().mapNotNull { el ->
-            (el as? JsonObject)?.let(::parseBot)
+        val bots = when (val botsEl = obj["bots"] ?: obj["agents"] ?: obj["botList"]) {
+            is JsonArray -> botsEl.mapNotNull { el -> (el as? JsonObject)?.let(::parseBot) }
+            is JsonObject -> botsEl.mapNotNull { (key, el) ->
+                val b = el as? JsonObject ?: return@mapNotNull null
+                parseBot(withFallbackId(b, "id", key))
+            }
+            else -> emptyList()
         }
-        val rooms = (obj["rooms"] as? JsonArray).orEmpty().mapNotNull { el ->
-            (el as? JsonObject)?.let(::parseRoom)
+        val rooms = when (val roomsEl = obj["rooms"] ?: obj["groups"] ?: obj["teamRooms"] ?: obj["roomList"]) {
+            is JsonArray -> roomsEl.mapNotNull { el -> (el as? JsonObject)?.let(::parseRoom) }
+            is JsonObject -> roomsEl.mapNotNull { (key, el) ->
+                val r = el as? JsonObject ?: return@mapNotNull null
+                parseRoom(withFallbackId(r, "id", key))
+            }
+            else -> emptyList()
         }
         val screensMap = LinkedHashMap<String, BotModeModels.BotScreenStatus>()
         (obj["screens"] as? JsonObject)?.forEach { (key, el) ->
@@ -1058,94 +1146,146 @@ class BotModeClient(private val rpc: DshRpc) {
     }
 
     private fun parseBot(b: JsonObject): BotModeModels.BotInfo? {
-        val id = b.str("id") ?: return null
-        val mObj = b["model"] as? JsonObject
-        val color = b.str("color") ?: "#4d6bfe"
-        val avatar = parseAvatar(b["avatar"] as? JsonObject, fallbackColor = color)
+        val id = b.strAny("id", "botId", "bot_id", "agentId", "agent_id") ?: return null
+        val mObj = b.objAny("model", "modelBinding", "model_binding")
+        val color = b.strAny("color", "botColor", "bot_color") ?: "#4d6bfe"
+        val avatar = parseAvatar(
+            b.objAny("avatar", "avatarConfig", "avatar_config", "profile"),
+            fallbackColor = color,
+        )
         return BotModeModels.BotInfo(
             id = id,
-            name = b.str("name") ?: id,
-            role = b.str("role").orEmpty(),
-            instructions = b.str("instructions").orEmpty(),
+            name = b.strAny("name", "botName", "bot_name", "nickname", "displayName", "display_name") ?: id,
+            role = b.strAny("role", "title", "description", "desc").orEmpty(),
+            instructions = b.strAny("instructions", "instruction", "systemPrompt", "system_prompt").orEmpty(),
             color = avatar?.color?.ifBlank { color } ?: color,
             avatar = avatar,
-            sectionId = b.str("sectionId") ?: "general",
-            hidden = b["hidden"]?.jsonPrimitive?.booleanOrNull == true,
-            pinned = b["pinned"]?.jsonPrimitive?.booleanOrNull == true,
-            order = b["order"]?.jsonPrimitive?.intOrNull ?: 0,
-            dir = b.str("dir").orEmpty(),
-            sessionId = b.str("sessionId").orEmpty(),
+            sectionId = b.strAny("sectionId", "section_id", "section") ?: "general",
+            hidden = b.boolAny("hidden", "isHidden", "is_hidden") == true,
+            pinned = b.boolAny("pinned", "isPinned", "is_pinned") == true,
+            order = b.intAny("order", "sort", "index") ?: 0,
+            dir = b.strAny("dir", "cwd", "workDir", "work_dir").orEmpty(),
+            sessionId = b.strAny("sessionId", "session_id", "sid").orEmpty(),
             model = BotModeModels.BotModelBinding(
-                provider = mObj?.str("provider").orEmpty(),
-                model = mObj?.str("model").orEmpty(),
-                reasoningEffort = mObj?.str("reasoningEffort").orEmpty(),
+                provider = mObj?.strAny("provider", "providerId", "provider_id").orEmpty(),
+                model = mObj?.strAny("model", "modelId", "model_id", "name").orEmpty(),
+                reasoningEffort = mObj?.strAny("reasoningEffort", "reasoning_effort", "effort").orEmpty(),
             ),
-            approvalPolicy = b.str("approvalPolicy") ?: "ask",
-            running = b["running"]?.jsonPrimitive?.booleanOrNull == true,
-            queued = b["queued"]?.jsonPrimitive?.intOrNull ?: 0,
-            inRoom = b["inRoom"]?.jsonPrimitive?.booleanOrNull == true,
-            activeRoomId = b.str("activeRoomId").orEmpty(),
-            lastTurnAt = b.str("lastTurnAt").orEmpty(),
-            lastReply = b.str("lastReply").orEmpty(),
-            lastError = b.str("lastError").orEmpty(),
+            approvalPolicy = b.strAny("approvalPolicy", "approval_policy") ?: "ask",
+            running = b.boolAny("running", "isRunning", "is_running", "active") == true,
+            queued = b.intAny("queued", "queue", "pending") ?: 0,
+            inRoom = b.boolAny("inRoom", "in_room") == true,
+            activeRoomId = b.strAny("activeRoomId", "active_room_id", "roomId", "room_id").orEmpty(),
+            lastTurnAt = b.strAny("lastTurnAt", "last_turn_at").orEmpty(),
+            lastReply = b.strAny("lastReply", "last_reply", "lastMessage", "last_message").orEmpty(),
+            lastError = b.strAny("lastError", "last_error", "error").orEmpty(),
+        )
+    }
+
+    private fun parseRoomMember(m: JsonObject): BotModeModels.BotRoomMember? {
+        val mid = m.strAny("id", "botId", "bot_id", "memberId", "member_id") ?: return null
+        val mColor = m.strAny("color", "botColor", "bot_color") ?: "#4d6bfe"
+        val mAvatar = parseAvatar(
+            m.objAny("avatar", "avatarConfig", "avatar_config", "profile"),
+            fallbackColor = mColor,
+        )
+        return BotModeModels.BotRoomMember(
+            id = mid,
+            name = m.strAny("name", "botName", "bot_name", "nickname", "displayName", "display_name") ?: mid,
+            role = m.strAny("role", "title").orEmpty(),
+            color = mAvatar?.color?.ifBlank { mColor } ?: mColor,
+            avatar = mAvatar,
+        )
+    }
+
+    private fun parseRoomMessage(item: JsonObject): BotModeModels.BotRoomMessage {
+        // 作者信息可能平铺在消息上，也可能嵌在 author / sender / from 对象里
+        val authorObj = item.objAny("author", "sender", "from", "bot", "member")
+        val tid = item.strAny("id", "messageId", "message_id", "msgId", "msg_id", "key")
+            ?: "msg-${item.hashCode()}"
+        val kindRaw = item.strAny("kind", "type", "role", "senderType", "sender_type")
+            ?: authorObj?.strAny("kind", "type", "role")
+        val botId = item.strAny(
+            "botId", "bot_id", "senderId", "sender_id", "authorId", "author_id",
+            "fromId", "from_id", "memberId", "member_id", "speakerId", "speaker_id",
+        )
+            ?: authorObj?.strAny("id", "botId", "bot_id", "memberId", "member_id")
+            ?: (item["from"] as? JsonPrimitive)?.content
+            ?: (item["author"] as? JsonPrimitive)?.content
+            ?: (item["sender"] as? JsonPrimitive)?.content
+            ?: ""
+        val botName = item.strAny(
+            "botName", "bot_name", "senderName", "sender_name", "authorName", "author_name",
+            "fromName", "from_name", "nickname", "displayName", "display_name", "name",
+        )
+            ?: authorObj?.strAny("name", "botName", "bot_name", "nickname", "displayName", "display_name")
+            ?: ""
+        val color = item.strAny("color", "botColor", "bot_color", "senderColor", "sender_color") ?: "#4d6bfe"
+        val avatar = parseAvatar(
+            item.objAny("avatar", "botAvatar", "bot_avatar")
+                ?: authorObj?.objAny("avatar", "avatarConfig", "avatar_config", "profile"),
+            fallbackColor = color,
+        )
+        return BotModeModels.BotRoomMessage(
+            id = tid,
+            kind = normalizeRoomMessageKind(kindRaw),
+            botId = botId,
+            botName = botName,
+            color = color,
+            text = item.anyText("text", "message", "body", "reply", "content"),
+            at = item.strAny("at", "createdAt", "created_at", "ts", "time", "timestamp").orEmpty(),
+            seq = item.intAny("seq", "sequence", "index", "n") ?: 0,
+            avatar = avatar,
         )
     }
 
     private fun parseRoom(r: JsonObject): BotModeModels.BotRoomInfo? {
-        val id = r.str("id") ?: return null
-        val memberIds = (r["memberIds"] as? JsonArray).orEmpty().mapNotNull { el ->
-            (el as? JsonPrimitive)?.content?.takeIf { it.isNotBlank() }
+        val id = r.strAny("id", "roomId", "room_id") ?: return null
+        val memberIdKeys = arrayOf("id", "botId", "bot_id", "memberId", "member_id")
+        val membersEl = r.arrAny("members", "participants", "roster", "bots")
+        val membersMap = r.objAny("members", "participants", "roster", "bots")
+        val members: List<BotModeModels.BotRoomMember> = buildList {
+            membersEl.orEmpty().forEach { el ->
+                (el as? JsonObject)?.let(::parseRoomMember)?.let { add(it) }
+            }
+            membersMap?.forEach { (key, el) ->
+                val m = el as? JsonObject ?: return@forEach
+                parseRoomMember(withFallbackId(m, "id", key))?.let { add(it) }
+            }
         }
-        val members = (r["members"] as? JsonArray).orEmpty().mapNotNull { el ->
-            val m = el as? JsonObject ?: return@mapNotNull null
-            val mid = m.str("id") ?: return@mapNotNull null
-            val mColor = m.str("color") ?: "#4d6bfe"
-            val mAvatar = parseAvatar(m["avatar"] as? JsonObject, fallbackColor = mColor)
-            BotModeModels.BotRoomMember(
-                id = mid,
-                name = m.str("name") ?: mid,
-                role = m.str("role").orEmpty(),
-                color = mAvatar?.color?.ifBlank { mColor } ?: mColor,
-                avatar = mAvatar,
-            )
-        }
-        val speakingIds = (r["speakingBotIds"] as? JsonArray).orEmpty().mapNotNull { el ->
-            (el as? JsonPrimitive)?.content?.takeIf { it.isNotBlank() }
-        }
-        val transcript = (r["transcript"] as? JsonArray).orEmpty().mapNotNull { el ->
-            val item = el as? JsonObject ?: return@mapNotNull null
-            val tid = item.str("id") ?: "msg-${item.hashCode()}"
-            BotModeModels.BotRoomMessage(
-                id = tid,
-                kind = item.str("kind") ?: "bot",
-                botId = item.str("botId").orEmpty(),
-                botName = item.str("botName").orEmpty(),
-                color = item.str("color") ?: "#4d6bfe",
-                text = item.str("text").orEmpty(),
-                at = item.str("at").orEmpty(),
-                seq = item["seq"]?.jsonPrimitive?.intOrNull ?: 0,
-            )
-        }
+        val memberIds = (r.arrAny("memberIds", "member_ids", "memberIdList", "member_list") ?: membersEl)
+            .stringIdsOrEmpty(*memberIdKeys)
+            .distinct()
+        val speakingIds = r.arrAny(
+            "speakingBotIds", "speaking_bot_ids", "speakingIds", "speaking_ids", "speaking",
+        ).stringIdsOrEmpty(*memberIdKeys).distinct()
+        // 群聊消息正文：transcript 是主字段，其余是不同网关实现的常见别名
+        val transcript = r.arrAny("transcript", "messages", "history", "items", "log", "events")
+            .orEmpty()
+            .mapNotNull { el -> (el as? JsonObject)?.let(::parseRoomMessage) }
         return BotModeModels.BotRoomInfo(
             id = id,
-            name = r.str("name") ?: id,
-            color = r.str("color") ?: "#d97706",
-            purpose = r.str("purpose").orEmpty(),
-            notes = r.str("notes").orEmpty(),
-            workDir = r.str("workDir").orEmpty(),
-            memberIds = memberIds,
+            name = r.strAny("name", "title", "roomName", "room_name") ?: id,
+            color = r.strAny("color", "roomColor", "room_color") ?: "#d97706",
+            purpose = r.strAny("purpose", "goal", "topic", "description").orEmpty(),
+            notes = r.strAny("notes", "note").orEmpty(),
+            workDir = r.strAny("workDir", "work_dir", "cwd", "dir").orEmpty(),
+            memberIds = if (memberIds.isNotEmpty()) memberIds else members.map { it.id },
             members = members,
-            mode = r.str("mode") ?: "auto",
-            leadBotId = r.str("leadBotId").orEmpty(),
-            status = r.str("status") ?: "idle",
-            running = r["running"]?.jsonPrimitive?.booleanOrNull == true,
-            stopping = r["stopping"]?.jsonPrimitive?.booleanOrNull == true,
-            needsYou = r["needsYou"]?.jsonPrimitive?.booleanOrNull == true,
-            pausedReason = r.str("pausedReason").orEmpty(),
-            currentSpeakerId = r.str("currentSpeakerId").orEmpty(),
+            mode = r.strAny("mode", "discussionMode", "discussion_mode") ?: "auto",
+            leadBotId = r.strAny("leadBotId", "lead_bot_id", "lead", "leaderId", "leader_id").orEmpty(),
+            status = r.strAny("status", "phase") ?: "idle",
+            running = r.boolAny("running", "isRunning", "is_running", "active") == true,
+            stopping = r.boolAny("stopping", "isStopping", "is_stopping") == true,
+            needsYou = r.boolAny("needsYou", "needs_you", "needsHuman", "needs_human", "waitingForUser") == true,
+            pausedReason = r.strAny("pausedReason", "paused_reason", "pauseReason").orEmpty(),
+            currentSpeakerId = r.strAny(
+                "currentSpeakerId", "current_speaker_id", "currentSpeaker",
+                "speakerId", "speaker_id", "speaker",
+            ).orEmpty(),
             speakingBotIds = speakingIds,
             transcript = transcript,
-            updatedAt = r.str("updatedAt").orEmpty(),
+            updatedAt = r.strAny("updatedAt", "updated_at", "modifiedAt", "modified_at").orEmpty(),
         )
     }
 
@@ -1288,6 +1428,85 @@ class BotModeClient(private val rpc: DshRpc) {
 
     private fun JsonObject.str(key: String): String? =
         (this[key] as? JsonPrimitive)?.content
+
+    /** 对象映射形态（`{ "<id>": {...} }`）没有显式 id 时，用 map 的 key 补上。 */
+    private fun withFallbackId(obj: JsonObject, idKey: String, fallbackId: String): JsonObject =
+        if (obj.strAny(idKey, "botId", "bot_id", "roomId", "room_id") != null) obj
+        else JsonObject(obj + (idKey to JsonPrimitive(fallbackId)))
+
+    // ---- 字段别名容错：网关侧可能是 camelCase / snake_case / 语义化命名 ----
+
+    private fun JsonObject.strAny(vararg keys: String): String? {
+        for (k in keys) {
+            val v = (this[k] as? JsonPrimitive)?.content?.trim()
+            if (!v.isNullOrBlank()) return v
+        }
+        return null
+    }
+
+    private fun JsonObject.boolAny(vararg keys: String): Boolean? {
+        for (k in keys) {
+            val p = this[k] as? JsonPrimitive ?: continue
+            p.booleanOrNull?.let { return it }
+            when (p.content.trim().lowercase()) {
+                "true", "1", "yes", "on" -> return true
+                "false", "0", "no", "off" -> return false
+            }
+        }
+        return null
+    }
+
+    private fun JsonObject.intAny(vararg keys: String): Int? {
+        for (k in keys) {
+            val p = this[k] as? JsonPrimitive ?: continue
+            p.intOrNull?.let { return it }
+            p.content.trim().toIntOrNull()?.let { return it }
+        }
+        return null
+    }
+
+    private fun JsonObject.objAny(vararg keys: String): JsonObject? {
+        for (k in keys) {
+            (this[k] as? JsonObject)?.let { return it }
+        }
+        return null
+    }
+
+    private fun JsonObject.arrAny(vararg keys: String): JsonArray? {
+        for (k in keys) {
+            (this[k] as? JsonArray)?.let { return it }
+        }
+        return null
+    }
+
+    /** 字符串 id 数组：元素既可能是 `"bot_a"`，也可能是 `{ "id": "bot_a" }`。 */
+    private fun JsonArray.stringIds(vararg idKeys: String): List<String> = mapNotNull { el ->
+        when (el) {
+            is JsonPrimitive -> el.content.takeIf { it.isNotBlank() }
+            is JsonObject -> el.strAny(*idKeys)
+            else -> null
+        }
+    }
+
+    private fun JsonArray?.stringIdsOrEmpty(vararg idKeys: String): List<String> =
+        this?.stringIds(*idKeys).orEmpty()
+
+    /** 消息正文：纯字符串，或 OpenAI 风格的 blocks（`[{type:"text", text:"..."}]`）。 */
+    private fun JsonObject.anyText(vararg keys: String): String {
+        strAny(*keys)?.let { return it }
+        return when (val content = this["content"] ?: this["blocks"]) {
+            is JsonPrimitive -> content.content
+            is JsonArray -> content.joinToString("") { el ->
+                when (el) {
+                    is JsonPrimitive -> el.content
+                    is JsonObject -> el.strAny("text", "content", "value").orEmpty()
+                    else -> ""
+                }
+            }
+            is JsonObject -> content.strAny("text", "content", "value").orEmpty()
+            else -> ""
+        }
+    }
 
     companion object {
         const val DEFAULT_AVATAR_ID = "mochi"

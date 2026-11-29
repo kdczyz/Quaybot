@@ -435,6 +435,100 @@ class BotModeClientTest {
     }
 
     @Test
+    fun `fetchState tolerates snake case aliases map shaped rooms and message level authors`() = runBlocking {
+        val aliasState = """
+            {
+              "ok": true,
+              "state": {
+                "version": 1,
+                "sections": [],
+                "agents": [
+                  {
+                    "bot_id": "b1",
+                    "nickname": "小白",
+                    "role": "研究员",
+                    "bot_color": "#123456",
+                    "avatar_config": { "avatarId": "droid", "color": "#123456" }
+                  }
+                ],
+                "rooms": {
+                  "room-9": {
+                    "room_name": "联调群",
+                    "member_ids": ["b1", "b2"],
+                    "participants": [
+                      { "bot_id": "b2", "nickname": "阿蓝" }
+                    ],
+                    "messages": [
+                      { "message_id": "m1", "role": "user", "content": "开始联调" },
+                      {
+                        "message_id": "m2",
+                        "type": "assistant",
+                        "sender": { "id": "b1", "name": "小白", "avatar": { "avatarId": "ghost" } },
+                        "content": [ { "type": "text", "text": "收到，" }, { "type": "text", "text": "开跑" } ],
+                        "created_at": "2026-11-28T10:00:00Z"
+                      },
+                      { "message_id": "m3", "type": "assistant", "author": "b2", "content": "我也来" }
+                    ],
+                    "running": true,
+                    "speaker": "b1",
+                    "speaking": ["b1", "b2"],
+                    "needs_you": false
+                  }
+                }
+              }
+            }
+        """.trimIndent()
+        val (server, rpc) = startFakeGateway { method, path, _, _, _ ->
+            if (method == "GET" && path == "/botmode/api/state") {
+                Triple(200, mapOf("Content-Type" to "application/json"), aliasState.toByteArray())
+            } else {
+                Triple(404, emptyMap(), ByteArray(0))
+            }
+        }
+        server.use {
+            val snap = BotModeClient(rpc).fetchState().getOrThrow()
+            assertEquals(1, snap.bots.size)
+            assertEquals("b1", snap.bots[0].id)
+            assertEquals("小白", snap.bots[0].name)
+            assertEquals("研究员", snap.bots[0].role)
+            assertEquals("droid", snap.bots[0].avatar?.avatarId)
+
+            assertEquals(1, snap.rooms.size)
+            val room = snap.rooms[0]
+            assertEquals("room-9", room.id)
+            assertEquals("联调群", room.name)
+            assertEquals(listOf("b1", "b2"), room.memberIds)
+            assertEquals("阿蓝", room.members.first().name)
+            assertTrue(room.running)
+            assertEquals("b1", room.currentSpeakerId)
+            assertEquals(listOf("b1", "b2"), room.speakingBotIds)
+
+            assertEquals(3, room.transcript.size)
+            assertEquals("user", room.transcript[0].kind)
+            assertEquals("开始联调", room.transcript[0].text)
+            val botMsg = room.transcript[1]
+            assertEquals("bot", botMsg.kind)
+            assertEquals("b1", botMsg.botId)
+            assertEquals("小白", botMsg.botName)
+            assertEquals("收到，开跑", botMsg.text)
+            assertEquals("ghost", botMsg.avatar?.avatarId)
+            assertEquals("b2", room.transcript[2].botId)
+            assertEquals("我也来", room.transcript[2].text)
+        }
+    }
+
+    @Test
+    fun `room message kinds are normalized from common gateway vocabularies`() {
+        assertEquals("user", normalizeRoomMessageKind("human"))
+        assertEquals("user", normalizeRoomMessageKind("USER"))
+        assertEquals("bot", normalizeRoomMessageKind("assistant"))
+        assertEquals("bot", normalizeRoomMessageKind("agent"))
+        assertEquals("bot", normalizeRoomMessageKind(""))
+        assertEquals("system", normalizeRoomMessageKind("tool"))
+        assertEquals("system", normalizeRoomMessageKind("notice"))
+    }
+
+    @Test
     fun `avatar endpoints parse normalize save randomize and catalog via botmode gateway`() = runBlocking {
         val stateWithAvatars = """
             {

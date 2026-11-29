@@ -40,6 +40,7 @@ class SshTunnelConnector(
 ) {
     private var shell: SshSession? = null
     private var forwarder: LocalForwarder? = null
+    private var streamForwarder: LocalForwarder? = null
     private var endpoint: RemoteDshBootstrap.Endpoint? = null
 
     /** 最近一次操作的诊断信息（原文），供 UI 展示。 */
@@ -186,6 +187,22 @@ class SshTunnelConnector(
             )
         }
         forwarder = fwd
+        // 第二条直通：BotScreen Python 网关（6200）。虚拟屏 WS 流走这条，绕开 DSH web(3080)
+        // —— 3080 的 upgrade 分派会截断 /botmode/api/screen/ws，浏览器本就是直连网关。
+        val sfwd = streamForwarder ?: LocalForwarder.bind(
+            onChannelError = { err ->
+                android.util.Log.w("DshSsh", "stream channel error: ${err.message}")
+                suspectDead = true
+            }
+        ) {
+            LocalForwarder.Target(
+                session = shell ?: throw IllegalStateException("ssh closed"),
+                host = "127.0.0.1",
+                port = BOTSCREEN_GATEWAY_PORT,
+            )
+        }
+        streamForwarder = sfwd
+        onLog("stream tunnel up: 127.0.0.1:${sfwd.port} -> 127.0.0.1:$BOTSCREEN_GATEWAY_PORT")
         if (lanBridgeEnabled) setupLanBridge(s, host, ep.port, onLog)
         onLog("tunnel up: 127.0.0.1:${fwd.port} -> ${ep.authority} (via ssh $host)")
         fwd.port to ep.port
@@ -709,6 +726,8 @@ class SshTunnelConnector(
     }
 
     fun close() {
+        streamForwarder?.close()
+        streamForwarder = null
         forwarder?.close()
         forwarder = null
         shell?.disconnect()
@@ -716,8 +735,14 @@ class SshTunnelConnector(
         endpoint = null
     }
 
+    /** 虚拟屏流直通端口（→ 远端 BotScreen 网关 6200）；隧道未建立时为 null。 */
+    fun streamPort(): Int? = streamForwarder?.port
+
     private companion object {
         /** 我们托管的实例日志（与 RemoteDshBootstrap.STATE_DIR 对应） */
         const val STATE_DIR_LOG = "\$HOME/.dsh-app-remote/web.log"
+
+        /** BotScreen Python 网关默认端口（虚拟屏 WS 直通目标，绕开 DSH web 3080）。 */
+        const val BOTSCREEN_GATEWAY_PORT = 6200
     }
 }

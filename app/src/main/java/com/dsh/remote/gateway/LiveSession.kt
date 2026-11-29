@@ -75,6 +75,11 @@ class LiveSession(
     private val refreshLink: (suspend () -> Boolean)? = null,
     /** 仅对显式勾选自签证书的网关放松 TLS 校验（默认关闭）。 */
     private val allowInsecureTls: Boolean = false,
+    /**
+     * 一条 prompt 判明“服务端并没有执行它”（排队项被丢弃 / 迟迟没有回执）时回调（原文, 原因）。
+     * 由 GatewayViewModel 把原文回填输入框：聊天流里那条假气泡会被撤下，用户一键重发即可。
+     */
+    private val onOrphanedDraft: ((String, String) -> Unit)? = null,
 ) {
     private val scopeErrorHandler = CoroutineExceptionHandler { _, e ->
         if (e !is CancellationException) {
@@ -84,6 +89,24 @@ class LiveSession(
     val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO + scopeErrorHandler)
     lateinit var mux: DshMux
     lateinit var rpc: DshRpc
+
+    /**
+     * 虚拟屏流入口，跟随添加主机时选择的连接方式：
+     * - SSH 托管：隧道第二条 forward 直通 BotScreen 网关（127.0.0.1:6200），不走 DSH web 3080；
+     * - 网关连接：用添加时填写的网关地址 + `/gw/` 前缀（中继直通同一网关）。
+     * 两条都是浏览器同款 `/ws/screens/{bot}/stream?bin=1`（DSH1 脏块 + 同链上行）。
+     */
+    fun screenStreamUrl(botId: String): String {
+        val qBot = java.net.URLEncoder.encode(botId, "UTF-8")
+        val path = "/ws/screens/$qBot/stream?bin=1&fmt=webp"
+        val port = tunnel?.streamPort()
+        return when {
+            port != null && port > 0 -> "ws://127.0.0.1:$port$path"
+            baseUrl != null -> rpc.wsUrl("/gw$path")
+            // 兜底：既没有隧道直通也不是网关直连（旧式 SSH→3080 代理口，upgrade 会被截断）
+            else -> rpc.wsUrl("/botmode/api/screen/ws?botId=$qBot&fmt=webp")
+        }
+    }
 
     private val _status = MutableStateFlow("connecting")
     val status: StateFlow<String> = _status
@@ -299,8 +322,21 @@ class LiveSession(
         var failed: String? = null,
         /** session/prompt 的 requestId；服务端以 source.rpcId 原样回灌，用于精确配对。 */
         val requestId: String = "",
+        /**
+         * 服务端 `inbox` 投影里真的见过这条。只有“见过又被移除”才说明排队项被服务端丢弃；
+         * 没见过则是还没到账（可能在传输路上），两种情况的收尾方式不同。
+         */
+        var seenInQueue: Boolean = false,
+        /** 已判定服务端不会执行这条：聊天流撤下、原文回填输入框（服务端没有这条，重发不会重复）。 */
+        var orphaned: Boolean = false,
     )
     private val optimistic = java.util.concurrent.CopyOnWriteArrayList<Optimistic>()
+
+    /** 正在复核（transcript + inbox 双重确认）的 requestId，避免投影刷新与看门狗重复开协程。 */
+    private val verifyingOrphans = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+
+    /** 用户自己在 QueueDock 里“移除”掉的 requestId：撤下乐观项时不要再回填原文打扰他。 */
+    private val userRemovedRequests = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
 
     /** transcript 行 + 乐观行合并成 UI 看到的最终列表。 */
     fun mergedItems(): List<ChatTranscript.ChatItem> {
@@ -314,12 +350,25 @@ class LiveSession(
         // 已被 Host 收进排队收件箱（inbox）的同一条消息：它在 QueueDock 里有一条状态行，
         // 聊天流里不该再画一个气泡，否则用户看到的就是「一次发送、两条内容」。
         val queuedRpcIds = projectedInboxItems.mapNotNullTo(HashSet()) { it.requestId }
+        // 本地队列占位（还没被服务端 inbox 投影确认的那几百毫秒）：同样交给 QueueDock 表示。
+        val pendingRpcIds = HashSet<String>()
+        for (p in pendingQueueSubmissions) {
+            val rid = p.requestId ?: continue
+            if (rid.isNotEmpty()) pendingRpcIds.add(rid)
+        }
         // 乐观 User 气泡：紧跟在最后一条真实 User 之后（视觉上就是“刚发出去的最后一句”）
         val extra = optimistic.mapNotNull { o ->
-            if (shouldSuppressOptimistic(o.failed, o.requestId, confirmedRpcIds)) {
-                return@mapNotNull null
-            }
-            if (o.failed == null && o.requestId.isNotBlank() && o.requestId in queuedRpcIds) {
+            // 已判定服务端不会执行（孤儿）→ 撤下气泡，原文已回填输入框；
+            // 已回灌成真实行 / 仍在 inbox 或本地队列里 → 交给聊天流或 QueueDock 表示，不重复画气泡。
+            if (shouldHideOptimistic(
+                    failed = o.failed,
+                    orphaned = o.orphaned,
+                    requestId = o.requestId,
+                    confirmedRpcIds = confirmedRpcIds,
+                    queuedRpcIds = queuedRpcIds,
+                    pendingIds = pendingRpcIds,
+                )
+            ) {
                 return@mapNotNull null
             }
             if (o.failed != null) {
@@ -399,6 +448,124 @@ class LiveSession(
             }
         }
         if (changed) emitItemsChanged(force = true)
+    }
+
+    /** transcript 里是否已有这条 requestId 的真实 user 行（只有被 claim 之后才会有）。 */
+    private fun isPromptConfirmed(requestId: String): Boolean =
+        requestId.isNotBlank() &&
+            transcript.items().any { it.rpcId.isNotEmpty() && it.rpcId == requestId }
+
+    /**
+     * 同 [refreshProjections]，但把“这次刷新到底成没成功”返回给调用方。
+     * 对账时绝不能把网络失败当成“服务端没有这条消息”，否则一次抖动就会白白撤掉用户的消息。
+     */
+    private suspend fun refreshProjectionsChecked(): Boolean {
+        if (sessionId.isBlank() || !::rpc.isInitialized) return false
+        return runCatching {
+            val v = rpc.call("session/projections", buildJsonObject {
+                put("request", buildJsonObject { put("sessionId", sessionId) })
+            })
+            val values = v["values"] as? JsonObject ?: return@runCatching false
+            applyProjectionValues(values, partial = false)
+            true
+        }.getOrDefault(false)
+    }
+
+    /**
+     * 复核“这条 prompt 服务端到底执行没执行”。
+     * claim（把 inbox 项搬进 transcript）与 inbox 投影刷新是两条通道，事件可能乱序到达：
+     * 只看一次容易把“刚被 claim”误判成“被丢弃”，所以刷新投影 + 等一小段再各确认一次。
+     * @return true 表示仍在排队（inbox 里还有 / 无法证明服务端没有它），调用方不要当成丢弃。
+     */
+    private suspend fun promptStillPending(requestId: String): Boolean {
+        if (isPromptConfirmed(requestId)) return false
+        val refreshed = refreshProjectionsChecked()
+        if (isPromptConfirmed(requestId)) return false
+        if (projectedInboxItems.any { it.requestId == requestId }) return true
+        // 投影没刷成功 → 证明不了“服务端没有这条”，按仍在排队处理，绝不能误撤用户的消息。
+        if (!refreshed) return true
+        kotlinx.coroutines.delay(700)
+        if (isPromptConfirmed(requestId)) return false
+        return projectedInboxItems.any { it.requestId == requestId }
+    }
+
+    /**
+     * 判定服务端不会执行这条 prompt：撤下聊天流里的假气泡、清掉本地队列占位，原文交回输入框。
+     * 服务端并没有这条消息（既无 user/message，也不在 inbox），所以重发不会造成重复。
+     */
+    private fun markOrphaned(requestId: String, localKey: String, reason: String) {
+        if (isPromptConfirmed(requestId)) return
+        val o = optimistic.firstOrNull { it.localKey == localKey }?.takeIf { !it.orphaned } ?: return
+        o.orphaned = true
+        optimistic.remove(o)
+        pendingQueueSubmissions.removeAll { it.requestId == requestId }
+        publishQueue()
+        emitItemsChanged(force = true)
+        // 用户自己移除的排队项：撤掉乐观项即可，不再把原文塞回输入框打扰他。
+        if (userRemovedRequests.remove(requestId)) return
+        onOrphanedDraft?.invoke(o.text, reason)
+    }
+
+    /**
+     * 用服务端 `inbox` 投影校正乐观发送层。
+     * 出现在 next-turn / next-step → 记为“已被服务端收下”（聊天流里由 QueueDock 代表，不重复画气泡）；
+     * 曾经收下、这次却不在、transcript 里也没有 → 复核后判定排队项被服务端丢弃。
+     * 这是那次「排队项被取消式移除」事故的正面修复：不靠猜，用投影对账。
+     */
+    private fun reconcileOptimisticWithInbox(admitted: Set<String>) {
+        if (optimistic.isEmpty()) return
+        for (o in optimistic) {
+            if (o.orphaned || o.failed != null || o.requestId.isBlank()) continue
+            if (o.requestId in admitted) {
+                o.seenInQueue = true
+                continue
+            }
+            if (!o.seenInQueue) continue
+            if (isPromptConfirmed(o.requestId)) continue
+            if (!verifyingOrphans.add(o.requestId)) continue
+            scope.launch {
+                try {
+                    if (!promptStillPending(o.requestId)) {
+                        markOrphaned(o.requestId, o.localKey, "排队消息未被执行")
+                    }
+                } finally {
+                    verifyingOrphans.remove(o.requestId)
+                }
+            }
+        }
+    }
+
+    /**
+     * 发送后看门狗：把“发出去了但其实没生效”的乐观气泡收干净。
+     * 三种结局：进了 inbox（正常排队，继续等）/ 回灌成 user/message（正常结束）/ 两者皆无（孤儿）。
+     * 进过队列又被移除的第 6 秒就处理，最迟 30 秒兜底，不会再永久挂一条假消息。
+     */
+    private suspend fun watchOptimistic(requestId: String, localKey: String) {
+        for (step in 0 until 3) {
+            kotlinx.coroutines.delay(if (step == 0) 6_000L else 8_000L)
+            val o = optimistic.firstOrNull { it.localKey == localKey } ?: return
+            if (o.failed != null || o.orphaned) return
+            if (isPromptConfirmed(requestId)) return
+            if (projectedInboxItems.any { it.requestId == requestId }) {
+                o.seenInQueue = true
+                continue
+            }
+            if (o.seenInQueue) {
+                if (!promptStillPending(requestId)) {
+                    markOrphaned(requestId, localKey, "排队消息未被执行")
+                }
+                return
+            }
+        }
+        val o = optimistic.firstOrNull { it.localKey == localKey } ?: return
+        if (o.failed != null || o.orphaned || isPromptConfirmed(requestId)) return
+        if (projectedInboxItems.any { it.requestId == requestId }) {
+            o.seenInQueue = true
+            return
+        }
+        if (!promptStillPending(requestId)) {
+            markOrphaned(requestId, localKey, "发送未确认")
+        }
     }
 
     // 兼容旧 UI 的流（reducer 切换完成后可删）：只发一个轻量信号
@@ -658,6 +825,8 @@ class LiveSession(
                 pendingQueueSubmissions.removeAll { it.requestId in admittedIds }
             }
             publishQueue()
+            // 对账乐观发送层：进了 inbox 记为排队中；曾经在、现在没了且 transcript 里也没有 → 判定被丢弃。
+            reconcileOptimisticWithInbox(admittedIds)
         }
         (values["permissions"] as? JsonObject)?.get("currentValue")
             ?.let { runCatching { it.jsonPrimitive.content }.getOrNull() }
@@ -4403,12 +4572,12 @@ class LiveSession(
                 )
             )
             publishQueue()
-        } else {
-            // 携带 requestId：服务端以 source.rpcId 原样回灌，快照/增量两条路径都能精确配对，
-            // 避免网关卡顿重连时乐观气泡与真实消息重叠成双份。
-            optimistic.add(Optimistic(localKey, text, images.size, files.size, requestId = id))
-            emitItemsChanged(force = true)
         }
+        // 无论忙/闲都登记乐观项：忙时它被 QueueDock / inbox 抑制、不画气泡，
+        // 但它同时是「服务端到底收没收下这条」的追踪锚点 —— 排队项被服务端静默丢弃时，
+        // 靠它把假气泡撤下、把原文回填输入框，而不是永久挂在聊天流末尾。
+        optimistic.add(Optimistic(localKey, text, images.size, files.size, requestId = id))
+        if (!isBusy) emitItemsChanged(force = true)
 
         if (boundSessionId.isBlank()) {
             val opened = openSession(null, clearOptimistic = false)
@@ -4495,6 +4664,9 @@ class LiveSession(
                 }
             }
         }
+        // 看门狗：盯住这条 prompt 的最终归属（进了 inbox / 回灌成 user/message / 两者都没有）。
+        // “两者都没有”说明服务端并不存在这条消息 —— 撤掉假气泡并把原文交回输入框，用户一键重发即可。
+        scope.launch { watchOptimistic(id, localKey) }
         return id
     }
 
@@ -4521,6 +4693,16 @@ class LiveSession(
             "remove" -> buildJsonObject { put("kind", "remove") }
             "steer" -> buildJsonObject { put("kind", "steer") }
             else -> return@withContext Result.failure(IllegalArgumentException("未知队列动作：$kind"))
+        }
+        // 用户主动移除：记下 requestId，撤下乐观项时不要回填原文；同时立刻从聊天流撤掉（不等对账）。
+        if (kind == "remove") {
+            val reqId = projectedInboxItems.firstOrNull { it.id == itemId }?.requestId
+                ?: pendingQueueSubmissions.firstOrNull { it.id == itemId }?.requestId
+            if (!reqId.isNullOrBlank()) {
+                userRemovedRequests.add(reqId)
+                optimistic.removeAll { it.requestId == reqId && it.failed == null }
+                emitItemsChanged(force = true)
+            }
         }
         val res = runCatching {
             rpc.call("session/updateQueue", buildJsonObject {
@@ -5386,6 +5568,28 @@ class LiveSession(
             requestId: String,
             confirmedRpcIds: Set<String>,
         ): Boolean = failed == null && requestId.isNotBlank() && requestId in confirmedRpcIds
+
+        /**
+         * 乐观气泡是否该从聊天流里隐藏（不代表这条消息不存在，只代表“不该由聊天流画它”）。
+         * 四类互斥来源：孤儿（服务端没有这条，原文已回填输入框）/ 已回灌真实行 /
+         * 仍在服务端 inbox / 仍在本地队列占位。失败提示（failed）始终保留，方便用户重试。
+         */
+        internal fun shouldHideOptimistic(
+            failed: String?,
+            orphaned: Boolean,
+            requestId: String,
+            confirmedRpcIds: Set<String>,
+            queuedRpcIds: Set<String>,
+            pendingIds: Set<String>,
+        ): Boolean {
+            if (orphaned) return true
+            if (failed == null && requestId.isNotBlank()) {
+                if (requestId in confirmedRpcIds) return true
+                if (requestId in queuedRpcIds) return true
+                if (requestId in pendingIds) return true
+            }
+            return false
+        }
 
         /** 工作区三种默认权限预设（简体中文）。 */
         val defaultPermissionOptions: List<PermissionOption> = listOf(

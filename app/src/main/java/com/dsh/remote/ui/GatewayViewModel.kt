@@ -47,6 +47,7 @@ import com.dsh.remote.ui.screens.chat.ChatMode
 import com.dsh.remote.ui.screens.chat.PendingComposerAttachment
 import com.dsh.remote.ui.screens.chat.SlashDispatch
 import com.dsh.remote.ui.screens.chat.SlashRoute
+import com.dsh.remote.ui.screens.chat.enrichMembers
 import com.dsh.remote.ui.screens.chat.toAvatarConfig
 import com.dsh.remote.ui.screens.chat.toPrefs
 import kotlinx.coroutines.Dispatchers
@@ -59,6 +60,7 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import kotlinx.coroutines.sync.Mutex
@@ -517,6 +519,19 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
                 live = LiveSession(
                     entry.id, localPort, hostHeader, cookieJar, tunnel, baseUrl, sessionCache,
                     allowInsecureTls = entry.allowInsecureTls,
+                    // 排队项被服务端丢弃 / 发送迟迟没有回执：聊天流里那条假气泡已撤下，
+                    // 这里把原文交回输入框，用户回车即可重发（服务端并没有这条消息，不会重复）。
+                    onOrphanedDraft = { text, reason ->
+                        viewModelScope.launch(Dispatchers.Main) {
+                            if (_composerDraft.value.isNullOrBlank()) {
+                                _composerDraft.value = text
+                                actionMessage = "$reason，原文已放回输入框"
+                            } else {
+                                actionMessage = "$reason（原文：${text.take(20)}${if (text.length > 20) "…" else ""}）"
+                            }
+                            actionUndo = null
+                        }
+                    },
                     refreshLink = refreshLink@{
                         when (entry.kind) {
                             ConnectionKind.SSH -> {
@@ -3194,14 +3209,20 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
     }
     private var botModePollJob: Job? = null
     private var botPluginProbeJob: Job? = null
+    /** 上次从 `/botmode/api/avatar` 同步形象的时间戳（ms），轮询里按分钟级节流。 */
+    private var lastBotAvatarSyncAt = 0L
     private var lastHarnessSessionId: String? = null
     private var botClientCache: Pair<LiveSession, BotModeClient>? = null
 
     private fun botClient(): BotModeClient? {
         val live = activeLive ?: return null
         val cached = botClientCache
-        if (cached != null && cached.first === live) return cached.second
+        if (cached != null && cached.first === live) {
+            cached.second.streamUrlProvider = { id -> live.screenStreamUrl(id) }
+            return cached.second
+        }
         val created = BotModeClient(live.rpc)
+        created.streamUrlProvider = { id -> live.screenStreamUrl(id) }
         botClientCache = live to created
         return created
     }
@@ -3230,6 +3251,7 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
         botScreenError = null
         lastHarnessSessionId = null
         botClientCache = null
+        lastBotAvatarSyncAt = 0L
     }
 
     fun activeBot(): BotModeModels.BotInfo? {
@@ -3261,6 +3283,7 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
             refreshBotMode(autoOpenFirstBot = true)
             refreshBotModels(force = false)
             refreshBotAvatarCatalog()
+            refreshBotAvatars()
             refreshBotArtifacts()
         } else {
             selectedMode = ChatMode.HARNESS
@@ -3301,14 +3324,10 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
                 }
             }
         }
-        val avatarByBotId = hydratedBots.associate { it.id to it.avatar }
+        // 群聊成员补全：网关可能只给 memberIds 或 members 缺 avatar，用 BOT 名单 + 本地缓存补齐，
+        // 保证消息列表里每条 BOT 回复都能显示头像与名字（见 BotRoomTranscriptView）。
         val hydratedRooms = snap.rooms.map { r ->
-            r.copy(
-                members = r.members.map { m ->
-                    val av = m.avatar ?: avatarByBotId[m.id] ?: perBotAvatarStore.load(m.id)?.toAvatarConfig()
-                    if (av != null) m.copy(avatar = av, color = av.color) else m
-                },
-            )
+            r.enrichMembers(hydratedBots) { id -> perBotAvatarStore.load(id) }
         }
         botModeState = snap.copy(bots = hydratedBots, rooms = hydratedRooms)
         if (snap.artifacts.isNotEmpty()) {
@@ -3341,6 +3360,14 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
                                     }
                                 }
                             }
+                        }
+                    }
+                    // 形象独立接口兜底同步：state 里没带 avatar 或新加 BOT 时，靠它补齐群聊/单聊头像
+                    val now = System.currentTimeMillis()
+                    if (now - lastBotAvatarSyncAt >= 60_000L) {
+                        lastBotAvatarSyncAt = now
+                        client.fetchAvatars().onSuccess { avatarMap ->
+                            withContext(Dispatchers.Main) { mergeBotAvatars(avatarMap) }
                         }
                     }
                 }
@@ -3581,24 +3608,34 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch(Dispatchers.IO) {
             client.fetchAvatars().onSuccess { avatarMap ->
                 withContext(Dispatchers.Main) {
-                    val cur = botModeState ?: return@withContext
-                    botModeState = cur.copy(
-                        bots = cur.bots.map { b ->
-                            val av = avatarMap[b.id] ?: return@map b
-                            b.copy(avatar = av, color = av.color.ifBlank { b.color })
-                        },
-                        rooms = cur.rooms.map { r ->
-                            r.copy(
-                                members = r.members.map { m ->
-                                    val av = avatarMap[m.id] ?: return@map m
-                                    m.copy(avatar = av, color = av.color.ifBlank { m.color })
-                                },
-                            )
-                        },
-                    )
+                    mergeBotAvatars(avatarMap)
                 }
             }
         }
+    }
+
+    /**
+     * 把 `/botmode/api/avatar` 拉到的按 botId 形象表合并进当前快照：
+     * 网关把形象放在独立接口（而不是 `state.bots[].avatar` / `state.rooms[].members[].avatar`）时，
+     * 群聊消息也能拿到正确头像。
+     */
+    private fun mergeBotAvatars(avatarMap: Map<String, BotModeModels.BotAvatarConfig>) {
+        if (avatarMap.isEmpty()) return
+        val cur = botModeState ?: return
+        botModeState = cur.copy(
+            bots = cur.bots.map { b ->
+                val av = avatarMap[b.id] ?: return@map b
+                b.copy(avatar = av, color = av.color.ifBlank { b.color })
+            },
+            rooms = cur.rooms.map { r ->
+                val members = r.members.map { m ->
+                    val av = avatarMap[m.id] ?: return@map m
+                    m.copy(avatar = av, color = av.color.ifBlank { m.color })
+                }
+                // 只补成员形象；成员缺失 / 名字为空仍交给 enrichMembers 在下次快照应用时处理
+                r.copy(members = members)
+            },
+        )
     }
 
     private fun patchLocalBotAvatar(botId: String, avatar: BotModeModels.BotAvatarConfig) {
@@ -4005,13 +4042,58 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
         return client.screenPreview(botId, cached)
     }
 
+    /** 打开虚拟屏脏块增量流；返回的是长驻响应，调用方读完必须 close。 */
+    suspend fun openBotTileStream(botId: String): okhttp3.Response? {
+        val client = botClient() ?: return null
+        return client.screenTileStream(botId)
+    }
+
     /** 统一经由网关系统信息接口获取宿主机实时硬件状态（CPU / 内存 / 磁盘 / 启动时间）。 */
     suspend fun fetchGatewaySystemStats(diskPath: String? = null): Result<com.dsh.remote.ui.screens.chat.DeviceSystemStats> {
         val client = botClient() ?: return Result.failure(IllegalStateException("未连接网关"))
         return client.fetchSystemInfo(diskPath)
     }
 
+    /** 到网关的纯网络往返延迟（毫秒），失败返回 null。 */
+    suspend fun pingGateway(): Long? {
+        val client = botClient() ?: return null
+        return client.pingGateway()
+    }
+
+    /** 当前虚拟屏 WS 双向流（画面下行 + 输入上行同一条连接）。 */
+    @Volatile private var screenWsStream: com.dsh.remote.gateway.ScreenWsStream? = null
+
+    /**
+     * 打开虚拟屏 WS 流；成功回调逐帧 [onFrame]。会先关闭上一条，避免重连叠加。
+     * 返回 null 表示尚未连接网关。
+     */
+    fun openBotScreenWs(
+        botId: String,
+        onFrame: (com.dsh.remote.gateway.Dsh1.Frame) -> Unit,
+        onState: (Boolean) -> Unit = {},
+        onError: (String) -> Unit = {},
+    ): Boolean {
+        val client = botClient() ?: return false
+        if (botId.isBlank()) return false
+        closeBotScreenWs()
+        screenWsStream = client.openScreenWs(botId, onFrame, onState, onError)
+        return true
+    }
+
+    fun closeBotScreenWs() {
+        screenWsStream?.close()
+        screenWsStream = null
+    }
+
+    /** 优先经 WS 上行输入（跟手）；WS 不可用时回退 HTTP POST。 */
     fun sendBotScreenInput(botId: String, input: JsonObject) {
+        val ws = screenWsStream
+        if (ws != null) {
+            // 原样透传输入 JSON（服务端 screen.human_input 解析），无需在客户端逐字段拆类型。
+            val kind = (input["kind"] as? JsonPrimitive)?.content ?: ""
+            ws.sendRaw(input.toString(), overwriteMove = kind == "move" || kind == "move_batch")
+            return
+        }
         val client = botClient() ?: return
         viewModelScope.launch(Dispatchers.IO) {
             client.screenHumanInput(botId, input).onFailure { err ->
