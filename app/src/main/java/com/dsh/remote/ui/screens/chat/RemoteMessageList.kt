@@ -85,6 +85,7 @@ import com.dsh.remote.gateway.ChatTranscript
 import com.dsh.remote.gateway.DshCards
 import com.dsh.remote.gateway.DshDeliverables
 import com.dsh.remote.gateway.LiveSession
+import com.dsh.remote.gateway.VaultClient
 import com.dsh.remote.ui.md.MarkdownBody
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
@@ -347,6 +348,7 @@ private fun RemoteMessageListContent(
             questions = roomQuestions,
             light = light,
             contentPadding = contentPadding,
+            vaultRpc = live.rpc,
             modifier = modifier,
             onDecideScreenHelp = onDecideBotScreenHelp,
             onDecideApproval = onDecideBotApproval,
@@ -1639,6 +1641,7 @@ private fun BotRoomTranscriptView(
     questions: List<com.dsh.remote.gateway.BotModeModels.BotQuestion>,
     light: Boolean,
     contentPadding: PaddingValues,
+    vaultRpc: com.dsh.remote.net.DshRpc? = null,
     modifier: Modifier = Modifier,
     onDecideScreenHelp: (helpId: String, decision: String, note: String) -> Unit,
     onDecideApproval: (approvalId: String, decision: String) -> Unit,
@@ -1823,9 +1826,18 @@ private fun BotRoomTranscriptView(
                             }
                             Spacer(Modifier.height(5.dp))
                             // 正文与名字左缘对齐（30dp 头像 + 8dp 间距），像群聊里的一条条 BOT 发言
+                            val vaultCards = remember(msg.text) { VaultClient.markersIn(msg.text) }
+                            val bodyText = remember(msg.text) { VaultClient.stripMarkers(msg.text) }
                             Box(Modifier.padding(start = 38.dp)) {
-                                SelectionContainer {
-                                    MarkdownBody(md = msg.text)
+                                Column {
+                                    if (bodyText.isNotBlank()) {
+                                        SelectionContainer {
+                                            MarkdownBody(md = bodyText)
+                                        }
+                                    }
+                                    vaultCards.forEach { cardId ->
+                                        VaultCardView(rpc = vaultRpc, cardId = cardId, light = light)
+                                    }
                                 }
                             }
                         }

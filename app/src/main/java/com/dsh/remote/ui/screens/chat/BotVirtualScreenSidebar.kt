@@ -42,7 +42,6 @@ import androidx.compose.material.icons.filled.Archive
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.DesktopWindows
 import androidx.compose.material.icons.filled.Fullscreen
-import androidx.compose.material.icons.filled.Keyboard
 import androidx.compose.material.icons.filled.MoreHoriz
 import androidx.compose.material.icons.filled.PanTool
 import androidx.compose.material.icons.filled.PlayArrow
@@ -50,17 +49,13 @@ import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.ScreenRotation
 import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.filled.Terminal
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -117,14 +112,9 @@ import kotlin.math.abs
 import kotlin.math.hypot
 import androidx.compose.foundation.border
 import androidx.compose.foundation.text.BasicTextField
-import androidx.compose.foundation.text.KeyboardActions
-import androidx.compose.foundation.text.KeyboardOptions
-import androidx.compose.ui.focus.FocusRequester
-import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.FilterQuality
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.text.TextStyle
-import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
 import kotlin.math.roundToInt
@@ -1154,48 +1144,6 @@ private fun BotScreenFullscreenDialog(
     var pointerVisual by remember { mutableStateOf(PointerVisualState.IDLE) }
     var hintToast by remember { mutableStateOf<String?>(null) }
     var moreMenuExpanded by remember { mutableStateOf(false) }
-    var showTextInputDialog by remember { mutableStateOf(false) }
-    var textInputDraft by remember { mutableStateOf("") }
-    // 实时键盘：记录已上屏的文本基线，输入框每次变化只把差分打到远端，
-    // 不再需要「发送」——点输入框弹键盘，边打边上屏。
-    var syncedTextDraft by remember { mutableStateOf("") }
-
-    fun liveSendText(next: String) {
-        val prev = syncedTextDraft
-        if (next == prev) {
-            textInputDraft = next
-            return
-        }
-        var i = 0
-        val max = minOf(prev.length, next.length)
-        while (i < max && prev[i] == next[i]) i += 1
-        val removed = prev.length - i
-        val added = next.substring(i)
-        repeat(removed.coerceIn(0, 32)) {
-            onSendInput(buildJsonObject {
-                put("kind", "key")
-                put("combo", "BackSpace")
-            })
-        }
-        if (added.isNotEmpty()) {
-            onSendInput(buildJsonObject {
-                put("kind", "type")
-                put("text", added)
-                put("press_enter", false)
-            })
-        }
-        syncedTextDraft = next
-        textInputDraft = next
-    }
-
-    fun liveSendReturn() {
-        onSendInput(buildJsonObject {
-            put("kind", "key")
-            put("combo", "Return")
-        })
-        textInputDraft = ""
-        syncedTextDraft = ""
-    }
 
     LaunchedEffect(hintToast) {
         if (hintToast != null) {
@@ -1858,15 +1806,6 @@ private fun BotScreenFullscreenDialog(
                                 containerColor = SurfaceWhite,
                             ) {
                                 DropdownMenuItem(
-                                    text = { Text("实时键盘输入", color = TextWhite, fontSize = 13.sp) },
-                                    leadingIcon = { Icon(Icons.Filled.Keyboard, contentDescription = null, tint = LinkBlue, modifier = Modifier.size(18.dp)) },
-                                    enabled = takenOver && isRunning && !isFrozen,
-                                    onClick = {
-                                        moreMenuExpanded = false
-                                        showTextInputDialog = true
-                                    },
-                                )
-                                DropdownMenuItem(
                                     text = { Text("打开终端", color = TextWhite, fontSize = 13.sp) },
                                     leadingIcon = { Icon(Icons.Filled.Terminal, contentDescription = null, tint = TextWhite, modifier = Modifier.size(18.dp)) },
                                     enabled = isRunning && !isFrozen,
@@ -1927,67 +1866,6 @@ private fun BotScreenFullscreenDialog(
         }
     }
 
-    if (showTextInputDialog) {
-        val inputFocus = remember { FocusRequester() }
-        LaunchedEffect(Unit) {
-            delay(140)
-            runCatching { inputFocus.requestFocus() }
-        }
-        AlertDialog(
-            onDismissRequest = {
-                showTextInputDialog = false
-                textInputDraft = ""
-                syncedTextDraft = ""
-            },
-            containerColor = SurfaceWhite,
-            titleContentColor = TextWhite,
-            textContentColor = TextWhite,
-            title = { Text("实时键盘输入", fontSize = 15.5.sp, fontWeight = FontWeight.SemiBold) },
-            text = {
-                Column {
-                    OutlinedTextField(
-                        value = textInputDraft,
-                        onValueChange = { liveSendText(it) },
-                        singleLine = true,
-                        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
-                        keyboardActions = KeyboardActions(onSend = { liveSendReturn() }),
-                        placeholder = { Text("点这里弹键盘，边打边实时上屏…", color = TextGray, fontSize = 13.sp) },
-                        colors = OutlinedTextFieldDefaults.colors(
-                            focusedTextColor = TextWhite,
-                            unfocusedTextColor = TextWhite,
-                            focusedBorderColor = LinkBlue,
-                            unfocusedBorderColor = BorderLight,
-                        ),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .focusRequester(inputFocus),
-                    )
-                    Spacer(Modifier.height(6.dp))
-                    Text(
-                        "无需发送：每敲一个字符立即上屏；按键盘回车键 = Return。",
-                        color = TextGray,
-                        fontSize = 11.5.sp,
-                    )
-                }
-            },
-            confirmButton = {
-                TextButton(onClick = { liveSendReturn() }) {
-                    Text("回车", color = LinkBlue, fontWeight = FontWeight.SemiBold)
-                }
-            },
-            dismissButton = {
-                TextButton(
-                    onClick = {
-                        showTextInputDialog = false
-                        textInputDraft = ""
-                        syncedTextDraft = ""
-                    },
-                ) {
-                    Text("完成", color = TextGray)
-                }
-            },
-        )
-    }
 }
 
 /**
