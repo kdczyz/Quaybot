@@ -6,6 +6,8 @@ import android.content.ContextWrapper
 import android.content.pm.ActivityInfo
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.view.KeyEvent as AndroidKeyEvent
+import android.view.WindowManager
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -27,6 +29,8 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -42,6 +46,9 @@ import androidx.compose.material.icons.filled.Archive
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.DesktopWindows
 import androidx.compose.material.icons.filled.Fullscreen
+import androidx.compose.material.icons.filled.Keyboard
+import androidx.compose.material.icons.filled.KeyboardArrowDown
+import androidx.compose.material.icons.filled.KeyboardHide
 import androidx.compose.material.icons.filled.MoreHoriz
 import androidx.compose.material.icons.filled.PanTool
 import androidx.compose.material.icons.filled.PlayArrow
@@ -71,6 +78,11 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
@@ -84,8 +96,13 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -112,6 +129,7 @@ import kotlin.math.abs
 import kotlin.math.hypot
 import androidx.compose.foundation.border
 import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.ui.graphics.FilterQuality
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.text.TextStyle
@@ -1159,6 +1177,110 @@ private fun BotScreenFullscreenDialog(
     var hintToast by remember { mutableStateOf<String?>(null) }
     var moreMenuExpanded by remember { mutableStateOf(false) }
 
+    // —— 控制层自动隐藏：展开全屏后默认 5 秒收起，只留一枚小把手，不长期压住画面 ——
+    var controlsVisible by remember { mutableStateOf(true) }
+    var controlsTick by remember { mutableIntStateOf(0) }
+
+    // —— 键盘直连：手机软键盘的输入实时进画面，不再「先输入到卡片再点发送」 ——
+    var keyboardMode by remember { mutableStateOf(false) }
+    var ctrlArmed by remember { mutableStateOf(false) }
+    val keyboardFocus = remember { FocusRequester() }
+    val softKeyboard = LocalSoftwareKeyboardController.current
+    /** 隐藏输入框的当前值（承载 IME 组词状态，绝不在屏幕上显示） */
+    var directField by remember { mutableStateOf(TextFieldValue("")) }
+    /** 已经同步到远端的文本，用于 diff 出「这次该退格几次、该输入什么」 */
+    var directSynced by remember { mutableStateOf("") }
+
+    fun pokeControls() {
+        controlsVisible = true
+        controlsTick++
+    }
+
+    fun sendRemoteKey(combo: String) {
+        onSendInput(buildJsonObject {
+            put("kind", "key")
+            put("combo", combo)
+        })
+    }
+
+    fun sendRemoteText(text: String) {
+        if (text.isEmpty()) return
+        onSendInput(buildJsonObject {
+            put("kind", "type")
+            put("text", text)
+        })
+    }
+
+    /** 特殊键芯片统一入口：支持 Ctrl 一次性修饰（Ctrl 亮起后点任意键 = ctrl+该键）。 */
+    fun tapRemoteKey(combo: String) {
+        sendRemoteKey(if (ctrlArmed) "ctrl+$combo" else combo)
+        ctrlArmed = false
+    }
+
+    /**
+     * IME 提交驱动：把「手机输入框的文本变化」翻译成远端键盘事件。
+     * - 组词中（composition != null，拼音还没上屏）一律不同步，避免把拼音字母打进远端；
+     * - 提交后按公共前缀 diff：少了几个字符就补几个 BackSpace，多出来的文本直接 type 进画面；
+     * - 回车单独翻译成 Return 键，不当文本粘贴。
+     */
+    fun onDirectFieldChange(v: TextFieldValue) {
+        directField = v
+        if (!keyboardMode) return
+        if (v.composition != null) return
+        val old = directSynced
+        val newText = v.text
+        if (newText == old) return
+        for (op in diffDirectInput(old, newText)) {
+            when (op) {
+                is DirectInputOp.Key -> sendRemoteKey(op.combo)
+                is DirectInputOp.Text -> sendRemoteText(op.text)
+            }
+        }
+        directSynced = newText
+        // 隐藏框无限增长会拖慢 IME，超上限裁到末尾一小段（远端已经收到，不影响画面内容）
+        val trimmed = trimDirectField(newText)
+        if (trimmed != null) {
+            directSynced = trimmed
+            directField = TextFieldValue(trimmed, TextRange(trimmed.length))
+        }
+    }
+
+    LaunchedEffect(keyboardMode) {
+        if (keyboardMode) {
+            // 打字本身就是接管行为，没接管就先接管，避免输入被服务端挡掉
+            if (!takenOver && isRunning && !isFrozen) {
+                userManuallyReleased = false
+                releasedOnExit = false
+                takenOver = true
+                onTakeover()
+            }
+            directSynced = ""
+            directField = TextFieldValue("")
+            // 输入框是动画里才进组合树的，FocusRequester 可能还没挂上，重试几次再拉起 IME
+            var focused = false
+            repeat(6) {
+                if (focused) return@repeat
+                focused = runCatching {
+                    keyboardFocus.requestFocus()
+                    true
+                }.getOrDefault(false)
+                if (!focused) delay(80)
+            }
+            softKeyboard?.show()
+            hintToast = "键盘已直连：打字即刻进画面"
+        } else {
+            ctrlArmed = false
+            softKeyboard?.hide()
+        }
+    }
+
+    // 控制层 5 秒无操作自动收起；菜单展开时常驻，键盘打开时也常驻（方便随时收起键盘）
+    LaunchedEffect(controlsTick, moreMenuExpanded) {
+        if (moreMenuExpanded) return@LaunchedEffect
+        delay(5000)
+        if (!moreMenuExpanded) controlsVisible = false
+    }
+
     LaunchedEffect(hintToast) {
         if (hintToast != null) {
             delay(1800)
@@ -1187,6 +1309,8 @@ private fun BotScreenFullscreenDialog(
         val dialogWindow = (LocalView.current.parent as? DialogWindowProvider)?.window
         DisposableEffect(dialogWindow, isLandscape) {
             if (dialogWindow != null) {
+                // adjustResize：软键盘弹出时远程视口自动压缩到键盘上方，输入位置始终可见
+                dialogWindow.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
                 WindowCompat.setDecorFitsSystemWindows(dialogWindow, false)
                 val controller = WindowInsetsControllerCompat(dialogWindow, dialogWindow.decorView)
                 controller.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
@@ -1610,11 +1734,16 @@ private fun BotScreenFullscreenDialog(
                     }
                 }
 
-                // 顶部悬浮栏（参考图极简黑色半透明设计：左 ×、中标题+状态、右 接管 + 横竖屏 + •••）
+                // 顶部悬浮栏：收进 AnimatedVisibility，5 秒无操作自动隐藏，不再长期压住远程画面
+                AnimatedVisibility(
+                    visible = controlsVisible,
+                    enter = fadeIn(),
+                    exit = fadeOut(),
+                    modifier = Modifier.align(Alignment.TopCenter).fillMaxWidth(),
+                ) {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
                     modifier = Modifier
-                        .align(Alignment.TopCenter)
                         .fillMaxWidth()
                         .then(if (isLandscape) Modifier.padding(top = 10.dp) else Modifier.statusBarsPadding().padding(top = 8.dp))
                         .padding(horizontal = 14.dp),
@@ -1732,6 +1861,28 @@ private fun BotScreenFullscreenDialog(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
+                        // 调起键盘：打字直接进画面（不经卡片/发送）
+                        Surface(
+                            shape = CircleShape,
+                            color = if (keyboardMode) Color(0xCC4D6BFE) else Color(0x991C1F26),
+                            border = BorderStroke(1.dp, Color.White.copy(alpha = 0.12f)),
+                            modifier = Modifier
+                                .size(38.dp)
+                                .clip(CircleShape)
+                                .clickable(enabled = isRunning && !isFrozen) {
+                                    keyboardMode = !keyboardMode
+                                },
+                        ) {
+                            Box(contentAlignment = Alignment.Center) {
+                                Icon(
+                                    imageVector = if (keyboardMode) Icons.Filled.KeyboardHide else Icons.Filled.Keyboard,
+                                    contentDescription = "调起键盘（直接输入到画面）",
+                                    tint = Color.White,
+                                    modifier = Modifier.size(18.dp),
+                                )
+                            }
+                        }
+
                         // 接管 / 交还按钮（只有展开全屏后才显示）
                         Surface(
                             shape = RoundedCornerShape(999.dp),
@@ -1917,6 +2068,103 @@ private fun BotScreenFullscreenDialog(
                     }
                 }
 
+                }
+
+                // 收起态的小把手：只有 28dp 高、半透明，点一下展开控制条
+                if (!controlsVisible) {
+                    Surface(
+                        shape = RoundedCornerShape(bottomStart = 14.dp, bottomEnd = 14.dp),
+                        color = Color(0x551C1F26),
+                        modifier = Modifier
+                            .align(Alignment.TopCenter)
+                            .then(if (isLandscape) Modifier else Modifier.statusBarsPadding())
+                            .clip(RoundedCornerShape(bottomStart = 14.dp, bottomEnd = 14.dp))
+                            .clickable { pokeControls() },
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.KeyboardArrowDown,
+                            contentDescription = "展开控制条",
+                            tint = Color.White.copy(alpha = 0.8f),
+                            modifier = Modifier.padding(horizontal = 18.dp).size(20.dp),
+                        )
+                    }
+                }
+
+                // 隐藏输入框：只负责接住 IME 提交，2dp + 近乎全透明，不占画面
+                BasicTextField(
+                    value = directField,
+                    onValueChange = ::onDirectFieldChange,
+                    modifier = Modifier
+                        .align(Alignment.BottomStart)
+                        .size(2.dp)
+                        .alpha(0.02f)
+                        .focusRequester(keyboardFocus)
+                        .onPreviewKeyEvent { ev ->
+                            // 输入框为空时按退格收不到 onValueChange，这里补一刀，保证远端也能退格
+                            if (keyboardMode &&
+                                ev.type == KeyEventType.KeyDown &&
+                                ev.nativeKeyEvent.keyCode == AndroidKeyEvent.KEYCODE_DEL &&
+                                directSynced.isEmpty()
+                            ) {
+                                sendRemoteKey("BackSpace")
+                                true
+                            } else {
+                                false
+                            }
+                        },
+                    keyboardOptions = KeyboardOptions(
+                        keyboardType = KeyboardType.Text,
+                        imeAction = ImeAction.None,
+                    ),
+                    textStyle = TextStyle(color = Color.Transparent),
+                    cursorBrush = SolidColor(Color.Transparent),
+                )
+
+                // 键盘直连时的快捷条：贴在 IME 上沿，不占远程画面；Ctrl 可点一下再点其他键组合
+                AnimatedVisibility(
+                    visible = keyboardMode,
+                    enter = fadeIn(),
+                    exit = fadeOut(),
+                    modifier = Modifier.align(Alignment.BottomCenter),
+                ) {
+                    Surface(
+                        color = Color(0xF0141820),
+                        shape = RoundedCornerShape(topStart = 16.dp, topEnd = 16.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .imePadding()
+                            .navigationBarsPadding(),
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            modifier = Modifier
+                                .horizontalScroll(rememberScrollState())
+                                .padding(horizontal = 10.dp, vertical = 8.dp),
+                        ) {
+                            Text(
+                                text = "直连键入",
+                                color = Color(0xFF8FD3A0),
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Medium,
+                            )
+                            RemoteKeyChip("Esc", onClick = { tapRemoteKey("Escape") })
+                            RemoteKeyChip("Tab", onClick = { tapRemoteKey("Tab") })
+                            RemoteKeyChip(
+                                label = if (ctrlArmed) "Ctrl ●" else "Ctrl",
+                                highlighted = ctrlArmed,
+                                onClick = { ctrlArmed = !ctrlArmed },
+                            )
+                            RemoteKeyChip("←", onClick = { tapRemoteKey("Left") })
+                            RemoteKeyChip("↑", onClick = { tapRemoteKey("Up") })
+                            RemoteKeyChip("↓", onClick = { tapRemoteKey("Down") })
+                            RemoteKeyChip("→", onClick = { tapRemoteKey("Right") })
+                            RemoteKeyChip("回车", onClick = { tapRemoteKey("Return") })
+                            RemoteKeyChip("收起键盘", highlighted = true, onClick = { keyboardMode = false })
+                        }
+                    }
+                }
+
                 // 轻提示胶囊（自动淡出，不常驻遮挡画面）
                 AnimatedVisibility(
                     visible = !hintToast.isNullOrBlank(),
@@ -1944,6 +2192,27 @@ private fun BotScreenFullscreenDialog(
         }
     }
 
+}
+
+/** 键盘直连条上的小芯片按钮。 */
+@Composable
+private fun RemoteKeyChip(label: String, highlighted: Boolean = false, onClick: () -> Unit) {
+    Surface(
+        shape = RoundedCornerShape(8.dp),
+        color = if (highlighted) Color(0xFF2563EB) else Color(0x22FFFFFF),
+        border = BorderStroke(1.dp, Color.White.copy(alpha = if (highlighted) 0.35f else 0.10f)),
+        modifier = Modifier
+            .clip(RoundedCornerShape(8.dp))
+            .clickable(onClick = onClick),
+    ) {
+        Text(
+            text = label,
+            color = Color.White,
+            fontSize = 12.sp,
+            fontWeight = FontWeight.Medium,
+            modifier = Modifier.padding(horizontal = 11.dp, vertical = 6.dp),
+        )
+    }
 }
 
 /**
