@@ -13,5 +13,7 @@ dist/
 .buildlogs/
 # 本地改前备份快照（不进版本库）
 .fix-backups/
+# 临时任务计划草稿
+task_plan.md
 # OS
 .DS_Store
