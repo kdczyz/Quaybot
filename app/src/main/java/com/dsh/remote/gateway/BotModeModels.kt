@@ -124,7 +124,12 @@ object BotModeModels {
         val wsPort: Int = 0,
         val avatar: BotAvatarConfig? = null,
     ) {
-        val isRunning: Boolean get() = healthy && state != "STOPPED"
+        /**
+         * 注意：gateway 的 `/api/screens/{id}` 只回 state / holder / epoch / viewers，**从不返回 healthy**，
+         * 因此旧判断 `healthy && state != "STOPPED"` 在本环境恒为 false，画面会永久停在「正在获取画面…」。
+         * 这里以 state 为准：只要不是 STOPPED、且拿到了非空 state，就认为屏幕在跑，实际取帧失败再自然降级。
+         */
+        val isRunning: Boolean get() = state.isNotBlank() && state != "STOPPED"
         val isFrozen: Boolean get() = state == "FROZEN"
         val needsHuman: Boolean get() = state == "NEED_HUMAN" || state == "HUMAN_TAKEOVER"
     }
@@ -283,6 +288,8 @@ object BotModeModels {
         val text: String = "",
         val at: String = "",
         val seq: Int = 0,
+        /** 消息级形象（网关在消息里直接下发 avatar 时优先用它，兼容不回填 members 的实现）。 */
+        val avatar: BotAvatarConfig? = null,
     )
 
     data class BotRoomInfo(

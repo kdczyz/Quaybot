@@ -82,6 +82,33 @@ class DshRpc(
         return if (base.isNullOrBlank()) "http://127.0.0.1:$localPort$path" else "$base$path"
     }
 
+    /** 把同源 http 路径换成 ws 路径（隧道模式=127.0.0.1:localPort，直连模式=baseUrl）。 */
+    fun wsUrl(path: String): String {
+        val http = httpUrl(path)
+        return if (http.startsWith("https://")) "wss://" + http.removePrefix("https://")
+               else if (http.startsWith("http://")) "ws://" + http.removePrefix("http://")
+               else http
+    }
+
+    /** 供虚拟屏 WS 使用的 client：带 signed cookie / Host fence，长读超时、禁总超时。 */
+    fun newStreamWsClient(): okhttp3.OkHttpClient = client.newBuilder()
+        .callTimeout(0, java.util.concurrent.TimeUnit.MILLISECONDS)
+        .readTimeout(35, java.util.concurrent.TimeUnit.SECONDS)
+        .pingInterval(20, java.util.concurrent.TimeUnit.SECONDS)
+        .build()
+
+    /** 给 WS Request 附加 DSH 鉴权头（Host fence + signed cookie）。 */
+    fun Request.Builder.wsAuth(): Request.Builder = this.auth()
+
+    /** 虚拟屏 WS 需显式携带的头：Host fence + signed cookie（本 client 未挂 cookieJar，须手动带）。 */
+    fun wsHeaders(): Map<String, String> {
+        val out = LinkedHashMap<String, String>()
+        val h = hostHeaderProvider()
+        if (h.isNotBlank()) out["Host"] = h
+        cookieProvider()?.let { if (it.isNotBlank()) out["Cookie"] = it }
+        return out
+    }
+
     /** DSH 的 Host fence 要求 Host 头与签发 cookie 的 authority 一致。 */
     private fun Request.Builder.auth(): Request.Builder = this
         .apply {
@@ -671,6 +698,33 @@ class DshRpc(
         }
 
         attempt(allowRetry = true)
+    }
+
+    /**
+     * 打开一个长驻的原始响应流（chunked），调用方自己消费 body 并 close。
+     *
+     * 虚拟屏脏块流是持续推送，不能用 [httpCall]/[httpCallStreaming]（那两个会读到结束或超时），
+     * 因此单独开一个无总超时、只有读空闲超时的 client。服务端每 5 秒发一次心跳，
+     * readTimeout 给 20 秒足够区分「慢」和「断」。
+     */
+    suspend fun openRawStream(
+        path: String,
+        extraHeaders: Map<String, String> = emptyMap(),
+        accept: String = "application/octet-stream",
+        readTimeoutMs: Long = 20_000,
+    ): okhttp3.Response? = withContext(Dispatchers.IO) {
+        val streamClient = client.newBuilder()
+            .callTimeout(0, TimeUnit.MILLISECONDS)
+            .readTimeout(readTimeoutMs.coerceAtLeast(5_000L), TimeUnit.MILLISECONDS)
+            .build()
+        val reqBuilder = Request.Builder()
+            .url(httpUrl(path))
+            .header("Accept", accept)
+            .header("Accept-Encoding", "identity")
+            .auth()
+            .get()
+        extraHeaders.forEach { (k, v) -> reqBuilder.header(k, v) }
+        runCatching { streamClient.newCall(reqBuilder.build()).execute() }.getOrNull()
     }
 
     /**
