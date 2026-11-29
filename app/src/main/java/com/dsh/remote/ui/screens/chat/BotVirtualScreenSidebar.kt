@@ -340,6 +340,9 @@ internal fun BotVirtualScreenSidebar(
     // 虚拟屏画质档位（high / balanced / low）：网关侧全局设置，与 dsh 端设置面板是同一份值
     screenQuality: String = "high",
     onSetScreenQuality: (String) -> Unit = {},
+    // 虚拟屏帧率上限（60 / 30 / 15）：同为网关全局设置，切换后推流侧即时生效
+    screenFrameRate: Int = 30,
+    onSetScreenFrameRate: (Int) -> Unit = {},
 ) {
     val sidebarMoving = LocalSidebarMoving.current
     val scope = rememberCoroutineScope()
@@ -886,6 +889,8 @@ internal fun BotVirtualScreenSidebar(
             gatewayLatencyMs = gatewayLatencyMs,
             screenQuality = screenQuality,
             onSetScreenQuality = onSetScreenQuality,
+            screenFrameRate = screenFrameRate,
+            onSetScreenFrameRate = onSetScreenFrameRate,
         )
     }
 
@@ -1070,6 +1075,8 @@ private fun BotScreenFullscreenDialog(
     gatewayLatencyMs: Long? = null,
     screenQuality: String = "high",
     onSetScreenQuality: (String) -> Unit = {},
+    screenFrameRate: Int = 30,
+    onSetScreenFrameRate: (Int) -> Unit = {},
 ) {
     val context = LocalContext.current
     val activity = remember(context) { context.findActivity() }
@@ -1831,6 +1838,36 @@ private fun BotScreenFullscreenDialog(
                                                         color = if (picked) Color(0xFF4D6BFE) else Color(0x1FFFFFFF),
                                                         modifier = Modifier.clickable {
                                                             if (!picked) onSetScreenQuality(value)
+                                                        },
+                                                    ) {
+                                                        Text(
+                                                            text = label,
+                                                            color = Color.White,
+                                                            fontSize = 12.sp,
+                                                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                                                        )
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    },
+                                    onClick = {},
+                                )
+                                DropdownMenuItem(
+                                    text = {
+                                        Column {
+                                            Text("帧率", color = TextWhite.copy(alpha = 0.55f), fontSize = 11.sp)
+                                            Row(
+                                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                                modifier = Modifier.padding(top = 6.dp),
+                                            ) {
+                                                listOf(60 to "60 fps", 30 to "30 fps", 15 to "15 fps").forEach { (value, label) ->
+                                                    val picked = screenFrameRate == value
+                                                    Surface(
+                                                        shape = RoundedCornerShape(999.dp),
+                                                        color = if (picked) Color(0xFF4D6BFE) else Color(0x1FFFFFFF),
+                                                        modifier = Modifier.clickable {
+                                                            if (!picked) onSetScreenFrameRate(value)
                                                         },
                                                     ) {
                                                         Text(

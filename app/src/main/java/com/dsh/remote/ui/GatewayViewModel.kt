@@ -4041,12 +4041,40 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
     var screenQuality by mutableStateOf(BotModeClient.DEFAULT_SCREEN_QUALITY)
         private set
 
-    /** 进入 BOT 模式时从网关拉一次当前画质档位。 */
+    /** 虚拟屏帧率上限（60 / 30 / 15）：网关全局设置。 */
+    var screenFrameRate by mutableStateOf(BotModeClient.DEFAULT_SCREEN_FRAME_RATE)
+        private set
+
+    /** 进入 BOT 模式时从网关拉一次当前画质档位与帧率上限。 */
     fun refreshScreenQuality() {
         val client = botClient() ?: return
         viewModelScope.launch(Dispatchers.IO) {
             client.fetchScreenQuality().onSuccess { mode ->
                 withContext(Dispatchers.Main) { screenQuality = mode }
+            }
+            client.fetchScreenFrameRate().onSuccess { fps ->
+                withContext(Dispatchers.Main) { screenFrameRate = fps }
+            }
+        }
+    }
+
+    /** 切换帧率上限：乐观更新，网关回包校准，失败回滚。 */
+    fun applyScreenFrameRate(fps: Int) {
+        val normalized = BotModeClient.normalizeScreenFrameRate(fps)
+        val client = botClient() ?: return
+        val previous = screenFrameRate
+        if (normalized == previous) return
+        screenFrameRate = normalized
+        viewModelScope.launch(Dispatchers.IO) {
+            client.setScreenFrameRate(normalized).onSuccess { confirmed ->
+                withContext(Dispatchers.Main) { screenFrameRate = confirmed }
+            }.onFailure { err ->
+                withContext(Dispatchers.Main) {
+                    screenFrameRate = previous
+                    botScreenError = err.message ?: "切换帧率失败"
+                    actionMessage = botScreenError
+                    actionUndo = null
+                }
             }
         }
     }

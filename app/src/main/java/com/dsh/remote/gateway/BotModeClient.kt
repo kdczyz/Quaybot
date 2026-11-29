@@ -1046,6 +1046,42 @@ class BotModeClient(private val rpc: DshRpc) {
         if (confirmed != null) parseScreenQuality(confirmed) else normalized
     }
 
+    /** 读取虚拟屏帧率上限（60 / 30 / 15）。 */
+    suspend fun fetchScreenFrameRate(): Result<Int> = runCatching {
+        val res = rpc.httpCall(
+            method = "GET",
+            path = "/botmode/api/system/config",
+            accept = "application/json",
+            timeoutMs = 8_000,
+        )
+        val text = res.bodyString()
+        if (!res.isSuccessful) {
+            throw IllegalStateException(extractApiError(text) ?: "读取帧率设置失败 (HTTP ${res.code})")
+        }
+        parseScreenFrameRate(json.parseToJsonElement(text).jsonObject)
+    }
+
+    /**
+     * 切换帧率上限（60 / 30 / 15）。与 dsh 端设置面板同一条 [system.config.save] 命令，
+     * 网关收到后下一帧起按新上限采样。
+     */
+    suspend fun setScreenFrameRate(fps: Int): Result<Int> = runCatching {
+        val normalized = normalizeScreenFrameRate(fps)
+        val saved = command(
+            type = "system.config.save",
+            payload = buildJsonObject {
+                put("config", buildJsonObject { put("frameRate", normalized) })
+            },
+        ).getOrThrow()
+        val result = saved.result ?: return@runCatching normalized
+        val gatewayError = result.str("gatewayError")?.trim().orEmpty()
+        if (gatewayError.isNotEmpty()) {
+            throw IllegalStateException("网关未接受帧率设置：$gatewayError")
+        }
+        val confirmed = result["gatewayConfig"] as? JsonObject
+        if (confirmed != null) parseScreenFrameRate(confirmed) else normalized
+    }
+
     private fun extractApiError(body: String): String? {
         if (body.isBlank()) return null
         return runCatching {
@@ -1583,7 +1619,25 @@ class BotModeClient(private val rpc: DshRpc) {
         /** 从 `{config:{quality_mode}}`（宿主包一层）或网关原始的 `{quality_mode}` 里取档位。 */
         fun parseScreenQuality(root: JsonObject): String {
             val cfg = (root["config"] as? JsonObject) ?: root
-            return normalizeScreenQuality(cfg["quality_mode"]?.jsonPrimitive?.content)
+            val raw = cfg["quality_mode"]?.jsonPrimitive?.content
+                ?: cfg["qualityMode"]?.jsonPrimitive?.content
+            return normalizeScreenQuality(raw)
+        }
+
+        /** 受支持的帧率上限档位（与网关 SUPPORTED_FRAME_RATES 对齐）。 */
+        val SCREEN_FRAME_RATES = listOf(60, 30, 15)
+        const val DEFAULT_SCREEN_FRAME_RATE = 30
+
+        /** 帧率归一化：非法值回退 30（对齐网关 normalize_frame_rate）。 */
+        fun normalizeScreenFrameRate(raw: Int?): Int =
+            raw?.takeIf { it in SCREEN_FRAME_RATES } ?: DEFAULT_SCREEN_FRAME_RATE
+
+        /** 从宿主 `{config:{frameRate}}` 或网关 `{frame_rate}` 里取帧率上限。 */
+        fun parseScreenFrameRate(root: JsonObject): Int {
+            val cfg = (root["config"] as? JsonObject) ?: root
+            val raw = cfg["frame_rate"]?.jsonPrimitive?.intOrNull
+                ?: cfg["frameRate"]?.jsonPrimitive?.intOrNull
+            return normalizeScreenFrameRate(raw)
         }
 
         private val BUILTIN_AVATAR_IDS = setOf(

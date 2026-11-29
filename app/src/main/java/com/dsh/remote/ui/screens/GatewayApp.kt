@@ -1004,6 +1004,8 @@ fun GatewayApp(vm: GatewayViewModel = viewModel()) {
                         onOpenDownloaded = { key -> vm.openDownloadedFile(key) },
                         screenQuality = vm.screenQuality,
                         onSetScreenQuality = { vm.applyScreenQuality(it) },
+                        screenFrameRate = vm.screenFrameRate,
+                        onSetScreenFrameRate = { vm.applyScreenFrameRate(it) },
                     )
                 } else {
                     ReplicaRightSidebar(
@@ -1355,6 +1357,8 @@ fun GatewayApp(vm: GatewayViewModel = viewModel()) {
                     onRefreshBotMode = { vm.retryConnection() },
                     screenQuality = vm.screenQuality,
                     onSetScreenQuality = { vm.applyScreenQuality(it) },
+                    screenFrameRate = vm.screenFrameRate,
+                    onSetScreenFrameRate = { vm.applyScreenFrameRate(it) },
                 )
             }
         } else null,
