@@ -42,7 +42,25 @@ class ScreenWsStream(
     private val json = Json { ignoreUnknownKeys = true }
     private val closed = AtomicBoolean(false)
 
+    /**
+     * 定序帧队列：单消费者串行解析。
+     * 原实现每条 WS 消息 launch 一个协程并行解析 → 帧乱序合成（拖影/残影）、
+     * 瞬间几十个 Bitmap 同时在飞（OOM 闪退）。单消费者 + 容量 2 的队列同时解决两者。
+     */
+    private val frames = kotlinx.coroutines.channels.Channel<ByteArray>(capacity = 2)
+    private val pumpJob = scope.launch {
+        for (bytes in frames) {
+            try {
+                parseFrame(bytes)
+            } catch (t: Throwable) {
+                onError(t.message ?: "frame decode failed")
+            }
+        }
+    }
+
     @Volatile private var socket: WebSocket? = null
+    /** 连续解码不全的帧数，用于触发整帧重同步 */
+    private var badFrames = 0
     @Volatile private var inputInFlight = false
     private val pendingQueue = java.util.concurrent.ConcurrentLinkedQueue<String>()
     @Volatile private var pendingMove: String? = null
@@ -57,7 +75,13 @@ class ScreenWsStream(
                 onState(true)
             }
             override fun onMessage(webSocket: WebSocket, bytes: okio.ByteString) {
-                scope.launch { parseFrame(bytes.toByteArray()) }
+                if (closed.get()) return
+                // 队列满就在读线程上阻塞：背压交给 TCP，服务端 pending 账本会自动合并补发脏块，
+                // 绝不能在这里丢帧（丢一个增量帧 = 画面永久残留那块旧内容，即拖影）。
+                try {
+                    kotlinx.coroutines.runBlocking { frames.send(bytes.toByteArray()) }
+                } catch (_: Exception) {
+                }
             }
             override fun onMessage(webSocket: WebSocket, text: String) {
                 // 文本通道的 meta/ping 忽略
@@ -126,6 +150,18 @@ class ScreenWsStream(
             off += meta.l
             if (bmp != null) tiles.add(meta to bmp)
         }
+        if (tiles.size != header.tiles.size) {
+            // 有 tile 没解出来（多半是瞬时内存压力）→ 这一帧绝不能只应用一半，
+            // 否则那几块会永远停在旧内容上（拖影）。整帧丢弃 + 请服务端补一张整帧。
+            badFrames++
+            if (badFrames >= 3) {
+                socket?.close(1011, "tile-decode-failed")
+            } else {
+                socket?.send("""{"type":"keyframe"}""")
+            }
+            return
+        }
+        badFrames = 0
         onFrame(Dsh1.Frame(full = header.full, width = header.w, height = header.h, tiles = tiles))
     }
 
@@ -133,6 +169,8 @@ class ScreenWsStream(
         if (!closed.compareAndSet(false, true)) return
         socket?.close(1000, "client-close")
         socket = null
+        frames.close()
+        pumpJob.cancel()
         scope.cancel()
     }
 }
