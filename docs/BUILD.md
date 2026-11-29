@@ -30,13 +30,20 @@
 # 依赖：JDK 17+（CI 用 21）、Android SDK 34
 echo "sdk.dir=$HOME/android-sdk" > local.properties
 
-./gradlew :app:assembleDebug        # app/build/outputs/apk/debug/app-debug.apk
+./gradlew :app:assembleDebug        # → dist/QuayBot-0.1.2-debug.apk
 ./gradlew :app:testDebugUnitTest    # 96 个纯逻辑用例
-./gradlew :app:assembleRelease      # R8 minify + shrinkResources（缺省 debug 签名）
+./gradlew :app:assembleFull         # → dist/QuayBot-0.1.2-full.apk（完整包，关 R8 / 资源压缩）
+./gradlew :app:assembleRelease      # → dist/QuayBot-0.1.2-release.apk（R8 minify + shrinkResources）
 ```
 
+**产物统一目录**：任意 `assemble<Variant>` 完成后，`collectApks` 会把 `app/build/outputs/apk/**` 下所有 APK
+收进项目根 `dist/`，扁平命名 `QuayBot-<versionName>-<buildType>.apk`。不再手工 `cp` + 改名，
+同名即最新（历史包放 `dist/archive/`，`dist/` 整体已 gitignore）。
+
+- 版本号单一来源：`app/build.gradle.kts` 顶部 `val appVersionName`，改一处即同时作用于 `versionName` 与产物名。
+- 单独重新收集：`./gradlew :app:collectApks`（不重新编译）。
 - release 正式签名：项目根目录放 `keystore.properties`（已 gitignore），字段见 README。
-- 当前 debug APK 约 22MB（含 Mermaid 3.2MB / KaTeX 0.6MB 离线资源）。
+- 当前 debug APK 约 25MB、full 约 17MB（含 Mermaid 3.2MB / KaTeX 0.6MB 离线资源）。
 
 ## 安全加固（本轮）
 

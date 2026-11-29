@@ -7,6 +7,9 @@ plugins {
     id("org.jetbrains.kotlin.plugin.serialization") version "2.0.20"
 }
 
+// 版本号单一来源：改这里即可，defaultConfig 与 dist 产物命名同时生效
+val appVersionName = "0.1.2"
+
 // release 签名：优先读项目根目录 keystore.properties（不入库），缺失时回退 debug 签名。
 // keystore.properties 示例：
 //   storeFile=/absolute/path/release.jks
@@ -29,7 +32,7 @@ android {
         minSdk = 26
         targetSdk = 34
         versionCode = 3
-        versionName = "0.1.2"
+        versionName = appVersionName
     }
 
     lint {
@@ -87,6 +90,29 @@ android {
             excludes += "/META-INF/{AL2.0,LGPL2.1}"
             excludes += "/META-INF/DEPENDENCIES"
         }
+    }
+}
+
+// ── 统一打包产物目录 ───────────────────────────────────────────────
+// 任意变体 assemble 完成后，把 APK 自动收进项目根 dist/，命名 QuayBot-<versionName>-<buildType>.apk。
+// 不依赖 AGP 内部 API：直接从 build/outputs/apk 收集，改目录名即改文件名。
+val distDir = rootProject.layout.projectDirectory.dir("dist")
+
+tasks.register<Copy>("collectApks") {
+    from(layout.buildDirectory.dir("outputs/apk")) {
+        include("**/*.apk")
+        includeEmptyDirs = false
+        eachFile {
+            val buildType = relativePath.pathString.substringBefore('/')
+            relativePath = org.gradle.api.file.RelativePath(true, "QuayBot-$appVersionName-$buildType.apk")
+        }
+    }
+    into(distDir)
+}
+
+listOf("assembleDebug", "assembleFull", "assembleRelease").forEach { assembleName ->
+    tasks.matching { it.name == assembleName }.configureEach {
+        finalizedBy("collectApks")
     }
 }
 
