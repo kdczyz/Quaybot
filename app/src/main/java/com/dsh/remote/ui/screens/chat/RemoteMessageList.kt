@@ -126,6 +126,8 @@ internal fun RemoteMessageList(
     isBotMode: Boolean = false,
     activeBot: com.dsh.remote.gateway.BotModeModels.BotInfo? = null,
     activeRoom: com.dsh.remote.gateway.BotModeModels.BotRoomInfo? = null,
+    /** 全部 BOT 名单：群聊消息按 botId 回查形象与名字（成员快照缺头像 / 改名时兜底）。 */
+    roomBots: List<com.dsh.remote.gateway.BotModeModels.BotInfo> = emptyList(),
     botScreenHelps: List<com.dsh.remote.gateway.BotModeModels.BotScreenHelp> = emptyList(),
     botApprovals: List<com.dsh.remote.gateway.BotModeModels.BotApproval> = emptyList(),
     botQuestions: List<com.dsh.remote.gateway.BotModeModels.BotQuestion> = emptyList(),
@@ -218,6 +220,7 @@ internal fun RemoteMessageList(
                 isBotMode = isBotMode,
                 activeBot = activeBot,
                 activeRoom = activeRoom,
+                roomBots = roomBots,
                 botScreenHelps = botScreenHelps,
                 botApprovals = botApprovals,
                 botQuestions = botQuestions,
@@ -276,6 +279,8 @@ private fun RemoteMessageListContent(
     isBotMode: Boolean = false,
     activeBot: com.dsh.remote.gateway.BotModeModels.BotInfo? = null,
     activeRoom: com.dsh.remote.gateway.BotModeModels.BotRoomInfo? = null,
+    /** 全部 BOT 名单：群聊消息按 botId 回查形象与名字（成员快照缺头像 / 改名时兜底）。 */
+    roomBots: List<com.dsh.remote.gateway.BotModeModels.BotInfo> = emptyList(),
     botScreenHelps: List<com.dsh.remote.gateway.BotModeModels.BotScreenHelp> = emptyList(),
     botApprovals: List<com.dsh.remote.gateway.BotModeModels.BotApproval> = emptyList(),
     botQuestions: List<com.dsh.remote.gateway.BotModeModels.BotQuestion> = emptyList(),
@@ -336,6 +341,7 @@ private fun RemoteMessageListContent(
         }
         BotRoomTranscriptView(
             room = activeRoom,
+            bots = roomBots,
             helps = roomHelps,
             approvals = roomApprovals,
             questions = roomQuestions,
@@ -1627,6 +1633,7 @@ private fun BotEmptyHero(
 @Composable
 private fun BotRoomTranscriptView(
     room: com.dsh.remote.gateway.BotModeModels.BotRoomInfo,
+    bots: List<com.dsh.remote.gateway.BotModeModels.BotInfo> = emptyList(),
     helps: List<com.dsh.remote.gateway.BotModeModels.BotScreenHelp>,
     approvals: List<com.dsh.remote.gateway.BotModeModels.BotApproval>,
     questions: List<com.dsh.remote.gateway.BotModeModels.BotQuestion>,
@@ -1773,48 +1780,53 @@ private fun BotRoomTranscriptView(
                     }
                     else -> {
                         val bColor = parseBotColor(msg.color)
-                        val member = room.members.firstOrNull { it.id == msg.botId }
+                        // 群聊里每条 BOT 回复都必须带自己的形象和名字（解析规则见 resolveRoomMessageAuthor）
+                        val author = resolveRoomMessageAuthor(msg, room, bots)
                         Column(modifier = Modifier.fillMaxWidth()) {
                             Row(verticalAlignment = Alignment.CenterVertically) {
-                                if (member != null) {
-                                    Box(
-                                        contentAlignment = Alignment.Center,
-                                        modifier = Modifier.size(24.dp),
-                                    ) {
-                                        BotAvatarView(
-                                            prefs = member.effectiveAvatarPrefs(),
-                                            stateKey = "idle",
-                                            animated = false,
-                                            modifier = Modifier.size(24.dp),
-                                        )
-                                    }
-                                } else {
-                                    Box(
-                                        contentAlignment = Alignment.Center,
-                                        modifier = Modifier
-                                            .size(22.dp)
-                                            .clip(CircleShape)
-                                            .background(bColor),
-                                    ) {
-                                        Text(
-                                            text = msg.botName.ifBlank { "B" }.take(1).uppercase(),
-                                            color = Color.White,
-                                            fontSize = 11.sp,
-                                            fontWeight = FontWeight.Bold,
-                                        )
-                                    }
+                                // 头像底盘：BOT 主题色 16% 铺底，形象居中绘制（26dp），和左侧栏 / 顶栏同一套形象
+                                Box(
+                                    contentAlignment = Alignment.Center,
+                                    modifier = Modifier
+                                        .size(30.dp)
+                                        .clip(CircleShape)
+                                        .background(bColor.copy(alpha = 0.16f)),
+                                ) {
+                                    BotAvatarView(
+                                        prefs = author.prefs,
+                                        // 静态渲染：列表里可能同时出现多条同一 BOT 的回复，
+                                        // 逐条跑动画会白烧帧；「正在干嘛」由顶部形象下方气泡统一表达。
+                                        stateKey = "idle",
+                                        animated = false,
+                                        modifier = Modifier.size(26.dp),
+                                    )
                                 }
-                                Spacer(Modifier.width(7.dp))
+                                Spacer(Modifier.width(8.dp))
                                 Text(
-                                    text = msg.botName.ifBlank { msg.botId.ifBlank { "BOT" } },
+                                    text = author.name,
                                     color = TextWhite,
                                     fontSize = 13.sp,
                                     fontWeight = FontWeight.SemiBold,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
                                 )
+                                if (author.role.isNotBlank()) {
+                                    Spacer(Modifier.width(6.dp))
+                                    Text(
+                                        text = author.role,
+                                        color = bColor,
+                                        fontSize = 11.sp,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
                             }
                             Spacer(Modifier.height(5.dp))
-                            SelectionContainer {
-                                MarkdownBody(md = msg.text)
+                            // 正文与名字左缘对齐（30dp 头像 + 8dp 间距），像群聊里的一条条 BOT 发言
+                            Box(Modifier.padding(start = 38.dp)) {
+                                SelectionContainer {
+                                    MarkdownBody(md = msg.text)
+                                }
                             }
                         }
                     }
@@ -1822,18 +1834,7 @@ private fun BotRoomTranscriptView(
             }
         }
 
-        if (room.running) {
-            item(key = "room-running-${room.id}") {
-                val speakerName = room.members.firstOrNull { it.id == room.currentSpeakerId }?.name
-                Text(
-                    text = if (!speakerName.isNullOrBlank()) "「$speakerName」正在思考并回复…" else "群内 BOT 正在协作讨论…",
-                    color = LinkBlue,
-                    fontSize = 12.5.sp,
-                    fontWeight = FontWeight.Medium,
-                    modifier = Modifier.padding(vertical = 4.dp),
-                )
-            }
-        }
+        // 群聊「XXbot 正在干嘛」不在这里占一行：已上移到顶部 BOT 形象下方的气泡（见 BotAvatarModule.activityText）。
 
         itemsIndexed(helps, key = { idx, h -> "room-help-${h.id}#$idx" }) { _, help ->
             BotScreenHelpSessionCard(

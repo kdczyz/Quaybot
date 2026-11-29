@@ -70,6 +70,10 @@ import com.dsh.remote.ui.screens.chat.BgBlack
 import com.dsh.remote.ui.screens.chat.BorderLight
 import com.dsh.remote.ui.screens.chat.BotAvatarModule
 import com.dsh.remote.ui.screens.chat.BotAvatarModuleReservedHeight
+import com.dsh.remote.ui.screens.chat.activityText
+import com.dsh.remote.ui.screens.chat.avatarSignals
+import com.dsh.remote.ui.screens.chat.speakerBotOrNull
+import com.dsh.remote.ui.screens.chat.speakerMember
 import com.dsh.remote.ui.screens.chat.effectiveAvatarPrefs
 import com.dsh.remote.ui.screens.chat.rememberBotAvatarPrefsState
 import com.dsh.remote.ui.screens.chat.toAvatarConfig
@@ -804,12 +808,8 @@ fun ChatReplicaScreen(
         } else {
             null
         }
-        val roomSpeakerMember = activeRemoteRoom?.let { room ->
-            room.members.firstOrNull { it.id == room.currentSpeakerId } ?: room.members.firstOrNull()
-        }
-        val roomSpeakerBot = roomSpeakerMember?.let { m ->
-            allKnownBots.firstOrNull { it.id == m.id }
-        }
+        val roomSpeakerMember = activeRemoteRoom?.speakerMember()
+        val roomSpeakerBot = activeRemoteRoom?.speakerBotOrNull(allKnownBots)
         val topTargetBotId = activeRemoteBot?.id ?: roomSpeakerBot?.id ?: roomSpeakerMember?.id
         val topTargetBotName = activeRemoteBot?.name ?: roomSpeakerBot?.name ?: roomSpeakerMember?.name
         val remoteOverridePrefs = when {
@@ -819,8 +819,22 @@ fun ChatReplicaScreen(
             roomSpeakerMember != null -> roomSpeakerMember.effectiveAvatarPrefs()
             else -> null
         }
+        // 「XXbot 正在干嘛」统一收进顶部形象下方的气泡：
+        // - 群聊：当前发言 BOT 的名字 + 讨论状态（发言中 / 等你确认 / 已暂停）
+        // - 单聊：BOT 自己在跑或排队时补一条带名字的状态（本地 DSH 轨迹更细时优先用它）
+        val roomActivityText = activeRemoteRoom?.activityText(
+            roomSpeakerMember?.name?.takeIf { it.isNotBlank() } ?: roomSpeakerBot?.name,
+        )
+        val botActivityText = if (isBotMode && activeRemoteRoom == null && !state.botAvatarSignals.running) {
+            activeRemoteBot?.activityText()
+        } else {
+            null
+        }
+        // 群聊的「正在干嘛」不来自本地 DSH 轨迹，而是房间自己跑起来的状态
+        val roomSignals = activeRemoteRoom?.avatarSignals()
         BotAvatarModule(
-            signals = state.botAvatarSignals,
+            signals = roomSignals ?: state.botAvatarSignals,
+            activityText = roomActivityText ?: botActivityText,
             prefsState = botAvatarPrefs,
             isBotMode = isBotMode,
             connectionText = state.connectionBannerText,
