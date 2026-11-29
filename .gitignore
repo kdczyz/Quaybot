@@ -11,5 +11,7 @@ build/
 dist/
 *.pkg
 .buildlogs/
+# 本地改前备份快照（不进版本库）
+.fix-backups/
 # OS
 .DS_Store
