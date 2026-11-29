@@ -103,7 +103,7 @@ internal fun VaultCardView(
                     Text(card!!.title, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
                     Spacer(Modifier.height(4.dp))
                     Text(
-                        "已存入保险箱 · 指纹 ${stored!!.fingerprint}",
+                        "已存入保险箱 · 指纹 ${stored!!.fingerprint} · bot 会自动继续",
                         fontSize = 12.sp,
                         color = MaterialTheme.colorScheme.primary,
                     )
