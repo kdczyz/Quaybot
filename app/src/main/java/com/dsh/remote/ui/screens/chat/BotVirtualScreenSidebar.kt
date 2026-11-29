@@ -4,6 +4,7 @@ import android.app.Activity
 import android.content.Context
 import android.content.ContextWrapper
 import android.content.pm.ActivityInfo
+import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
@@ -100,9 +101,11 @@ import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import com.dsh.remote.gateway.BotModeModels
+import com.dsh.remote.gateway.Dsh1
 import com.dsh.remote.ui.screens.LocalSidebarMoving
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -112,6 +115,18 @@ import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import kotlin.math.abs
 import kotlin.math.hypot
+import androidx.compose.foundation.border
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.graphics.FilterQuality
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.IntSize
 import kotlin.math.roundToInt
 import kotlin.math.sqrt
 
@@ -285,6 +300,7 @@ internal fun BotVirtualScreenSidebar(
     hostLabel: String = "",
     hostRemoteUrl: String? = null,
     onFetchGatewaySystemStats: (suspend () -> Result<DeviceSystemStats>)? = null,
+    onPingGateway: (suspend () -> Long?)? = null,
     routines: List<BotModeModels.BotRoutine> = emptyList(),
     screenFiles: List<BotModeModels.BotScreenFile> = emptyList(),
     screenHelps: List<BotModeModels.BotScreenHelp> = emptyList(),
@@ -292,6 +308,11 @@ internal fun BotVirtualScreenSidebar(
     actionBusy: Boolean,
     errorMessage: String?,
     fetchPreview: suspend (botId: String, cached: Boolean) -> Result<BotModeModels.BotScreenPreviewFrame>,
+    // 虚拟屏脏块增量流；提供时画面优先走它，连不上才回退 [fetchPreview] 整帧轮询。
+    openTileStream: (suspend (botId: String) -> okhttp3.Response?)? = null,
+    // 虚拟屏 WebSocket 双向流（画面下行 + 输入上行同一连接）；优先级最高，最跟手。
+    openScreenWs: ((botId: String, onFrame: (com.dsh.remote.gateway.Dsh1.Frame) -> Unit, onState: (Boolean) -> Unit) -> Boolean)? = null,
+    onCloseScreenWs: () -> Unit = {},
     onStartScreen: (String) -> Unit,
     onFreezeScreen: (String) -> Unit = {},
     onThawScreen: (String) -> Unit = {},
@@ -341,6 +362,11 @@ internal fun BotVirtualScreenSidebar(
     var refreshNonce by remember { mutableIntStateOf(0) }
     var fullscreenOpen by remember(bot?.id) { mutableStateOf(false) }
     var artifactsSheetOpen by remember(bot?.id) { mutableStateOf(false) }
+    // 实时帧率：最近 1 秒内到达的画面帧
+    var streamFps by remember(bot?.id) { mutableIntStateOf(0) }
+    // 到网关的往返延迟（用网关系统信息请求的实测耗时，每 2.5s 刷新一次）
+    var gatewayLatencyMs by remember(bot?.id) { mutableStateOf<Long?>(null) }
+    val frameArrivalMs = remember(bot?.id) { java.util.ArrayDeque<Long>() }
 
     var gatewayStats by remember(onFetchGatewaySystemStats) { mutableStateOf<DeviceSystemStats?>(null) }
     var gatewayStatsError by remember(onFetchGatewaySystemStats) { mutableStateOf<String?>(null) }
@@ -353,6 +379,7 @@ internal fun BotVirtualScreenSidebar(
         }
         while (isActive) {
             if (!sidebarMoving) {
+                val startedNs = System.nanoTime()
                 onFetchGatewaySystemStats()
                     .onSuccess { stats ->
                         gatewayStats = stats
@@ -361,13 +388,25 @@ internal fun BotVirtualScreenSidebar(
                     .onFailure { err ->
                         gatewayStatsError = err.message ?: "网关系统信息获取失败"
                     }
+                // 到网关延迟：用缓存预览请求实测往返耗时（3080 反代上 /healthz 不存在，/api/screens 需完整鉴权链路）
+                val probeBotId = bot?.id.orEmpty()
+                if (probeBotId.isNotEmpty()) {
+                    val rttNs = System.nanoTime()
+                    runCatching { fetchPreview(probeBotId, true) }
+                        .onSuccess {
+                            gatewayLatencyMs = ((System.nanoTime() - rttNs) / 1_000_000L).coerceAtLeast(0L)
+                        }
+                        .onFailure { gatewayLatencyMs = null }
+                }
             }
             delay(2_500L)
         }
     }
 
     val screenState = screen?.state ?: "STOPPED"
-    val isRunning = screen?.isRunning == true
+    // screen 状态请求失败或还没回来时（screen == null），退回 bot 自身的 running 标记，
+    // 否则 LaunchedEffect 会直接 return，画面永久停在「正在获取画面…」。
+    val isRunning = if (screen != null) screen.isRunning else (bot?.running == true)
     val isFrozen = screen?.isFrozen == true
 
     LaunchedEffect(autoOpenFullscreen, bot?.id) {
@@ -378,34 +417,153 @@ internal fun BotVirtualScreenSidebar(
         }
     }
 
-    // 定时轮询虚拟屏预览帧
-    LaunchedEffect(bot?.id, isRunning, isFrozen, sidebarMoving, refreshNonce, fullscreenOpen) {
+    // Bot 切换 / 组件离开时关闭 WS 流，避免泄漏与旧流继续回帧。
+    DisposableEffect(bot?.id) {
+        onDispose { onCloseScreenWs() }
+    }
+
+    // 虚拟屏取帧：WS 双向流 > HTTP 脏块流 > 整帧轮询。
+    // 关键：key 里不含 refreshNonce / sidebarMoving / fullscreenOpen —— 输入与侧栏滑动不再触发
+    // 取流协程重建（重建=断流重连=黑屏等待），这是"操作不跟手"的主因之一。
+    LaunchedEffect(bot?.id, isRunning, isFrozen) {
         val targetBot = bot ?: return@LaunchedEffect
-        if (!isRunning) {
+        // 只有「明确拿到状态且说 STOPPED」才停止取帧。状态请求失败（screen == null）时不能停，
+        // 否则会永久停在「正在获取画面…」——此前就是因为 healthy 字段根本不存在而踩了这个坑。
+        if (!isRunning && screen != null && screenState == "STOPPED") {
             previewBitmap = null
             return@LaunchedEffect
         }
-        while (isActive) {
-            if (!sidebarMoving) {
-                fetchPreview(targetBot.id, true).onSuccess { frame ->
-                    val bmp = withContext(Dispatchers.Default) {
-                        BitmapFactory.decodeByteArray(frame.bytes, 0, frame.bytes.size)?.asImageBitmap()
+
+        // 帧处理：单一 Compositor 复用 + 实时帧率统计。三条取帧路径共用，避免重复分配。
+        var compositor: Dsh1.Compositor? = null
+        val frameHandler: (Dsh1.Frame) -> Unit = { frame ->
+            screenWidth = frame.width.coerceAtLeast(1)
+            screenHeight = frame.height.coerceAtLeast(1)
+            val comp = compositor ?: Dsh1.Compositor(screenWidth, screenHeight).also { compositor = it }
+            previewBitmap = comp.compose(frame).asImageBitmap()
+            val nowMs = System.currentTimeMillis()
+            frameArrivalMs.addLast(nowMs)
+            while (frameArrivalMs.isNotEmpty() && nowMs - frameArrivalMs.peekFirst() > 1_000L) {
+                frameArrivalMs.removeFirst()
+            }
+            streamFps = frameArrivalMs.size
+        }
+
+        // ① 最高优先：WebSocket 双向流（画面下行 + 输入上行同一连接，最跟手）。
+        //    WS 流由 ViewModel 持有并在 Effect 取消时关闭；这里只负责收帧。
+        if (openScreenWs != null) {
+            val started = openScreenWs.invoke(targetBot.id, frameHandler) { _ -> }
+            if (started) {
+                awaitCancellation()
+                return@LaunchedEffect
+            }
+        }
+
+        // ② 次选：脏块增量流（服务端只推变化块，实测 ~8fps / 2.4KB 每帧）
+        // 整帧轮询 60KB/帧 + 请求往返 + delay，实际只有 3fps 左右，是接管画面卡顿的主因。
+        var streamGotFrame = false
+        if (openTileStream != null) {
+            while (isActive) {
+                var framesThisConn = 0
+                val ok = runCatching {
+                    val resp = openTileStream.invoke(targetBot.id)
+                    if (resp == null || !resp.isSuccessful) {
+                        runCatching { resp?.close() }
+                        android.util.Log.w("BotScreen", "tile stream unavailable: code=" + (resp?.code ?: -1))
+                        return@runCatching false
                     }
-                    if (bmp != null) {
-                        previewBitmap = bmp
-                        screenWidth = frame.width.coerceAtLeast(1)
-                        screenHeight = frame.height.coerceAtLeast(1)
-                        pointerX = frame.pointerX
-                        pointerY = frame.pointerY
-                        if (System.currentTimeMillis() - lastCursorMoveMs > 900L) {
-                            frame.pointerX?.let { localCursorX = it.toFloat() }
-                            frame.pointerY?.let { localCursorY = it.toFloat() }
+                    resp.use { r ->
+                        val body = r.body ?: return@use
+                        val input = java.io.BufferedInputStream(body.byteStream(), 256 * 1024)
+                        val tileOptions = BitmapFactory.Options().apply {
+                            inPreferredConfig = Bitmap.Config.RGB_565
+                        }
+                        var httpCompositor: Dsh1.Compositor? = null
+                        while (isActive) {
+                            when (val result = withContext(Dispatchers.IO) { Dsh1.read(input, tileOptions) }) {
+                                is Dsh1.ReadResult.Heartbeat -> Unit
+                                is Dsh1.ReadResult.Ended -> break
+                                is Dsh1.ReadResult.FrameReady -> {
+                                    val frame = result.frame
+                                    screenWidth = frame.width.coerceAtLeast(1)
+                                    screenHeight = frame.height.coerceAtLeast(1)
+                                    val comp = httpCompositor ?: Dsh1.Compositor(screenWidth, screenHeight).also { httpCompositor = it }
+                                    previewBitmap = comp.compose(frame).asImageBitmap()
+                                    framesThisConn++
+                                    // 实时帧率：只统计最近 1 秒内到达的帧
+                                    run {
+                                        val nowMs = System.currentTimeMillis()
+                                        frameArrivalMs.addLast(nowMs)
+                                        while (frameArrivalMs.isNotEmpty() && nowMs - frameArrivalMs.peekFirst() > 1_000L) {
+                                            frameArrivalMs.removeFirst()
+                                        }
+                                        streamFps = frameArrivalMs.size
+                                    }
+                                }
+                            }
                         }
                     }
+                    true
+                }.getOrDefault(false)
+                if (framesThisConn > 0) streamGotFrame = true
+                // 连不上，或者连上了却一帧都没拿到（屏幕还没起来 / 对端把长连接吞了）：
+                // 立刻回退到整帧轮询，不能靠一句 streamGotFrame 把用户锁死在黑屏上。
+                if (!ok || framesThisConn == 0) break
+                if (!isActive) break
+                delay(800L)
+            }
+        }
+        if (streamGotFrame) return@LaunchedEffect
+        // ② 回退：整帧轮询
+        // 解码侧开销控制：RGB_565（桌面帧无 alpha，比默认 ARGB_8888 省一半内存），
+        // 并按“尺寸 + 内容哈希”跳过完全相同的帧——静止桌面时不再每 200ms 全帧解码一次。
+        val decodeOptions = BitmapFactory.Options().apply {
+            inPreferredConfig = Bitmap.Config.RGB_565
+        }
+        var lastBytesLength = -1
+        var lastBytesHash = 0
+        while (isActive) {
+            // 侧栏滑动期间不再冻结取帧（此前 sidebarMoving 会让回退轮询整段停摆，
+            // 表现为滑出侧栏后画面停在旧帧）；Compose 重组节流已由 sidebarMoving 在上游处理。
+            if (true) {
+                fetchPreview(targetBot.id, true).onSuccess { frame ->
+                    val bytes = frame.bytes
+                    val hash = bytes.contentHashCode()
+                    val unchanged = bytes.size == lastBytesLength && hash == lastBytesHash
+                    if (!unchanged) {
+                        lastBytesLength = bytes.size
+                        lastBytesHash = hash
+                        val bmp = withContext(Dispatchers.Default) {
+                            BitmapFactory.decodeByteArray(bytes, 0, bytes.size, decodeOptions)?.asImageBitmap()
+                        }
+                        if (bmp != null) {
+                            previewBitmap = bmp
+                            // 回退轮询也计入实时帧率（只有画面真正变化才计，静止时显示 0 是正确语义）
+                            run {
+                                val nowMs = System.currentTimeMillis()
+                                frameArrivalMs.addLast(nowMs)
+                                while (frameArrivalMs.isNotEmpty() && nowMs - frameArrivalMs.peekFirst() > 1_000L) {
+                                    frameArrivalMs.removeFirst()
+                                }
+                                streamFps = frameArrivalMs.size
+                            }
+                        }
+                    }
+                    screenWidth = frame.width.coerceAtLeast(1)
+                    screenHeight = frame.height.coerceAtLeast(1)
+                    pointerX = frame.pointerX
+                    pointerY = frame.pointerY
+                    if (System.currentTimeMillis() - lastCursorMoveMs > 900L) {
+                        frame.pointerX?.let { localCursorX = it.toFloat() }
+                        frame.pointerY?.let { localCursorY = it.toFloat() }
+                    }
+                }.onFailure { e ->
+                    android.util.Log.w("BotScreen", "preview failed: " + e.message)
                 }
             }
             if (isFrozen) break
-            delay(if (fullscreenOpen) 360L else 1200L)
+            // 回退轮询提速：侧栏 1200ms→500ms、全屏 200ms→120ms，降低落到回退时的卡顿感。
+            delay(if (fullscreenOpen) 120L else 500L)
         }
     }
 
@@ -731,6 +889,8 @@ internal fun BotVirtualScreenSidebar(
             onRelease = { onReleaseScreen(targetBot.id) },
             onBrake = { onBrakeScreen(targetBot.id) },
             onDismiss = { fullscreenOpen = false },
+            streamFps = streamFps,
+            gatewayLatencyMs = gatewayLatencyMs,
         )
     }
 
@@ -863,6 +1023,7 @@ private fun SidebarScreenPreview(
                         bitmap = bitmap,
                         contentDescription = "BOT 虚拟屏幕预览",
                         contentScale = ContentScale.Fit,
+                        filterQuality = FilterQuality.High,
                         modifier = Modifier
                             .fillMaxSize()
                             .alpha(if (isFrozen) 0.55f else 1f),
@@ -910,6 +1071,8 @@ private fun BotScreenFullscreenDialog(
     onRelease: () -> Unit,
     onBrake: () -> Unit,
     onDismiss: () -> Unit,
+    streamFps: Int = 0,
+    gatewayLatencyMs: Long? = null,
 ) {
     val context = LocalContext.current
     val activity = remember(context) { context.findActivity() }
@@ -993,6 +1156,46 @@ private fun BotScreenFullscreenDialog(
     var moreMenuExpanded by remember { mutableStateOf(false) }
     var showTextInputDialog by remember { mutableStateOf(false) }
     var textInputDraft by remember { mutableStateOf("") }
+    // 实时键盘：记录已上屏的文本基线，输入框每次变化只把差分打到远端，
+    // 不再需要「发送」——点输入框弹键盘，边打边上屏。
+    var syncedTextDraft by remember { mutableStateOf("") }
+
+    fun liveSendText(next: String) {
+        val prev = syncedTextDraft
+        if (next == prev) {
+            textInputDraft = next
+            return
+        }
+        var i = 0
+        val max = minOf(prev.length, next.length)
+        while (i < max && prev[i] == next[i]) i += 1
+        val removed = prev.length - i
+        val added = next.substring(i)
+        repeat(removed.coerceIn(0, 32)) {
+            onSendInput(buildJsonObject {
+                put("kind", "key")
+                put("combo", "BackSpace")
+            })
+        }
+        if (added.isNotEmpty()) {
+            onSendInput(buildJsonObject {
+                put("kind", "type")
+                put("text", added)
+                put("press_enter", false)
+            })
+        }
+        syncedTextDraft = next
+        textInputDraft = next
+    }
+
+    fun liveSendReturn() {
+        onSendInput(buildJsonObject {
+            put("kind", "key")
+            put("combo", "Return")
+        })
+        textInputDraft = ""
+        syncedTextDraft = ""
+    }
 
     LaunchedEffect(hintToast) {
         if (hintToast != null) {
@@ -1408,21 +1611,25 @@ private fun BotScreenFullscreenDialog(
                             Text("正在获取画面…", color = Color(0xFFB4BDCB), fontSize = 12.5.sp)
                         }
                     } else {
-                        // 画面图层（随 zoom 和 pan 实时变换）
-                        Image(
-                            bitmap = bitmap,
-                            contentDescription = "BOT 全屏虚拟桌面",
-                            contentScale = ContentScale.Fit,
-                            modifier = Modifier
-                                .fillMaxSize()
-                                .alpha(if (isFrozen) 0.55f else 1f)
-                                .graphicsLayer {
-                                    scaleX = zoom
-                                    scaleY = zoom
-                                    translationX = panX
-                                    translationY = panY
-                                },
-                        )
+                        // 画面图层：按缩放后的目标尺寸直接重采样绘制（FilterQuality.High）。
+                        // 之前用 graphicsLayer 缩放，等于把已栅格化的位图再放大，1:1 像素映射被破坏，
+                        // 静止区块沿用低质量缓存，表现就是“局部发虚、点一下才清楚”。
+                        Canvas(modifier = Modifier.fillMaxSize().alpha(if (isFrozen) 0.55f else 1f)) {
+                            val m = VirtualScreenCameraMath.computeMetrics(
+                                size.width, size.height, screenWidth, screenHeight, zoom, panX, panY,
+                            )
+                            drawImage(
+                                image = bitmap,
+                                srcOffset = IntOffset.Zero,
+                                srcSize = IntSize(bitmap.width, bitmap.height),
+                                dstOffset = IntOffset(m.left.roundToInt(), m.top.roundToInt()),
+                                dstSize = IntSize(
+                                    m.drawWidth.roundToInt().coerceAtLeast(1),
+                                    m.drawHeight.roundToInt().coerceAtLeast(1),
+                                ),
+                                filterQuality = FilterQuality.High,
+                            )
+                        }
 
                         // 鼠标指针叠加层（始终保持清晰锐利大小，不受缩放模糊影响）
                         val metrics = VirtualScreenCameraMath.computeMetrics(
@@ -1518,6 +1725,22 @@ private fun BotScreenFullscreenDialog(
                                 color = Color(0xFFB4BDCB),
                                 fontSize = 11.5.sp,
                             )
+                            // 实时性能：画面帧率 + 到网关往返延迟
+                            Surface(
+                                shape = RoundedCornerShape(999.dp),
+                                color = Color(0x66000000),
+                            ) {
+                                Text(
+                                    text = buildString {
+                                        append(streamFps).append(" FPS")
+                                        gatewayLatencyMs?.let { append(" · ").append(it).append(" ms") }
+                                    },
+                                    color = Color(0xFF8FD3A0),
+                                    fontSize = 10.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp),
+                                )
+                            }
                             if (zoom > 1.04f) {
                                 Surface(
                                     shape = RoundedCornerShape(999.dp),
@@ -1635,7 +1858,7 @@ private fun BotScreenFullscreenDialog(
                                 containerColor = SurfaceWhite,
                             ) {
                                 DropdownMenuItem(
-                                    text = { Text("输入文字 / 密码", color = TextWhite, fontSize = 13.sp) },
+                                    text = { Text("实时键盘输入", color = TextWhite, fontSize = 13.sp) },
                                     leadingIcon = { Icon(Icons.Filled.Keyboard, contentDescription = null, tint = LinkBlue, modifier = Modifier.size(18.dp)) },
                                     enabled = takenOver && isRunning && !isFrozen,
                                     onClick = {
@@ -1705,47 +1928,62 @@ private fun BotScreenFullscreenDialog(
     }
 
     if (showTextInputDialog) {
+        val inputFocus = remember { FocusRequester() }
+        LaunchedEffect(Unit) {
+            delay(140)
+            runCatching { inputFocus.requestFocus() }
+        }
         AlertDialog(
-            onDismissRequest = { showTextInputDialog = false },
+            onDismissRequest = {
+                showTextInputDialog = false
+                textInputDraft = ""
+                syncedTextDraft = ""
+            },
             containerColor = SurfaceWhite,
             titleContentColor = TextWhite,
             textContentColor = TextWhite,
-            title = { Text("发送到虚拟屏", fontSize = 15.5.sp, fontWeight = FontWeight.SemiBold) },
+            title = { Text("实时键盘输入", fontSize = 15.5.sp, fontWeight = FontWeight.SemiBold) },
             text = {
-                OutlinedTextField(
-                    value = textInputDraft,
-                    onValueChange = { textInputDraft = it },
-                    singleLine = true,
-                    placeholder = { Text("输入文本或验证码…", color = TextGray, fontSize = 13.sp) },
-                    colors = OutlinedTextFieldDefaults.colors(
-                        focusedTextColor = TextWhite,
-                        unfocusedTextColor = TextWhite,
-                        focusedBorderColor = LinkBlue,
-                        unfocusedBorderColor = BorderLight,
-                    ),
-                    modifier = Modifier.fillMaxWidth(),
-                )
+                Column {
+                    OutlinedTextField(
+                        value = textInputDraft,
+                        onValueChange = { liveSendText(it) },
+                        singleLine = true,
+                        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
+                        keyboardActions = KeyboardActions(onSend = { liveSendReturn() }),
+                        placeholder = { Text("点这里弹键盘，边打边实时上屏…", color = TextGray, fontSize = 13.sp) },
+                        colors = OutlinedTextFieldDefaults.colors(
+                            focusedTextColor = TextWhite,
+                            unfocusedTextColor = TextWhite,
+                            focusedBorderColor = LinkBlue,
+                            unfocusedBorderColor = BorderLight,
+                        ),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .focusRequester(inputFocus),
+                    )
+                    Spacer(Modifier.height(6.dp))
+                    Text(
+                        "无需发送：每敲一个字符立即上屏；按键盘回车键 = Return。",
+                        color = TextGray,
+                        fontSize = 11.5.sp,
+                    )
+                }
             },
             confirmButton = {
-                TextButton(
-                    enabled = textInputDraft.isNotEmpty(),
-                    onClick = {
-                        val txt = textInputDraft
-                        textInputDraft = ""
-                        showTextInputDialog = false
-                        onSendInput(buildJsonObject {
-                            put("kind", "type")
-                            put("text", txt)
-                            put("press_enter", true)
-                        })
-                    },
-                ) {
-                    Text("发送并回车", color = LinkBlue, fontWeight = FontWeight.SemiBold)
+                TextButton(onClick = { liveSendReturn() }) {
+                    Text("回车", color = LinkBlue, fontWeight = FontWeight.SemiBold)
                 }
             },
             dismissButton = {
-                TextButton(onClick = { showTextInputDialog = false }) {
-                    Text("取消", color = TextGray)
+                TextButton(
+                    onClick = {
+                        showTextInputDialog = false
+                        textInputDraft = ""
+                        syncedTextDraft = ""
+                    },
+                ) {
+                    Text("完成", color = TextGray)
                 }
             },
         )

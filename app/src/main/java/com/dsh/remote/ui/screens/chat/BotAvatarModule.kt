@@ -106,6 +106,11 @@ internal fun BotAvatarModule(
     connectionText: String? = null,
     connectionBusy: Boolean = false,
     connectionError: Boolean = false,
+    /**
+     * 主动作文案（BOT / 群聊场景专用）：如「小白bot 正在思考…」。
+     * 非空时优先于本地 DSH 轨迹推导的胶囊文案，让“这个 Bot 正在干嘛”直接落在形象下方气泡里。
+     */
+    activityText: String? = null,
     onRetry: () -> Unit = {},
     overridePrefs: BotAvatarPrefs? = null,
     remoteBotId: String? = null,
@@ -143,26 +148,31 @@ internal fun BotAvatarModule(
     }
     val canCustomize = !isBotMode || (remoteBotId != null && onSaveRemotePrefs != null)
 
-    // 胶囊文案：连接/重试通知优先，其次当前轨迹。
+    // BOT / 群聊场景统一以「XXbot 正在干嘛」开头：轨迹文案带上 BOT 名字，一眼看出是谁在跑。
+    val botLabel = if (isBotMode) remoteBotName?.trim()?.takeIf { it.isNotBlank() } else null
+    fun withBot(verb: String): String = if (botLabel != null) "$botLabel $verb" else verb
+
+    // 胶囊文案：连接/重试通知优先，其次 BOT 主动作（已带名字），最后才是本地轨迹。
     val capsuleText: String? = when {
         connectionError && !connectionText.isNullOrBlank() -> "$connectionText · 点击重试"
         connectionBusy -> connectionText?.takeIf { it.isNotBlank() } ?: "正在连接网关…"
         signals.error && !connectionText.isNullOrBlank() -> connectionText
+        !activityText.isNullOrBlank() -> activityText
         signals.running && signals.toolActive ->
             if (signals.detail.isNotBlank()) "调用工具 · ${signals.detail}" else "正在调用工具…"
         signals.running && signals.working ->
             if (signals.detail.isNotBlank()) "执行任务 · ${signals.detail}" else "执行中…"
-        signals.running -> "思考中…"
-        signals.waiting -> "排队中…"
-        signals.blocked -> "等待确认…"
-        displayState == AvatarState.DONE -> "已完成"
+        signals.running -> withBot("正在思考…")
+        signals.waiting -> withBot("排队中…")
+        signals.blocked -> withBot("等待确认…")
+        displayState == AvatarState.DONE -> withBot("已完成")
         else -> null
     }
     val capsuleBusy = connectionBusy
     val capsuleRetryable = connectionError && !connectionText.isNullOrBlank()
-    // 收起态最多展示 10 个字符，展开态显示全部内容
+    // 收起态最多展示 14 个字符（留出「XXbot 正在思考…」这类带名字的主动作文案），展开态显示全部内容
     val collapsedText = capsuleText?.let {
-        if (it.length <= 10) it else it.take(10) + "…"
+        if (it.length <= CapsuleCollapsedMaxChars) it else it.take(CapsuleCollapsedMaxChars) + "…"
     }.orEmpty()
 
     // Box 叠放：胶囊位于形象下方、向上偏移使胶囊顶部与形象底部重叠（参考河马样式），
@@ -308,6 +318,9 @@ internal val BotAvatarSize = 56.dp
 
 /** 轨迹胶囊与形象的底部重叠高度（形象压在胶囊上方，参考河马样式）。 */
 internal val CapsuleOverlapDp = 14.dp
+
+/** 胶囊收起态最多展示的字符数：能放下「XXbot 正在思考…」这类带名字的主动作文案。 */
+private const val CapsuleCollapsedMaxChars = 14
 
 /** 模块占用的高度（形象 + 胶囊露出部分 + 留白），供消息列表计算顶部内边距，避免遮挡首条消息。 */
 internal val BotAvatarModuleReservedHeight = 88.dp

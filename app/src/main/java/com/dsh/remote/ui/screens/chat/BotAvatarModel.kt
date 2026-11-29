@@ -317,3 +317,134 @@ internal fun BotModeModels.BotRoomMember.effectiveAvatarPrefs(
     if (localCached != null) return localCached
     return deterministicFallbackAvatar(id, color)
 }
+
+// ---- 群聊 / 单聊「XXbot 正在干嘛」：统一由顶部 BOT 形象下方气泡承载 ----
+
+/**
+ * 群聊当前发言成员：先按 [BotModeModels.BotRoomInfo.currentSpeakerId] 找，
+ * 再按 [BotModeModels.BotRoomInfo.speakingBotIds] 里第一个还在名单中的成员找，最后退化为首位成员。
+ */
+internal fun BotModeModels.BotRoomInfo.speakerMember(): BotModeModels.BotRoomMember? =
+    members.firstOrNull { it.id == currentSpeakerId }
+        ?: speakingBotIds.firstNotNullOfOrNull { sid -> members.firstOrNull { it.id == sid } }
+        ?: members.firstOrNull()
+
+/** 群聊当前发言 BOT 的全局档案（成员快照缺头像 / 改过名时用它兜底）。 */
+internal fun BotModeModels.BotRoomInfo.speakerBotOrNull(
+    bots: List<BotModeModels.BotInfo>,
+): BotModeModels.BotInfo? =
+    bots.firstOrNull { it.id == currentSpeakerId }
+        ?: speakerMember()?.let { m -> bots.firstOrNull { it.id == m.id } }
+
+/**
+ * 群聊状态 → 顶部形象下方气泡文案。
+ * 刻意带上 BOT 名字（「小白 正在思考…」），不再用「群内 BOT 正在协作讨论」这类看不出是谁的说法。
+ */
+internal fun BotModeModels.BotRoomInfo.activityText(speakerName: String?): String? = when {
+    running && !speakerName.isNullOrBlank() -> "$speakerName 正在思考…"
+    running -> "群内 BOT 正在讨论…"
+    needsYou -> "等待你确认…"
+    status == "paused" || status == "stalled" || status == "capped" -> "讨论已暂停…"
+    else -> null
+}
+
+/** 单聊 BOT 自身状态 → 气泡文案（本地 DSH 轨迹没在跑时补上带名字的状态）。 */
+internal fun BotModeModels.BotInfo.activityText(): String? = when {
+    running -> "$name 正在思考…"
+    queued > 0 -> "$name 排队 $queued 条…"
+    else -> null
+}
+
+/** 群聊的运行状态投影成形象信号：发言中=思考，多 BOT 同时发言=执行中，需要你=阻塞，暂停=等待。 */
+internal fun BotModeModels.BotRoomInfo.avatarSignals(): BotAvatarSignals = BotAvatarSignals(
+    running = running,
+    working = speakingBotIds.size > 1,
+    blocked = needsYou,
+    waiting = !running && (status == "paused" || status == "stalled" || status == "capped"),
+)
+
+/**
+ * 群聊里一条 BOT 消息的作者信息（名字 + 形象 + 角色）。
+ * 解析顺序：消息自带 avatar（如有）→ 房间成员快照（含 12 字段 avatar）→ 全局 BOT 名单
+ * （成员缺头像或改过名时兜底）→ 消息自带 botName/color → 按 botId 确定性生成独立形象。
+ * 保证每条 BOT 回复都能显示头像和名字，不会退化成纯字母圆点。
+ */
+internal data class RoomMessageAuthor(
+    val name: String,
+    val prefs: BotAvatarPrefs,
+    val role: String,
+)
+
+internal fun resolveRoomMessageAuthor(
+    msg: BotModeModels.BotRoomMessage,
+    room: BotModeModels.BotRoomInfo,
+    bots: List<BotModeModels.BotInfo>,
+): RoomMessageAuthor {
+    val member = room.members.firstOrNull { it.id == msg.botId }
+    val bot = bots.firstOrNull { it.id == msg.botId }
+    val name = member?.name?.takeIf { it.isNotBlank() }
+        ?: bot?.name?.takeIf { it.isNotBlank() }
+        ?: msg.botName.takeIf { it.isNotBlank() }
+        ?: msg.botId.takeIf { it.isNotBlank() }
+        ?: "BOT"
+    // 优先级：消息自带 avatar（网关逐条下发最贴近当下）→ 成员快照 → 全局 BOT 名单 → botId 确定性兜底
+    val prefs = msg.avatar?.toPrefs()
+        ?: member?.effectiveAvatarPrefs()
+        ?: bot?.effectiveAvatarPrefs()
+        ?: deterministicFallbackAvatar(msg.botId.ifBlank { name }, msg.color)
+    return RoomMessageAuthor(name = name, prefs = prefs, role = bot?.role.orEmpty())
+}
+
+/**
+ * 群聊成员补全：网关只给 `memberIds`（或干脆不给 `members`）时，
+ * 用全局 BOT 名单 + 本地按 botId 独立缓存补齐名字 / 角色 / 形象，
+ * 保证消息列表里的每条 BOT 回复都能拿到头像和名字。
+ */
+internal fun BotModeModels.BotRoomInfo.enrichMembers(
+    bots: List<BotModeModels.BotInfo>,
+    cachedPrefs: (String) -> BotAvatarPrefs? = { null },
+): BotModeModels.BotRoomInfo {
+    val botById = bots.associateBy { it.id }
+    val merged = LinkedHashMap<String, BotModeModels.BotRoomMember>()
+
+    fun avatarFor(member: BotModeModels.BotRoomMember?, bot: BotModeModels.BotInfo?, id: String) =
+        member?.avatar ?: bot?.avatar ?: cachedPrefs(id)?.toAvatarConfig()
+
+    for (m in members) {
+        if (m.id.isBlank()) continue
+        val bot = botById[m.id]
+        val avatar = avatarFor(m, bot, m.id)
+        merged[m.id] = m.copy(
+            name = m.name.takeIf { it.isNotBlank() && it != m.id }
+                ?: bot?.name?.takeIf { it.isNotBlank() }
+                ?: m.name.ifBlank { m.id },
+            role = m.role.ifBlank { bot?.role.orEmpty() },
+            color = avatar?.color?.takeIf { it.isNotBlank() } ?: m.color,
+            avatar = avatar,
+        )
+    }
+
+    val ids = (
+        (if (memberIds.isNotEmpty()) memberIds else members.map { it.id }) +
+            transcript.mapNotNull { msg -> msg.botId.takeIf { it.isNotBlank() } }
+        ).distinct()
+    for (id in ids) {
+        if (id.isBlank() || merged.containsKey(id)) continue
+        val bot = botById[id]
+        val avatar = avatarFor(null, bot, id)
+        merged[id] = BotModeModels.BotRoomMember(
+            id = id,
+            name = bot?.name?.takeIf { it.isNotBlank() } ?: id,
+            role = bot?.role.orEmpty(),
+            color = avatar?.color?.takeIf { it.isNotBlank() }
+                ?: bot?.color?.takeIf { it.isNotBlank() }
+                ?: "#4d6bfe",
+            avatar = avatar,
+        )
+    }
+
+    return copy(
+        members = merged.values.toList(),
+        memberIds = if (memberIds.isNotEmpty()) memberIds else ids,
+    )
+}

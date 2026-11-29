@@ -891,6 +891,9 @@ fun GatewayApp(vm: GatewayViewModel = viewModel()) {
                 val fetchGatewayStats = remember(vm, live) {
                     suspend { vm.fetchGatewaySystemStats() }
                 }
+                val pingGateway = remember(vm) {
+                    suspend { vm.pingGateway() }
+                }
                 if (selectedMode == ChatMode.BOT) {
                     val screensMap = botModeState?.screens.orEmpty()
                     val activeScreen = activeBot?.let { screensMap[it.id] }
@@ -945,6 +948,7 @@ fun GatewayApp(vm: GatewayViewModel = viewModel()) {
                         hostLabel = vm.activeEntryName,
                         hostRemoteUrl = live.remoteBaseUrl ?: live.hostHeader,
                         onFetchGatewaySystemStats = fetchGatewayStats,
+                        onPingGateway = pingGateway,
                         routines = botModeState?.routines.orEmpty(),
                         screenFiles = vm.botScreenFiles,
                         screenHelps = botModeState?.screenHelps.orEmpty(),
@@ -952,6 +956,9 @@ fun GatewayApp(vm: GatewayViewModel = viewModel()) {
                         actionBusy = vm.botScreenActionBusy,
                         errorMessage = vm.botScreenError,
                         fetchPreview = { botId, cached -> vm.fetchBotScreenPreview(botId, cached) },
+                        openTileStream = { botId -> vm.openBotTileStream(botId) },
+                        openScreenWs = { botId, onFrame, onState -> vm.openBotScreenWs(botId, onFrame, onState) },
+                        onCloseScreenWs = { vm.closeBotScreenWs() },
                         onStartScreen = { vm.startBotScreen(it) },
                         onFreezeScreen = { vm.freezeBotScreen(it) },
                         onThawScreen = { vm.thawBotScreen(it) },
@@ -1075,6 +1082,7 @@ fun GatewayApp(vm: GatewayViewModel = viewModel()) {
                 isBotMode = selectedMode == ChatMode.BOT,
                 activeBot = activeBot,
                 activeRoom = activeRoom,
+                roomBots = botModeState?.bots.orEmpty(),
                 botScreenHelps = botModeState?.screenHelps.orEmpty(),
                 botApprovals = botModeState?.approvals.orEmpty(),
                 botQuestions = botModeState?.questions.orEmpty(),
