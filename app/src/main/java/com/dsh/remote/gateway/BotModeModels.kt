@@ -323,6 +323,18 @@ object BotModeModels {
         val color: String = "#d97706",
     )
 
+    data class VaultEntrySummary(
+        val entryId: String,
+        val origin: String,
+        val originAvailable: Boolean,
+        val username: String,
+        val originKind: String,
+        val createdAt: String,
+        val updatedAt: String,
+        val lastUsedAt: String,
+        val useCount: Int,
+    )
+
     data class BotModeSnapshot(
         val supported: Boolean = true,
         val version: Int = 0,

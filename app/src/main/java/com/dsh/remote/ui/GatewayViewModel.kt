@@ -3245,6 +3245,10 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
         botSystemConfigLoading = false
         botSystemConfigSaving = false
         botSystemConfigError = null
+        vaultEntries = emptyList()
+        vaultEntriesLoading = false
+        vaultEntriesError = null
+        vaultRevokingId = null
         botAvatarSyncing = false
         botArtifacts = emptyList()
         botArtifactsLoading = false
@@ -4157,6 +4161,55 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
                     botSystemConfigError = err.message ?: "保存 BOT 系统设置失败"
                     actionMessage = botSystemConfigError
                     actionUndo = null
+                }
+            }
+        }
+    }
+
+    var vaultEntries by mutableStateOf<List<BotModeModels.VaultEntrySummary>>(emptyList())
+        private set
+    var vaultEntriesLoading by mutableStateOf(false)
+        private set
+    var vaultEntriesError by mutableStateOf<String?>(null)
+        private set
+    var vaultRevokingId by mutableStateOf<String?>(null)
+        private set
+
+    fun refreshVaultEntries() {
+        val client = botClient() ?: return
+        vaultEntriesLoading = true
+        vaultEntriesError = null
+        viewModelScope.launch(Dispatchers.IO) {
+            client.fetchVaultEntries().onSuccess { entries ->
+                withContext(Dispatchers.Main) {
+                    vaultEntries = entries
+                    vaultEntriesLoading = false
+                }
+            }.onFailure { err ->
+                withContext(Dispatchers.Main) {
+                    vaultEntriesLoading = false
+                    vaultEntriesError = err.message ?: "读取密码箱失败"
+                }
+            }
+        }
+    }
+
+    fun revokeVaultEntry(entryId: String) {
+        val client = botClient() ?: return
+        if (vaultRevokingId != null) return
+        vaultRevokingId = entryId
+        viewModelScope.launch(Dispatchers.IO) {
+            client.revokeVaultEntry(entryId).onSuccess {
+                withContext(Dispatchers.Main) {
+                    vaultRevokingId = null
+                    vaultEntries = vaultEntries.filterNot { it.entryId == entryId }
+                    actionMessage = "密码箱记录已删除"
+                    actionUndo = null
+                }
+            }.onFailure { err ->
+                withContext(Dispatchers.Main) {
+                    vaultRevokingId = null
+                    vaultEntriesError = err.message ?: "删除密码箱记录失败"
                 }
             }
         }

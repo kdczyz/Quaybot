@@ -26,6 +26,7 @@ import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Computer
 import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.Edit
+import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Schedule
@@ -38,6 +39,7 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
@@ -70,6 +72,7 @@ private enum class BotSettingsPage(val title: String) {
     OVERVIEW("BOT 概览"),
     SCREEN("虚拟屏"),
     ROUTINES("定时任务与产物"),
+    VAULT("密码箱"),
     SYSTEM("系统与网关"),
 }
 
@@ -101,7 +104,7 @@ internal fun BotSettingsScreen(
             onBack = { if (page == BotSettingsPage.HOME) onClose() else page = BotSettingsPage.HOME },
             onRefresh = {
                 vm.refreshBotMode()
-                vm.refreshBotSystemConfig()
+                if (page == BotSettingsPage.VAULT) vm.refreshVaultEntries() else vm.refreshBotSystemConfig()
             },
         )
         when (page) {
@@ -118,6 +121,7 @@ internal fun BotSettingsScreen(
             )
             BotSettingsPage.SCREEN -> BotScreenSettings(vm = vm, bot = activeBot)
             BotSettingsPage.ROUTINES -> BotRoutineSettings(vm = vm, bot = activeBot)
+            BotSettingsPage.VAULT -> VaultSettings(vm = vm)
             BotSettingsPage.SYSTEM -> BotSystemSettings(vm = vm)
         }
     }
@@ -216,6 +220,7 @@ private fun BotSettingsHome(
             BotNavRow(Icons.Filled.Schedule, "定时任务与产物", "BOT 的 cron 任务、屏幕文件和交付物") { onOpen(BotSettingsPage.ROUTINES) }
         }
         BotSettingsGroup("DSH-BOT 服务") {
+            BotNavRow(Icons.Filled.Lock, "密码箱（所有 BOT 通用）", "查看来源、账号和使用记录；密码永不显示") { onOpen(BotSettingsPage.VAULT) }
             BotNavRow(Icons.Filled.Settings, "系统与网关", "系统信息、磁盘监控与推送，与 dsh 共用配置") { onOpen(BotSettingsPage.SYSTEM) }
         }
         if (!vm.botModeError.isNullOrBlank()) {
@@ -419,6 +424,72 @@ private fun BotRoutineSettings(vm: GatewayViewModel, bot: BotModeModels.BotInfo?
         )
     }
 }
+
+@Composable
+private fun VaultSettings(vm: GatewayViewModel) {
+    var pendingDelete by remember { mutableStateOf<BotModeModels.VaultEntrySummary?>(null) }
+    LaunchedEffect(Unit) { vm.refreshVaultEntries() }
+    Column(
+        modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        BotSettingsGroup("所有 BOT 共用") {
+            Text("这里展示全部 BOT 可使用的登录记录。只返回来源、账号、类型和使用时间；密码在服务端加密，接口无法读取或显示密码。", color = TextWhite, fontSize = 13.sp, lineHeight = 21.sp)
+        }
+        vm.vaultEntriesError?.takeIf { it.isNotBlank() }?.let {
+            Text(it, color = Color(0xFFFF8A80), fontSize = 13.sp)
+        }
+        if (vm.vaultEntriesLoading) LinearProgressIndicator(modifier = Modifier.fillMaxWidth(), color = LinkBlue)
+        if (!vm.vaultEntriesLoading && vm.vaultEntries.isEmpty()) {
+            Text("密码箱还没有记录。让任意 BOT 发出密码卡片并保存后，这里会显示来源和账号。", color = TextGray, fontSize = 13.sp, lineHeight = 20.sp)
+        }
+        vm.vaultEntries.forEach { entry ->
+            BotSettingsCard {
+                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        if (entry.originAvailable && entry.origin.isNotBlank()) entry.origin else "旧记录：来源需下次保存后恢复",
+                        color = TextWhite,
+                        fontWeight = FontWeight.Medium,
+                        fontSize = 14.sp,
+                    )
+                    Text("账号：${entry.username.ifBlank { "未记录" }}", color = TextWhite, fontSize = 13.sp)
+                    Text("类型：${if (entry.originKind == "app") "App 窗口" else "网页"}  ·  已使用 ${entry.useCount} 次", color = TextGray, fontSize = 12.sp)
+                    Text("保存时间：${entry.createdAt.vaultTimeLabel()}", color = TextGray, fontSize = 12.sp)
+                    Text("最近使用：${entry.lastUsedAt.vaultTimeLabel()}", color = TextGray, fontSize = 12.sp)
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                        TextButton(
+                            onClick = { pendingDelete = entry },
+                            enabled = vm.vaultRevokingId == null,
+                        ) {
+                            if (vm.vaultRevokingId == entry.entryId) {
+                                CircularProgressIndicator(modifier = Modifier.size(16.dp), color = Color(0xFFFF8A80), strokeWidth = 2.dp)
+                                Spacer(Modifier.width(8.dp))
+                            }
+                            Text(if (vm.vaultRevokingId == entry.entryId) "删除中…" else "删除记录", color = Color(0xFFFF8A80))
+                        }
+                    }
+                }
+            }
+        }
+    }
+    pendingDelete?.let { entry ->
+        AlertDialog(
+            onDismissRequest = { pendingDelete = null },
+            title = { Text("删除这条密码箱记录？") },
+            text = { Text("删除 ${entry.username.ifBlank { "该账号" }} 的来源记录后，所有 BOT 都不能再自动填充它。此操作不会显示密码。") },
+            confirmButton = {
+                TextButton(onClick = {
+                    pendingDelete = null
+                    vm.revokeVaultEntry(entry.entryId)
+                }) { Text("删除", color = Color(0xFFFF8A80)) }
+            },
+            dismissButton = { TextButton(onClick = { pendingDelete = null }) { Text("取消") } },
+        )
+    }
+}
+
+private fun String.vaultTimeLabel(): String =
+    if (isBlank()) "从未" else replace('T', ' ').removeSuffix("Z").take(16) + if (endsWith("Z")) " UTC" else ""
 
 @Composable
 private fun BotSystemSettings(vm: GatewayViewModel) {

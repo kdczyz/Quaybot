@@ -1127,6 +1127,49 @@ class BotModeClient(private val rpc: DshRpc) {
         parseBotSystemConfig(saved.result ?: JsonObject(emptyMap()))
     }
 
+    /** Shared-vault metadata for settings. The API has no password-returning route. */
+    suspend fun fetchVaultEntries(): Result<List<BotModeModels.VaultEntrySummary>> = runCatching {
+        val res = rpc.httpCall(
+            method = "GET",
+            path = "/botmode/api/vault/list",
+            accept = "application/json",
+            timeoutMs = 8_000,
+        )
+        val text = res.bodyString()
+        if (!res.isSuccessful) {
+            throw IllegalStateException(extractApiError(text) ?: "读取密码箱失败 (HTTP ${res.code})")
+        }
+        val root = json.parseToJsonElement(text).jsonObject
+        (root["entries"] as? JsonArray)?.mapNotNull { item ->
+            val obj = item as? JsonObject ?: return@mapNotNull null
+            BotModeModels.VaultEntrySummary(
+                entryId = obj.str("entryId").orEmpty(),
+                origin = obj.str("origin").orEmpty(),
+                originAvailable = obj.boolAny("originAvailable") ?: false,
+                username = obj.str("username").orEmpty(),
+                originKind = obj.str("originKind").orEmpty().ifBlank { "web" },
+                createdAt = obj.str("createdAt").orEmpty(),
+                updatedAt = obj.str("updatedAt").orEmpty(),
+                lastUsedAt = obj.str("lastUsedAt").orEmpty(),
+                useCount = obj.intAny("useCount") ?: 0,
+            )
+        }?.filter { it.entryId.isNotBlank() }.orEmpty()
+    }
+
+    suspend fun revokeVaultEntry(entryId: String): Result<Unit> = runCatching {
+        val res = rpc.httpCall(
+            method = "POST",
+            path = "/botmode/api/vault/revoke",
+            accept = "application/json",
+            body = buildJsonObject { put("entryId", entryId) }.toString().toByteArray(Charsets.UTF_8),
+            timeoutMs = 8_000,
+        )
+        val text = res.bodyString()
+        if (!res.isSuccessful) {
+            throw IllegalStateException(extractApiError(text) ?: "删除密码箱记录失败 (HTTP ${res.code})")
+        }
+    }
+
     private fun parseBotSystemConfig(root: JsonObject): BotModeModels.BotSystemConfig {
         val host = root["config"] as? JsonObject ?: root
         val gateway = root["gatewayConfig"] as? JsonObject
