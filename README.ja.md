@@ -226,6 +226,7 @@ keyPassword=...
 
 - [ビルド＆デプロイガイド](./docs/BUILD.md)
 - [Bot アバターエンジン（Image-bot / Grok）](./docs/BOT-AVATAR.md)
+- [ダーク／ライトテーマ（ダーク・ライト・システム追従、切替時に Activity を再生成しない）](./docs/THEME-DARK-MODE.md)
 - [トラブルシューティング＆障害振り返り](./docs/DELIVERY.md)
 - [セッションメニュー API マッピング](./docs/SESSION-MENU-API-MAPPING.md) / [設定 API マッピング](./docs/SETTINGS-API-MAPPING.md)
 - [`server/`](./server/) — リモート初期化スクリプト、`launchd` / `systemd` ユニット、`Caddyfile`

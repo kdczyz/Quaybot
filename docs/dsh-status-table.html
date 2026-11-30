@@ -1,0 +1,279 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="auto">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>DSH 本体状态 · 制表</title>
+<style>
+  :root{
+    /* ---------- 浅色主题 ---------- */
+    --bg-page:#ffffff;
+    --bg-backdrop:#f4f5f7;      /* 背板浅灰 */
+    --bg-head:#e9ecf1;
+    --bg-cell:#fafbfc;
+    --bg-zebra:#f1f3f6;
+    --line:#a3abb7;             /* 内分隔线 —— 加深 */
+    --line-strong:#79828f;      /* 外框线 —— 更深 */
+    --text:#191d23;
+    --text-dim:#5a626d;
+    --code-bg:#e6e9ee;
+    --code-line:#bcc3cc;
+    --accent:#0a6cf5;
+    --shadow:0 1px 2px rgba(16,24,40,.06), 0 8px 24px rgba(16,24,40,.06);
+  }
+  @media (prefers-color-scheme: dark){
+    :root[data-theme="auto"]{
+      --bg-page:#0f1115;
+      --bg-backdrop:#1a1d22;
+      --bg-head:#23272d;
+      --bg-cell:#171a1f;
+      --bg-zebra:#1d2026;
+      --line:#4b525d;
+      --line-strong:#6d7783;
+      --text:#e6e9ee;
+      --text-dim:#a4adb8;
+      --code-bg:#24282f;
+      --code-line:#3d434c;
+      --accent:#6fa8ff;
+      --shadow:0 1px 2px rgba(0,0,0,.5), 0 8px 24px rgba(0,0,0,.35);
+    }
+  }
+  :root[data-theme="dark"]{
+      --bg-page:#0f1115;
+      --bg-backdrop:#1a1d22;
+      --bg-head:#23272d;
+      --bg-cell:#171a1f;
+      --bg-zebra:#1d2026;
+      --line:#4b525d;
+      --line-strong:#6d7783;
+      --text:#e6e9ee;
+      --text-dim:#a4adb8;
+      --code-bg:#24282f;
+      --code-line:#3d434c;
+      --accent:#6fa8ff;
+      --shadow:0 1px 2px rgba(0,0,0,.5), 0 8px 24px rgba(0,0,0,.35);
+  }
+
+  *{box-sizing:border-box}
+  html,body{margin:0;padding:0}
+  body{
+    background:var(--bg-page);
+    color:var(--text);
+    font:15px/1.65 -apple-system,BlinkMacSystemFont,"PingFang SC","Hiragino Sans GB","Microsoft YaHei",Inter,system-ui,sans-serif;
+    -webkit-font-smoothing:antialiased;
+    padding:40px 20px 72px;
+    transition:background .2s ease,color .2s ease;
+  }
+  .wrap{max-width:860px;margin:0 auto}
+
+  header{display:flex;align-items:flex-end;justify-content:space-between;gap:16px;flex-wrap:wrap;margin-bottom:28px}
+  h1{font-size:21px;line-height:1.3;margin:0 0 6px;letter-spacing:-.01em;font-weight:650}
+  .meta{font-size:12.5px;color:var(--text-dim);margin:0}
+  .switch{display:inline-flex;border:1px solid var(--line-strong);border-radius:8px;overflow:hidden;background:var(--bg-cell)}
+  .switch button{
+    appearance:none;border:0;background:transparent;color:var(--text-dim);
+    font:inherit;font-size:12.5px;padding:6px 11px;cursor:pointer;line-height:1.2;
+  }
+  .switch button+button{border-left:1px solid var(--line)}
+  .switch button[aria-pressed="true"]{background:var(--bg-head);color:var(--text);font-weight:600}
+
+  h2{font-size:15px;margin:34px 0 10px;font-weight:650;letter-spacing:0}
+  h2:first-of-type{margin-top:0}
+
+  /* ---------- 表格：背板浅灰 + 线框加深 ---------- */
+  .tbl{
+    border:1.5px solid var(--line-strong);   /* 外框加深 */
+    border-radius:10px;
+    background:var(--bg-backdrop);           /* 整表浅灰背板 */
+    overflow:hidden;
+    box-shadow:var(--shadow);
+  }
+  table{
+    width:100%;border-collapse:collapse;background:transparent;
+    font-size:14px;
+  }
+  th,td{
+    text-align:left;vertical-align:top;
+    padding:11px 14px;
+    border:1px solid var(--line);            /* 单元格线框加深 */
+  }
+  th{
+    background:var(--bg-head);
+    font-weight:650;font-size:13px;
+    border-bottom:1.5px solid var(--line-strong);
+    white-space:nowrap;
+  }
+  tbody tr{background:var(--bg-cell)}
+  tbody tr:nth-child(even){background:var(--bg-zebra)}
+  tbody td:first-child{
+    width:150px;color:var(--text-dim);font-size:13px;
+    border-right:1.5px solid var(--line-strong);   /* 项/值 分隔加强 */
+    white-space:nowrap;
+  }
+  .tbl table tr:last-child td{border-bottom:0}
+  .tbl table tr td:first-child{border-left:0}
+  .tbl table tr td:last-child{border-right:0}
+  .tbl table thead th:first-child{border-left:0}
+  .tbl table thead th:last-child{border-right:0}
+  .tbl table thead th{border-top:0}
+
+  code,.k{
+    font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,"Liberation Mono",monospace;
+    font-size:12.5px;
+    background:var(--code-bg);
+    border:1px solid var(--code-line);
+    border-radius:5px;padding:1px 5px;
+    white-space:nowrap;
+  }
+  .list{display:flex;flex-wrap:wrap;gap:5px 6px;padding:0;margin:0;list-style:none}
+  .list li{
+    font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;
+    font-size:12.5px;background:var(--code-bg);border:1px solid var(--code-line);
+    border-radius:5px;padding:1px 6px;
+  }
+  .dim{color:var(--text-dim)}
+  .note{
+    margin:20px 0 0;padding:12px 14px;
+    background:var(--bg-backdrop);
+    border:1px solid var(--line);
+    border-left:3px solid var(--accent);
+    border-radius:8px;font-size:13.5px;color:var(--text-dim);
+  }
+  .note b{color:var(--text);font-weight:600}
+  footer{margin-top:30px;font-size:12px;color:var(--text-dim)}
+  @media (max-width:560px){
+    body{padding:24px 12px 48px}
+    th,td{padding:9px 10px;font-size:13px}
+    tbody td:first-child{width:80px;font-size:12.5px}
+    .tbl{overflow-x:auto}
+    table{min-width:0}
+  }
+</style>
+</head>
+<body>
+<div class="wrap">
+
+  <header>
+    <div>
+      <h1>DSH 本体 · 状态表</h1>
+      <p class="meta">采集于 2026-11-30 15:56 UTC · 全部为本机实测值 · 未取到的项明确标注</p>
+    </div>
+    <div class="switch" role="group" aria-label="主题">
+      <button type="button" data-mode="auto"  aria-pressed="true">跟随系统</button>
+      <button type="button" data-mode="light" aria-pressed="false">浅色</button>
+      <button type="button" data-mode="dark"  aria-pressed="false">深色</button>
+    </div>
+  </header>
+
+  <h2>四、DSH 本体</h2>
+  <div class="tbl">
+    <table>
+      <thead><tr><th>项</th><th>值</th></tr></thead>
+      <tbody>
+        <tr>
+          <td>版本</td>
+          <td><code>0.2.2-rc.3</code>，安装于 <code>~/.local/lib/node_modules/@deepseek-ai/dsh</code></td>
+        </tr>
+        <tr>
+          <td>Profile</td>
+          <td><code>web</code>（<code>~/.dsh/profiles/web</code>）· 另存 desktop / remote / quaycheck 三个 profile</td>
+        </tr>
+        <tr>
+          <td>当前会话</td>
+          <td><code>session-e4f5c90a…</code>，共 <b>53</b> 个历史会话</td>
+        </tr>
+        <tr>
+          <td>服务</td>
+          <td><code>dsh-web.service</code> 自 07:08 起运行 8h，内存 1.4G / 31 任务；<code>dsh-remote.service</code> 在跑；另有两条 cloudflared 隧道（8080、9119）</td>
+        </tr>
+        <tr>
+          <td>Agent 预设</td>
+          <td><code>redteam</code>、<code>unrestricted</code></td>
+        </tr>
+        <tr>
+          <td>bundle</td>
+          <td>
+            <ul class="list">
+              <li>dsh-base</li><li>dsh-web-app</li><li>purge-community</li>
+              <li>experimental-forge</li><li>experimental-voice-input</li>
+              <li>experimental-plugin-market</li><li>experimental-auto-review</li>
+              <li>dsh-directorx 0.2.0</li><li>video-studio-skill 3.2.0</li>
+              <li>web-review 1.1.5</li><li>stageshow</li><li>emil-skills</li>
+              <li>design-skills</li><li>ui-design-master</li><li>quay-bot</li>
+            </ul>
+          </td>
+        </tr>
+        <tr>
+          <td>全局 CLI</td>
+          <td>
+            agent-browser 0.27.0、agentmemory、qodercli、instabox、rea-agents、
+            codex / claude-code 子代理、pnpm
+          </td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+
+  <h2>五、剪辑台（DirectorX）现状</h2>
+  <div class="tbl">
+    <table>
+      <thead><tr><th>项</th><th>值</th></tr></thead>
+      <tbody>
+        <tr>
+          <td>插件</td>
+          <td><code>dsh-directorx 0.2.0</code>（github:LaplaceYoung/dsh-directorx）</td>
+        </tr>
+        <tr>
+          <td>已启用能力</td>
+          <td><code>vision</code> · <code>image</code> · <code>video</code> · <code>audio</code> —— 四项均在线，可出图、出视频、出声</td>
+        </tr>
+        <tr>
+          <td>三块装配面</td>
+          <td>分镜画布（无限画布）· 3D 导演台（场面调度）· 剪辑台（确定性 FFmpeg 装配）</td>
+        </tr>
+        <tr>
+          <td>内置资产</td>
+          <td><code>skills/</code> <code>knowledge/</code> <code>recipes/</code> <code>workflows/</code> 四套随插件落地</td>
+        </tr>
+        <tr>
+          <td>模型清单</td>
+          <td class="dim">本机 Settings 接口返回 unauthorized，具体模型名未取到 —— 以 WebUI Settings → DirectorX 显示的为准</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+
+  <h2>入口与鉴权</h2>
+  <div class="tbl">
+    <table>
+      <thead><tr><th>项</th><th>值</th></tr></thead>
+      <tbody>
+        <tr><td>WebUI</td><td><code>http://10.0.0.140:3080</code></td></tr>
+        <tr><td>直连探测</td><td><code>HTTP 401</code> —— Web 登录令牌拦截，属正常鉴权行为，不是故障</td></tr>
+        <tr><td>环回探测</td><td>127.0.0.1:3080 无响应，服务只绑局域网地址，不绑环回</td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <p class="note"><b>表格样式说明：</b>外框 1.5px、内部分隔 1px、项/值分隔 1.5px，线框色由 <code>--line / --line-strong</code> 控制，比默认浅灰网格明显加深；整表背板统一浅灰（<code>--bg-backdrop</code>），斑马纹与表头在浅灰背板上再压一层。深色主题下同一套变量换成深灰背板 + 提亮线框，保证两种主题下线框都清晰可见。</p>
+
+  <footer>数据来源：本机 <code>dsh --version</code>、profile <code>package.json</code>、<code>systemctl --user status</code>、<code>~/.dsh/sessions</code> 计数、<code>curl -I</code> 探测。截图原文中被右侧裁断的 bundle / CLI 名单已按实测补全。</footer>
+
+</div>
+
+<script>
+  var root = document.documentElement;
+  var btns = document.querySelectorAll('.switch button');
+  var saved = null;
+  try { saved = localStorage.getItem('dsh-table-theme'); } catch(e){}
+  function apply(mode){
+    root.setAttribute('data-theme', mode);
+    btns.forEach(function(b){ b.setAttribute('aria-pressed', String(b.dataset.mode === mode)); });
+    try { localStorage.setItem('dsh-table-theme', mode); } catch(e){}
+  }
+  var q = new URLSearchParams(location.search).get('theme');
+  apply(q || saved || 'auto');
+  btns.forEach(function(b){ b.addEventListener('click', function(){ apply(b.dataset.mode); }); });
+</script>
+</body>
+</html>

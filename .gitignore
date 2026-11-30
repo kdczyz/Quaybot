@@ -14,7 +14,9 @@ dist/
 # 本地改前备份快照（不进版本库）
 .fix-backups/
 *.bak.*
-# 临时任务计划草稿
+# 临时任务计划草稿（本地调查记忆，不入库）
 task_plan.md
+findings.md
+progress.md
 # OS
 .DS_Store

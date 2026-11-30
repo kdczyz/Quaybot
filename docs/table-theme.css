@@ -1,0 +1,99 @@
+/* ============================================================
+   DSH 表格主题：加深线框 + 浅灰背板 + 深浅色自适应
+   用法：整段追加到页面样式末尾（或 <style> 里），
+   需要被修饰的表格外层加 class="tbl" 或直接套 table.tbl
+   深色主题依赖 :root[data-theme="dark"] 或 .dark / [data-theme="dark"] 容器
+   ============================================================ */
+
+:root{
+  --bg-backdrop:#f4f5f7;   /* 背板浅灰 */
+  --bg-head:#e9ecf1;       /* 表头 */
+  --bg-cell:#fafbfc;       /* 单元格 */
+  --bg-zebra:#f1f3f6;      /* 斑马纹 */
+  --line:#a3abb7;          /* 内分隔线（加深） */
+  --line-strong:#79828f;   /* 外框 / 重点分隔（更深） */
+  --code-bg:#e6e9ee;
+  --code-line:#bcc3cc;
+}
+
+@media (prefers-color-scheme: dark){
+  :root{
+    --bg-backdrop:#1a1d22;
+    --bg-head:#23272d;
+    --bg-cell:#171a1f;
+    --bg-zebra:#1d2026;
+    --line:#4b525d;
+    --line-strong:#6d7783;
+    --code-bg:#24282f;
+    --code-line:#3d434c;
+  }
+}
+
+/* 手动覆盖：容器上加 data-theme="light" / "dark" 可强行固定主题 */
+[data-theme="light"]{
+  --bg-backdrop:#f4f5f7; --bg-head:#e9ecf1; --bg-cell:#fafbfc; --bg-zebra:#f1f3f6;
+  --line:#a3abb7; --line-strong:#79828f; --code-bg:#e6e9ee; --code-line:#bcc3cc;
+}
+[data-theme="dark"]{
+  --bg-backdrop:#1a1d22; --bg-head:#23272d; --bg-cell:#171a1f; --bg-zebra:#1d2026;
+  --line:#4b525d; --line-strong:#6d7783; --code-bg:#24282f; --code-line:#3d434c;
+}
+
+/* ---------- 表格本体 ---------- */
+.tbl{
+  border:1.5px solid var(--line-strong);
+  border-radius:10px;
+  background:var(--bg-backdrop);
+  overflow:hidden;
+}
+.tbl table{
+  width:100%;
+  border-collapse:collapse;
+  font-size:14px;
+}
+.tbl th,
+.tbl td{
+  text-align:left;
+  vertical-align:top;
+  padding:11px 14px;
+  border:1px solid var(--line);
+}
+.tbl th{
+  background:var(--bg-head);
+  font-weight:650;
+  font-size:13px;
+  border-bottom:1.5px solid var(--line-strong);
+  white-space:nowrap;
+}
+.tbl tbody tr{ background:var(--bg-cell); }
+.tbl tbody tr:nth-child(even){ background:var(--bg-zebra); }
+
+/* 两列版式：第一列窄、右侧分隔线加强 */
+.tbl tbody td:first-child{
+  width:150px;
+  white-space:nowrap;
+  border-right:1.5px solid var(--line-strong);
+}
+
+/* 去掉外圈重复边（由 .tbl 的外框承担） */
+.tbl table thead th{border-top:0}
+.tbl table tr td:first-child{border-left:0}
+.tbl table tr td:last-child{border-right:0}
+.tbl table tr:last-child td{border-bottom:0}
+
+/* 值里的行内代码 */
+.tbl code{
+  font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;
+  font-size:12.5px;
+  background:var(--code-bg);
+  border:1px solid var(--code-line);
+  border-radius:5px;
+  padding:1px 5px;
+  white-space:nowrap;
+}
+
+@media (max-width:560px){
+  .tbl{overflow-x:auto}
+  .tbl th,.tbl td{padding:9px 10px;font-size:13px}
+  .tbl tbody td:first-child{width:80px;font-size:12.5px}
+}

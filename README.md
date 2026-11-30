@@ -225,6 +225,8 @@ keyPassword=...
 ## 相关文档
 
 - [构建与部署指南](./docs/BUILD.md)
+- [对话工作步骤的显示档位（简洁/标准/详细/完全展开）](./docs/CHAT-TRANSCRIPT-DISPLAY.md)
+- [深浅色主题（深色 / 浅色 / 跟随系统，切换不重建 Activity）](./docs/THEME-DARK-MODE.md)
 - [Bot 形象模块（Image-bot / Grok 引擎）](./docs/BOT-AVATAR.md)
 - [逐轮故障复盘（真机日志 → 根因 → 修法）](./docs/DELIVERY.md)
 - [会话菜单 API 映射](./docs/SESSION-MENU-API-MAPPING.md) / [设置 API 映射](./docs/SETTINGS-API-MAPPING.md)

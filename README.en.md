@@ -226,6 +226,7 @@ keyPassword=...
 
 - [Build & Deployment Guide](./docs/BUILD.md)
 - [Bot Avatar Engine (Image-bot / Grok)](./docs/BOT-AVATAR.md)
+- [Dark / Light Theme (dark, light, follow system — theme switch never recreates the Activity)](./docs/THEME-DARK-MODE.md)
 - [Troubleshooting & Post-Mortems](./docs/DELIVERY.md)
 - [Session Menu API Mapping](./docs/SESSION-MENU-API-MAPPING.md) & [Settings API Mapping](./docs/SETTINGS-API-MAPPING.md)
 - [`server/`](./server/) — Remote bootstrap script, `launchd` / `systemd` units, and `Caddyfile`
