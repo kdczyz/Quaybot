@@ -341,6 +341,24 @@ object BotModeModels {
         val visibleBots: List<BotInfo> get() = bots.filter { !it.hidden }
     }
 
+    /**
+     * dsh-quay-bot `system.config` 的移动端投影。
+     * 敏感字段（adminToken / pushToken）只由 dsh 保管，这里不读取、不展示、不回填。
+     */
+    data class BotSystemConfig(
+        val enabled: Boolean = true,
+        val gatewayUrl: String = "",
+        val effectiveGatewayUrl: String = "",
+        val diskPaths: List<String> = listOf("/"),
+        val refreshIntervalSec: Int = 2,
+        val frameRate: Int = 30,
+        val qualityMode: String = "high",
+        val pushUrl: String = "",
+        val pushIntervalSec: Int = 30,
+        val gatewaySynced: Boolean? = null,
+        val gatewayError: String = "",
+    )
+
     data class BotDraft(
         val name: String,
         val role: String = "",

@@ -1090,6 +1090,78 @@ class BotModeClient(private val rpc: DshRpc) {
         }.getOrNull()
     }
 
+    /** 读取 dsh-quay-bot 系统设置（虚拟屏、系统信息、推送共用同一份配置）。 */
+    suspend fun fetchSystemConfig(): Result<BotModeModels.BotSystemConfig> = runCatching {
+        val res = rpc.httpCall(
+            method = "GET",
+            path = "/botmode/api/system/config",
+            accept = "application/json",
+            timeoutMs = 8_000,
+        )
+        val text = res.bodyString()
+        if (!res.isSuccessful) {
+            throw IllegalStateException(extractApiError(text) ?: "读取 BOT 系统设置失败 (HTTP ${res.code})")
+        }
+        parseBotSystemConfig(json.parseToJsonElement(text).jsonObject)
+    }
+
+    /**
+     * 保存 BOT 系统设置。走 dsh 的 `system.config.save`，由宿主同步到底层 BotScreen 网关。
+     * 同时携带当前画质/帧率，避免保存系统信息时意外覆盖虚拟屏档位。
+     */
+    suspend fun saveSystemConfig(config: BotModeModels.BotSystemConfig): Result<BotModeModels.BotSystemConfig> = runCatching {
+        val saved = command(
+            type = "system.config.save",
+            payload = buildJsonObject {
+                put("config", buildJsonObject {
+                    put("enabled", config.enabled)
+                    put("diskPaths", JsonArray(config.diskPaths.map { JsonPrimitive(it) }))
+                    put("refreshIntervalSec", config.refreshIntervalSec)
+                    put("frameRate", config.frameRate)
+                    put("qualityMode", config.qualityMode)
+                    put("pushUrl", config.pushUrl.trim())
+                    put("pushIntervalSec", config.pushIntervalSec)
+                })
+            },
+        ).getOrThrow()
+        parseBotSystemConfig(saved.result ?: JsonObject(emptyMap()))
+    }
+
+    private fun parseBotSystemConfig(root: JsonObject): BotModeModels.BotSystemConfig {
+        val host = root["config"] as? JsonObject ?: root
+        val gateway = root["gatewayConfig"] as? JsonObject
+        val paths = (host["diskPaths"] as? JsonArray ?: host["disk_paths"] as? JsonArray)
+            ?.mapNotNull { (it as? JsonPrimitive)?.content }
+            ?.filter { it.isNotBlank() }
+            .orEmpty()
+        val singlePath = host.strAny("diskPath", "disk_path").orEmpty()
+        return BotModeModels.BotSystemConfig(
+            enabled = host.boolAny("enabled") ?: true,
+            gatewayUrl = host.strAny("gatewayUrl").orEmpty(),
+            effectiveGatewayUrl = host.strAny("effectiveGatewayUrl").orEmpty(),
+            diskPaths = when {
+                paths.isNotEmpty() -> paths
+                singlePath.isNotBlank() -> listOf(singlePath)
+                else -> listOf("/")
+            },
+            refreshIntervalSec = (host.intAny("refreshIntervalSec", "stream_interval_sec")
+                ?: gateway?.intAny("stream_interval_sec", "refreshIntervalSec") ?: 2).coerceIn(1, 60),
+            frameRate = normalizeScreenFrameRate(
+                gateway?.intAny("frame_rate", "frameRate") ?: host.intAny("frameRate", "frame_rate"),
+            ),
+            qualityMode = normalizeScreenQuality(
+                gateway?.strAny("quality_mode", "qualityMode") ?: host.strAny("qualityMode", "quality_mode"),
+            ),
+            pushUrl = host.strAny("pushUrl", "push_url").orEmpty(),
+            pushIntervalSec = (host.intAny("pushIntervalSec", "push_interval_sec")
+                ?: gateway?.intAny("push_interval_sec", "pushIntervalSec") ?: 30).let {
+                if (it <= 0) 0 else it.coerceIn(5, 3600)
+            },
+            gatewaySynced = (root["gatewaySynced"] as? JsonPrimitive)?.content?.toBooleanStrictOrNull(),
+            gatewayError = root.str("gatewayError").orEmpty(),
+        )
+    }
+
     private fun parseState(obj: JsonObject): BotModeModels.BotModeSnapshot {
         val sections = (obj["sections"] as? JsonArray).orEmpty().mapNotNull { el ->
             val s = el as? JsonObject ?: return@mapNotNull null

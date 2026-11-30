@@ -63,6 +63,7 @@ import com.dsh.remote.ui.screens.chat.BotAvatarPrefs
 import com.dsh.remote.ui.screens.chat.effectiveAvatarPrefs
 import com.dsh.remote.ui.screens.chat.BotAvatarModuleReservedHeight
 import com.dsh.remote.ui.screens.chat.BotAvatarSignals
+import com.dsh.remote.ui.screens.chat.BotSettingsScreen
 import com.dsh.remote.ui.screens.chat.BotVirtualScreenSidebar
 import com.dsh.remote.ui.screens.chat.ChatMode
 import com.dsh.remote.ui.screens.chat.ChatReplicaActions
@@ -2682,6 +2683,10 @@ private fun EmbeddedSidebarSettings(
         onDispose { lifecycleOwner.lifecycle.removeObserver(obs) }
     }
     DisposableEffect(Unit) { onDispose { vm.stopSettingsSync() } }
+    if (vm.selectedMode == ChatMode.BOT) {
+        BotSettingsScreen(vm = vm, onClose = onClose)
+        return
+    }
     SettingsScreen(
         dsh = dsh,
         embedded = true,

@@ -3241,6 +3241,10 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
         activeRoomId = null
         botModelCatalog = null
         botAvatarCatalog = null
+        botSystemConfig = null
+        botSystemConfigLoading = false
+        botSystemConfigSaving = false
+        botSystemConfigError = null
         botAvatarSyncing = false
         botArtifacts = emptyList()
         botArtifactsLoading = false
@@ -4094,6 +4098,64 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
                     screenQuality = previous
                     botScreenError = err.message ?: "切换画质失败"
                     actionMessage = botScreenError
+                    actionUndo = null
+                }
+            }
+        }
+    }
+
+    /** BOT 设置页使用的 dsh-quay-bot 系统配置；与普通模式的 DSH 设置完全分开。 */
+    var botSystemConfig by mutableStateOf<BotModeModels.BotSystemConfig?>(null)
+        private set
+    var botSystemConfigLoading by mutableStateOf(false)
+        private set
+    var botSystemConfigSaving by mutableStateOf(false)
+        private set
+    var botSystemConfigError by mutableStateOf<String?>(null)
+        private set
+
+    fun refreshBotSystemConfig(silent: Boolean = false) {
+        val client = botClient() ?: return
+        if (!silent) botSystemConfigLoading = true
+        viewModelScope.launch(Dispatchers.IO) {
+            client.fetchSystemConfig().onSuccess { config ->
+                withContext(Dispatchers.Main) {
+                    botSystemConfig = config
+                    botSystemConfigError = config.gatewayError.ifBlank { null }
+                    screenQuality = config.qualityMode
+                    screenFrameRate = config.frameRate
+                    botSystemConfigLoading = false
+                }
+            }.onFailure { err ->
+                withContext(Dispatchers.Main) {
+                    botSystemConfigLoading = false
+                    if (!silent) botSystemConfigError = err.message ?: "读取 BOT 系统设置失败"
+                }
+            }
+        }
+    }
+
+    fun saveBotSystemConfig(config: BotModeModels.BotSystemConfig) {
+        val client = botClient() ?: return
+        if (botSystemConfigSaving) return
+        botSystemConfigSaving = true
+        botSystemConfigError = null
+        viewModelScope.launch(Dispatchers.IO) {
+            client.saveSystemConfig(config).onSuccess { saved ->
+                withContext(Dispatchers.Main) {
+                    botSystemConfigSaving = false
+                    botSystemConfig = saved
+                    screenQuality = saved.qualityMode
+                    screenFrameRate = saved.frameRate
+                    botSystemConfigError = saved.gatewayError.ifBlank { null }
+                    actionMessage = if (saved.gatewayError.isBlank()) "BOT 系统设置已保存" else "设置已保存，但网关同步未完成"
+                    actionUndo = null
+                }
+            }.onFailure { err ->
+                withContext(Dispatchers.Main) {
+                    botSystemConfigSaving = false
+                    botSystemConfigError = err.message ?: "保存 BOT 系统设置失败"
+                    actionMessage = botSystemConfigError
                     actionUndo = null
                 }
             }
