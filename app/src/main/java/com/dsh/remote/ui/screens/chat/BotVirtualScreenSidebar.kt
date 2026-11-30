@@ -8,6 +8,13 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.view.KeyEvent as AndroidKeyEvent
 import android.view.WindowManager
+import android.view.inputmethod.BaseInputConnection
+import android.view.inputmethod.EditorInfo
+import android.view.inputmethod.InputMethodManager
+import android.widget.EditText
+import android.text.Editable
+import android.text.InputType
+import android.text.TextWatcher
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -116,7 +123,9 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.window.DialogWindowProvider
+import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.view.WindowCompat
+import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import com.dsh.remote.gateway.BotModeModels
@@ -1229,11 +1238,9 @@ private fun BotScreenFullscreenDialog(
     /** 软键盘真实可见性：用户用系统返回/键盘自带收起键关掉 IME 时，keyboardMode 不会自动变 false */
     val imeVisible = WindowInsets.isImeVisible
     var ctrlArmed by remember { mutableStateOf(false) }
-    val keyboardFocus = remember { FocusRequester() }
+    var imeAnchor by remember { mutableStateOf<ImeAnchorEditText?>(null) }
     val softKeyboard = LocalSoftwareKeyboardController.current
     val focusManager = LocalFocusManager.current
-    /** 隐藏输入框的当前值（承载 IME 组词状态，绝不在屏幕上显示） */
-    var directField by remember { mutableStateOf(TextFieldValue("")) }
     /** 已经同步到远端的文本，用于 diff 出「这次该退格几次、该输入什么」 */
     var directSynced by remember { mutableStateOf("") }
 
@@ -1264,17 +1271,12 @@ private fun BotScreenFullscreenDialog(
     }
 
     /**
-     * IME 提交驱动：把「手机输入框的文本变化」翻译成远端键盘事件。
-     * - 组词中（composition != null，拼音还没上屏）一律不同步，避免把拼音字母打进远端；
-     * - 提交后按公共前缀 diff：少了几个字符就补几个 BackSpace，多出来的文本直接 type 进画面；
-     * - 回车单独翻译成 Return 键，不当文本粘贴。
+     * 原生 IME 锚点提交驱动：只处理已经上屏的文本，组合中的拼音不发给远端。
+     * 先在本地按公共前缀 diff，再翻译成远端 BackSpace / 文本 / Return。
      */
-    fun onDirectFieldChange(v: TextFieldValue) {
-        directField = v
+    fun onDirectTextChange(newText: String) {
         if (!keyboardMode) return
-        if (v.composition != null) return
         val old = directSynced
-        val newText = v.text
         if (newText == old) return
         for (op in diffDirectInput(old, newText)) {
             when (op) {
@@ -1283,11 +1285,63 @@ private fun BotScreenFullscreenDialog(
             }
         }
         directSynced = newText
-        // 隐藏框无限增长会拖慢 IME，超上限裁到末尾一小段（远端已经收到，不影响画面内容）
+        // 原生 EditText 无限增长会拖慢 IME；远端已收到，本地只留末尾一小段上下文
         val trimmed = trimDirectField(newText)
         if (trimmed != null) {
             directSynced = trimmed
-            directField = TextFieldValue(trimmed, TextRange(trimmed.length))
+            imeAnchor?.replaceTextSilently(trimmed)
+        }
+    }
+
+    fun hideIme() {
+        ctrlArmed = false
+        val anchor = imeAnchor
+        if (anchor != null) {
+            val imm = context.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
+            imm?.hideSoftInputFromWindow(anchor.windowToken, 0)
+            anchor.clearFocus()
+        }
+        softKeyboard?.hide()
+    }
+
+    fun requestIme(showFailureToast: Boolean) {
+        var failureToast = showFailureToast
+        val anchor = imeAnchor
+        if (anchor == null) {
+            hintToast = "键盘输入组件尚未就绪，请重新打开全屏"
+            return
+        }
+        // 系统返回键只收 IME、不清除焦点。先强制清焦点再让原生 EditText 重新取得
+        // 输入连接，最后直接调用 IMM；Compose 的 keyboardController.show() 在
+        // Dialog + 已收回 IME 的场景会被系统吞掉。
+        focusManager.clearFocus(force = true)
+        anchor.clearFocus()
+        anchor.postDelayed({
+            anchor.requestFocus()
+            anchor.postDelayed({
+                val imm = context.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
+                imm?.showSoftInput(anchor, InputMethodManager.SHOW_IMPLICIT)
+            }, 40)
+        }, 60)
+        scope.launch {
+            // 不能用组合期读到的 imeVisible 布尔值轮询，它不会在协程里刷新；
+            // 直接向窗口查 IME 可见性，才能判断键盘到底有没有出来。
+            fun reallyVisible(): Boolean =
+                ViewCompat.getRootWindowInsets(anchor)?.isVisible(WindowInsetsCompat.Type.ime()) == true
+            val imm = context.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
+            repeat(12) {
+                if (reallyVisible()) {
+                    hintToast = "键盘已直连：打字即刻进画面"
+                    failureToast = false
+                    return@launch
+                }
+                anchor.requestFocus()
+                imm?.showSoftInput(anchor, InputMethodManager.SHOW_IMPLICIT)
+                delay(120)
+            }
+            if (failureToast) {
+                hintToast = "键盘未能弹出，请再点一次键盘按钮"
+            }
         }
     }
 
@@ -1301,30 +1355,10 @@ private fun BotScreenFullscreenDialog(
                 onTakeover()
             }
             directSynced = ""
-            directField = TextFieldValue("")
-            // 关键：上次用系统手势收起 IME 后，隐藏输入框往往还持有焦点，
-            // 这时 requestFocus() 是空操作、show() 也不会再弹键盘。先清焦点再重新请求。
-            focusManager.clearFocus(force = true)
-            delay(60)
-            var focused = false
-            repeat(6) {
-                if (focused) return@repeat
-                focused = runCatching {
-                    keyboardFocus.requestFocus()
-                    true
-                }.getOrDefault(false)
-                if (!focused) delay(80)
-            }
-            // show() 在窗口/焦点未就绪时会被吞掉，按真实 IME 可见性重试
-            for (attempt in 1..5) {
-                softKeyboard?.show()
-                delay(140)
-                if (imeVisible) break
-            }
-            hintToast = "键盘已直连：打字即刻进画面"
-        } else {
-            ctrlArmed = false
-            softKeyboard?.hide()
+            imeAnchor?.replaceTextSilently("")
+            requestIme(showFailureToast = true)
+        } else if (!keyboardMode) {
+            hideIme()
         }
     }
 
@@ -1849,7 +1883,6 @@ private fun BotScreenFullscreenDialog(
                             keyboardMode = false
                             softKeyboard?.hide()
                         } else {
-                            focusManager.clearFocus(force = true)
                             keyboardMode = true
                             keyboardShowTick++
                         }
@@ -2119,34 +2152,29 @@ private fun BotScreenFullscreenDialog(
                     }
                 }
 
-                // 隐藏输入框：只负责接住 IME 提交，2dp + 近乎全透明，不占画面
-                BasicTextField(
-                    value = directField,
-                    onValueChange = ::onDirectFieldChange,
+                // 隐藏的原生 EditText：它是 IME 真正绑定的编辑控件，2dp + 近乎全透明，不占画面。
+                // 用原生控件而不是 BasicTextField，是因为系统收起键盘后 Compose 的
+                // keyboardController.show() 会失效；直接对焦点 EditText 调 IMM 才可靠。
+                AndroidView(
+                    factory = { ctx ->
+                        ImeAnchorEditText(ctx).also { anchor ->
+                            anchor.onCommittedText = { newText -> onDirectTextChange(newText) }
+                            anchor.onBackspaceAtStart = {
+                                if (keyboardMode) sendRemoteKey("BackSpace")
+                            }
+                            imeAnchor = anchor
+                        }
+                    },
+                    update = { anchor ->
+                        anchor.onCommittedText = { newText -> onDirectTextChange(newText) }
+                        anchor.onBackspaceAtStart = {
+                            if (keyboardMode) sendRemoteKey("BackSpace")
+                        }
+                    },
                     modifier = Modifier
                         .align(Alignment.BottomStart)
                         .size(2.dp)
-                        .alpha(0.02f)
-                        .focusRequester(keyboardFocus)
-                        .onPreviewKeyEvent { ev ->
-                            // 输入框为空时按退格收不到 onValueChange，这里补一刀，保证远端也能退格
-                            if (keyboardMode &&
-                                ev.type == KeyEventType.KeyDown &&
-                                ev.nativeKeyEvent.keyCode == AndroidKeyEvent.KEYCODE_DEL &&
-                                directSynced.isEmpty()
-                            ) {
-                                sendRemoteKey("BackSpace")
-                                true
-                            } else {
-                                false
-                            }
-                        },
-                    keyboardOptions = KeyboardOptions(
-                        keyboardType = KeyboardType.Text,
-                        imeAction = ImeAction.None,
-                    ),
-                    textStyle = TextStyle(color = Color.Transparent),
-                    cursorBrush = SolidColor(Color.Transparent),
+                        .alpha(0.02f),
                 )
 
                 // 键盘直连时的快捷条：贴在 IME 上沿，不占远程画面；Ctrl 可点一下再点其他键组合
@@ -2343,6 +2371,52 @@ private fun androidx.compose.ui.graphics.drawscope.DrawScope.drawClassicMouseCur
     }
     drawPath(path = path, color = Color.White, style = Stroke(width = 3.2f * scale))
     drawPath(path = path, color = fillColor, style = Fill)
+}
+
+private class ImeAnchorEditText(context: Context) : EditText(context) {
+    var onCommittedText: ((String) -> Unit)? = null
+    var onBackspaceAtStart: (() -> Unit)? = null
+    private var programmatic = false
+
+    init {
+        background = null
+        setPadding(0, 0, 0, 0)
+        includeFontPadding = false
+        setTextColor(android.graphics.Color.TRANSPARENT)
+        setHintTextColor(android.graphics.Color.TRANSPARENT)
+        isCursorVisible = false
+        isFocusable = true
+        isFocusableInTouchMode = true
+        showSoftInputOnFocus = true
+        inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE
+        imeOptions = EditorInfo.IME_ACTION_NONE
+        setSingleLine(false)
+        addTextChangedListener(object : TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) = Unit
+            override fun afterTextChanged(s: Editable?) {
+                if (programmatic || s == null) return
+                // 拼音/手写还在组合区时不能把候选字母打到远端，等上屏后再 diff
+                if (BaseInputConnection.getComposingSpanStart(s) >= 0) return
+                onCommittedText?.invoke(s.toString())
+            }
+        })
+    }
+
+    fun replaceTextSilently(value: String) {
+        programmatic = true
+        setText(value)
+        setSelection(value.length)
+        programmatic = false
+    }
+
+    override fun onKeyDown(keyCode: Int, event: android.view.KeyEvent?): Boolean {
+        if (keyCode == android.view.KeyEvent.KEYCODE_DEL && text.isEmpty()) {
+            onBackspaceAtStart?.invoke()
+            return true
+        }
+        return super.onKeyDown(keyCode, event)
+    }
 }
 
 private tailrec fun Context.findActivity(): Activity? = when (this) {

@@ -8,7 +8,7 @@ plugins {
 }
 
 // 版本号单一来源：改这里即可，defaultConfig 与 dist 产物命名同时生效
-val appVersionName = "0.1.7"
+val appVersionName = "0.1.8"
 
 // release 签名：优先读项目根目录 keystore.properties（不入库），缺失时回退 debug 签名。
 // keystore.properties 示例：
