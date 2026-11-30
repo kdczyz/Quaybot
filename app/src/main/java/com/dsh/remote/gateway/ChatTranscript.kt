@@ -85,6 +85,96 @@ private fun mdFiles(o: JsonObject?): Int {
     return arr.count { jstr(it as? JsonObject, "type") == "file" }
 }
 
+/**
+ * 一条已发送消息里的附件（图片或文件）。
+ *
+ * 对齐 DSH 的 `AdmittedPromptContentPart`：
+ * 图片落库后是 `{type:"image", attachment:{attachmentId, mediaType, bytes, width, height, name}}`，
+ * 文件是 `{type:"file", attachment:{attachmentId, name, bytes}}`；旧网关 / 合成消息只带
+ * 内联 `data`、`url` 或 `receiptId`，这里都收成同一种结构，UI 才能画出缩略图和文件卡，
+ * 而不是只剩「1 张图片」这种一句话摘要。
+ */
+data class MessageAttachment(
+    val isImage: Boolean,
+    /** 展示名（文件名）；服务端没给时为空，UI 用类型兜底。 */
+    val name: String = "",
+    val mediaType: String = "",
+    val bytes: Long = 0L,
+    val width: Int = 0,
+    val height: Int = 0,
+    /** 落库后的附件 id；图片缩略图要凭它走 `session/attachment` 取字节。 */
+    val attachmentId: String = "",
+    /** 可直接显示的引用（`data:` / http(s) / 本地路径），仅内联块有值。 */
+    val inlineRef: String = "",
+    /** 文件上传回执（附件还没被 Host 落库时的形态）。 */
+    val receiptId: String = "",
+)
+
+private fun mdAttachmentImage(bo: JsonObject): MessageAttachment {
+    val att = bo["attachment"] as? JsonObject
+    val source = bo["source"] as? JsonObject
+    val direct = jstr(bo, "url")
+        ?: jstr(bo, "src")
+        ?: jstr(bo, "path")
+        ?: jstr(bo, "filePath")
+        ?: source?.let { s -> jstr(s, "url") ?: jstr(s, "path") }
+        ?: att?.let { a -> jstr(a, "url") ?: jstr(a, "path") }
+    val mediaType = jstr(att, "mediaType")
+        ?: jstr(bo, "mediaType")
+        ?: jstr(bo, "mimeType")
+        ?: source?.let { s -> jstr(s, "media_type") ?: jstr(s, "mediaType") }
+        ?: ""
+    val data = jstr(bo, "data") ?: source?.let { jstr(it, "data") }
+    val inline = direct?.takeIf { it.isNotBlank() } ?: data?.let { d ->
+        if (d.startsWith("data:image/", ignoreCase = true)) {
+            d
+        } else {
+            "data:${mediaType.ifBlank { "image/png" }};base64,$d"
+        }
+    } ?: ""
+    return MessageAttachment(
+        isImage = true,
+        name = jstr(att, "name") ?: jstr(bo, "name") ?: jstr(bo, "filename") ?: "",
+        mediaType = mediaType,
+        bytes = jlong(att, "bytes") ?: jlong(bo, "bytes") ?: jlong(bo, "size") ?: 0L,
+        width = jint(att, "width") ?: jint(bo, "width") ?: 0,
+        height = jint(att, "height") ?: jint(bo, "height") ?: 0,
+        attachmentId = jstr(att, "attachmentId") ?: jstr(bo, "attachmentId") ?: "",
+        inlineRef = inline,
+    )
+}
+
+private fun mdAttachmentFile(bo: JsonObject): MessageAttachment {
+    val att = bo["attachment"] as? JsonObject
+    return MessageAttachment(
+        isImage = false,
+        name = jstr(att, "name")
+            ?: jstr(bo, "name")
+            ?: jstr(bo, "filename")
+            ?: jstr(bo, "fileName")
+            ?: "",
+        mediaType = jstr(att, "mediaType") ?: jstr(bo, "mediaType") ?: jstr(bo, "mimeType") ?: "",
+        bytes = jlong(att, "bytes") ?: jlong(bo, "bytes") ?: jlong(bo, "size") ?: 0L,
+        attachmentId = jstr(att, "attachmentId") ?: jstr(bo, "attachmentId") ?: "",
+        receiptId = jstr(bo, "receiptId") ?: "",
+    )
+}
+
+/** 把一条消息的 content/blocks 拆成附件列表（图片按块顺序在前，文件随后由 UI 排版）。 */
+private fun mdAttachments(o: JsonObject?): List<MessageAttachment> {
+    if (o == null) return emptyList()
+    val arr = o["content"] as? JsonArray ?: o["blocks"] as? JsonArray ?: return emptyList()
+    val out = mutableListOf<MessageAttachment>()
+    for (el in arr) {
+        val bo = el as? JsonObject ?: continue
+        when (jstr(bo, "type")) {
+            "image" -> out += mdAttachmentImage(bo)
+            "file" -> out += mdAttachmentFile(bo)
+        }
+    }
+    return out
+}
+
 private fun mdToolResultText(o: JsonObject?): String {
     if (o == null) return ""
     val arr = o["content"] as? JsonArray ?: o["blocks"] as? JsonArray ?: return ""
@@ -186,6 +276,8 @@ class ChatTranscript(private val showSynthetic: Boolean = false) {
         val files: Int = 0,
         val assistantImages: Int = 0,
         val inlineImageRefs: List<String> = emptyList(),
+        /** 用户消息里的附件明细（图片/文件），用于气泡内画缩略图与文件卡。 */
+        val attachments: List<MessageAttachment> = emptyList(),
         // context injection（user/message 的 source.kind，如 time-context / skill-catalog / session-reference）
         val contextKind: String = "",
         val contextDetail: String = "",
@@ -816,6 +908,7 @@ class ChatTranscript(private val showSynthetic: Boolean = false) {
                     }
                     val imgs = mdImages(data)
                     val fls = mdFiles(data)
+                    val attachments = mdAttachments(data)
                     val rpcId = jstr(src, "rpcId") ?: ""
                     // 同一 requestId 重放只保留首次出现的那条（seq 最小）。
                     // 空内容行（如被折叠的空 prompt）不登记，避免抢占后续真实行的 rpcId。
@@ -835,6 +928,7 @@ class ChatTranscript(private val showSynthetic: Boolean = false) {
                                 time = e.time,
                                 images = imgs,
                                 files = fls,
+                                attachments = attachments,
                                 rpcId = rpcId,
                             )
                         )

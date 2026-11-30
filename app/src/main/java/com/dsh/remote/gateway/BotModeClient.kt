@@ -1170,6 +1170,77 @@ class BotModeClient(private val rpc: DshRpc) {
         }
     }
 
+    /** vault `status`：核对来源是否仍在库里（与插件 `vault_status` 工具同一条通路）。 */
+    suspend fun vaultStatus(origin: String): Result<BotModeModels.VaultPresence> = runCatching {
+        val encoded = URLEncoder.encode(origin, "UTF-8")
+        val res = rpc.httpCall(
+            method = "GET",
+            path = "/botmode/api/vault/status?origin=$encoded",
+            accept = "application/json",
+            timeoutMs = 8_000,
+        )
+        val text = res.bodyString()
+        if (!res.isSuccessful) {
+            val statusCode = runCatching {
+                json.parseToJsonElement(text).jsonObject.str("error").orEmpty()
+            }.getOrNull().orEmpty()
+            val friendly = when (statusCode) {
+                "vault_unreachable" -> "vault 服务未运行（systemctl --user status vault.service）"
+                "origin_required" -> "这条记录缺少来源，无法核对"
+                else -> extractApiError(text)
+            }
+            throw IllegalStateException(friendly ?: "查询密码箱失败 (HTTP ${res.code})")
+        }
+        val root = json.parseToJsonElement(text).jsonObject
+        BotModeModels.VaultPresence(
+            present = root.boolAny("present") ?: false,
+            username = root.str("username").orEmpty(),
+            scope = root.str("scope").orEmpty().ifBlank { "all_bots" },
+        )
+    }
+
+    /**
+     * vault `fill`：把库里的密码直接打进目标 BOT 的虚拟屏（插件 `vault_fill` 的 App 入口）。
+     * 网关只在 vault 进程内解密，响应里只有 entryId / fingerprint。
+     */
+    suspend fun vaultFill(
+        origin: String,
+        botId: String,
+        pressEnter: Boolean = false,
+    ): Result<BotModeModels.VaultFillOutcome> = runCatching {
+        val res = rpc.httpCall(
+            method = "POST",
+            path = "/botmode/api/vault/fill",
+            accept = "application/json",
+            body = buildJsonObject {
+                put("origin", origin)
+                put("botId", botId)
+                put("pressEnter", pressEnter)
+            }.toString().toByteArray(Charsets.UTF_8),
+            timeoutMs = 35_000,
+        )
+        val text = res.bodyString()
+        if (!res.isSuccessful) {
+            val code = runCatching {
+                json.parseToJsonElement(text).jsonObject.str("error").orEmpty()
+            }.getOrNull().orEmpty()
+            val friendly = when (code) {
+                "no_entry" -> "密码箱里没有这个来源的记录（可能已在别处删除）"
+                "inject_rejected" -> "虚拟屏拒绝了这次填入：先点一下密码框，或人工接管后再试"
+                "botscreen_unreachable" -> "虚拟屏未运行或不可达，先启动虚拟屏"
+                "decrypt_failed" -> "vault 解密失败，这条记录可能已损坏"
+                else -> extractApiError(text)
+            }
+            throw IllegalStateException(friendly ?: "填入失败 (HTTP ${res.code})")
+        }
+        val root = json.parseToJsonElement(text).jsonObject
+        BotModeModels.VaultFillOutcome(
+            entryId = root.str("entryId").orEmpty(),
+            fingerprint = root.str("fingerprint").orEmpty(),
+            scope = root.str("scope").orEmpty().ifBlank { "all_bots" },
+        )
+    }
+
     private fun parseBotSystemConfig(root: JsonObject): BotModeModels.BotSystemConfig {
         val host = root["config"] as? JsonObject ?: root
         val gateway = root["gatewayConfig"] as? JsonObject

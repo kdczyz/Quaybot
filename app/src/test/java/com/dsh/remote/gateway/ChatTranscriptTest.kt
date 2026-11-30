@@ -23,6 +23,58 @@ class ChatTranscriptTest {
         )
 
     @Test
+    fun `user attachments keep names sizes and durable ids for cards and thumbnails`() {
+        val t = ChatTranscript()
+        t.applySnapshot(
+            listOf(
+                ev(1, "user/message", """
+                    {"source":{"kind":"user","rpcId":"req-1"},"content":[
+                      {"type":"text","text":"看这两份"},
+                      {"type":"file","attachment":{"attachmentId":"sha-file","name":"校内奖助学金附件3.docx","bytes":133120}},
+                      {"type":"image","attachment":{"attachmentId":"sha-img","mediaType":"image/jpeg",
+                       "bytes":2048,"width":800,"height":600,"name":"a.jpg"}}
+                    ]}
+                """.trimIndent()),
+            ),
+            newCursor = 1, hasMore = false, cwd = "/tmp", isResync = false,
+        )
+        val item = t.items().single { it.kind == ChatTranscript.Kind.User }
+        assertEquals(2, item.attachments.size)
+        assertEquals(1, item.images)
+        assertEquals(1, item.files)
+        val file = item.attachments.single { !it.isImage }
+        assertEquals("校内奖助学金附件3.docx", file.name)
+        assertEquals(133120L, file.bytes)
+        assertEquals("sha-file", file.attachmentId)
+        val image = item.attachments.single { it.isImage }
+        assertEquals("image/jpeg", image.mediaType)
+        assertEquals(800, image.width)
+        assertEquals(600, image.height)
+        assertEquals("a.jpg", image.name)
+        assertEquals("sha-img", image.attachmentId)
+        assertEquals("", image.inlineRef)
+    }
+
+    @Test
+    fun `inline image data becomes a displayable attachment ref`() {
+        val t = ChatTranscript()
+        t.applySnapshot(
+            listOf(
+                ev(1, "user/message", """
+                    {"source":{"kind":"user"},"content":[
+                      {"type":"image","mediaType":"image/png","data":"QUJD","name":"paste.png"}
+                    ]}
+                """.trimIndent()),
+            ),
+            newCursor = 1, hasMore = false, cwd = "/tmp", isResync = false,
+        )
+        val image = t.items().single { it.kind == ChatTranscript.Kind.User }.attachments.single()
+        assertTrue(image.isImage)
+        assertEquals("data:image/png;base64,QUJD", image.inlineRef)
+        assertEquals("paste.png", image.name)
+    }
+
+    @Test
     fun `compaction events become a trajectory item with real counts and summary`() {
         // 取自本机真实会话 session-9944e53d 的 /compact 事件（seq 40 附近）
         val t = ChatTranscript()

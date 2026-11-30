@@ -185,6 +185,8 @@ internal fun ReplicaInputBar(
     onPickFile: () -> Unit = {},
     onRemoveAttachment: (String) -> Unit = {},
     onRetryAttachment: (String) -> Unit = {},
+    /** 文件附件「用其他应用打开」：由上层把本地暂存字节写成可共享的临时文件。 */
+    onOpenAttachmentExternal: (String) -> Unit = {},
     onExecuteSlashCommand: (String) -> Unit = {},
     onOpenFeedback: () -> Unit = {},
     todos: List<DshCards.Todo> = emptyList(),
@@ -201,6 +203,8 @@ internal fun ReplicaInputBar(
     var editingQueueItem by remember { mutableStateOf<LiveSession.QueuedMessageItem?>(null) }
     var editingQueueText by remember { mutableStateOf("") }
     var tfv by remember { mutableStateOf(TextFieldValue(input, TextRange(input.length))) }
+    // 点附件缩略图/文件卡 → 预览弹层（图片全屏，文件给信息卡）
+    var previewAttachment by remember { mutableStateOf<PendingComposerAttachment?>(null) }
     if (tfv.text != input) {
         tfv = TextFieldValue(input, TextRange(input.length))
     }
@@ -492,6 +496,7 @@ internal fun ReplicaInputBar(
                         isLight = isLight,
                         onRemove = onRemoveAttachment,
                         onRetry = onRetryAttachment,
+                        onPreview = { previewAttachment = it },
                     )
                 }
 
@@ -849,6 +854,7 @@ private fun PendingAttachmentsRail(
     isLight: Boolean,
     onRemove: (String) -> Unit,
     onRetry: (String) -> Unit,
+    onPreview: (PendingComposerAttachment) -> Unit = {},
 ) {
     val border = if (isLight) Color(0xFFE3E6ED) else Color.White.copy(alpha = 0.08f)
     val fileBg = if (isLight) Color(0xFFF3F5F8) else ChipBg
@@ -876,7 +882,10 @@ private fun PendingAttachmentsRail(
                             .size(56.dp)
                             .clip(RoundedCornerShape(12.dp))
                             .background(fileBg)
-                            .border(1.dp, border, RoundedCornerShape(12.dp)),
+                            .border(1.dp, border, RoundedCornerShape(12.dp))
+                            .clickable(
+                                enabled = att.previewBytes != null && att.status != AttachmentUploadStatus.ERROR,
+                            ) { onPreview(att) },
                     ) {
                         val b = bmp
                         if (b != null) {
@@ -904,7 +913,10 @@ private fun PendingAttachmentsRail(
                             .height(56.dp)
                             .widthIn(min = 138.dp, max = 216.dp)
                             .clip(RoundedCornerShape(12.dp))
-                            .then(if (isErr) Modifier.clickable { onRetry(att.id) } else Modifier),
+                            .then(
+                                if (isErr) Modifier.clickable { onRetry(att.id) }
+                                else Modifier.clickable { onPreview(att) },
+                            ),
                     ) {
                         Row(
                             verticalAlignment = Alignment.CenterVertically,

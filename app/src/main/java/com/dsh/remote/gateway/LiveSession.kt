@@ -319,6 +319,8 @@ class LiveSession(
         val text: String,
         val images: Int,
         val files: Int = 0,
+        /** 本次发送的附件明细：气泡一出现就有缩略图/文件卡，不用等服务端回灌。 */
+        val attachments: List<MessageAttachment> = emptyList(),
         var failed: String? = null,
         /** session/prompt 的 requestId；服务端以 source.rpcId 原样回灌，用于精确配对。 */
         val requestId: String = "",
@@ -337,6 +339,96 @@ class LiveSession(
 
     /** 用户自己在 QueueDock 里“移除”掉的 requestId：撤下乐观项时不要再回填原文打扰他。 */
     private val userRemovedRequests = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+
+    // ---- 附件预览 ----
+    // 刚发出去的图片先存在本地（按 name|bytes 命中），服务端回灌前气泡立刻有图；
+    // 回灌后同一张图也先命中它，避免「先空一下再从服务端拉」的闪白。
+    private val localImageHints = object : android.util.LruCache<String, ByteArray>(6) {}
+    /** 已取回的图片字节（attachmentId → bytes），气泡滚出屏幕再回来不重复拉。 */
+    private val attachmentImageCache = object : android.util.LruCache<String, ByteArray>(24) {}
+
+    private fun attachmentHintKey(name: String, bytes: Long): String = "$name|$bytes"
+
+    /** 本次发送的附件明细：图片带类型/尺寸/名字，文件带回执，用于气泡即时渲染。 */
+    private fun buildOptimisticAttachments(
+        images: List<OutImage>,
+        files: List<OutFile>,
+    ): List<MessageAttachment> {
+        if (images.isEmpty() && files.isEmpty()) return emptyList()
+        val out = ArrayList<MessageAttachment>(images.size + files.size)
+        for (img in images) {
+            val name = img.name?.takeIf { it.isNotBlank() } ?: "图片"
+            localImageHints.put(attachmentHintKey(name, img.bytes.size.toLong()), img.bytes)
+            out += MessageAttachment(
+                isImage = true,
+                name = name,
+                mediaType = img.mediaType,
+                bytes = img.bytes.size.toLong(),
+            )
+        }
+        for (f in files) {
+            out += MessageAttachment(
+                isImage = false,
+                name = f.name,
+                bytes = f.bytes,
+                receiptId = f.receiptId,
+            )
+        }
+        return out
+    }
+
+    /**
+     * 取一条图片附件的字节：内联 data → 本地刚发出的副本 → `session/attachment` 落库读取。
+     * 失败返回 null（气泡显示占位，不让一张图拖垮整条消息）。
+     */
+    suspend fun loadAttachmentImage(att: MessageAttachment): ByteArray? {
+        if (!att.isImage) return null
+        val cacheKey = att.attachmentId.ifBlank { attachmentHintKey(att.name, att.bytes) }
+        attachmentImageCache.get(cacheKey)?.let { return it }
+        if (att.inlineRef.startsWith("data:image/", ignoreCase = true)) {
+            val comma = att.inlineRef.indexOf(',')
+            if (comma > 0) {
+                val decoded = withContext(Dispatchers.Default) {
+                    runCatching {
+                        android.util.Base64.decode(att.inlineRef.substring(comma + 1), android.util.Base64.DEFAULT)
+                    }.getOrNull()
+                }
+                if (decoded != null && decoded.isNotEmpty()) {
+                    attachmentImageCache.put(cacheKey, decoded)
+                    return decoded
+                }
+            }
+        }
+        localImageHints.get(attachmentHintKey(att.name, att.bytes))?.let {
+            attachmentImageCache.put(cacheKey, it)
+            return it
+        }
+        if (att.attachmentId.isBlank()) return null
+        val sid = sessionId
+        if (sid.isBlank() || !::rpc.isInitialized) return null
+        val value = runCatching {
+            rpc.call("session/attachment", buildJsonObject {
+                put("request", buildJsonObject {
+                    put("sessionId", sid)
+                    put("attachment", buildJsonObject {
+                        put("attachmentId", att.attachmentId)
+                        if (att.mediaType.isNotBlank()) put("mediaType", att.mediaType)
+                        if (att.bytes > 0L) put("bytes", att.bytes)
+                        if (att.width > 0) put("width", att.width)
+                        if (att.height > 0) put("height", att.height)
+                        if (att.name.isNotBlank()) put("name", att.name)
+                    })
+                })
+            }, timeoutMs = 20_000)
+        }.getOrNull() ?: return null
+        val encoded = value.str("data") ?: return null
+        val decoded = withContext(Dispatchers.Default) {
+            runCatching { android.util.Base64.decode(encoded, android.util.Base64.DEFAULT) }.getOrNull()
+        } ?: return null
+        if (decoded.isEmpty()) return null
+        attachmentImageCache.put(cacheKey, decoded)
+        return decoded
+    }
 
     /** transcript 行 + 乐观行合并成 UI 看到的最终列表。 */
     fun mergedItems(): List<ChatTranscript.ChatItem> {
@@ -381,6 +473,7 @@ class LiveSession(
                 ChatTranscript.ChatItem(
                     kind = ChatTranscript.Kind.User, seq = Int.MAX_VALUE,
                     key = o.localKey, text = o.text, images = o.images, files = o.files,
+                    attachments = o.attachments,
                     optimistic = true, localKey = o.localKey, rpcId = o.requestId,
                 )
             }
@@ -4576,7 +4669,7 @@ class LiveSession(
         // 无论忙/闲都登记乐观项：忙时它被 QueueDock / inbox 抑制、不画气泡，
         // 但它同时是「服务端到底收没收下这条」的追踪锚点 —— 排队项被服务端静默丢弃时，
         // 靠它把假气泡撤下、把原文回填输入框，而不是永久挂在聊天流末尾。
-        optimistic.add(Optimistic(localKey, text, images.size, files.size, requestId = id))
+        optimistic.add(Optimistic(localKey, text, images.size, files.size, buildOptimisticAttachments(images, files), requestId = id))
         if (!isBusy) emitItemsChanged(force = true)
 
         if (boundSessionId.isBlank()) {
@@ -4750,7 +4843,7 @@ class LiveSession(
         if (match != null) {
             match.failed = reason
         } else {
-            optimistic.add(Optimistic("opt-fail-${UUID.randomUUID()}", text, images.size, files.size, failed = reason))
+            optimistic.add(Optimistic("opt-fail-${UUID.randomUUID()}", text, images.size, files.size, buildOptimisticAttachments(images, files), failed = reason))
         }
         emitItemsChanged(force = true)
     }

@@ -1,37 +1,57 @@
 package com.dsh.remote.ui.screens.chat
 
 import androidx.activity.compose.BackHandler
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.ArrowBack
-import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
+import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
+import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.ContentCopy
+import androidx.compose.material.icons.rounded.Computer
+import androidx.compose.material.icons.rounded.Lock
+import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Search
+import androidx.compose.material.icons.rounded.Schedule
+import androidx.compose.material.icons.rounded.Settings
+import androidx.compose.material.icons.rounded.Tune
+import androidx.compose.material.icons.rounded.Warning
 import androidx.compose.material.icons.filled.Check
-import androidx.compose.material.icons.filled.Close
-import androidx.compose.material.icons.filled.Computer
 import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.Edit
-import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.PlayArrow
-import androidx.compose.material.icons.filled.Refresh
-import androidx.compose.material.icons.filled.Schedule
-import androidx.compose.material.icons.filled.Settings
-import androidx.compose.material.icons.filled.SmartToy
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -39,7 +59,6 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
@@ -56,10 +75,20 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -75,6 +104,20 @@ private enum class BotSettingsPage(val title: String) {
     VAULT("密码箱"),
     SYSTEM("系统与网关"),
 }
+
+// ── 设计令牌：分类色只用于图标底片与状态，正文仍由主题的 TextWhite/TextGray 承担 ──
+private val AccentBlue: Color get() = if (DshTheme.isLight) Color(0xFF3B7BFF) else Color(0xFF5B8DFF)
+private val AccentTeal: Color get() = if (DshTheme.isLight) Color(0xFF12A594) else Color(0xFF2BBFAB)
+private val AccentAmber: Color get() = if (DshTheme.isLight) Color(0xFFE08A00) else Color(0xFFF2A33C)
+private val AccentViolet: Color get() = if (DshTheme.isLight) Color(0xFF8B5CF6) else Color(0xFFA78BFA)
+private val AccentSlate: Color get() = if (DshTheme.isLight) Color(0xFF64748B) else Color(0xFF94A3B8)
+private val StatusGreen: Color get() = if (DshTheme.isLight) Color(0xFF1FA97A) else Color(0xFF35C893)
+private val StatusWarn: Color get() = if (DshTheme.isLight) Color(0xFFE08A00) else Color(0xFFF0A83C)
+private val StatusDanger: Color get() = if (DshTheme.isLight) Color(0xFFE5484D) else Color(0xFFFF6B6E)
+
+/** 悬浮账号胶囊压在这一层上面，滚动内容底部必须让出净空。 */
+private val HomeBottomInset = 104.dp
+private val PageBottomInset = 92.dp
 
 @Composable
 internal fun BotSettingsScreen(
@@ -107,22 +150,31 @@ internal fun BotSettingsScreen(
                 if (page == BotSettingsPage.VAULT) vm.refreshVaultEntries() else vm.refreshBotSystemConfig()
             },
         )
-        when (page) {
-            BotSettingsPage.HOME -> BotSettingsHome(
-                vm = vm,
-                bot = activeBot,
-                onOpen = { page = it },
-            )
-            BotSettingsPage.OVERVIEW -> BotOverviewSettings(
-                vm = vm,
-                state = state,
-                activeBot = activeBot,
-                onEdit = { editingBot = true },
-            )
-            BotSettingsPage.SCREEN -> BotScreenSettings(vm = vm, bot = activeBot)
-            BotSettingsPage.ROUTINES -> BotRoutineSettings(vm = vm, bot = activeBot)
-            BotSettingsPage.VAULT -> VaultSettings(vm = vm)
-            BotSettingsPage.SYSTEM -> BotSystemSettings(vm = vm)
+        AnimatedContent(
+            targetState = page,
+            modifier = Modifier.weight(1f).fillMaxWidth(),
+            transitionSpec = {
+                fadeIn(tween(durationMillis = 180)) togetherWith fadeOut(tween(durationMillis = 120))
+            },
+            label = "botSettingsPageSwitch",
+        ) { current ->
+            when (current) {
+                BotSettingsPage.HOME -> BotSettingsHome(
+                    vm = vm,
+                    bot = activeBot,
+                    onOpen = { page = it },
+                )
+                BotSettingsPage.OVERVIEW -> BotOverviewSettings(
+                    vm = vm,
+                    state = state,
+                    activeBot = activeBot,
+                    onEdit = { editingBot = true },
+                )
+                BotSettingsPage.SCREEN -> BotScreenSettings(vm = vm, bot = activeBot)
+                BotSettingsPage.ROUTINES -> BotRoutineSettings(vm = vm, bot = activeBot)
+                BotSettingsPage.VAULT -> VaultSettings(vm = vm)
+                BotSettingsPage.SYSTEM -> BotSystemSettings(vm = vm)
+            }
         }
     }
 
@@ -140,6 +192,8 @@ internal fun BotSettingsScreen(
     }
 }
 
+// ─────────────────────────────── 顶部栏 ───────────────────────────────
+
 @Composable
 private fun BotSettingsTopBar(
     title: String,
@@ -148,28 +202,74 @@ private fun BotSettingsTopBar(
     onBack: () -> Unit,
     onRefresh: () -> Unit,
 ) {
-    Row(
-        modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 10.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        IconButton(onClick = onBack) {
-            Icon(
-                if (isHome) Icons.Filled.Close else Icons.AutoMirrored.Filled.ArrowBack,
-                contentDescription = "返回",
-                tint = TextWhite,
+    Column {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(start = 8.dp, end = 10.dp, top = 8.dp, bottom = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            SoftIconButton(
+                icon = if (isHome) Icons.Rounded.Close else Icons.AutoMirrored.Rounded.ArrowBack,
+                contentDescription = if (isHome) "关闭" else "返回",
+                onClick = onBack,
+            )
+            Spacer(Modifier.width(6.dp))
+            Column(Modifier.weight(1f)) {
+                Text(
+                    text = title,
+                    color = TextWhite,
+                    fontSize = 21.sp,
+                    fontWeight = FontWeight.Bold,
+                    letterSpacing = (-0.2).sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Text(
+                    text = if (isHome) "网关 · 虚拟屏 · 任务" else "BOT 设置",
+                    color = TextGray,
+                    fontSize = 10.5.sp,
+                    letterSpacing = 0.4.sp,
+                    maxLines = 1,
+                )
+            }
+            SoftIconButton(
+                icon = Icons.Rounded.Refresh,
+                contentDescription = "刷新",
+                onClick = onRefresh,
+                tint = if (loading) LinkBlue else TextGray,
+                loading = loading,
             )
         }
-        Text(title, color = TextWhite, fontSize = 22.sp, fontWeight = FontWeight.Bold)
-        Spacer(Modifier.weight(1f))
+        HorizontalDivider(color = BorderLight.copy(alpha = 0.55f))
+    }
+}
+
+@Composable
+private fun SoftIconButton(
+    icon: ImageVector,
+    contentDescription: String,
+    onClick: () -> Unit,
+    tint: Color = TextWhite.copy(alpha = 0.82f),
+    loading: Boolean = false,
+) {
+    Box(
+        modifier = Modifier
+            .size(40.dp)
+            .clip(CircleShape)
+            .background(ChipBg.copy(alpha = if (DshTheme.isLight) 0.95f else 0.75f))
+            .clickable(onClick = onClick),
+        contentAlignment = Alignment.Center,
+    ) {
         if (loading) {
-            CircularProgressIndicator(modifier = Modifier.size(20.dp), strokeWidth = 2.dp, color = LinkBlue)
-            Spacer(Modifier.width(8.dp))
-        }
-        IconButton(onClick = onRefresh) {
-            Icon(Icons.Filled.Refresh, contentDescription = "刷新", tint = TextGray)
+            CircularProgressIndicator(modifier = Modifier.size(17.dp), strokeWidth = 2.dp, color = LinkBlue)
+        } else {
+            Icon(icon, contentDescription, tint = tint, modifier = Modifier.size(19.dp))
         }
     }
 }
+
+// ─────────────────────────────── HOME ───────────────────────────────
 
 @Composable
 private fun BotSettingsHome(
@@ -177,58 +277,393 @@ private fun BotSettingsHome(
     bot: BotModeModels.BotInfo?,
     onOpen: (BotSettingsPage) -> Unit,
 ) {
+    val snapshot = vm.botModeState
+    val screen = bot?.let { snapshot?.screens?.get(it.id) }
+    val approvalCount = snapshot?.approvals.orEmpty().count { it.botId == bot?.id }
+    val routines = snapshot?.routines.orEmpty().filter { it.botId == bot?.id }
+    val enabledRoutines = routines.count { it.enabled }
+
+    val screenLabel = when {
+        screen == null || !screen.isRunning -> "未启动"
+        screen.isFrozen -> "已冻结"
+        screen.needsHuman -> "待接管"
+        else -> "运行中"
+    }
+    val screenTint = when {
+        screen == null || !screen.isRunning -> TextGray
+        screen.isFrozen || screen.needsHuman -> StatusWarn
+        else -> StatusGreen
+    }
+
     Column(
-        modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = 16.dp),
-        verticalArrangement = Arrangement.spacedBy(14.dp),
+        modifier = Modifier
+            .fillMaxSize()
+            .verticalScroll(rememberScrollState())
+            .padding(horizontal = 14.dp),
+        verticalArrangement = Arrangement.spacedBy(18.dp),
     ) {
-        Text(
-            "这里只管理 BOT 及其虚拟屏、任务和 dsh-bot 网关。普通对话的模型、权限和插件仍在普通模式设置中。",
-            color = TextGray,
-            fontSize = 12.sp,
-            lineHeight = 18.sp,
+        Spacer(Modifier.height(4.dp))
+        BotHeroCard(
+            bot = bot,
+            screen = screen,
+            approvalCount = approvalCount,
+            onOpen = { onOpen(BotSettingsPage.OVERVIEW) },
         )
-        BotSettingsCard {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Box(
-                    modifier = Modifier.size(42.dp).clip(CircleShape).background(LinkBlue.copy(alpha = 0.16f)),
-                    contentAlignment = Alignment.Center,
-                ) { Icon(Icons.Filled.SmartToy, null, tint = LinkBlue) }
-                Spacer(Modifier.width(12.dp))
-                Column(Modifier.weight(1f)) {
-                    Text(bot?.name ?: "尚未选择 BOT", color = TextWhite, fontWeight = FontWeight.SemiBold)
-                    Text(
-                        when {
-                            bot == null -> "请先在 BOT 模式创建或选择一个 BOT"
-                            bot.running -> "运行中 · ${bot.model.displayLabel}"
-                            else -> "空闲 · ${bot.model.displayLabel}"
-                        },
-                        color = TextGray,
-                        fontSize = 12.sp,
-                    )
-                }
-                if (bot != null) {
-                    Box(
-                        modifier = Modifier.size(9.dp).clip(CircleShape)
-                            .background(if (bot.running) Color(0xFF34D399) else TextGray),
-                    )
-                }
-            }
+        BotSettingsSection("BOT 功能") {
+            BotNavRow(
+                icon = Icons.Rounded.Tune,
+                accent = AccentBlue,
+                title = "BOT 概览",
+                subtitle = "人格、模型与审批策略",
+                onClick = { onOpen(BotSettingsPage.OVERVIEW) },
+            )
+            BotRowDivider()
+            BotNavRow(
+                icon = Icons.Rounded.Computer,
+                accent = AccentTeal,
+                title = "虚拟屏",
+                subtitle = "运行状态、画质与接管",
+                trailing = screenLabel,
+                trailingColor = screenTint,
+                onClick = { onOpen(BotSettingsPage.SCREEN) },
+            )
+            BotRowDivider()
+            BotNavRow(
+                icon = Icons.Rounded.Schedule,
+                accent = AccentAmber,
+                title = "定时任务与产物",
+                subtitle = "cron 任务与交付物",
+                trailing = if (routines.isEmpty()) "无任务" else "$enabledRoutines/${routines.size} 启用",
+                onClick = { onOpen(BotSettingsPage.ROUTINES) },
+            )
         }
-        BotSettingsGroup("BOT 功能") {
-            BotNavRow(Icons.Filled.SmartToy, "BOT 概览", "人格、模型、审批策略与工作目录") { onOpen(BotSettingsPage.OVERVIEW) }
-            BotNavRow(Icons.Filled.Computer, "虚拟屏", "运行状态、画质、帧率与人工接管") { onOpen(BotSettingsPage.SCREEN) }
-            BotNavRow(Icons.Filled.Schedule, "定时任务与产物", "BOT 的 cron 任务、屏幕文件和交付物") { onOpen(BotSettingsPage.ROUTINES) }
+        BotSettingsSection("DSH-BOT 服务") {
+            BotNavRow(
+                icon = Icons.Rounded.Lock,
+                accent = AccentViolet,
+                title = "密码箱",
+                subtitle = "来源、账号与使用记录",
+                trailing = if (vm.vaultEntries.isEmpty()) "查看" else "${vm.vaultEntries.size} 条",
+                onClick = { onOpen(BotSettingsPage.VAULT) },
+            )
+            BotRowDivider()
+            BotNavRow(
+                icon = Icons.Rounded.Settings,
+                accent = AccentSlate,
+                title = "系统与网关",
+                subtitle = "系统信息、监控与推送",
+                onClick = { onOpen(BotSettingsPage.SYSTEM) },
+            )
         }
-        BotSettingsGroup("DSH-BOT 服务") {
-            BotNavRow(Icons.Filled.Lock, "密码箱（所有 BOT 通用）", "查看来源、账号和使用记录；密码永不显示") { onOpen(BotSettingsPage.VAULT) }
-            BotNavRow(Icons.Filled.Settings, "系统与网关", "系统信息、磁盘监控与推送，与 dsh 共用配置") { onOpen(BotSettingsPage.SYSTEM) }
-        }
-        if (!vm.botModeError.isNullOrBlank()) {
-            Text(vm.botModeError.orEmpty(), color = Color(0xFFFF8A80), fontSize = 12.sp)
-        }
-        Spacer(Modifier.height(20.dp))
+        vm.botModeError?.takeIf { it.isNotBlank() }?.let { BotErrorNote(it) }
+        Text(
+            text = "这里只管理 BOT 及其虚拟屏、任务和 dsh-bot 网关。普通对话的模型、权限和插件仍在普通模式设置中。",
+            color = TextGray.copy(alpha = 0.9f),
+            fontSize = 11.sp,
+            lineHeight = 16.sp,
+            modifier = Modifier.padding(start = 4.dp, end = 4.dp),
+        )
+        Spacer(Modifier.height(HomeBottomInset))
     }
 }
+
+/** 主卡：用动态 bot 形象承担身份，替代原先的机器人图标。 */
+@Composable
+private fun BotHeroCard(
+    bot: BotModeModels.BotInfo?,
+    screen: BotModeModels.BotScreenStatus?,
+    approvalCount: Int,
+    onOpen: () -> Unit,
+) {
+    val status = when {
+        bot == null -> "未选择" to TextGray
+        approvalCount > 0 -> "等待确认" to StatusWarn
+        bot.running -> "运行中" to StatusGreen
+        bot.queued > 0 -> "排队 ${bot.queued}" to StatusWarn
+        screen?.needsHuman == true -> "待人工接管" to StatusWarn
+        else -> "空闲" to TextGray
+    }
+    val prefs = remember(bot?.id, bot?.avatar, bot?.color) {
+        bot?.effectiveAvatarPrefs() ?: BotAvatarPrefs()
+    }
+    val stateKey = when {
+        approvalCount > 0 -> "blocked"
+        bot?.running == true -> "working"
+        (bot?.queued ?: 0) > 0 -> "thinking"
+        else -> "idle"
+    }
+    val accent = parseBotColor(prefs.color)
+    val shape = RoundedCornerShape(22.dp)
+
+    Surface(
+        color = SurfaceWhite,
+        shape = shape,
+        border = BorderStroke(1.dp, BorderLight.copy(alpha = 0.9f)),
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(shape)
+            .clickable(enabled = bot != null, onClick = onOpen),
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 14.dp, vertical = 15.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            BotAvatarHero(prefs = prefs, stateKey = stateKey, accent = accent, statusColor = status.second, dim = bot == null)
+            Spacer(Modifier.width(13.dp))
+            Column(Modifier.weight(1f)) {
+                Text(
+                    text = bot?.name ?: "尚未选择 BOT",
+                    color = if (bot == null) TextGray else TextWhite,
+                    fontSize = 17.sp,
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Spacer(Modifier.height(6.dp))
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    StatusChip(status.first, status.second, pulsing = status.second == StatusGreen)
+                    ModelChip(bot?.model?.displayLabel ?: "选择 BOT 后显示模型")
+                }
+                Spacer(Modifier.height(6.dp))
+                Text(
+                    text = bot?.role?.ifBlank { "未设置角色" } ?: "先在 BOT 模式创建或选择一个 BOT",
+                    color = TextGray,
+                    fontSize = 11.5.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            Spacer(Modifier.width(6.dp))
+            Box(
+                modifier = Modifier
+                    .size(26.dp)
+                    .clip(CircleShape)
+                    .background(ChipBg.copy(alpha = if (DshTheme.isLight) 0.9f else 0.7f)),
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(
+                    Icons.AutoMirrored.Rounded.KeyboardArrowRight,
+                    contentDescription = null,
+                    tint = TextGray,
+                    modifier = Modifier.size(17.dp),
+                )
+            }
+        }
+    }
+}
+
+/** 主卡头像：软色晕 + 动态形象 + 右下状态点。 */
+@Composable
+private fun BotAvatarHero(
+    prefs: BotAvatarPrefs,
+    stateKey: String,
+    accent: Color,
+    statusColor: Color,
+    dim: Boolean,
+) {
+    Box(modifier = Modifier.size(62.dp), contentAlignment = Alignment.Center) {
+        Box(
+            modifier = Modifier
+                .size(62.dp)
+                .clip(CircleShape)
+                .background(
+                    Brush.radialGradient(
+                        listOf(accent.copy(alpha = 0.22f), accent.copy(alpha = 0.03f)),
+                    ),
+                ),
+        )
+        BotAvatarView(
+            prefs = prefs,
+            stateKey = stateKey,
+            animated = !dim,
+            modifier = Modifier
+                .size(52.dp)
+                .clip(CircleShape)
+                .alpha(if (dim) 0.35f else 1f),
+        )
+        Box(
+            modifier = Modifier
+                .align(Alignment.BottomEnd)
+                .size(16.dp)
+                .clip(CircleShape)
+                .background(SurfaceWhite),
+            contentAlignment = Alignment.Center,
+        ) {
+            if (statusColor == StatusGreen) PulsingDot(statusColor, size = 9.dp)
+            else Box(Modifier.size(9.dp).clip(CircleShape).background(statusColor))
+        }
+    }
+}
+
+@Composable
+private fun StatusChip(text: String, color: Color, pulsing: Boolean = false) {
+    Row(
+        modifier = Modifier
+            .clip(RoundedCornerShape(999.dp))
+            .background(color.copy(alpha = 0.12f))
+            .padding(horizontal = 8.dp, vertical = 3.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        if (pulsing) PulsingDot(color, size = 6.dp) else Box(Modifier.size(6.dp).clip(CircleShape).background(color))
+        Spacer(Modifier.width(5.dp))
+        Text(text, color = color, fontSize = 10.5.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
+    }
+}
+
+@Composable
+private fun ModelChip(text: String) {
+    Box(
+        modifier = Modifier
+            .widthIn(max = 124.dp)
+            .clip(RoundedCornerShape(999.dp))
+            .background(ChipBg)
+            .padding(horizontal = 8.dp, vertical = 3.dp),
+    ) {
+        Text(
+            text = text,
+            color = TextGray,
+            fontSize = 10.5.sp,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+    }
+}
+
+@Composable
+private fun PulsingDot(color: Color, size: androidx.compose.ui.unit.Dp) {
+    val transition = rememberInfiniteTransition(label = "botStatusPulse")
+    val alpha by transition.animateFloat(
+        initialValue = 0.35f,
+        targetValue = 1f,
+        animationSpec = infiniteRepeatable(tween(900, easing = LinearEasing), RepeatMode.Reverse),
+        label = "botStatusPulseAlpha",
+    )
+    Box(Modifier.size(size).clip(CircleShape).background(color.copy(alpha = alpha)))
+}
+
+// ─────────────────────────────── 分组与行 ───────────────────────────────
+
+@Composable
+private fun BotSettingsSection(title: String, content: @Composable ColumnScope.() -> Unit) {
+    Column {
+        Row(
+            modifier = Modifier.padding(start = 6.dp, bottom = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Box(
+                Modifier
+                    .size(width = 3.dp, height = 11.dp)
+                    .clip(RoundedCornerShape(2.dp))
+                    .background(LinkBlue.copy(alpha = 0.8f)),
+            )
+            Spacer(Modifier.width(7.dp))
+            Text(
+                text = title,
+                color = TextGray,
+                fontSize = 11.5.sp,
+                fontWeight = FontWeight.SemiBold,
+                letterSpacing = 0.6.sp,
+            )
+        }
+        Surface(
+            color = SurfaceWhite,
+            shape = RoundedCornerShape(18.dp),
+            border = BorderStroke(1.dp, BorderLight.copy(alpha = 0.85f)),
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Column(content = content)
+        }
+    }
+}
+
+@Composable
+private fun BotNavRow(
+    icon: ImageVector,
+    accent: Color,
+    title: String,
+    subtitle: String,
+    trailing: String? = null,
+    trailingColor: Color = TextGray,
+    onClick: () -> Unit,
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(onClick = onClick)
+            .heightIn(min = 60.dp)
+            .padding(horizontal = 13.dp, vertical = 11.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Box(
+            modifier = Modifier
+                .size(34.dp)
+                .clip(RoundedCornerShape(11.dp))
+                .background(accent.copy(alpha = if (DshTheme.isLight) 0.10f else 0.18f)),
+            contentAlignment = Alignment.Center,
+        ) {
+            Icon(icon, contentDescription = null, tint = accent, modifier = Modifier.size(18.dp))
+        }
+        Spacer(Modifier.width(12.dp))
+        Column(Modifier.weight(1f)) {
+            Text(
+                text = title,
+                color = TextWhite,
+                fontSize = 14.sp,
+                fontWeight = FontWeight.Medium,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Spacer(Modifier.height(2.dp))
+            Text(
+                text = subtitle,
+                color = TextGray,
+                fontSize = 11.sp,
+                lineHeight = 15.sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+        if (trailing != null) {
+            Spacer(Modifier.width(8.dp))
+            Text(trailing, color = trailingColor, fontSize = 10.5.sp, maxLines = 1)
+        }
+        Spacer(Modifier.width(3.dp))
+        Icon(
+            Icons.AutoMirrored.Rounded.KeyboardArrowRight,
+            contentDescription = null,
+            tint = TextGray.copy(alpha = 0.7f),
+            modifier = Modifier.size(18.dp),
+        )
+    }
+}
+
+@Composable
+private fun BotRowDivider() {
+    HorizontalDivider(
+        color = BorderLight.copy(alpha = 0.55f),
+        modifier = Modifier.padding(start = 59.dp, end = 13.dp),
+    )
+}
+
+@Composable
+private fun BotErrorNote(text: String) {
+    Surface(
+        color = StatusDanger.copy(alpha = 0.10f),
+        shape = RoundedCornerShape(14.dp),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Row(modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp), verticalAlignment = Alignment.CenterVertically) {
+            Icon(Icons.Rounded.Warning, contentDescription = null, tint = StatusDanger, modifier = Modifier.size(16.dp))
+            Spacer(Modifier.width(8.dp))
+            Text(text, color = StatusDanger, fontSize = 11.5.sp, lineHeight = 16.sp)
+        }
+    }
+}
+
+// ─────────────────────────────── 概览 ───────────────────────────────
 
 @Composable
 private fun BotOverviewSettings(
@@ -239,36 +674,76 @@ private fun BotOverviewSettings(
 ) {
     val bots = state?.visibleBots.orEmpty()
     Column(
-        modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp),
-        verticalArrangement = Arrangement.spacedBy(14.dp),
+        modifier = Modifier
+            .fillMaxSize()
+            .verticalScroll(rememberScrollState())
+            .padding(horizontal = 14.dp),
+        verticalArrangement = Arrangement.spacedBy(16.dp),
     ) {
+        Spacer(Modifier.height(4.dp))
         BotSettingsCard(title = "选择 BOT") {
             if (bots.isEmpty()) {
                 Text("暂无 BOT，请返回 BOT 聊天页创建。", color = TextGray, fontSize = 13.sp)
             } else {
                 bots.forEachIndexed { index, bot ->
-                    if (index > 0) HorizontalDivider(color = BorderLight, modifier = Modifier.padding(vertical = 4.dp))
+                    if (index > 0) BotRowDivider()
                     Row(
-                        modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(10.dp))
-                            .clickable { vm.selectBot(bot.id) }.padding(vertical = 9.dp, horizontal = 4.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(12.dp))
+                            .clickable { vm.selectBot(bot.id) }
+                            .padding(vertical = 8.dp, horizontal = 2.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        Box(
-                            modifier = Modifier.size(30.dp).clip(CircleShape)
-                                .background(parseBotColor(bot.avatar?.color ?: bot.color)),
+                        BotAvatarView(
+                            prefs = bot.effectiveAvatarPrefs(),
+                            stateKey = if (bot.running) "working" else "idle",
+                            animated = false,
+                            modifier = Modifier.size(34.dp).clip(CircleShape),
                         )
-                        Spacer(Modifier.width(10.dp))
+                        Spacer(Modifier.width(11.dp))
                         Column(Modifier.weight(1f)) {
-                            Text(bot.name, color = TextWhite, fontWeight = FontWeight.Medium)
-                            Text(bot.role.ifBlank { bot.model.displayLabel }, color = TextGray, fontSize = 11.sp, maxLines = 1)
+                            Text(bot.name, color = TextWhite, fontSize = 14.sp, fontWeight = FontWeight.Medium, maxLines = 1)
+                            Text(
+                                bot.role.ifBlank { bot.model.displayLabel },
+                                color = TextGray,
+                                fontSize = 11.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
                         }
-                        if (bot.id == activeBot?.id) Icon(Icons.Filled.Check, null, tint = LinkBlue, modifier = Modifier.size(20.dp))
+                        if (bot.id == activeBot?.id) {
+                            Icon(Icons.Filled.Check, null, tint = LinkBlue, modifier = Modifier.size(19.dp))
+                        }
                     }
                 }
             }
         }
         if (activeBot != null) {
-            BotSettingsCard(title = "当前 BOT") {
+            BotSettingsCard {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    BotAvatarView(
+                        prefs = activeBot.effectiveAvatarPrefs(),
+                        stateKey = if (activeBot.running) "working" else "idle",
+                        animated = false,
+                        modifier = Modifier.size(46.dp).clip(CircleShape),
+                    )
+                    Spacer(Modifier.width(12.dp))
+                    Column(Modifier.weight(1f)) {
+                        Text(activeBot.name, color = TextWhite, fontSize = 16.sp, fontWeight = FontWeight.Bold, maxLines = 1)
+                        Text(
+                            activeBot.role.ifBlank { "未设置角色" },
+                            color = TextGray,
+                            fontSize = 11.5.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    if (activeBot.running) StatusChip("运行中", StatusGreen, pulsing = true)
+                }
+                Spacer(Modifier.height(12.dp))
+                HorizontalDivider(color = BorderLight.copy(alpha = 0.6f))
+                Spacer(Modifier.height(4.dp))
                 BotInfoRow("名称", activeBot.name)
                 BotInfoRow("角色", activeBot.role.ifBlank { "未设置" })
                 BotInfoRow("模型", activeBot.model.displayLabel)
@@ -282,10 +757,18 @@ private fun BotOverviewSettings(
                 BotInfoRow("会话", activeBot.sessionId.ifBlank { "等待分配" })
                 if (activeBot.instructions.isNotBlank()) {
                     Spacer(Modifier.height(8.dp))
-                    Text("人格与指令", color = TextGray, fontSize = 11.sp)
-                    Text(activeBot.instructions, color = TextWhite, fontSize = 12.sp, lineHeight = 18.sp, maxLines = 8, overflow = TextOverflow.Ellipsis)
+                    Text("人格与指令", color = TextGray, fontSize = 11.sp, letterSpacing = 0.4.sp)
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        activeBot.instructions,
+                        color = TextWhite,
+                        fontSize = 12.sp,
+                        lineHeight = 18.sp,
+                        maxLines = 8,
+                        overflow = TextOverflow.Ellipsis,
+                    )
                 }
-                Spacer(Modifier.height(12.dp))
+                Spacer(Modifier.height(14.dp))
                 Button(
                     onClick = onEdit,
                     modifier = Modifier.fillMaxWidth(),
@@ -297,26 +780,34 @@ private fun BotOverviewSettings(
                 }
             }
         }
+        Spacer(Modifier.height(PageBottomInset))
     }
 }
+
+// ─────────────────────────────── 虚拟屏 ───────────────────────────────
 
 @Composable
 private fun BotScreenSettings(vm: GatewayViewModel, bot: BotModeModels.BotInfo?) {
     val screen = bot?.let { vm.botModeState?.screens?.get(it.id) }
     val busy = vm.botScreenActionBusy
     Column(
-        modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp),
-        verticalArrangement = Arrangement.spacedBy(14.dp),
+        modifier = Modifier
+            .fillMaxSize()
+            .verticalScroll(rememberScrollState())
+            .padding(horizontal = 14.dp),
+        verticalArrangement = Arrangement.spacedBy(16.dp),
     ) {
+        Spacer(Modifier.height(4.dp))
         if (bot == null) {
             BotSettingsCard { Text("请先选择一个 BOT。", color = TextGray) }
+            Spacer(Modifier.height(PageBottomInset))
             return@Column
         }
         BotSettingsCard(title = "${bot.name} 的虚拟屏") {
             BotInfoRow("状态", screen?.state ?: "未启动")
             BotInfoRow("显示编号", screen?.display?.ifBlank { "—" } ?: "—")
             BotInfoRow("会话槽位", screen?.slot?.takeIf { it > 0 }?.toString() ?: "—")
-            if (!screen?.error.isNullOrBlank()) Text(screen?.error.orEmpty(), color = Color(0xFFFF8A80), fontSize = 12.sp)
+            if (!screen?.error.isNullOrBlank()) Text(screen?.error.orEmpty(), color = StatusDanger, fontSize = 12.sp)
             Spacer(Modifier.height(10.dp))
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 if (screen?.isRunning == true) {
@@ -337,7 +828,7 @@ private fun BotScreenSettings(vm: GatewayViewModel, bot: BotModeModels.BotInfo?)
             }
         }
         BotSettingsCard(title = "画面质量") {
-            Text("与 dsh-bot 的 system.config 共用，保存后从下一帧生效。", color = TextGray, fontSize = 12.sp)
+            Text("与 dsh-bot 的 system.config 共用，保存后从下一帧生效。", color = TextGray, fontSize = 12.sp, lineHeight = 17.sp)
             Spacer(Modifier.height(10.dp))
             BotChoiceRow(
                 options = listOf("high" to "高画质", "balanced" to "均衡", "low" to "省流量"),
@@ -351,11 +842,14 @@ private fun BotScreenSettings(vm: GatewayViewModel, bot: BotModeModels.BotInfo?)
                 selected = vm.screenFrameRate.toString(),
                 onSelect = { vm.applyScreenFrameRate(it.toInt()) },
             )
-            Spacer(Modifier.height(6.dp))
-            Text("高帧率会增加网关 CPU 与手机流量；远程网页操作建议 30 fps。", color = TextGray, fontSize = 11.sp)
+            Spacer(Modifier.height(8.dp))
+            Text("高帧率会增加网关 CPU 与手机流量；远程网页操作建议 30 fps。", color = TextGray, fontSize = 11.sp, lineHeight = 16.sp)
         }
+        Spacer(Modifier.height(PageBottomInset))
     }
 }
+
+// ─────────────────────────────── 定时任务 ───────────────────────────────
 
 @Composable
 private fun BotRoutineSettings(vm: GatewayViewModel, bot: BotModeModels.BotInfo?) {
@@ -368,17 +862,21 @@ private fun BotRoutineSettings(vm: GatewayViewModel, bot: BotModeModels.BotInfo?
         }
     }
     Column(
-        modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp),
-        verticalArrangement = Arrangement.spacedBy(14.dp),
+        modifier = Modifier
+            .fillMaxSize()
+            .verticalScroll(rememberScrollState())
+            .padding(horizontal = 14.dp),
+        verticalArrangement = Arrangement.spacedBy(16.dp),
     ) {
+        Spacer(Modifier.height(4.dp))
         BotSettingsCard(title = "定时任务") {
             if (bot == null) Text("请先选择一个 BOT。", color = TextGray)
-            else if (routines.isEmpty()) Text("当前 BOT 没有定时任务。新建与编辑在右侧虚拟屏面板的「任务」页。", color = TextGray, fontSize = 12.sp)
+            else if (routines.isEmpty()) Text("当前 BOT 没有定时任务。新建与编辑在右侧虚拟屏面板的「任务」页。", color = TextGray, fontSize = 12.sp, lineHeight = 17.sp)
             routines.forEach { routine ->
                 Column(modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp)) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Column(Modifier.weight(1f)) {
-                            Text(routine.name, color = TextWhite, fontWeight = FontWeight.SemiBold)
+                            Text(routine.name, color = TextWhite, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
                             Text(routine.cron, color = LinkBlue, fontSize = 11.sp)
                         }
                         Switch(
@@ -387,7 +885,7 @@ private fun BotRoutineSettings(vm: GatewayViewModel, bot: BotModeModels.BotInfo?
                             colors = SwitchDefaults.colors(checkedTrackColor = LinkBlue),
                         )
                     }
-                    Text(routine.prompt, color = TextGray, fontSize = 12.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                    Text(routine.prompt, color = TextGray, fontSize = 12.sp, lineHeight = 17.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
                     if (routine.nextAt.isNotBlank()) Text("下次：${routine.nextAt}", color = TextGray, fontSize = 11.sp)
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.padding(top = 6.dp)) {
                         BotSmallButton("立即运行") { vm.runBotRoutine(routine.id) }
@@ -401,7 +899,12 @@ private fun BotRoutineSettings(vm: GatewayViewModel, bot: BotModeModels.BotInfo?
             BotInfoRow("屏幕文件", "${vm.botScreenFiles.size} 个")
             BotInfoRow("交付产物", "${vm.botArtifacts.size} 个")
             Spacer(Modifier.height(8.dp))
-            Text("上传、下载、预览与删除仍在右侧虚拟屏面板操作；这里只显示当前 BOT 的数量，避免设置页重复一套文件管理器。", color = TextGray, fontSize = 12.sp, lineHeight = 18.sp)
+            Text(
+                "上传、下载、预览与删除仍在右侧虚拟屏面板操作；这里只显示当前 BOT 的数量，避免设置页重复一套文件管理器。",
+                color = TextGray,
+                fontSize = 12.sp,
+                lineHeight = 18.sp,
+            )
             Spacer(Modifier.height(8.dp))
             OutlinedButton(onClick = {
                 if (bot != null) {
@@ -410,6 +913,7 @@ private fun BotRoutineSettings(vm: GatewayViewModel, bot: BotModeModels.BotInfo?
                 }
             }) { Text("刷新数量", color = LinkBlue) }
         }
+        Spacer(Modifier.height(PageBottomInset))
     }
     confirmDelete?.let { routine ->
         AlertDialog(
@@ -418,78 +922,660 @@ private fun BotRoutineSettings(vm: GatewayViewModel, bot: BotModeModels.BotInfo?
             title = { Text("删除定时任务？", color = TextWhite) },
             text = { Text("将删除「${routine.name}」，不会删除已产生的文件和产物。", color = TextGray) },
             confirmButton = {
-                TextButton(onClick = { vm.deleteBotRoutine(routine.id); confirmDelete = null }) { Text("删除", color = Color(0xFFFF8A80)) }
+                TextButton(onClick = { vm.deleteBotRoutine(routine.id); confirmDelete = null }) { Text("删除", color = StatusDanger) }
             },
             dismissButton = { TextButton(onClick = { confirmDelete = null }) { Text("取消", color = TextGray) } },
         )
     }
 }
 
+// ─────────────────────────────── 密码箱 ───────────────────────────────
+
 @Composable
 private fun VaultSettings(vm: GatewayViewModel) {
-    var pendingDelete by remember { mutableStateOf<BotModeModels.VaultEntrySummary?>(null) }
+    val bot = vm.activeBot()
     LaunchedEffect(Unit) { vm.refreshVaultEntries() }
-    Column(
-        modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp),
-    ) {
-        BotSettingsGroup("所有 BOT 共用") {
-            Text("这里展示全部 BOT 可使用的登录记录。只返回来源、账号、类型和使用时间；密码在服务端加密，接口无法读取或显示密码。", color = TextWhite, fontSize = 13.sp, lineHeight = 21.sp)
-        }
-        vm.vaultEntriesError?.takeIf { it.isNotBlank() }?.let {
-            Text(it, color = Color(0xFFFF8A80), fontSize = 13.sp)
-        }
-        if (vm.vaultEntriesLoading) LinearProgressIndicator(modifier = Modifier.fillMaxWidth(), color = LinkBlue)
-        if (!vm.vaultEntriesLoading && vm.vaultEntries.isEmpty()) {
-            Text("密码箱还没有记录。让任意 BOT 发出密码卡片并保存后，这里会显示来源和账号。", color = TextGray, fontSize = 13.sp, lineHeight = 20.sp)
-        }
-        vm.vaultEntries.forEach { entry ->
-            BotSettingsCard {
-                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text(
-                        if (entry.originAvailable && entry.origin.isNotBlank()) entry.origin else "旧记录：来源需下次保存后恢复",
-                        color = TextWhite,
-                        fontWeight = FontWeight.Medium,
-                        fontSize = 14.sp,
-                    )
-                    Text("账号：${entry.username.ifBlank { "未记录" }}", color = TextWhite, fontSize = 13.sp)
-                    Text("类型：${if (entry.originKind == "app") "App 窗口" else "网页"}  ·  已使用 ${entry.useCount} 次", color = TextGray, fontSize = 12.sp)
-                    Text("保存时间：${entry.createdAt.vaultTimeLabel()}", color = TextGray, fontSize = 12.sp)
-                    Text("最近使用：${entry.lastUsedAt.vaultTimeLabel()}", color = TextGray, fontSize = 12.sp)
-                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
-                        TextButton(
-                            onClick = { pendingDelete = entry },
-                            enabled = vm.vaultRevokingId == null,
-                        ) {
-                            if (vm.vaultRevokingId == entry.entryId) {
-                                CircularProgressIndicator(modifier = Modifier.size(16.dp), color = Color(0xFFFF8A80), strokeWidth = 2.dp)
-                                Spacer(Modifier.width(8.dp))
-                            }
-                            Text(if (vm.vaultRevokingId == entry.entryId) "删除中…" else "删除记录", color = Color(0xFFFF8A80))
-                        }
-                    }
+    var query by remember { mutableStateOf("") }
+    var filter by remember { mutableStateOf(VaultFilter.ALL) }
+    var pendingDelete by remember { mutableStateOf<BotModeModels.VaultEntrySummary?>(null) }
+    var pendingFill by remember { mutableStateOf<BotModeModels.VaultEntrySummary?>(null) }
+    val clipboard = LocalClipboardManager.current
+    val entries = vm.vaultEntries
+    val visible = remember(entries, query, filter) {
+        val q = query.trim().lowercase()
+        entries
+            .filter { entry ->
+                val kindOk = when (filter) {
+                    VaultFilter.ALL -> true
+                    VaultFilter.WEB -> entry.originKind != "app"
+                    VaultFilter.APP -> entry.originKind == "app"
                 }
+                kindOk && (q.isEmpty() || entry.origin.lowercase().contains(q) || entry.username.lowercase().contains(q))
+            }
+            .sortedByDescending { it.createdAt }
+    }
+    val lastUsed = entries.mapNotNull { it.lastUsedAt.takeIf(String::isNotBlank) }.maxOrNull()
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .verticalScroll(rememberScrollState())
+            .padding(horizontal = 14.dp),
+        verticalArrangement = Arrangement.spacedBy(14.dp),
+    ) {
+        Spacer(Modifier.height(4.dp))
+        VaultSummaryCard(entries = entries, lastUsedAt = lastUsed)
+
+        vm.vaultFillNotice?.let { notice ->
+            VaultNotice(text = notice, ok = vm.vaultFillNoticeOk, onDismiss = vm::clearVaultFillNotice)
+        }
+
+        VaultSearchRow(query = query, onQueryChange = { query = it })
+        VaultFilterRow(
+            filter = filter,
+            total = entries.size,
+            webCount = entries.count { it.originKind != "app" },
+            appCount = entries.count { it.originKind == "app" },
+            onPick = { filter = it },
+        )
+
+        when {
+            vm.vaultEntriesLoading && entries.isEmpty() -> VaultLoadingCard()
+            !vm.vaultEntriesLoading && entries.isEmpty() && vm.vaultEntriesError != null -> {
+                BotErrorNote(vm.vaultEntriesError.orEmpty())
+                OutlinedButton(onClick = { vm.refreshVaultEntries() }) { Text("重新读取", color = LinkBlue) }
+            }
+            entries.isEmpty() -> VaultEmptyCard(
+                title = "密码箱还没有记录",
+                body = "让任意 BOT 在任务里发一张密码卡片，你在卡片里只填账号和密码；存好后就会出现在这里，所有 BOT 共用。",
+            )
+            visible.isEmpty() -> VaultEmptyCard(
+                title = "没有匹配的记录",
+                body = "换个关键词，或把筛选切回「全部」。",
+            )
+            else -> visible.forEach { entry ->
+                VaultEntryCard(
+                    entry = entry,
+                    bot = bot,
+                    screenRunning = bot?.let { vm.botModeState?.screens?.get(it.id)?.isRunning } == true,
+                    screenKnown = bot != null && vm.botModeState?.screens?.containsKey(bot.id) == true,
+                    filling = vm.vaultFillingEntryId == entry.entryId,
+                    fillBusy = vm.vaultFillingEntryId != null,
+                    onCopy = {
+                        if (entry.username.isNotBlank()) {
+                            clipboard.setText(AnnotatedString(entry.username))
+                            vm.showToast("账号已复制")
+                        }
+                    },
+                    onFill = { pendingFill = entry },
+                    onDelete = { pendingDelete = entry },
+                )
             }
         }
+
+        if (!vm.vaultEntriesLoading && entries.isNotEmpty() && vm.vaultEntriesError != null) {
+            BotErrorNote(vm.vaultEntriesError.orEmpty())
+        }
+
+        VaultCapabilityCard()
+        Spacer(Modifier.height(PageBottomInset))
+    }
+
+    pendingFill?.let { entry ->
+        VaultFillDialog(
+            entry = entry,
+            bot = bot,
+            busy = vm.vaultFillingEntryId == entry.entryId,
+            onConfirm = { pressEnter ->
+                if (bot != null) {
+                    vm.fillVaultEntry(
+                        entryId = entry.entryId,
+                        origin = entry.origin,
+                        botId = bot.id,
+                        botName = bot.name,
+                        pressEnter = pressEnter,
+                    )
+                }
+                pendingFill = null
+            },
+            onDismiss = { pendingFill = null },
+        )
     }
     pendingDelete?.let { entry ->
         AlertDialog(
             onDismissRequest = { pendingDelete = null },
-            title = { Text("删除这条密码箱记录？") },
-            text = { Text("删除 ${entry.username.ifBlank { "该账号" }} 的来源记录后，所有 BOT 都不能再自动填充它。此操作不会显示密码。") },
+            containerColor = SurfaceWhite,
+            title = { Text("删除这条密码箱记录？", color = TextWhite) },
+            text = {
+                Text(
+                    "删除后所有 BOT 都不能再自动填充「${entry.origin.ifBlank { entry.username }}」，密码无法找回。",
+                    color = TextGray,
+                    lineHeight = 20.sp,
+                )
+            },
             confirmButton = {
                 TextButton(onClick = {
                     pendingDelete = null
                     vm.revokeVaultEntry(entry.entryId)
-                }) { Text("删除", color = Color(0xFFFF8A80)) }
+                }) { Text("删除", color = StatusDanger) }
             },
-            dismissButton = { TextButton(onClick = { pendingDelete = null }) { Text("取消") } },
+            dismissButton = { TextButton(onClick = { pendingDelete = null }) { Text("取消", color = TextGray) } },
         )
     }
 }
 
-private fun String.vaultTimeLabel(): String =
-    if (isBlank()) "从未" else replace('T', ' ').removeSuffix("Z").take(16) + if (endsWith("Z")) " UTC" else ""
+private enum class VaultFilter(val label: String) {
+    ALL("全部"),
+    WEB("网页"),
+    APP("App 窗口"),
+}
+
+@Composable
+private fun VaultSummaryCard(
+    entries: List<BotModeModels.VaultEntrySummary>,
+    lastUsedAt: String?,
+) {
+    Surface(
+        color = SurfaceWhite,
+        shape = RoundedCornerShape(18.dp),
+        border = BorderStroke(1.dp, BorderLight.copy(alpha = 0.85f)),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Column(modifier = Modifier.padding(15.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Box(
+                    modifier = Modifier
+                        .size(44.dp)
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(AccentViolet.copy(alpha = if (DshTheme.isLight) 0.10f else 0.18f)),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(Icons.Rounded.Lock, contentDescription = null, tint = AccentViolet, modifier = Modifier.size(21.dp))
+                }
+                Spacer(Modifier.width(12.dp))
+                Column(Modifier.weight(1f)) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text("所有 BOT 共用", color = TextWhite, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+                        Spacer(Modifier.width(6.dp))
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(999.dp))
+                                .background(AccentViolet.copy(alpha = 0.12f))
+                                .padding(horizontal = 7.dp, vertical = 2.dp),
+                        ) {
+                            Text("无明文", color = AccentViolet, fontSize = 9.5.sp, fontWeight = FontWeight.SemiBold)
+                        }
+                    }
+                    Spacer(Modifier.height(3.dp))
+                    Text(
+                        "密码只在 vault 进程内解密，BOT 与 App 都拿不到明文。",
+                        color = TextGray,
+                        fontSize = 11.sp,
+                        lineHeight = 15.sp,
+                    )
+                }
+            }
+            Spacer(Modifier.height(13.dp))
+            HorizontalDivider(color = BorderLight.copy(alpha = 0.6f))
+            Spacer(Modifier.height(11.dp))
+            Row {
+                VaultStat(value = entries.size.toString(), label = "记录")
+                VaultStat(value = entries.count { it.originKind != "app" }.toString(), label = "网页")
+                VaultStat(value = entries.count { it.originKind == "app" }.toString(), label = "App 窗口")
+                VaultStat(value = entries.sumOf { it.useCount }.toString(), label = "填入次数")
+            }
+            if (lastUsedAt != null) {
+                Spacer(Modifier.height(8.dp))
+                Text(
+                    "最近一次填入：${lastUsedAt.vaultStamp()}",
+                    color = TextGray,
+                    fontSize = 10.5.sp,
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun RowScope.VaultStat(value: String, label: String) {
+    Column(modifier = Modifier.weight(1f)) {
+        Text(value, color = TextWhite, fontSize = 17.sp, fontWeight = FontWeight.Bold, letterSpacing = (-0.2).sp)
+        Text(label, color = TextGray, fontSize = 10.sp, maxLines = 1)
+    }
+}
+
+@Composable
+private fun VaultNotice(text: String, ok: Boolean, onDismiss: () -> Unit) {
+    val tint = if (ok) StatusGreen else StatusDanger
+    Surface(color = tint.copy(alpha = 0.10f), shape = RoundedCornerShape(14.dp), modifier = Modifier.fillMaxWidth()) {
+        Row(
+            modifier = Modifier.padding(start = 12.dp, end = 6.dp, top = 8.dp, bottom = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Icon(
+                if (ok) Icons.Rounded.CheckCircle else Icons.Rounded.Warning,
+                contentDescription = null,
+                tint = tint,
+                modifier = Modifier.size(16.dp),
+            )
+            Spacer(Modifier.width(8.dp))
+            Text(text, color = tint, fontSize = 11.5.sp, lineHeight = 16.sp, modifier = Modifier.weight(1f))
+            IconButton(onClick = onDismiss, modifier = Modifier.size(30.dp)) {
+                Icon(Icons.Rounded.Close, contentDescription = "关闭", tint = tint, modifier = Modifier.size(15.dp))
+            }
+        }
+    }
+}
+
+@Composable
+private fun VaultSearchRow(query: String, onQueryChange: (String) -> Unit) {
+    Surface(
+        color = SurfaceWhite,
+        shape = RoundedCornerShape(14.dp),
+        border = BorderStroke(1.dp, BorderLight.copy(alpha = 0.85f)),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Icon(Icons.Rounded.Search, contentDescription = null, tint = TextGray, modifier = Modifier.size(16.dp))
+            Spacer(Modifier.width(8.dp))
+            Box(Modifier.weight(1f)) {
+                if (query.isEmpty()) {
+                    Text("搜索来源或账号", color = TextGray, fontSize = 12.5.sp, maxLines = 1)
+                }
+                BasicTextField(
+                    value = query,
+                    onValueChange = onQueryChange,
+                    singleLine = true,
+                    cursorBrush = SolidColor(LinkBlue),
+                    textStyle = TextStyle(color = TextWhite, fontSize = 13.sp),
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
+            if (query.isNotEmpty()) {
+                Icon(
+                    Icons.Rounded.Close,
+                    contentDescription = "清空搜索",
+                    tint = TextGray,
+                    modifier = Modifier
+                        .size(16.dp)
+                        .clip(CircleShape)
+                        .clickable { onQueryChange("") },
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun VaultFilterRow(
+    filter: VaultFilter,
+    total: Int,
+    webCount: Int,
+    appCount: Int,
+    onPick: (VaultFilter) -> Unit,
+) {
+    Row(horizontalArrangement = Arrangement.spacedBy(7.dp)) {
+        listOf(
+            VaultFilter.ALL to total,
+            VaultFilter.WEB to webCount,
+            VaultFilter.APP to appCount,
+        ).forEach { (item, count) ->
+            val active = item == filter
+            Row(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(999.dp))
+                    .background(if (active) LinkBlue else ChipBg)
+                    .clickable { onPick(item) }
+                    .padding(horizontal = 11.dp, vertical = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    item.label,
+                    color = if (active) Color.White else TextGray,
+                    fontSize = 11.5.sp,
+                    fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal,
+                )
+                Spacer(Modifier.width(5.dp))
+                Text(
+                    count.toString(),
+                    color = if (active) Color.White.copy(alpha = 0.8f) else TextGray.copy(alpha = 0.8f),
+                    fontSize = 10.5.sp,
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun VaultEntryCard(
+    entry: BotModeModels.VaultEntrySummary,
+    bot: BotModeModels.BotInfo?,
+    screenRunning: Boolean,
+    screenKnown: Boolean,
+    filling: Boolean,
+    fillBusy: Boolean,
+    onCopy: () -> Unit,
+    onFill: () -> Unit,
+    onDelete: () -> Unit,
+) {
+    val isApp = entry.originKind == "app"
+    val kindTint = if (isApp) AccentAmber else AccentTeal
+    val canFill = bot != null && entry.originAvailable && !fillBusy
+    Surface(
+        color = SurfaceWhite,
+        shape = RoundedCornerShape(18.dp),
+        border = BorderStroke(1.dp, BorderLight.copy(alpha = 0.85f)),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Column(modifier = Modifier.padding(14.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Box(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(999.dp))
+                        .background(kindTint.copy(alpha = if (DshTheme.isLight) 0.10f else 0.18f))
+                        .padding(horizontal = 8.dp, vertical = 2.5.dp),
+                ) {
+                    Text(
+                        if (isApp) "App 窗口" else "网页",
+                        color = kindTint,
+                        fontSize = 9.5.sp,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                }
+                Spacer(Modifier.width(7.dp))
+                Text(
+                    if (entry.useCount > 0) "已填入 ${entry.useCount} 次" else "从未填入",
+                    color = TextGray,
+                    fontSize = 10.5.sp,
+                )
+                Spacer(Modifier.weight(1f))
+                Text(entry.createdAt.vaultStamp(), color = TextGray.copy(alpha = 0.85f), fontSize = 10.sp)
+            }
+            Spacer(Modifier.height(8.dp))
+            Text(
+                text = if (entry.originAvailable && entry.origin.isNotBlank()) entry.origin else "旧记录：来源未知",
+                color = if (entry.originAvailable) TextWhite else TextGray,
+                fontSize = 14.sp,
+                fontWeight = FontWeight.SemiBold,
+                lineHeight = 20.sp,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Spacer(Modifier.height(9.dp))
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Column(Modifier.weight(1f)) {
+                    Text("账号", color = TextGray, fontSize = 10.sp)
+                    Text(entry.username.ifBlank { "未记录" }, color = TextWhite, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
+                if (entry.username.isNotBlank()) {
+                    Row(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(ChipBg)
+                            .clickable(onClick = onCopy)
+                            .padding(horizontal = 9.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Icon(Icons.Rounded.ContentCopy, contentDescription = null, tint = TextGray, modifier = Modifier.size(13.dp))
+                        Spacer(Modifier.width(5.dp))
+                        Text("复制", color = TextGray, fontSize = 11.sp)
+                    }
+                }
+            }
+            Spacer(Modifier.height(8.dp))
+            Text(
+                text = buildString {
+                    append("保存 ").append(entry.createdAt.vaultStamp())
+                    if (entry.lastUsedAt.isNotBlank()) append("  ·  最近 ").append(entry.lastUsedAt.vaultStamp())
+                },
+                color = TextGray,
+                fontSize = 10.5.sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Spacer(Modifier.height(11.dp))
+            HorizontalDivider(color = BorderLight.copy(alpha = 0.6f))
+            Spacer(Modifier.height(10.dp))
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Row(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(11.dp))
+                        .background(if (canFill) LinkBlue.copy(alpha = 0.10f) else ChipBg)
+                        .clickable(enabled = canFill, onClick = onFill)
+                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    if (filling) {
+                        CircularProgressIndicator(modifier = Modifier.size(14.dp), strokeWidth = 2.dp, color = LinkBlue)
+                    } else {
+                        Icon(
+                            Icons.Rounded.Computer,
+                            contentDescription = null,
+                            tint = if (canFill) LinkBlue else TextGray,
+                            modifier = Modifier.size(15.dp),
+                        )
+                    }
+                    Spacer(Modifier.width(6.dp))
+                    Text(
+                        text = when {
+                            filling -> "填入中…"
+                            bot == null -> "填入当前 BOT"
+                            else -> "填入 ${bot.name}"
+                        },
+                        color = if (canFill) LinkBlue else TextGray,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                }
+                Spacer(Modifier.weight(1f))
+                Text(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(10.dp))
+                        .clickable(onClick = onDelete)
+                        .padding(horizontal = 10.dp, vertical = 7.dp),
+                    text = "删除",
+                    color = StatusDanger,
+                    fontSize = 11.5.sp,
+                    fontWeight = FontWeight.Medium,
+                )
+            }
+            val hint = when {
+                bot == null -> "先在 BOT 模式选一个 BOT，才能把密码填进它的虚拟屏。"
+                !entry.originAvailable -> "旧记录缺少来源，让 BOT 重新发一次卡片即可补齐。"
+                screenKnown && !screenRunning -> "该 BOT 的虚拟屏未启动，填入前请先启动虚拟屏。"
+                else -> null
+            }
+            if (hint != null) {
+                Spacer(Modifier.height(7.dp))
+                Text(hint, color = TextGray, fontSize = 10.5.sp, lineHeight = 15.sp)
+            }
+        }
+    }
+}
+
+@Composable
+private fun VaultLoadingCard() {
+    Surface(
+        color = SurfaceWhite,
+        shape = RoundedCornerShape(18.dp),
+        border = BorderStroke(1.dp, BorderLight.copy(alpha = 0.85f)),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Row(modifier = Modifier.padding(18.dp), verticalAlignment = Alignment.CenterVertically) {
+            CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp, color = LinkBlue)
+            Spacer(Modifier.width(10.dp))
+            Text("正在读取密码箱…", color = TextGray, fontSize = 12.sp)
+        }
+    }
+}
+
+@Composable
+private fun VaultEmptyCard(title: String, body: String) {
+    Surface(
+        color = SurfaceWhite,
+        shape = RoundedCornerShape(18.dp),
+        border = BorderStroke(1.dp, BorderLight.copy(alpha = 0.85f)),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Column(
+            modifier = Modifier.padding(horizontal = 18.dp, vertical = 22.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(46.dp)
+                    .clip(RoundedCornerShape(15.dp))
+                    .background(AccentViolet.copy(alpha = if (DshTheme.isLight) 0.10f else 0.18f)),
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(Icons.Rounded.Lock, contentDescription = null, tint = AccentViolet, modifier = Modifier.size(21.dp))
+            }
+            Spacer(Modifier.height(11.dp))
+            Text(title, color = TextWhite, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+            Spacer(Modifier.height(5.dp))
+            Text(
+                body,
+                color = TextGray,
+                fontSize = 11.5.sp,
+                lineHeight = 17.sp,
+                textAlign = TextAlign.Center,
+            )
+        }
+    }
+}
+
+/** 与插件密码库能力对齐的说明卡（工具名保留，便于对照 dsh-bot 文档）。 */
+@Composable
+private fun VaultCapabilityCard() {
+    BotSettingsSection("与 dsh-bot 密码库对齐") {
+        VaultCapabilityRow("存", "vault_card_create", "BOT 发一次性卡片，App 直接取卡；密码不经过对话与模型。")
+        BotRowDivider()
+        VaultCapabilityRow("用", "vault_fill", "由 BOT 自己填入，或在本页手动填入当前 BOT 的虚拟屏。")
+        BotRowDivider()
+        VaultCapabilityRow("查", "vault_status", "填入前先核对来源仍在库，避免盲填失败。")
+        BotRowDivider()
+        VaultCapabilityRow("删", "vault_revoke", "删除后所有 BOT 立即失效；审计只记事件名，不记内容。")
+    }
+}
+
+@Composable
+private fun VaultCapabilityRow(badge: String, term: String, text: String) {
+    Row(
+        modifier = Modifier.padding(horizontal = 13.dp, vertical = 11.dp),
+        verticalAlignment = Alignment.Top,
+    ) {
+        Box(
+            modifier = Modifier
+                .size(22.dp)
+                .clip(RoundedCornerShape(7.dp))
+                .background(LinkBlue.copy(alpha = if (DshTheme.isLight) 0.10f else 0.18f)),
+            contentAlignment = Alignment.Center,
+        ) {
+            Text(badge, color = LinkBlue, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+        }
+        Spacer(Modifier.width(10.dp))
+        Text(
+            text = buildAnnotatedString {
+                withStyle(SpanStyle(fontWeight = FontWeight.SemiBold, color = TextWhite)) { append(term) }
+                append("  ")
+                append(text)
+            },
+            color = TextGray,
+            fontSize = 11.5.sp,
+            lineHeight = 17.sp,
+            modifier = Modifier.weight(1f),
+        )
+    }
+}
+
+@Composable
+private fun VaultFillDialog(
+    entry: BotModeModels.VaultEntrySummary,
+    bot: BotModeModels.BotInfo?,
+    busy: Boolean,
+    onConfirm: (pressEnter: Boolean) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    var pressEnter by remember { mutableStateOf(false) }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = SurfaceWhite,
+        title = { Text("填入虚拟屏？", color = TextWhite) },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    if (bot != null) {
+                        BotAvatarView(
+                            prefs = bot.effectiveAvatarPrefs(),
+                            stateKey = if (bot.running) "working" else "idle",
+                            animated = false,
+                            modifier = Modifier.size(34.dp).clip(CircleShape),
+                        )
+                        Spacer(Modifier.width(10.dp))
+                    }
+                    Column(Modifier.weight(1f)) {
+                        Text(bot?.name ?: "未选择 BOT", color = TextWhite, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+                        Text(bot?.model?.displayLabel.orEmpty(), color = TextGray, fontSize = 10.5.sp, maxLines = 1)
+                    }
+                }
+                Text(
+                    entry.origin.ifBlank { "来源未知" },
+                    color = TextWhite,
+                    fontSize = 12.5.sp,
+                    lineHeight = 18.sp,
+                )
+                Text(
+                    "密码由 vault 进程直接合成按键打进当前焦点窗口，不经过剪贴板、日志和对话。先把光标点进密码框。",
+                    color = TextGray,
+                    fontSize = 11.sp,
+                    lineHeight = 16.sp,
+                )
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f)) {
+                        Text("填入后按回车提交", color = TextWhite, fontSize = 12.5.sp)
+                        Text("多步表单先关掉，等 BOT 填完再提交", color = TextGray, fontSize = 10.5.sp)
+                    }
+                    Switch(
+                        checked = pressEnter,
+                        onCheckedChange = { pressEnter = it },
+                        colors = SwitchDefaults.colors(checkedTrackColor = LinkBlue),
+                    )
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = { onConfirm(pressEnter) }, enabled = bot != null && !busy) {
+                if (busy) {
+                    CircularProgressIndicator(modifier = Modifier.size(15.dp), strokeWidth = 2.dp, color = LinkBlue)
+                    Spacer(Modifier.width(6.dp))
+                }
+                Text(if (busy) "填入中…" else "填入", color = if (bot != null && !busy) LinkBlue else TextGray)
+            }
+        },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("取消", color = TextGray) } },
+    )
+}
+
+private fun String.vaultStamp(): String {
+    if (isBlank()) return "从未"
+    return runCatching {
+        val local = java.time.Instant.parse(this)
+            .atZone(java.time.ZoneId.systemDefault())
+            .toLocalDateTime()
+        String.format(
+            java.util.Locale.US,
+            "%04d-%02d-%02d %02d:%02d",
+            local.year, local.monthValue, local.dayOfMonth, local.hour, local.minute,
+        )
+    }.getOrElse {
+        replace('T', ' ').removeSuffix("Z").take(16)
+    }
+}
+
+// ─────────────────────────────── 系统与网关 ───────────────────────────────
 
 @Composable
 private fun BotSystemSettings(vm: GatewayViewModel) {
@@ -500,10 +1586,20 @@ private fun BotSystemSettings(vm: GatewayViewModel) {
     var pushUrl by remember(config) { mutableStateOf(config?.pushUrl.orEmpty()) }
     var pushSec by remember(config) { mutableStateOf(config?.pushIntervalSec?.toString() ?: "30") }
     Column(
-        modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp),
-        verticalArrangement = Arrangement.spacedBy(14.dp),
+        modifier = Modifier
+            .fillMaxSize()
+            .verticalScroll(rememberScrollState())
+            .padding(horizontal = 14.dp),
+        verticalArrangement = Arrangement.spacedBy(16.dp),
     ) {
-        Text("这些字段直接保存到 dsh-quay-bot 的 system.config，并同步到 BotScreen 网关。管理员令牌和推送令牌不在手机端读取或展示。", color = TextGray, fontSize = 12.sp, lineHeight = 18.sp)
+        Spacer(Modifier.height(4.dp))
+        Text(
+            "这些字段直接保存到 dsh-quay-bot 的 system.config，并同步到 BotScreen 网关。管理员令牌和推送令牌不在手机端读取或展示。",
+            color = TextGray,
+            fontSize = 12.sp,
+            lineHeight = 18.sp,
+            modifier = Modifier.padding(horizontal = 4.dp),
+        )
         if (config == null) {
             BotSettingsCard {
                 if (vm.botSystemConfigLoading) CircularProgressIndicator(color = LinkBlue)
@@ -515,7 +1611,7 @@ private fun BotSystemSettings(vm: GatewayViewModel) {
             BotSettingsCard(title = "系统信息") {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Column(Modifier.weight(1f)) {
-                        Text("启用系统信息接口", color = TextWhite)
+                        Text("启用系统信息接口", color = TextWhite, fontSize = 14.sp)
                         Text("虚拟屏侧栏的 CPU、内存和磁盘状态", color = TextGray, fontSize = 11.sp)
                     }
                     Switch(checked = enabled, onCheckedChange = { enabled = it }, colors = SwitchDefaults.colors(checkedTrackColor = LinkBlue))
@@ -534,7 +1630,7 @@ private fun BotSystemSettings(vm: GatewayViewModel) {
                     false -> "同步失败"
                     null -> "读取时未提供"
                 })
-                if (config.gatewayError.isNotBlank()) Text(config.gatewayError, color = Color(0xFFFF8A80), fontSize = 12.sp)
+                if (config.gatewayError.isNotBlank()) Text(config.gatewayError, color = StatusDanger, fontSize = 12.sp)
             }
             Button(
                 onClick = {
@@ -555,45 +1651,55 @@ private fun BotSystemSettings(vm: GatewayViewModel) {
                 else Text("保存 BOT 系统设置")
             }
         }
-        vm.botSystemConfigError?.let { Text(it, color = Color(0xFFFF8A80), fontSize = 12.sp) }
-        Spacer(Modifier.height(20.dp))
+        vm.botSystemConfigError?.let { BotErrorNote(it) }
+        Spacer(Modifier.height(PageBottomInset))
     }
 }
 
+// ─────────────────────────────── 通用块 ───────────────────────────────
+
 @Composable
-private fun BotSettingsGroup(title: String, content: @Composable () -> Unit) {
+private fun BotSettingsGroup(title: String, content: @Composable ColumnScope.() -> Unit) {
     Column {
-        Text(title, color = TextGray, fontSize = 12.sp, modifier = Modifier.padding(start = 4.dp, bottom = 7.dp))
-        Surface(color = SurfaceWhite, shape = RoundedCornerShape(16.dp)) { Column { content() } }
+        Row(
+            modifier = Modifier.padding(start = 6.dp, bottom = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Box(
+                Modifier
+                    .size(width = 3.dp, height = 11.dp)
+                    .clip(RoundedCornerShape(2.dp))
+                    .background(LinkBlue.copy(alpha = 0.8f)),
+            )
+            Spacer(Modifier.width(7.dp))
+            Text(title, color = TextGray, fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold, letterSpacing = 0.6.sp)
+        }
+        Surface(
+            color = SurfaceWhite,
+            shape = RoundedCornerShape(18.dp),
+            border = BorderStroke(1.dp, BorderLight.copy(alpha = 0.85f)),
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Column(content = content)
+        }
     }
 }
 
 @Composable
-private fun BotSettingsCard(title: String? = null, content: @Composable () -> Unit) {
-    Surface(color = SurfaceWhite, shape = RoundedCornerShape(16.dp), modifier = Modifier.fillMaxWidth()) {
-        Column(modifier = Modifier.padding(16.dp)) {
+private fun BotSettingsCard(title: String? = null, content: @Composable ColumnScope.() -> Unit) {
+    Surface(
+        color = SurfaceWhite,
+        shape = RoundedCornerShape(18.dp),
+        border = BorderStroke(1.dp, BorderLight.copy(alpha = 0.85f)),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Column(modifier = Modifier.padding(15.dp)) {
             if (title != null) {
-                Text(title, color = TextWhite, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+                Text(title, color = TextWhite, fontSize = 15.sp, fontWeight = FontWeight.SemiBold, letterSpacing = (-0.1).sp)
                 Spacer(Modifier.height(10.dp))
             }
             content()
         }
-    }
-}
-
-@Composable
-private fun BotNavRow(icon: ImageVector, title: String, subtitle: String, onClick: () -> Unit) {
-    Row(
-        modifier = Modifier.fillMaxWidth().clickable(onClick = onClick).padding(16.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        Icon(icon, null, tint = LinkBlue, modifier = Modifier.size(22.dp))
-        Spacer(Modifier.width(12.dp))
-        Column(Modifier.weight(1f)) {
-            Text(title, color = TextWhite, fontWeight = FontWeight.Medium)
-            Text(subtitle, color = TextGray, fontSize = 11.sp, maxLines = 2)
-        }
-        Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, null, tint = TextGray)
     }
 }
 
@@ -611,11 +1717,21 @@ private fun BotChoiceRow(options: List<Pair<String, String>>, selected: String, 
         options.forEach { (id, label) ->
             val active = id == selected
             Box(
-                modifier = Modifier.weight(1f).clip(RoundedCornerShape(10.dp))
+                modifier = Modifier
+                    .weight(1f)
+                    .clip(RoundedCornerShape(10.dp))
                     .background(if (active) LinkBlue else ChipBg)
-                    .clickable { onSelect(id) }.padding(vertical = 10.dp),
+                    .clickable { onSelect(id) }
+                    .padding(vertical = 10.dp),
                 contentAlignment = Alignment.Center,
-            ) { Text(label, color = if (active) Color.White else TextGray, fontSize = 12.sp, fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal) }
+            ) {
+                Text(
+                    label,
+                    color = if (active) Color.White else TextGray,
+                    fontSize = 12.sp,
+                    fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal,
+                )
+            }
         }
     }
 }
@@ -623,9 +1739,9 @@ private fun BotChoiceRow(options: List<Pair<String, String>>, selected: String, 
 @Composable
 private fun BotSmallButton(text: String, enabled: Boolean = true, danger: Boolean = false, onClick: () -> Unit) {
     OutlinedButton(onClick = onClick, enabled = enabled) {
-        if (text == "立即运行") Icon(Icons.Filled.PlayArrow, null, modifier = Modifier.size(16.dp), tint = if (danger) Color(0xFFFF8A80) else LinkBlue)
-        if (text == "删除") Icon(Icons.Filled.DeleteOutline, null, modifier = Modifier.size(16.dp), tint = Color(0xFFFF8A80))
-        Text(text, color = if (danger) Color(0xFFFF8A80) else LinkBlue, fontSize = 12.sp)
+        if (text == "立即运行") Icon(Icons.Filled.PlayArrow, null, modifier = Modifier.size(16.dp), tint = if (danger) StatusDanger else LinkBlue)
+        if (text == "删除") Icon(Icons.Filled.DeleteOutline, null, modifier = Modifier.size(16.dp), tint = StatusDanger)
+        Text(text, color = if (danger) StatusDanger else LinkBlue, fontSize = 12.sp)
     }
 }
 

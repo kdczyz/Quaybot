@@ -266,6 +266,8 @@ interface ChatReplicaActions {
     fun onPickFile() {}
     fun onRemoveAttachment(id: String) {}
     fun onRetryAttachment(id: String) {}
+    /** 输入栏附件预览里点「用其他应用打开」：由上层写临时文件并交给系统 Intent。 */
+    fun onOpenAttachmentExternal(id: String) {}
     fun onSelectPermission(preset: String) {}
     fun onExecuteSlashCommand(line: String) {}
     /** `/` 浮层打开：让上层按节流刷新服务端命令 + skill 目录（实时性对齐官方客户端）。 */

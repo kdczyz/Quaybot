@@ -582,6 +582,7 @@ fun GatewayApp(vm: GatewayViewModel = viewModel()) {
                 override fun onPickFile() { launchFiles() }
                 override fun onRemoveAttachment(id: String) { vm.removePendingAttachment(id) }
                 override fun onRetryAttachment(id: String) { vm.retryPendingAttachment(id) }
+                override fun onOpenAttachmentExternal(id: String) { vm.openPendingAttachmentExternally(id) }
                 override fun onSelectPermission(preset: String) { vm.setPermission(preset) }
                 override fun onExecuteSlashCommand(line: String) { vm.executeSlashCommand(line) }
                 override fun onSlashMenuOpen() { vm.refreshSlashCatalog() }
@@ -1276,6 +1277,7 @@ fun GatewayApp(vm: GatewayViewModel = viewModel()) {
             override fun onPickFile() { launchFiles() }
             override fun onRemoveAttachment(id: String) { vm.removePendingAttachment(id) }
             override fun onRetryAttachment(id: String) { vm.retryPendingAttachment(id) }
+            override fun onOpenAttachmentExternal(id: String) { vm.openPendingAttachmentExternally(id) }
             override fun onBannerClick() {
                 if (vm.connectionBannerError) vm.retryConnection()
                 else if (vm.registry.entries.isEmpty()) showAddHostMenu = true

@@ -335,6 +335,20 @@ object BotModeModels {
         val useCount: Int,
     )
 
+    /** vault `status`：这个来源是否已在库里、对应哪个账号。永远不含密码。 */
+    data class VaultPresence(
+        val present: Boolean = false,
+        val username: String = "",
+        val scope: String = "all_bots",
+    )
+
+    /** vault `fill`：只回状态与指纹，明文只在 vault 进程内合成按键。 */
+    data class VaultFillOutcome(
+        val entryId: String = "",
+        val fingerprint: String = "",
+        val scope: String = "all_bots",
+    )
+
     data class BotModeSnapshot(
         val supported: Boolean = true,
         val version: Int = 0,

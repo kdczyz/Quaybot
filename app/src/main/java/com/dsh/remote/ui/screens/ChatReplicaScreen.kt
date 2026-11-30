@@ -728,6 +728,7 @@ fun ChatReplicaScreen(
                 onPickFile = { actions.onPickFile() },
                 onRemoveAttachment = { actions.onRemoveAttachment(it) },
                 onRetryAttachment = { actions.onRetryAttachment(it) },
+                onOpenAttachmentExternal = { actions.onOpenAttachmentExternal(it) },
                 onExecuteSlashCommand = { actions.onExecuteSlashCommand(it) },
                 onOpenFeedback = { actions.onOpenFeedback() },
                 todos = state.todos,

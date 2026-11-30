@@ -774,6 +774,12 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
 
     fun clearActionMessage() { actionMessage = null; actionUndo = null }
 
+    /** 轻提示（沿用顶层 Toast 通道）。 */
+    fun showToast(message: String) {
+        actionMessage = message
+        actionUndo = null
+    }
+
     fun showCopiedSessionId() { actionMessage = "Session ID 已复制"; actionUndo = null }
 
     /** 统一处理 Host 返回的 ActionResult（失败提示 / 活动确认）。 */
@@ -2744,6 +2750,48 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    /**
+     * 附件预览里的「用其他应用打开」：把本地暂存字节写进 cache/preview 的临时文件，
+     * 经 FileProvider 交给系统已安装应用（doc/pdf/zip 这类没有内建渲染器，只能外部打开）。
+     */
+    fun openPendingAttachmentExternally(id: String) {
+        val entry = stagedAttachments.firstOrNull { it.ui.id == id } ?: return
+        val bytes = entry.rawBytes ?: entry.image?.bytes
+        if (bytes == null || bytes.isEmpty()) {
+            actionMessage = "附件内容尚未就绪，请稍后重试"
+            actionUndo = null
+            return
+        }
+        val ctx = getApplication<Application>()
+        val name = entry.ui.name.ifBlank { if (entry.ui.isImage) "image.jpg" else "attachment.bin" }
+        val mime = entry.ui.mediaType.ifBlank {
+            if (entry.ui.isImage) "image/jpeg" else "application/octet-stream"
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching {
+                val dir = File(ctx.cacheDir, "preview").apply { mkdirs() }
+                val safe = name.replace(Regex("[\\\\/:*?\"<>|]"), "_").take(120)
+                    .ifBlank { "attachment_${System.currentTimeMillis()}" }
+                val target = File(dir, safe)
+                target.writeBytes(bytes)
+                val uri = FileProvider.getUriForFile(ctx, "${ctx.packageName}.fileprovider", target)
+                val view = Intent(Intent.ACTION_VIEW).apply {
+                    setDataAndType(uri, mime)
+                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                val chooser = Intent.createChooser(view, "打开附件").apply {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                ctx.startActivity(chooser)
+            }.onFailure { err ->
+                withContext(Dispatchers.Main) {
+                    actionMessage = "无法打开附件：${err.message ?: err.javaClass.simpleName}"
+                    actionUndo = null
+                }
+            }
+        }
+    }
+
     private suspend fun uploadStagedFile(id: String, name: String, raw: ByteArray) {
         val live = activeLive
         if (live == null) {
@@ -4210,6 +4258,69 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
                 withContext(Dispatchers.Main) {
                     vaultRevokingId = null
                     vaultEntriesError = err.message ?: "删除密码箱记录失败"
+                }
+            }
+        }
+    }
+
+    /** 正在手动填入的条目（按钮转圈）与上一次填入结果。 */
+    var vaultFillingEntryId by mutableStateOf<String?>(null)
+        private set
+    var vaultFillNotice by mutableStateOf<String?>(null)
+        private set
+    var vaultFillNoticeOk by mutableStateOf(true)
+        private set
+
+    fun clearVaultFillNotice() {
+        vaultFillNotice = null
+    }
+
+    /**
+     * 手动填入：先 `vault/status` 核对来源仍在库，再 `vault/fill` 让 vault 进程
+     * 把密码直接打进目标 BOT 的虚拟屏（走 `secret_type` 通道，不经过剪贴板与日志）。
+     */
+    fun fillVaultEntry(
+        entryId: String,
+        origin: String,
+        botId: String,
+        botName: String,
+        pressEnter: Boolean,
+    ) {
+        val client = botClient() ?: return
+        if (vaultFillingEntryId != null) return
+        if (origin.isBlank()) {
+            vaultFillNoticeOk = false
+            vaultFillNotice = "这条记录缺少来源，无法填入"
+            return
+        }
+        vaultFillingEntryId = entryId
+        vaultFillNotice = null
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                val presence = client.vaultStatus(origin).getOrThrow()
+                if (!presence.present) {
+                    throw IllegalStateException("库里已没有这个来源的记录，列表已刷新")
+                }
+                val outcome = client.vaultFill(origin, botId, pressEnter).getOrThrow()
+                withContext(Dispatchers.Main) {
+                    vaultFillingEntryId = null
+                    vaultFillNoticeOk = true
+                    vaultFillNotice = "已填入「$botName」的虚拟屏" +
+                        if (outcome.fingerprint.isNotBlank()) "（指纹 ${outcome.fingerprint}）" else ""
+                    vaultEntries = vaultEntries.map {
+                        if (it.entryId == entryId) {
+                            it.copy(useCount = it.useCount + 1, lastUsedAt = java.time.Instant.now().toString())
+                        } else it
+                    }
+                }
+            } catch (err: Exception) {
+                withContext(Dispatchers.Main) {
+                    vaultFillingEntryId = null
+                    vaultFillNoticeOk = false
+                    vaultFillNotice = err.message ?: "填入失败"
+                }
+                client.fetchVaultEntries().onSuccess { entries ->
+                    withContext(Dispatchers.Main) { vaultEntries = entries }
                 }
             }
         }

@@ -85,6 +85,7 @@ import com.dsh.remote.gateway.ChatTranscript
 import com.dsh.remote.gateway.DshCards
 import com.dsh.remote.gateway.DshDeliverables
 import com.dsh.remote.gateway.LiveSession
+import com.dsh.remote.gateway.MessageAttachment
 import com.dsh.remote.gateway.VaultClient
 import com.dsh.remote.ui.md.MarkdownBody
 import kotlinx.coroutines.CancellationException
@@ -686,6 +687,8 @@ private fun RemoteMessageListContent(
                         light = light,
                         images = entry.item.images,
                         files = entry.item.files,
+                        attachments = entry.item.attachments,
+                        loadAttachmentBytes = { live.loadAttachmentImage(it) },
                     )
                     Spacer(Modifier.height(10.dp))
                 }
@@ -1326,7 +1329,14 @@ private fun AssistantReplyView(
 }
 
 @Composable
-private fun UserBubble(text: String, light: Boolean = false, images: Int = 0, files: Int = 0) {
+private fun UserBubble(
+    text: String,
+    light: Boolean = false,
+    images: Int = 0,
+    files: Int = 0,
+    attachments: List<MessageAttachment> = emptyList(),
+    loadAttachmentBytes: suspend (MessageAttachment) -> ByteArray? = { null },
+) {
     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
         Surface(
             color = if (light) BubbleBlue else MaterialTheme.colorScheme.primaryContainer,
@@ -1349,7 +1359,14 @@ private fun UserBubble(text: String, light: Boolean = false, images: Int = 0, fi
                         )
                     }
                 }
-                if (images > 0 || files > 0) {
+                if (attachments.isNotEmpty()) {
+                    if (text.isNotBlank()) Spacer(Modifier.height(8.dp))
+                    UserAttachmentPanel(
+                        attachments = attachments,
+                        light = light,
+                        loadAttachmentBytes = loadAttachmentBytes,
+                    )
+                } else if (images > 0 || files > 0) {
                     if (text.isNotBlank()) Spacer(Modifier.height(4.dp))
                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         if (images > 0) {
@@ -1381,6 +1398,81 @@ private fun UserBubble(text: String, light: Boolean = false, images: Int = 0, fi
             }
         }
     }
+}
+
+/**
+ * 已发送消息的附件区：图片铺缩略图（最多一行两张），文件铺卡片（名称 + 类型 · 大小）。
+ * 点击任意附件打开预览；图片字节按需从 `session/attachment` 取，失败给占位而不是空白。
+ */
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun UserAttachmentPanel(
+    attachments: List<MessageAttachment>,
+    light: Boolean,
+    loadAttachmentBytes: suspend (MessageAttachment) -> ByteArray?,
+) {
+    var preview by remember { mutableStateOf<AttachmentPreviewPayload?>(null) }
+    val imageList = remember(attachments) { attachments.filter { it.isImage } }
+    val fileList = remember(attachments) { attachments.filterNot { it.isImage } }
+    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        if (imageList.isNotEmpty()) {
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+                maxItemsInEachRow = 2,
+            ) {
+                imageList.forEach { att ->
+                    UserAttachmentThumb(
+                        attachment = att,
+                        light = light,
+                        widthDp = if (imageList.size == 1) 200 else 136,
+                        loadAttachmentBytes = loadAttachmentBytes,
+                        onOpen = { bytes -> preview = att.toPreviewPayload(bytes) },
+                    )
+                }
+            }
+        }
+        fileList.forEach { att ->
+            AttachmentFileCard(
+                name = att.name,
+                mediaType = att.mediaType,
+                bytes = att.bytes,
+                light = light,
+                onClick = { preview = att.toPreviewPayload(null) },
+            )
+        }
+    }
+    preview?.let { payload ->
+        AttachmentPreviewDialog(payload = payload, onDismiss = { preview = null })
+    }
+}
+
+@Composable
+private fun UserAttachmentThumb(
+    attachment: MessageAttachment,
+    light: Boolean,
+    widthDp: Int,
+    loadAttachmentBytes: suspend (MessageAttachment) -> ByteArray?,
+    onOpen: (ByteArray?) -> Unit,
+) {
+    val key = attachment.attachmentId.ifBlank { "${attachment.name}|${attachment.bytes}" }
+    var bytes by remember(key) { mutableStateOf<ByteArray?>(null) }
+    LaunchedEffect(key) {
+        bytes = runCatching { loadAttachmentBytes(attachment) }.getOrNull()
+    }
+    val ratio = if (attachment.width > 0 && attachment.height > 0) {
+        attachment.width.toFloat() / attachment.height.toFloat()
+    } else {
+        1f
+    }
+    AttachmentImageThumb(
+        bytes = bytes,
+        name = attachment.name,
+        light = light,
+        widthDp = widthDp,
+        ratio = ratio,
+        onClick = { onOpen(bytes) },
+    )
 }
 
 /**
