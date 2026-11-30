@@ -29,7 +29,12 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.isImeVisible
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.wrapContentWidth
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
@@ -132,6 +137,7 @@ import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.ui.graphics.FilterQuality
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
@@ -1072,6 +1078,7 @@ private fun SidebarScreenPreview(
  *   - 二指上下滑动：页面滚动
  *   - 二指捏合：放大/缩小屏幕（1x ~ 4x）
  */
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun BotScreenFullscreenDialog(
     bot: BotModeModels.BotInfo,
@@ -1183,6 +1190,10 @@ private fun BotScreenFullscreenDialog(
 
     // —— 键盘直连：手机软键盘的输入实时进画面，不再「先输入到卡片再点发送」 ——
     var keyboardMode by remember { mutableStateOf(false) }
+    /** 请求拉起 IME 的计数：keyboardMode 没变、但 IME 被系统收起时，靠它再次触发 LaunchedEffect */
+    var keyboardShowTick by remember { mutableIntStateOf(0) }
+    /** 软键盘真实可见性：用户用系统返回/键盘自带收起键关掉 IME 时，keyboardMode 不会自动变 false */
+    val imeVisible = WindowInsets.isImeVisible
     var ctrlArmed by remember { mutableStateOf(false) }
     val keyboardFocus = remember { FocusRequester() }
     val softKeyboard = LocalSoftwareKeyboardController.current
@@ -1245,8 +1256,8 @@ private fun BotScreenFullscreenDialog(
         }
     }
 
-    LaunchedEffect(keyboardMode) {
-        if (keyboardMode) {
+    LaunchedEffect(keyboardMode, keyboardShowTick) {
+        if (keyboardMode && keyboardShowTick > 0) {
             // 打字本身就是接管行为，没接管就先接管，避免输入被服务端挡掉
             if (!takenOver && isRunning && !isFrozen) {
                 userManuallyReleased = false
@@ -1588,7 +1599,7 @@ private fun BotScreenFullscreenDialog(
                                 if (!takenOverState) {
                                     val elapsed = System.currentTimeMillis() - downTimeMs
                                     if (maxPointers == 1 && totalSingleMovePx < 12f && elapsed < 320L && isRunningState) {
-                                        hintToast = "请先点击右上角「接管」后再触控操作"
+                                        hintToast = "点上方「接管」后可触控 · 键盘图标可直接打字进画面"
                                     }
                                     firstDown.consume()
                                     return@awaitEachGesture
@@ -1748,56 +1759,46 @@ private fun BotScreenFullscreenDialog(
                         .then(if (isLandscape) Modifier.padding(top = 10.dp) else Modifier.statusBarsPadding().padding(top = 8.dp))
                         .padding(horizontal = 14.dp),
                 ) {
-                    // 左侧关闭按钮
+                    // 左胶囊：关闭 + 身份（头像 / 名称 / 状态点）。标题与按钮同一行，不再上下两行互相脱节
                     Surface(
-                        shape = CircleShape,
+                        shape = RoundedCornerShape(22.dp),
                         color = Color(0x991C1F26),
-                        border = BorderStroke(1.dp, Color.White.copy(alpha = 0.12f)),
-                        modifier = Modifier
-                            .size(40.dp)
-                            .clip(CircleShape)
-                            .clickable { handleExitFullscreen() },
-                    ) {
-                        Box(contentAlignment = Alignment.Center) {
-                            Icon(Icons.Filled.Close, contentDescription = "关闭全屏", tint = Color.White, modifier = Modifier.size(20.dp))
-                        }
-                    }
-
-                    // 中间居中标题 + 该 BOT 独立形象 + 状态点 + 缩放重置胶囊
-                    Column(
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        modifier = Modifier
-                            .weight(1f)
-                            .padding(horizontal = 8.dp),
+                        border = BorderStroke(1.dp, Color.White.copy(alpha = 0.10f)),
+                        // fill=false：空间不够时先压缩名称（省略号），按钮区永远完整
+                        modifier = Modifier.weight(1f, fill = false),
                     ) {
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            modifier = Modifier.padding(start = 3.dp, end = 11.dp, top = 3.dp, bottom = 3.dp),
                         ) {
-                            Box(modifier = Modifier.size(22.dp), contentAlignment = Alignment.Center) {
-                                BotAvatarView(
-                                    prefs = bot.effectiveAvatarPrefs(),
-                                    stateKey = if (bot.running) "working" else "idle",
-                                    animated = false,
-                                    modifier = Modifier.size(22.dp),
-                                )
-                            }
+                            HudIconButton(icon = Icons.Filled.Close, description = "关闭全屏") { handleExitFullscreen() }
+                            Box(
+                                modifier = Modifier
+                                    .padding(horizontal = 7.dp)
+                                    .width(1.dp)
+                                    .height(16.dp)
+                                    .background(Color.White.copy(alpha = 0.14f)),
+                            )
+                            BotAvatarView(
+                                prefs = bot.effectiveAvatarPrefs(),
+                                stateKey = if (bot.running) "working" else "idle",
+                                animated = false,
+                                modifier = Modifier.size(20.dp),
+                            )
+                            Spacer(Modifier.width(6.dp))
                             Text(
                                 text = bot.name,
                                 color = Color.White,
-                                fontSize = 15.5.sp,
+                                fontSize = 14.sp,
                                 fontWeight = FontWeight.SemiBold,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.widthIn(max = 72.dp),
                             )
-                        }
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(5.dp),
-                        ) {
+                            Spacer(Modifier.width(6.dp))
                             Box(
                                 modifier = Modifier
-                                    .size(7.dp)
+                                    .size(6.dp)
                                     .clip(CircleShape)
                                     .background(
                                         when {
@@ -1807,82 +1808,14 @@ private fun BotScreenFullscreenDialog(
                                         },
                                     ),
                             )
-                            Text(
-                                text = when {
-                                    !isRunning -> "离线"
-                                    takenOver -> "已接管"
-                                    else -> "在线"
-                                },
-                                color = Color(0xFFB4BDCB),
-                                fontSize = 11.5.sp,
-                            )
-                            // 实时性能：画面帧率 + 到网关往返延迟
-                            Surface(
-                                shape = RoundedCornerShape(999.dp),
-                                color = Color(0x66000000),
-                            ) {
-                                Text(
-                                    text = buildString {
-                                        append(streamFps).append(" FPS")
-                                        gatewayLatencyMs?.let { append(" · ").append(it).append(" ms") }
-                                    },
-                                    color = Color(0xFF8FD3A0),
-                                    fontSize = 10.sp,
-                                    fontWeight = FontWeight.Medium,
-                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp),
-                                )
-                            }
-                            if (zoom > 1.04f) {
-                                Surface(
-                                    shape = RoundedCornerShape(999.dp),
-                                    color = Color(0xAA2563EB),
-                                    modifier = Modifier
-                                        .clip(RoundedCornerShape(999.dp))
-                                        .clickable {
-                                            zoom = 1f
-                                            panX = 0f
-                                            panY = 0f
-                                        },
-                                ) {
-                                    Text(
-                                        text = String.format("%.1fx 重置", zoom),
-                                        color = Color.White,
-                                        fontSize = 10.sp,
-                                        fontWeight = FontWeight.Medium,
-                                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp),
-                                    )
-                                }
-                            }
                         }
                     }
 
-                    // 右侧操作区：「接管 / 交还」 + 「横竖屏」 + 「•••」
+                    // 右侧：主操作「接管/交还」独立胶囊，其余图标收进一个等节奏的工具胶囊
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
-                        // 调起键盘：打字直接进画面（不经卡片/发送）
-                        Surface(
-                            shape = CircleShape,
-                            color = if (keyboardMode) Color(0xCC4D6BFE) else Color(0x991C1F26),
-                            border = BorderStroke(1.dp, Color.White.copy(alpha = 0.12f)),
-                            modifier = Modifier
-                                .size(38.dp)
-                                .clip(CircleShape)
-                                .clickable(enabled = isRunning && !isFrozen) {
-                                    keyboardMode = !keyboardMode
-                                },
-                        ) {
-                            Box(contentAlignment = Alignment.Center) {
-                                Icon(
-                                    imageVector = if (keyboardMode) Icons.Filled.KeyboardHide else Icons.Filled.Keyboard,
-                                    contentDescription = "调起键盘（直接输入到画面）",
-                                    tint = Color.White,
-                                    modifier = Modifier.size(18.dp),
-                                )
-                            }
-                        }
-
                         // 接管 / 交还按钮（只有展开全屏后才显示）
                         Surface(
                             shape = RoundedCornerShape(999.dp),
@@ -1925,46 +1858,47 @@ private fun BotScreenFullscreenDialog(
                             }
                         }
 
-                        // 横竖屏切换按钮
                         Surface(
-                            shape = CircleShape,
-                            color = if (isLandscape) Color(0xCC2563EB) else Color(0x991C1F26),
-                            border = BorderStroke(1.dp, Color.White.copy(alpha = 0.12f)),
-                            modifier = Modifier
-                                .size(38.dp)
-                                .clip(CircleShape)
-                                .clickable { isLandscape = !isLandscape },
+                            shape = RoundedCornerShape(22.dp),
+                            color = Color(0x991C1F26),
+                            border = BorderStroke(1.dp, Color.White.copy(alpha = 0.10f)),
                         ) {
-                            Box(contentAlignment = Alignment.Center) {
-                                Icon(
-                                    imageVector = Icons.Filled.ScreenRotation,
-                                    contentDescription = if (isLandscape) "切换竖屏" else "切换横屏",
-                                    tint = Color.White,
-                                    modifier = Modifier.size(18.dp),
-                                )
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier.padding(3.dp),
+                            ) {
+                        // 调起键盘：打字直接进画面（不经卡片/发送）
+                        // 关键：用 imeVisible 判断而不是只看 keyboardMode，
+                        // 否则用户用系统手势收起键盘后再点按钮，只会把 keyboardMode 翻成 false，看起来「没反应」
+                        val keyboardUp = keyboardMode && imeVisible
+                        HudIconButton(
+                            icon = if (keyboardUp) Icons.Filled.KeyboardHide else Icons.Filled.Keyboard,
+                            description = "调起键盘（直接输入到画面）",
+                            active = keyboardUp,
+                            enabled = isRunning && !isFrozen,
+                        ) {
+                            if (keyboardUp) {
+                                keyboardMode = false
+                                softKeyboard?.hide()
+                            } else {
+                                keyboardMode = true
+                                keyboardShowTick++
                             }
                         }
 
+                        // 横竖屏切换
+                        HudIconButton(
+                            icon = Icons.Filled.ScreenRotation,
+                            description = if (isLandscape) "切换竖屏" else "切换横屏",
+                            active = isLandscape,
+                        ) { isLandscape = !isLandscape }
+
                         // 更多菜单（收纳文字输入/打开终端/紧急制动，绝不在底部占托盘空间）
                         Box {
-                            Surface(
-                                shape = CircleShape,
-                                color = Color(0x991C1F26),
-                                border = BorderStroke(1.dp, Color.White.copy(alpha = 0.12f)),
-                                modifier = Modifier
-                                    .size(38.dp)
-                                    .clip(CircleShape)
-                                    .clickable { moreMenuExpanded = true },
-                            ) {
-                                Box(contentAlignment = Alignment.Center) {
-                                    Icon(
-                                        imageVector = Icons.Filled.MoreHoriz,
-                                        contentDescription = "更多操作",
-                                        tint = Color.White,
-                                        modifier = Modifier.size(20.dp),
-                                    )
-                                }
-                            }
+                            HudIconButton(
+                                icon = Icons.Filled.MoreHoriz,
+                                description = "更多操作",
+                            ) { moreMenuExpanded = true }
                             DropdownMenu(
                                 expanded = moreMenuExpanded,
                                 onDismissRequest = { moreMenuExpanded = false },
@@ -2065,6 +1999,34 @@ private fun BotScreenFullscreenDialog(
                                 )
                             }
                         }
+                            }
+                        }
+                    }
+                }
+
+                // 缩放重置独立成一行小胶囊，不再和标题/状态挤在一起
+                if (zoom > 1.04f) {
+                    Surface(
+                        shape = RoundedCornerShape(999.dp),
+                        color = Color(0xAA2563EB),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .wrapContentWidth(Alignment.CenterHorizontally)
+                            .padding(top = if (isLandscape) 62.dp else 78.dp)
+                            .clip(RoundedCornerShape(999.dp))
+                            .clickable {
+                                zoom = 1f
+                                panX = 0f
+                                panY = 0f
+                            },
+                    ) {
+                        Text(
+                            text = String.format("%.1fx 点我重置", zoom),
+                            color = Color.White,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Medium,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 3.dp),
+                        )
                     }
                 }
 
@@ -2122,7 +2084,7 @@ private fun BotScreenFullscreenDialog(
 
                 // 键盘直连时的快捷条：贴在 IME 上沿，不占远程画面；Ctrl 可点一下再点其他键组合
                 AnimatedVisibility(
-                    visible = keyboardMode,
+                    visible = keyboardMode && imeVisible,
                     enter = fadeIn(),
                     exit = fadeOut(),
                     modifier = Modifier.align(Alignment.BottomCenter),
@@ -2192,6 +2154,32 @@ private fun BotScreenFullscreenDialog(
         }
     }
 
+}
+
+/** 全屏 HUD 里的等尺寸小圆图标按钮：active 时蓝底，禁用时淡白。 */
+@Composable
+private fun HudIconButton(
+    icon: ImageVector,
+    description: String,
+    active: Boolean = false,
+    enabled: Boolean = true,
+    onClick: () -> Unit,
+) {
+    Box(
+        contentAlignment = Alignment.Center,
+        modifier = Modifier
+            .size(32.dp)
+            .clip(CircleShape)
+            .background(if (active) Color(0xFF4D6BFE) else Color.Transparent)
+            .clickable(enabled = enabled, onClick = onClick),
+    ) {
+        Icon(
+            imageVector = icon,
+            contentDescription = description,
+            tint = Color.White.copy(alpha = if (enabled) 1f else 0.4f),
+            modifier = Modifier.size(18.dp),
+        )
+    }
 }
 
 /** 键盘直连条上的小芯片按钮。 */
