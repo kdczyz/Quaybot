@@ -101,6 +101,7 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.TextRange
@@ -108,6 +109,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.TextFieldValue
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -1229,6 +1231,7 @@ private fun BotScreenFullscreenDialog(
     var ctrlArmed by remember { mutableStateOf(false) }
     val keyboardFocus = remember { FocusRequester() }
     val softKeyboard = LocalSoftwareKeyboardController.current
+    val focusManager = LocalFocusManager.current
     /** 隐藏输入框的当前值（承载 IME 组词状态，绝不在屏幕上显示） */
     var directField by remember { mutableStateOf(TextFieldValue("")) }
     /** 已经同步到远端的文本，用于 diff 出「这次该退格几次、该输入什么」 */
@@ -1299,7 +1302,10 @@ private fun BotScreenFullscreenDialog(
             }
             directSynced = ""
             directField = TextFieldValue("")
-            // 输入框是动画里才进组合树的，FocusRequester 可能还没挂上，重试几次再拉起 IME
+            // 关键：上次用系统手势收起 IME 后，隐藏输入框往往还持有焦点，
+            // 这时 requestFocus() 是空操作、show() 也不会再弹键盘。先清焦点再重新请求。
+            focusManager.clearFocus(force = true)
+            delay(60)
             var focused = false
             repeat(6) {
                 if (focused) return@repeat
@@ -1309,7 +1315,12 @@ private fun BotScreenFullscreenDialog(
                 }.getOrDefault(false)
                 if (!focused) delay(80)
             }
-            softKeyboard?.show()
+            // show() 在窗口/焦点未就绪时会被吞掉，按真实 IME 可见性重试
+            for (attempt in 1..5) {
+                softKeyboard?.show()
+                delay(140)
+                if (imeVisible) break
+            }
             hintToast = "键盘已直连：打字即刻进画面"
         } else {
             ctrlArmed = false
@@ -1317,12 +1328,7 @@ private fun BotScreenFullscreenDialog(
         }
     }
 
-    // 控制层 5 秒无操作自动收起；菜单展开时常驻，键盘打开时也常驻（方便随时收起键盘）
-    LaunchedEffect(controlsTick, moreMenuExpanded) {
-        if (moreMenuExpanded) return@LaunchedEffect
-        delay(5000)
-        if (!moreMenuExpanded) controlsVisible = false
-    }
+    // 控制层常驻（用户要求）：竖屏顶部横排、横屏左侧竖排，不再 5 秒自动收起
 
     LaunchedEffect(hintToast) {
         if (hintToast != null) {
@@ -1777,109 +1783,46 @@ private fun BotScreenFullscreenDialog(
                     }
                 }
 
-                // 顶部悬浮栏：收进 AnimatedVisibility，5 秒无操作自动隐藏，不再长期压住远程画面
-                AnimatedVisibility(
-                    visible = controlsVisible,
-                    enter = fadeIn(),
-                    exit = fadeOut(),
-                    modifier = Modifier.align(Alignment.TopCenter).fillMaxWidth(),
-                ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .then(if (isLandscape) Modifier.padding(top = 10.dp) else Modifier.statusBarsPadding().padding(top = 8.dp))
-                        .padding(horizontal = 14.dp),
-                ) {
-                    // 左胶囊：关闭 + 身份（头像 / 名称 / 状态点）。标题与按钮同一行，不再上下两行互相脱节
-                    Surface(
-                        shape = RoundedCornerShape(22.dp),
-                        color = Color(0x991C1F26),
-                        border = BorderStroke(1.dp, Color.White.copy(alpha = 0.10f)),
-                        // fill=false：空间不够时先压缩名称（省略号），按钮区永远完整
-                        modifier = Modifier.weight(1f, fill = false),
-                    ) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            modifier = Modifier.padding(start = 3.dp, end = 11.dp, top = 3.dp, bottom = 3.dp),
-                        ) {
-                            HudIconButton(icon = Icons.Filled.Close, description = "关闭全屏") { handleExitFullscreen() }
-                            Box(
-                                modifier = Modifier
-                                    .padding(horizontal = 7.dp)
-                                    .width(1.dp)
-                                    .height(16.dp)
-                                    .background(Color.White.copy(alpha = 0.14f)),
-                            )
-                            BotAvatarView(
-                                prefs = bot.effectiveAvatarPrefs(),
-                                stateKey = if (bot.running) "working" else "idle",
-                                animated = false,
-                                modifier = Modifier.size(20.dp),
-                            )
-                            Spacer(Modifier.width(6.dp))
-                            Text(
-                                text = bot.name,
-                                color = Color.White,
-                                fontSize = 14.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                                modifier = Modifier.widthIn(max = 72.dp),
-                            )
-                            Spacer(Modifier.width(6.dp))
-                            Box(
-                                modifier = Modifier
-                                    .size(6.dp)
-                                    .clip(CircleShape)
-                                    .background(
-                                        when {
-                                            !isRunning -> Color(0xFF9CA3AF)
-                                            takenOver -> Color(0xFFF59E0B)
-                                            else -> Color(0xFF22C55E)
-                                        },
-                                    ),
-                            )
-                        }
-                    }
+                // —— 控制层常驻：竖屏在屏幕最上方横排，横屏在最左侧竖排；按钮统一 32dp 圆形、同一胶囊配色 ——
+                val hudCapsuleColor = Color(0x991C1F26)
+                val hudCapsuleBorder = BorderStroke(1.dp, Color.White.copy(alpha = 0.10f))
+                val menuLabel = Color(0xFF9AA3B2)
+                val menuText = Color(0xFFF2F4F8)
 
-                    // 右侧：主操作「接管/交还」独立胶囊，其余图标收进一个等节奏的工具胶囊
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                @Composable
+                fun TakeoverButton(iconOnly: Boolean) {
+                    Surface(
+                        shape = CircleShape,
+                        color = if (takenOver) Color(0xE61E9E5A) else Color(0xE62563EB),
+                        border = BorderStroke(1.dp, Color.White.copy(alpha = 0.18f)),
+                        modifier = Modifier
+                            .then(if (iconOnly) Modifier.size(32.dp) else Modifier.height(38.dp))
+                            .clip(CircleShape)
+                            .clickable(enabled = !actionBusy && isRunning) {
+                                if (!takenOver) {
+                                    userManuallyReleased = false
+                                    releasedOnExit = false
+                                    takenOver = true
+                                    onTakeover()
+                                    hintToast = "已接管：单击选中 · 长按右键 · 长按滑动拖拽 · 双指滚动/缩放"
+                                } else {
+                                    userManuallyReleased = true
+                                    takenOver = false
+                                    onRelease()
+                                    hintToast = "已交还控制权给 BOT"
+                                }
+                            },
                     ) {
-                        // 接管 / 交还按钮（只有展开全屏后才显示）
-                        Surface(
-                            shape = RoundedCornerShape(999.dp),
-                            color = if (takenOver) Color(0xCC22C55E) else Color(0xE62563EB),
-                            border = BorderStroke(1.dp, Color.White.copy(alpha = 0.2f)),
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(999.dp))
-                                .clickable(enabled = !actionBusy && isRunning) {
-                                    if (!takenOver) {
-                                        userManuallyReleased = false
-                                        releasedOnExit = false
-                                        takenOver = true
-                                        onTakeover()
-                                        hintToast = "已接管：单击选中 · 长按右键 · 长按滑动拖拽 · 双指滚动/缩放"
-                                    } else {
-                                        userManuallyReleased = true
-                                        takenOver = false
-                                        onRelease()
-                                        hintToast = "已交还控制权给 BOT"
-                                    }
-                                },
-                        ) {
+                        if (iconOnly) {
+                            Box(contentAlignment = Alignment.Center) {
+                                Icon(Icons.Filled.PanTool, contentDescription = "接管/交还", tint = Color.White, modifier = Modifier.size(16.dp))
+                            }
+                        } else {
                             Row(
                                 verticalAlignment = Alignment.CenterVertically,
-                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                                modifier = Modifier.padding(horizontal = 12.dp),
                             ) {
-                                Icon(
-                                    imageVector = Icons.Filled.PanTool,
-                                    contentDescription = null,
-                                    tint = Color.White,
-                                    modifier = Modifier.size(14.dp),
-                                )
+                                Icon(Icons.Filled.PanTool, contentDescription = null, tint = Color.White, modifier = Modifier.size(14.dp))
                                 Spacer(Modifier.width(5.dp))
                                 Text(
                                     text = if (takenOver) "交还" else "接管",
@@ -1889,175 +1832,276 @@ private fun BotScreenFullscreenDialog(
                                 )
                             }
                         }
+                    }
+                }
 
+                @Composable
+                fun KeyboardButton() {
+                    // 用真实 IME 可见性判断：系统手势收起键盘后 keyboardMode 仍为 true
+                    val keyboardUp = keyboardMode && imeVisible
+                    HudIconButton(
+                        icon = if (keyboardUp) Icons.Filled.KeyboardHide else Icons.Filled.Keyboard,
+                        description = "调起键盘（直接输入到画面）",
+                        active = keyboardUp,
+                        enabled = isRunning && !isFrozen,
+                    ) {
+                        if (keyboardUp) {
+                            keyboardMode = false
+                            softKeyboard?.hide()
+                        } else {
+                            focusManager.clearFocus(force = true)
+                            keyboardMode = true
+                            keyboardShowTick++
+                        }
+                    }
+                }
+
+                @Composable
+                fun RotateButton() {
+                    HudIconButton(
+                        icon = Icons.Filled.ScreenRotation,
+                        description = if (isLandscape) "切换竖屏" else "切换横屏",
+                        active = isLandscape,
+                    ) { isLandscape = !isLandscape }
+                }
+
+                @Composable
+                fun MoreButton() {
+                    Box {
+                        HudIconButton(icon = Icons.Filled.MoreHoriz, description = "更多操作") { moreMenuExpanded = true }
+                        DropdownMenu(
+                            expanded = moreMenuExpanded,
+                            onDismissRequest = { moreMenuExpanded = false },
+                            // 固定深色卡片：浅色主题下白底+白字会整片看不清
+                            containerColor = Color(0xF21C2028),
+                            tonalElevation = 0.dp,
+                            shadowElevation = 12.dp,
+                            border = BorderStroke(1.dp, Color(0x26FFFFFF)),
+                            modifier = Modifier.width(248.dp),
+                        ) {
+                            Text("连接状态", color = menuLabel, fontSize = 11.sp, modifier = Modifier.padding(start = 16.dp, end = 16.dp, top = 4.dp))
+                            Text(
+                                text = streamDiag,
+                                color = menuText,
+                                fontSize = 12.sp,
+                                modifier = Modifier.padding(start = 16.dp, end = 16.dp, top = 2.dp),
+                            )
+                            Text(
+                                text = "${screenFrameRate}fps · $screenQuality（网关全局）",
+                                color = menuLabel,
+                                fontSize = 11.sp,
+                                modifier = Modifier.padding(start = 16.dp, end = 16.dp, top = 2.dp, bottom = 6.dp),
+                            )
+                            Box(Modifier.padding(horizontal = 14.dp).fillMaxWidth().height(1.dp).background(Color(0x14FFFFFF)))
+
+                            Column(Modifier.padding(horizontal = 16.dp, vertical = 10.dp)) {
+                                Text("画质", color = menuLabel, fontSize = 11.sp)
+                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.padding(top = 8.dp)) {
+                                    listOf("high" to "高清", "balanced" to "均衡", "low" to "省流").forEach { (value, label) ->
+                                        val picked = screenQuality == value
+                                        Surface(
+                                            shape = RoundedCornerShape(999.dp),
+                                            color = if (picked) Color(0xFF4D6BFE) else Color(0x1FFFFFFF),
+                                            modifier = Modifier.weight(1f).clickable { if (!picked) onSetScreenQuality(value) },
+                                        ) {
+                                            Text(
+                                                text = label,
+                                                color = if (picked) Color.White else Color(0xFFC7CDD8),
+                                                fontSize = 12.sp,
+                                                textAlign = TextAlign.Center,
+                                                modifier = Modifier.fillMaxWidth().padding(vertical = 6.dp),
+                                            )
+                                        }
+                                    }
+                                }
+                                Spacer(Modifier.height(14.dp))
+                                Text("帧率", color = menuLabel, fontSize = 11.sp)
+                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.padding(top = 8.dp)) {
+                                    listOf(60 to "60", 30 to "30", 15 to "15").forEach { (value, label) ->
+                                        val picked = screenFrameRate == value
+                                        Surface(
+                                            shape = RoundedCornerShape(999.dp),
+                                            color = if (picked) Color(0xFF4D6BFE) else Color(0x1FFFFFFF),
+                                            modifier = Modifier.weight(1f).clickable { if (!picked) onSetScreenFrameRate(value) },
+                                        ) {
+                                            Text(
+                                                text = "${label} fps",
+                                                color = if (picked) Color.White else Color(0xFFC7CDD8),
+                                                fontSize = 12.sp,
+                                                textAlign = TextAlign.Center,
+                                                modifier = Modifier.fillMaxWidth().padding(vertical = 6.dp),
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                            Box(Modifier.padding(horizontal = 14.dp).fillMaxWidth().height(1.dp).background(Color(0x14FFFFFF)))
+
+                            DropdownMenuItem(
+                                text = { Text("打开终端", color = menuText, fontSize = 13.sp) },
+                                leadingIcon = { Icon(Icons.Filled.Terminal, contentDescription = null, tint = menuText, modifier = Modifier.size(18.dp)) },
+                                enabled = isRunning && !isFrozen,
+                                onClick = {
+                                    moreMenuExpanded = false
+                                    onSendInput(buildJsonObject { put("kind", "open_app"); put("app", "terminal") })
+                                },
+                            )
+                            DropdownMenuItem(
+                                text = { Text("重置缩放 (1.0x)", color = menuText, fontSize = 13.sp) },
+                                leadingIcon = { Icon(Icons.Filled.Refresh, contentDescription = null, tint = menuText, modifier = Modifier.size(18.dp)) },
+                                onClick = {
+                                    moreMenuExpanded = false
+                                    zoom = 1f
+                                    panX = 0f
+                                    panY = 0f
+                                },
+                            )
+                            DropdownMenuItem(
+                                text = { Text("紧急制动", color = Color(0xFFF87171), fontSize = 13.sp) },
+                                leadingIcon = { Icon(Icons.Filled.Stop, contentDescription = null, tint = Color(0xFFF87171), modifier = Modifier.size(18.dp)) },
+                                onClick = {
+                                    moreMenuExpanded = false
+                                    userManuallyReleased = true
+                                    takenOver = false
+                                    onBrake()
+                                },
+                            )
+                        }
+                    }
+                }
+
+                if (isLandscape) {
+                    // 横屏：最左侧竖排工具轨，图标按钮，不压画面中央
+                    Surface(
+                        shape = RoundedCornerShape(22.dp),
+                        color = hudCapsuleColor,
+                        border = hudCapsuleBorder,
+                        modifier = Modifier
+                            .align(Alignment.CenterStart)
+                            .statusBarsPadding()
+                            .padding(start = 8.dp),
+                    ) {
+                        Column(
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                            modifier = Modifier.padding(4.dp),
+                        ) {
+                            HudIconButton(icon = Icons.Filled.Close, description = "关闭全屏") { handleExitFullscreen() }
+                            Box(contentAlignment = Alignment.BottomEnd, modifier = Modifier.padding(vertical = 2.dp)) {
+                                BotAvatarView(
+                                    prefs = bot.effectiveAvatarPrefs(),
+                                    stateKey = if (bot.running) "working" else "idle",
+                                    animated = false,
+                                    modifier = Modifier.size(24.dp),
+                                )
+                                Box(
+                                    Modifier
+                                        .size(7.dp)
+                                        .clip(CircleShape)
+                                        .background(
+                                            when {
+                                                !isRunning -> Color(0xFF9CA3AF)
+                                                takenOver -> Color(0xFFF59E0B)
+                                                else -> Color(0xFF22C55E)
+                                            },
+                                        ),
+                                )
+                            }
+                            Box(Modifier.width(22.dp).height(1.dp).background(Color(0x14FFFFFF)))
+                            TakeoverButton(iconOnly = true)
+                            KeyboardButton()
+                            RotateButton()
+                            MoreButton()
+                        }
+                    }
+                } else {
+                    // 竖屏：最上方横排，左身份 / 中主按钮 / 右工具
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier
+                            .align(Alignment.TopCenter)
+                            .fillMaxWidth()
+                            .statusBarsPadding()
+                            .padding(top = 8.dp)
+                            .padding(horizontal = 12.dp),
+                    ) {
                         Surface(
-                            shape = RoundedCornerShape(22.dp),
-                            color = Color(0x991C1F26),
-                            border = BorderStroke(1.dp, Color.White.copy(alpha = 0.10f)),
+                            shape = RoundedCornerShape(20.dp),
+                            color = hudCapsuleColor,
+                            border = hudCapsuleBorder,
+                            modifier = Modifier.weight(1f, fill = false),
                         ) {
                             Row(
                                 verticalAlignment = Alignment.CenterVertically,
-                                modifier = Modifier.padding(3.dp),
+                                modifier = Modifier.padding(start = 3.dp, end = 10.dp, top = 3.dp, bottom = 3.dp),
                             ) {
-                        // 调起键盘：打字直接进画面（不经卡片/发送）
-                        // 关键：用 imeVisible 判断而不是只看 keyboardMode，
-                        // 否则用户用系统手势收起键盘后再点按钮，只会把 keyboardMode 翻成 false，看起来「没反应」
-                        val keyboardUp = keyboardMode && imeVisible
-                        HudIconButton(
-                            icon = if (keyboardUp) Icons.Filled.KeyboardHide else Icons.Filled.Keyboard,
-                            description = "调起键盘（直接输入到画面）",
-                            active = keyboardUp,
-                            enabled = isRunning && !isFrozen,
+                                HudIconButton(icon = Icons.Filled.Close, description = "关闭全屏") { handleExitFullscreen() }
+                                Box(
+                                    Modifier
+                                        .padding(horizontal = 7.dp)
+                                        .width(1.dp)
+                                        .height(16.dp)
+                                        .background(Color.White.copy(alpha = 0.14f)),
+                                )
+                                BotAvatarView(
+                                    prefs = bot.effectiveAvatarPrefs(),
+                                    stateKey = if (bot.running) "working" else "idle",
+                                    animated = false,
+                                    modifier = Modifier.size(20.dp),
+                                )
+                                Spacer(Modifier.width(6.dp))
+                                Text(
+                                    text = bot.name,
+                                    color = Color.White,
+                                    fontSize = 14.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.widthIn(max = 72.dp),
+                                )
+                                Spacer(Modifier.width(6.dp))
+                                Box(
+                                    Modifier
+                                        .size(6.dp)
+                                        .clip(CircleShape)
+                                        .background(
+                                            when {
+                                                !isRunning -> Color(0xFF9CA3AF)
+                                                takenOver -> Color(0xFFF59E0B)
+                                                else -> Color(0xFF22C55E)
+                                            },
+                                        ),
+                                )
+                            }
+                        }
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
-                            if (keyboardUp) {
-                                keyboardMode = false
-                                softKeyboard?.hide()
-                            } else {
-                                keyboardMode = true
-                                keyboardShowTick++
-                            }
-                        }
-
-                        // 横竖屏切换
-                        HudIconButton(
-                            icon = Icons.Filled.ScreenRotation,
-                            description = if (isLandscape) "切换竖屏" else "切换横屏",
-                            active = isLandscape,
-                        ) { isLandscape = !isLandscape }
-
-                        // 更多菜单（收纳文字输入/打开终端/紧急制动，绝不在底部占托盘空间）
-                        Box {
-                            HudIconButton(
-                                icon = Icons.Filled.MoreHoriz,
-                                description = "更多操作",
-                            ) { moreMenuExpanded = true }
-                            DropdownMenu(
-                                expanded = moreMenuExpanded,
-                                onDismissRequest = { moreMenuExpanded = false },
-                                containerColor = SurfaceWhite,
+                            TakeoverButton(iconOnly = false)
+                            Surface(
+                                shape = RoundedCornerShape(20.dp),
+                                color = hudCapsuleColor,
+                                border = hudCapsuleBorder,
                             ) {
-                                // 传输诊断：设置「没效果」时先看这里走的是哪条通道（轮询兜底天然只有几 fps）
-                                Text(
-                                    text = "画面通道：$streamDiag",
-                                    color = TextWhite.copy(alpha = 0.55f),
-                                    fontSize = 11.sp,
-                                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 2.dp),
-                                )
-                                Text(
-                                    text = "档位：${screenFrameRate}fps · $screenQuality（网关全局）",
-                                    color = TextWhite.copy(alpha = 0.55f),
-                                    fontSize = 11.sp,
-                                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 2.dp),
-                                )
-                                DropdownMenuItem(
-                                    text = {
-                                        Column {
-                                            Text("画质", color = TextWhite.copy(alpha = 0.55f), fontSize = 11.sp)
-                                            Row(
-                                                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                                modifier = Modifier.padding(top = 6.dp),
-                                            ) {
-                                                listOf(
-                                                    "high" to "高清",
-                                                    "balanced" to "均衡",
-                                                    "low" to "省流",
-                                                ).forEach { (value, label) ->
-                                                    val picked = screenQuality == value
-                                                    Surface(
-                                                        shape = RoundedCornerShape(999.dp),
-                                                        color = if (picked) Color(0xFF4D6BFE) else Color(0x1FFFFFFF),
-                                                        modifier = Modifier.clickable {
-                                                            if (!picked) onSetScreenQuality(value)
-                                                        },
-                                                    ) {
-                                                        Text(
-                                                            text = label,
-                                                            color = Color.White,
-                                                            fontSize = 12.sp,
-                                                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
-                                                        )
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    },
-                                    onClick = {},
-                                )
-                                DropdownMenuItem(
-                                    text = {
-                                        Column {
-                                            Text("帧率", color = TextWhite.copy(alpha = 0.55f), fontSize = 11.sp)
-                                            Row(
-                                                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                                modifier = Modifier.padding(top = 6.dp),
-                                            ) {
-                                                listOf(60 to "60 fps", 30 to "30 fps", 15 to "15 fps").forEach { (value, label) ->
-                                                    val picked = screenFrameRate == value
-                                                    Surface(
-                                                        shape = RoundedCornerShape(999.dp),
-                                                        color = if (picked) Color(0xFF4D6BFE) else Color(0x1FFFFFFF),
-                                                        modifier = Modifier.clickable {
-                                                            if (!picked) onSetScreenFrameRate(value)
-                                                        },
-                                                    ) {
-                                                        Text(
-                                                            text = label,
-                                                            color = Color.White,
-                                                            fontSize = 12.sp,
-                                                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
-                                                        )
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    },
-                                    onClick = {},
-                                )
-                                DropdownMenuItem(
-                                    text = { Text("打开终端", color = TextWhite, fontSize = 13.sp) },
-                                    leadingIcon = { Icon(Icons.Filled.Terminal, contentDescription = null, tint = TextWhite, modifier = Modifier.size(18.dp)) },
-                                    enabled = isRunning && !isFrozen,
-                                    onClick = {
-                                        moreMenuExpanded = false
-                                        onSendInput(buildJsonObject { put("kind", "open_app"); put("app", "terminal") })
-                                    },
-                                )
-                                DropdownMenuItem(
-                                    text = { Text("重置缩放 (1.0x)", color = TextWhite, fontSize = 13.sp) },
-                                    leadingIcon = { Icon(Icons.Filled.Refresh, contentDescription = null, tint = TextWhite, modifier = Modifier.size(18.dp)) },
-                                    onClick = {
-                                        moreMenuExpanded = false
-                                        zoom = 1f
-                                        panX = 0f
-                                        panY = 0f
-                                    },
-                                )
-                                DropdownMenuItem(
-                                    text = { Text("紧急制动", color = Color(0xFFEF4444), fontSize = 13.sp) },
-                                    leadingIcon = { Icon(Icons.Filled.Stop, contentDescription = null, tint = Color(0xFFEF4444), modifier = Modifier.size(18.dp)) },
-                                    onClick = {
-                                        moreMenuExpanded = false
-                                        userManuallyReleased = true
-                                        takenOver = false
-                                        onBrake()
-                                    },
-                                )
-                            }
-                        }
+                                Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(3.dp)) {
+                                    KeyboardButton()
+                                    RotateButton()
+                                    MoreButton()
+                                }
                             }
                         }
                     }
                 }
 
-                // 缩放重置独立成一行小胶囊，不再和标题/状态挤在一起
+                // 缩放重置提示：独立胶囊，避开控制条
                 if (zoom > 1.04f) {
                     Surface(
                         shape = RoundedCornerShape(999.dp),
                         color = Color(0xAA2563EB),
                         modifier = Modifier
-                            .fillMaxWidth()
-                            .wrapContentWidth(Alignment.CenterHorizontally)
-                            .padding(top = if (isLandscape) 62.dp else 78.dp)
+                            .align(Alignment.TopCenter)
+                            .padding(top = if (isLandscape) 10.dp else 62.dp, start = if (isLandscape) 56.dp else 0.dp)
                             .clip(RoundedCornerShape(999.dp))
                             .clickable {
                                 zoom = 1f
@@ -2071,28 +2115,6 @@ private fun BotScreenFullscreenDialog(
                             fontSize = 11.sp,
                             fontWeight = FontWeight.Medium,
                             modifier = Modifier.padding(horizontal = 10.dp, vertical = 3.dp),
-                        )
-                    }
-                }
-
-                }
-
-                // 收起态的小把手：只有 28dp 高、半透明，点一下展开控制条
-                if (!controlsVisible) {
-                    Surface(
-                        shape = RoundedCornerShape(bottomStart = 14.dp, bottomEnd = 14.dp),
-                        color = Color(0x551C1F26),
-                        modifier = Modifier
-                            .align(Alignment.TopCenter)
-                            .then(if (isLandscape) Modifier else Modifier.statusBarsPadding())
-                            .clip(RoundedCornerShape(bottomStart = 14.dp, bottomEnd = 14.dp))
-                            .clickable { pokeControls() },
-                    ) {
-                        Icon(
-                            imageVector = Icons.Filled.KeyboardArrowDown,
-                            contentDescription = "展开控制条",
-                            tint = Color.White.copy(alpha = 0.8f),
-                            modifier = Modifier.padding(horizontal = 18.dp).size(20.dp),
                         )
                     }
                 }
