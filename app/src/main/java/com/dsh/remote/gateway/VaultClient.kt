@@ -49,10 +49,15 @@ object VaultClient {
         val username: String,
     )
 
-    fun markersIn(text: String): List<String> =
-        markerRegex.findAll(text).map { it.groupValues[1] }.distinct().toList()
+    /** 流式正文先做廉价子串判断；没有标记时不启动正则扫描。 */
+    fun hasMarker(text: String): Boolean = text.contains("vault-card:")
 
-    fun stripMarkers(text: String): String = markerRegex.replace(text, "").trim()
+    fun markersIn(text: String): List<String> =
+        if (!hasMarker(text)) emptyList()
+        else markerRegex.findAll(text).map { it.groupValues[1] }.distinct().toList()
+
+    fun stripMarkers(text: String): String =
+        if (!hasMarker(text)) text.trim() else markerRegex.replace(text, "").trim()
 
     suspend fun fetchCard(rpc: DshRpc, cardId: String): Result<Card> = runCatching {
         val encoded = java.net.URLEncoder.encode(cardId, "UTF-8")

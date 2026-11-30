@@ -31,4 +31,83 @@ class OptimisticDuplicateTest {
         val confirmed = setOf("req-1001")
         assertFalse(LiveSession.shouldSuppressOptimistic("timeout", "req-1001", confirmed))
     }
+
+    @Test
+    fun `matching real content suppresses optimistic copy when an old cache lost rpcId`() {
+        assertTrue(
+            LiveSession.shouldHideOptimistic(
+                failed = null,
+                orphaned = false,
+                requestId = "req-current",
+                confirmedRpcIds = emptySet(),
+                queuedRpcIds = emptySet(),
+                pendingIds = emptySet(),
+                confirmedByContent = true,
+            ),
+        )
+    }
+
+    @Test
+    fun `older identical message does not suppress a newly repeated prompt`() {
+        assertFalse(
+            LiveSession.isMatchingDeliveredUser(
+                item = ChatTranscript.ChatItem(
+                    kind = ChatTranscript.Kind.User,
+                    seq = 8,
+                    key = "u8",
+                    text = "同一句",
+                    images = 1,
+                    time = 10_000L,
+                ),
+                text = "同一句",
+                images = 1,
+                files = 0,
+                sentAtMillis = 20_000L,
+                requestId = "req-new",
+            ),
+        )
+    }
+
+    @Test
+    fun `real row carrying another requestId never confirms a repeated prompt`() {
+        val previous = ChatTranscript.ChatItem(
+            kind = ChatTranscript.Kind.User,
+            seq = 8,
+            key = "u:req-old",
+            text = "继续",
+            time = 20_000L,
+            rpcId = "req-old",
+        )
+        assertFalse(
+            LiveSession.isMatchingDeliveredUser(
+                item = previous,
+                text = "继续",
+                images = 0,
+                files = 0,
+                sentAtMillis = 20_000L,
+                requestId = "req-new",
+            ),
+        )
+    }
+
+    @Test
+    fun `stable request key survives a legacy cache row without rpcId field`() {
+        assertTrue(
+            LiveSession.isMatchingDeliveredUser(
+                item = ChatTranscript.ChatItem(
+                    kind = ChatTranscript.Kind.User,
+                    seq = 8,
+                    key = "u:req-current",
+                    text = "同一句",
+                    images = 1,
+                    time = 0L,
+                ),
+                text = "同一句",
+                images = 1,
+                files = 0,
+                sentAtMillis = 20_000L,
+                requestId = "req-current",
+            ),
+        )
+    }
 }

@@ -10,6 +10,7 @@ import com.dsh.remote.gateway.ChatTranscript.RetryInfo
 import com.dsh.remote.gateway.ChatTranscript.ToolInfo
 import com.dsh.remote.gateway.ChatTranscript.ToolStatus
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonArray
@@ -126,6 +127,15 @@ class SessionCache(private val context: Context) {
         put("images", JsonPrimitive(it.images))
         if (it.files > 0) put("files", JsonPrimitive(it.files))
         if (it.assistantImages > 0) put("assistantImages", JsonPrimitive(it.assistantImages))
+        // 消重与附件预览的身份信息必须随缓存一起回灌。旧版本丢掉 rpcId 后，
+        // 真实用户行无法抑制同次发送的乐观副本；丢掉附件明细则只剩“1 张图片”。
+        if (it.rpcId.isNotEmpty()) put("rpcId", JsonPrimitive(it.rpcId))
+        if (it.inlineImageRefs.isNotEmpty()) {
+            put("inlineImageRefs", buildJsonArray { it.inlineImageRefs.forEach { ref -> add(JsonPrimitive(ref)) } })
+        }
+        if (it.attachments.isNotEmpty()) {
+            put("attachments", buildJsonArray { it.attachments.forEach { att -> add(encodeAttachment(att)) } })
+        }
         put("contextKind", JsonPrimitive(it.contextKind))
         put("contextDetail", JsonPrimitive(it.contextDetail))
         if (it.producerLabel.isNotEmpty()) put("producerLabel", JsonPrimitive(it.producerLabel))
@@ -278,6 +288,30 @@ class SessionCache(private val context: Context) {
     /** 兼容旧调用：只要渲染行。 */
     fun load(sessionId: String): List<ChatItem>? = loadEntry(sessionId)?.items
 
+    private fun encodeAttachment(att: MessageAttachment): JsonObject = buildJsonObject {
+        put("isImage", JsonPrimitive(att.isImage))
+        if (att.name.isNotEmpty()) put("name", JsonPrimitive(att.name))
+        if (att.mediaType.isNotEmpty()) put("mediaType", JsonPrimitive(att.mediaType))
+        if (att.bytes > 0L) put("bytes", JsonPrimitive(att.bytes))
+        if (att.width > 0) put("width", JsonPrimitive(att.width))
+        if (att.height > 0) put("height", JsonPrimitive(att.height))
+        if (att.attachmentId.isNotEmpty()) put("attachmentId", JsonPrimitive(att.attachmentId))
+        if (att.inlineRef.isNotEmpty()) put("inlineRef", JsonPrimitive(att.inlineRef))
+        if (att.receiptId.isNotEmpty()) put("receiptId", JsonPrimitive(att.receiptId))
+    }
+
+    private fun decodeAttachment(o: JsonObject): MessageAttachment = MessageAttachment(
+        isImage = o["isImage"]?.jsonPrimitive?.content == "true",
+        name = o["name"]?.jsonPrimitive?.content.orEmpty(),
+        mediaType = o["mediaType"]?.jsonPrimitive?.content.orEmpty(),
+        bytes = o["bytes"]?.jsonPrimitive?.content?.toLongOrNull() ?: 0L,
+        width = o["width"]?.jsonPrimitive?.intOrNull ?: 0,
+        height = o["height"]?.jsonPrimitive?.intOrNull ?: 0,
+        attachmentId = o["attachmentId"]?.jsonPrimitive?.content.orEmpty(),
+        inlineRef = o["inlineRef"]?.jsonPrimitive?.content.orEmpty(),
+        receiptId = o["receiptId"]?.jsonPrimitive?.content.orEmpty(),
+    )
+
     private fun decodeItem(o: JsonObject): ChatItem? = runCatching {
         val kind = runCatching { Kind.valueOf(o["kind"]?.jsonPrimitive?.content ?: "Context") }
             .getOrDefault(Kind.Context)
@@ -317,6 +351,13 @@ class SessionCache(private val context: Context) {
             images = o["images"]?.jsonPrimitive?.intOrNull ?: 0,
             files = o["files"]?.jsonPrimitive?.intOrNull ?: 0,
             assistantImages = o["assistantImages"]?.jsonPrimitive?.intOrNull ?: 0,
+            inlineImageRefs = (o["inlineImageRefs"] as? JsonArray)
+                ?.mapNotNull { runCatching { it.jsonPrimitive.content }.getOrNull() }
+                .orEmpty(),
+            attachments = (o["attachments"] as? JsonArray)
+                ?.mapNotNull { (it as? JsonObject)?.let(::decodeAttachment) }
+                .orEmpty(),
+            rpcId = o["rpcId"]?.jsonPrimitive?.content.orEmpty(),
             contextKind = o["contextKind"]?.jsonPrimitive?.content ?: "",
             contextDetail = o["contextDetail"]?.jsonPrimitive?.content ?: "",
             producerLabel = o["producerLabel"]?.jsonPrimitive?.content ?: "",

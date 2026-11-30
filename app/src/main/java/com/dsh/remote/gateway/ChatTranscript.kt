@@ -1,5 +1,8 @@
 package com.dsh.remote.gateway
 
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
@@ -325,6 +328,9 @@ class ChatTranscript(private val showSynthetic: Boolean = false) {
     )
 
     private val stateLock = Any()
+    /** 只在真实事件/缓存/快照变化时递增；assistant-stream 文本 delta 不刷新右侧轨迹。 */
+    private val _durableVersion = MutableStateFlow(0)
+    val durableVersion: StateFlow<Int> = _durableVersion.asStateFlow()
     private val log = java.util.TreeMap<Int, Event>()
     private val drafts = LinkedHashMap<String, Draft>()
     private val tools = LinkedHashMap<String, ToolBuilder>()
@@ -570,6 +576,7 @@ class ChatTranscript(private val showSynthetic: Boolean = false) {
         durableCache = null
         mergedDurableCache = null
         turnBoundsValid = false
+        _durableVersion.value++
     }
 
     private fun _folds(e: Event): Boolean = when (e.type) {

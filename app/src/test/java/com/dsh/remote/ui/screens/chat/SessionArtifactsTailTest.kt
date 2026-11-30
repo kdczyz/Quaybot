@@ -1,0 +1,183 @@
+package com.dsh.remote.ui.screens.chat
+
+import com.dsh.remote.gateway.ChatTranscript.ChatItem
+import com.dsh.remote.gateway.ChatTranscript.Kind
+import com.dsh.remote.gateway.ChatTranscript.ToolInfo
+import com.dsh.remote.gateway.ChatTranscript.ToolStatus
+import com.dsh.remote.gateway.DshDeliverables
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+/**
+ * 会话尾部产物区 + 「结束时收起工作过程」的纯策略：
+ *
+ * - 产物挂哪一轮：[DshChatModel.artifactsTailTurn]（跨轮次持续存在，不被新一轮抢走）；
+ * - 过程组收起成一行：[DshChatModel.TranscriptViewMode.collapsesToSummary]；
+ * - 运行中长轨迹的防卡顿窗口：[DshChatModel.TranscriptViewMode.liveWindow]。
+ */
+class SessionArtifactsTailTest {
+
+    private fun assistant(key: String, text: String, turn: Int, seq: Int = 1) =
+        ChatItem(Kind.Assistant, seq, key, text = text, turn = turn)
+
+    private fun tool(key: String, name: String, turn: Int, seq: Int = 1, status: ToolStatus = ToolStatus.SUCCEEDED) =
+        ChatItem(
+            Kind.Tool, seq, key, turn = turn,
+            tool = ToolInfo("c-$key", name, """{"command":"ls"}"""),
+            toolStatus = status,
+        )
+
+    private fun thinking(key: String, turn: Int, seq: Int = 1) =
+        ChatItem(Kind.Thinking, seq, key, text = "想一想", turn = turn)
+
+    private fun deliverables(turn: Int, presented: List<String> = listOf("/w/report.md"), produced: List<String> = emptyList()) =
+        DshDeliverables.TurnDeliverables(
+            turn = turn,
+            presentedFiles = presented.mapIndexed { index, path ->
+                DshDeliverables.PresentedFile(path = path, seq = index + 1, index = index)
+            },
+            producedPaths = produced,
+        )
+
+    private fun changes(vararg paths: String) = DshDeliverables.ChangesSummary(
+        turn = 1,
+        seq = 1,
+        total = paths.size,
+        added = paths.size,
+        deleted = 0,
+        files = paths.map { DshDeliverables.ChangedFile(path = it, display = it, added = 1, deleted = 0) },
+    )
+
+    // ---- 产物挂哪一轮 ----
+
+    @Test
+    fun `tail keeps the newest turn that actually produced something`() {
+        val turn = DshChatModel.artifactsTailTurn(listOf(1, 2, 3)) { it != 3 }
+        assertEquals(2, turn)
+    }
+
+    @Test
+    fun `tail stays on the previous turn while the new turn has produced nothing yet`() {
+        // 第 4 轮已经开始（候选里出现 4），但它还没交付任何东西：
+        // 第 3 轮的产物必须继续挂在底部 —— 这正是「后续不消失」。
+        val turn = DshChatModel.artifactsTailTurn(listOf(1, 2, 3, 4)) { it <= 3 }
+        assertEquals(3, turn)
+    }
+
+    @Test
+    fun `tail moves to the new turn once it delivers`() {
+        val turn = DshChatModel.artifactsTailTurn(listOf(1, 2, 3, 4)) { true }
+        assertEquals(4, turn)
+    }
+
+    @Test
+    fun `tail ignores turns that are not real turns`() {
+        assertNull(DshChatModel.artifactsTailTurn(emptyList()) { true })
+        assertNull(DshChatModel.artifactsTailTurn(listOf(0, -1)) { true })
+        assertEquals(5, DshChatModel.artifactsTailTurn(listOf(0, -1, 5)) { true })
+    }
+
+    @Test
+    fun `a turn counts as having artifacts when it presented, changed or produced anything`() {
+        assertTrue(hasRenderableArtifacts(deliverables(1), null))
+        assertTrue(hasRenderableArtifacts(null, changes("src/a.kt")))
+        // 只有图片也算：交付卡不画它，但下方引用图卡片会画
+        assertTrue(hasRenderableArtifacts(deliverables(1, presented = listOf("/w/a.png")), null))
+        assertTrue(hasRenderableArtifacts(deliverables(1, presented = emptyList(), produced = listOf("/w/b.png")), null))
+        assertFalse(hasRenderableArtifacts(null, null))
+        assertFalse(hasRenderableArtifacts(deliverables(1, presented = emptyList()), changes()))
+    }
+
+    // ---- 会话结束收起工作过程 ----
+
+    @Test
+    fun `a closed group collapses to one summary line only after the whole answer ends`() {
+        val mode = DshChatModel.TranscriptViewMode
+        // 总开关=仅最终回答：completion 下「整轮回答已结束」才收成一行摘要
+        assertTrue(mode.collapsesToSummary("standard", "final", "completion", groupClosed = true, isLatestTurn = true, running = false, expanded = false))
+        assertTrue(mode.collapsesToSummary("compact", "final", "completion", groupClosed = true, isLatestTurn = false, running = false, expanded = false))
+        // 回答还在流式（即便这一组已 closed）：不收起，继续展示流程
+        assertFalse(mode.collapsesToSummary("standard", "final", "completion", groupClosed = true, isLatestTurn = true, running = true, expanded = false))
+        // 用户点开：按档位铺行
+        assertFalse(mode.collapsesToSummary("standard", "final", "completion", groupClosed = true, isLatestTurn = true, running = false, expanded = true))
+        // 组还没结束：实时步骤要看
+        assertFalse(mode.collapsesToSummary("standard", "final", "completion", groupClosed = false, isLatestTurn = true, running = false, expanded = false))
+        // next-input：最新一轮保持展开，不是最新轮才收
+        assertTrue(mode.collapsesToSummary("standard", "final", "next-input", groupClosed = true, isLatestTurn = false, running = false, expanded = false))
+        assertFalse(mode.collapsesToSummary("standard", "final", "next-input", groupClosed = true, isLatestTurn = true, running = false, expanded = false))
+        // 全部回复只控制 Assistant 文本；工具流程仍按时机收起
+        assertTrue(mode.collapsesToSummary("standard", "all", "completion", groupClosed = true, isLatestTurn = true, running = false, expanded = false))
+        assertTrue(mode.collapsesToSummary("compact", "all", "next-input", groupClosed = true, isLatestTurn = false, running = false, expanded = false))
+        // 详细档的历史流程可收起；完全展开档始终不折叠
+        assertTrue(mode.collapsesToSummary("detailed", "final", "completion", groupClosed = true, isLatestTurn = true, running = false, expanded = false))
+        assertFalse(mode.collapsesToSummary("verbose", "final", "completion", groupClosed = true, isLatestTurn = true, running = false, expanded = false))
+    }
+
+    @Test
+    fun `summary suffix counts tool calls only`() {
+        val members = listOf(
+            DshChatModel.GroupMember.Thinking(thinking("th", 1), "想一想", "想一想"),
+            DshChatModel.GroupMember.Tool(tool("t1", "bash", 1)),
+            DshChatModel.GroupMember.Tool(tool("t2", "read", 1)),
+        )
+        assertEquals(2, DshChatModel.toolCallCount(members))
+        assertEquals(" · 2 次工具调用", DshChatModel.toolCallSummarySuffix(members))
+        assertEquals("", DshChatModel.toolCallSummarySuffix(listOf(DshChatModel.GroupMember.Thinking(thinking("th", 1), "x", "x"))))
+    }
+
+    // ---- 运行中长轨迹的窗口 ----
+
+    @Test
+    fun `running long groups only lay out the tail window`() {
+        val mode = DshChatModel.TranscriptViewMode
+        val steps = (1..40).toList()
+        assertEquals(12, mode.liveWindow(steps, "detailed").size)
+        assertEquals(listOf(29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40), mode.liveWindow(steps, "detailed"))
+        // 标准档窗口更小：3
+        assertEquals(3, mode.liveWindow(steps, "standard").size)
+        // 短轨迹原样返回
+        assertEquals(2, mode.liveWindow(listOf(1, 2), "detailed").size)
+    }
+
+    @Test
+    fun `very long running groups are not expanded by default`() {
+        val mode = DshChatModel.TranscriptViewMode
+        assertTrue(mode.processGroupDefaultExpanded("standard", "final", "completion", groupClosed = false, isLatestTurn = true, running = true, memberCount = 5))
+        assertFalse(mode.processGroupDefaultExpanded("standard", "final", "completion", groupClosed = false, isLatestTurn = true, running = true, memberCount = 40))
+        assertFalse(mode.processGroupDefaultExpanded("standard", "final", "next-input", groupClosed = false, isLatestTurn = true, running = false, memberCount = 40))
+        // 总开关=全部回复：结束后的组默认不展开（按档位铺步骤窗口，不收成摘要）
+        assertFalse(mode.processGroupDefaultExpanded("standard", "all", "completion", groupClosed = true, isLatestTurn = true, running = false, memberCount = 5))
+        // 未结束仍然展开看实时流程
+        assertTrue(mode.processGroupDefaultExpanded("standard", "all", "completion", groupClosed = false, isLatestTurn = true, running = true, memberCount = 5))
+    }
+
+    // ---- 尾部引用图 ----
+
+    @Test
+    fun `image answers are detected without running the regex`() {
+        assertTrue(looksLikeImageAnswer("看这张 ![图](/w/a.png)"))
+        assertTrue(looksLikeImageAnswer("<IMG src=\"/w/a.png\">"))
+        assertFalse(looksLikeImageAnswer("普通文本，没有任何图片标记"))
+    }
+
+    @Test
+    fun `referenced image memo merges assistant text and deliverables and dedupes`() {
+        val memo = ReferencedImageMemo()
+        val items = listOf(
+            assistant("a1", "![图1](/w/a.png)", turn = 2, seq = 1),
+            assistant("a2", "![图1](/w/a.png) 和 ![图2](/w/b.png)", turn = 2, seq = 2),
+            assistant("a3", "![别的轮次](/w/c.png)", turn = 1, seq = 3),
+        )
+        val refs = memo.refsForTurn(items, turn = 2, deliverables = deliverables(2, presented = listOf("/w/d.png")), changesSummary = null)
+        // 同一 source 去重（a.png 出现两次只留一个），只算 tail 那一轮，交付物里的图片也并进来
+        assertEquals(listOf("/w/a.png", "/w/b.png", "/w/d.png"), refs.map { it.source })
+        // 同一批条目再算一次结果一致（走缓存分支）
+        val again = memo.refsForTurn(items, turn = 2, deliverables = deliverables(2, presented = listOf("/w/d.png")), changesSummary = null)
+        assertEquals(refs.map { it.source }, again.map { it.source })
+        // 别的轮次没有混进来
+        assertTrue(refs.none { it.source == "/w/c.png" })
+    }
+}

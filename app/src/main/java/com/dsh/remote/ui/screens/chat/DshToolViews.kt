@@ -59,7 +59,15 @@ import com.dsh.remote.ui.md.MarkdownBody
 import com.dsh.remote.ui.screens.chat.DshChatModel.GroupMember
 import java.net.URI
 
-/** DSH 过程组：参考 agent_svg.html 的 SVG 节点 + 垂直连线轨迹卡片，采用蓝（运行态）/ 绿（完成态）/ 红（报错）三色语义。 */
+/**
+ * DSH 过程组：参考 agent_svg.html 的 SVG 节点 + 垂直连线轨迹卡片，采用蓝（运行态）/ 绿（完成态）/ 红（报错）三色语义。
+ *
+ * 「工作步骤展示」四档在这里落地（策略见 [DshChatModel.TranscriptViewMode]）：
+ * - 简单：折叠态只剩标题 1 行，点标题才铺开全部步骤；
+ * - 标准：折叠态最多铺 3 条步骤行，点标题补上其余；
+ * - 详细：运行中铺开全部步骤，隐藏思考与工具详情；历史流程可点标题展开；
+ * - 完全展开：步骤行全部常显，工具详情与思考全文自动展开。
+ */
 @Composable
 internal fun DshProcessGroupRow(
     group: DshChatModel.FlowEntry.ProcessGroup,
@@ -67,30 +75,49 @@ internal fun DshProcessGroupRow(
     onToggle: () -> Unit,
     expandedTools: MutableMap<String, Boolean>,
     light: Boolean,
+    view: String = DshChatModel.TranscriptViewMode.DETAILED,
+    /**
+     * 本轮已结束、且当前是收起态：整组收成**一行摘要**（标题 + 工具调用次数），
+     * 一条步骤行都不铺；点开才按 [view] 档位铺行。见
+     * [DshChatModel.TranscriptViewMode.collapsesToSummary]。
+     */
+    collapseToSummary: Boolean = false,
 ) {
-    val mutedColor = if (light) Color(0xFF6B7280) else MaterialTheme.colorScheme.onSurfaceVariant
+    val policy = DshChatModel.TranscriptViewMode.normalize(view)
+    val alwaysOpen = DshChatModel.TranscriptViewMode.alwaysOpen(policy)
+    val autoExpandTool = DshChatModel.TranscriptViewMode.autoExpandsToolDetail(policy)
+    // 收起为一行摘要：会话结束后只看结果，过程不占位（对齐 dsh-Go 的 TurnProcessRow）。
+    val summaryOnly = collapseToSummary && !alwaysOpen && !expanded
+    // 详细档按要求不渲染思考行；简单/标准/完全展开保留（简单档折叠态看不到，展开后可见）。
+    val visibleMembers = remember(group.members, policy) {
+        if (DshChatModel.TranscriptViewMode.showsThinkingRows(policy)) group.members
+        else group.members.filterNot { it is GroupMember.Thinking }
+    }
+    // 折叠态只铺「最新的 N 条」窗口（简单 1 / 标准 3），实时轨迹永远贴最新；
+    // 展开后更早的步骤在窗口上方补出来，最新窗口位置不动。
+    // 详细/完全展开 limit 为 MAX，窗口即全部、earlierRows 为空。
+    val windowRows = if (group.closed) {
+        DshChatModel.TranscriptViewMode.latestWindow(visibleMembers, policy)
+    } else {
+        // 运行中的长轨迹（工具循环几百步）：一个过程组是 LazyColumn 的一个条目，
+        // 条目内部不做虚拟化 —— 只铺尾部窗口，剩下的点开再看。
+        DshChatModel.TranscriptViewMode.liveWindow(visibleMembers, policy)
+    }
+    val earlierRows = visibleMembers.dropLast(windowRows.size)
+    val showAll = alwaysOpen || expanded
+    // 摘要行上的计数只在收起态出现：展开后步骤行自己说明了有多少次调用。
+    val summarySuffix = remember(group.members) { DshChatModel.toolCallSummarySuffix(group.members) }
+
     val hasError = remember(group.members) {
-        group.members.any { m ->
-            if (m !is GroupMember.Tool) false
-            else {
-                val st = m.item.toolStatus
-                val term = DshChatModel.terminalCard(m.item)
-                val fetch = DshChatModel.webFetchCard(m.item)
-                st == ToolStatus.FAILED ||
-                    st == ToolStatus.DENIED ||
-                    (term != null && ((term.exitCode != null && term.exitCode != 0) || term.signal != null)) ||
-                    (fetch?.statusCode != null && fetch.statusCode >= 400)
-            }
-        }
+        group.members.any { m -> m is GroupMember.Tool && DshChatModel.toolHasError(m.item) }
     }
     val isRunning = !group.closed
     val leadGlyph = glyphForActivity(group.leadActivity, isError = hasError)
-    val guideColor = if (light) Color(0xFFE5E7EB) else Color(0xFF282C3A)
     val mutedText = if (light) Color(0xFF8C93A1) else Color(0xFF8E95A5)
     val shimmerHighlight = if (light) Color(0xFF1F2937) else Color(0xFFFFFFFF)
     val headerIconTint = if (hasError) TraceErrorRed else mutedText
     val arrowRot by animateFloatAsState(
-        targetValue = if (expanded) 180f else 0f,
+        targetValue = if (showAll) 180f else 0f,
         animationSpec = tween(220, easing = FastOutSlowInEasing),
         label = "processGroupChevron",
     )
@@ -101,7 +128,7 @@ internal fun DshProcessGroupRow(
             modifier = Modifier
                 .fillMaxWidth()
                 .clip(RoundedCornerShape(8.dp))
-                .clickable { onToggle() },
+                .then(if (alwaysOpen) Modifier else Modifier.clickable { onToggle() }),
         ) {
             Row(
                 verticalAlignment = Alignment.CenterVertically,
@@ -116,8 +143,10 @@ internal fun DshProcessGroupRow(
                 Spacer(Modifier.width(8.dp))
                 val headerText = buildString {
                     append(group.title)
-                    if (isRunning && group.detail.isNotBlank()) {
-                        append(" · ").append(group.detail)
+                    when {
+                        // 收起态：标题 + 「· N 次工具调用」，一行说清这轮干了什么、几次调用。
+                        summaryOnly -> append(summarySuffix)
+                        isRunning && group.detail.isNotBlank() -> append(" · ").append(group.detail)
                     }
                 }
                 val termSp = DshTheme.terminalFontSizeSp
@@ -140,120 +169,182 @@ internal fun DshProcessGroupRow(
                         color = TraceErrorRed,
                     )
                     Spacer(Modifier.width(4.dp))
-                } else if (group.members.size > 1) {
+                } else if (group.members.size > 1 && !summaryOnly) {
+                    // 折叠时把「更早还有几步没铺出来」写在标题旁；全铺开/收成摘要时不再重复计数
+                    val hiddenSteps = if (showAll) 0 else earlierRows.size
+                    val countText = if (hiddenSteps in 1 until group.members.size) {
+                        "${group.members.size}步 · 还有${hiddenSteps}步"
+                    } else {
+                        "${group.members.size}步"
+                    }
                     Text(
-                        text = "${group.members.size}步",
+                        text = countText,
                         fontSize = 11.sp,
                         color = mutedText.copy(alpha = 0.8f),
                     )
                     Spacer(Modifier.width(4.dp))
                 }
-                Icon(
-                    imageVector = Icons.Filled.KeyboardArrowDown,
-                    contentDescription = if (expanded) "收起" else "展开",
-                    tint = mutedText,
-                    modifier = Modifier
-                        .size(16.dp)
-                        .graphicsLayer { rotationZ = arrowRot },
-                )
+                if (!alwaysOpen) {
+                    Icon(
+                        imageVector = Icons.Filled.KeyboardArrowDown,
+                        contentDescription = if (expanded) "收起" else "展开",
+                        tint = mutedText,
+                        modifier = Modifier
+                            .size(16.dp)
+                            .graphicsLayer { rotationZ = arrowRot },
+                    )
+                }
             }
         }
 
         // 长轨迹（成员 > 8）用纯淡入淡出，避免 expandVertically 逐帧测量上百个子节点导致掉帧；
         // 短轨迹保留高度展开动画，观感不变。
         val longGroup = group.members.size > 8
-        AnimatedVisibility(
-            visible = expanded,
-            enter = if (longGroup) fadeIn(tween(140)) else
-                expandVertically(expandFrom = Alignment.Top, animationSpec = tween(220, easing = FastOutSlowInEasing)) + fadeIn(tween(180)),
-            exit = if (longGroup) fadeOut(tween(120)) else
-                shrinkVertically(shrinkTowards = Alignment.Top, animationSpec = tween(180, easing = FastOutSlowInEasing)) + fadeOut(tween(130)),
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(start = 2.dp),
         ) {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(start = 2.dp, top = 4.dp, bottom = 4.dp),
-            ) {
-                group.members.forEachIndexed { idx, member ->
-                    val isLast = idx == group.members.lastIndex
-                    val (nodeGlyph, isNodeError, isNodeRunning) = when (member) {
-                        is GroupMember.Thinking -> Triple(
-                            AgentTraceGlyph.THINKING_REASONING,
-                            false,
-                            member.item.streaming || (isRunning && isLast),
-                        )
-                        is GroupMember.Context -> Triple(
-                            AgentTraceGlyph.CONTEXT_INJECTION,
-                            false,
-                            false,
-                        )
-                        is GroupMember.Tool -> {
-                            val st = member.item.toolStatus
-                            val term = DshChatModel.terminalCard(member.item)
-                            val fetch = DshChatModel.webFetchCard(member.item)
-                            val err = st == ToolStatus.FAILED ||
-                                st == ToolStatus.DENIED ||
-                                (term != null && ((term.exitCode != null && term.exitCode != 0) || term.signal != null)) ||
-                                (fetch?.statusCode != null && fetch.statusCode >= 400)
-                            val run = st == ToolStatus.RUNNING || st == ToolStatus.STREAMING
-                            Triple(
-                                glyphForActivity(DshChatModel.classifyActivity(member.item.tool?.name.orEmpty()), isError = err),
-                                err,
-                                run,
+            // 更早的步骤：默认收起；展开时从底边向上铺开（expandFrom=Bottom），
+            // 顶边向上延伸、下方最新窗口位置不动 —— 视觉是「向上展开」，符合收起/展开方向直觉。
+            if (earlierRows.isNotEmpty()) {
+                AnimatedVisibility(
+                    visible = showAll,
+                    enter = if (longGroup) fadeIn(tween(140)) else
+                        expandVertically(expandFrom = Alignment.Bottom, animationSpec = tween(220, easing = FastOutSlowInEasing)) + fadeIn(tween(180)),
+                    exit = if (longGroup) fadeOut(tween(120)) else
+                        shrinkVertically(shrinkTowards = Alignment.Bottom, animationSpec = tween(180, easing = FastOutSlowInEasing)) + fadeOut(tween(130)),
+                ) {
+                    Column(Modifier.fillMaxWidth()) {
+                        earlierRows.forEach { member ->
+                            ProcessMemberRow(
+                                member = member,
+                                // 不是整组最后一行，竖线继续向下接到最新窗口
+                                isLast = false,
+                                groupRunning = isRunning,
+                                autoExpandTool = autoExpandTool,
+                                expandedTools = expandedTools,
+                                light = light,
                             )
-                        }
-                    }
-                    val nodeIconTint = if (isNodeError) TraceErrorRed else mutedText
-
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth(),
-                    ) {
-                        // 左侧图标 + 连接线：用 drawBehind 画整列竖线，替代 height(IntrinsicSize.Min)。
-                        // IntrinsicSize.Min 会对组内每个 member 做两次完整 intrinsic 测量，
-                        // 长轨迹展开时是 O(n) × 2 的昂贵操作 —— 直接导致展开卡顿掉帧。
-                        Column(
-                            horizontalAlignment = Alignment.CenterHorizontally,
-                            modifier = Modifier
-                                .width(18.dp)
-                                .drawBehind {
-                                    if (!isLast) {
-                                        drawLine(
-                                            color = guideColor.copy(alpha = 0.65f),
-                                            start = Offset(size.width / 2f, 0f),
-                                            end = Offset(size.width / 2f, size.height),
-                                            strokeWidth = 1f,
-                                        )
-                                    }
-                                },
-                        ) {
-                            Spacer(Modifier.height(4.dp))
-                            Icon(
-                                imageVector = nodeGlyph.imageVector,
-                                contentDescription = null,
-                                tint = nodeIconTint,
-                                modifier = Modifier.size(15.dp),
-                            )
-                            if (!isLast) Spacer(Modifier.height(3.dp))
-                        }
-                        Spacer(Modifier.width(8.dp))
-                        Box(
-                            modifier = Modifier
-                                .weight(1f)
-                                .padding(bottom = if (isLast) 2.dp else 5.dp),
-                        ) {
-                            when (member) {
-                                is GroupMember.Thinking -> DshThinkingRow(member, light, forceRunning = isNodeRunning)
-                                is GroupMember.Tool -> DshToolRow(
-                                    item = member.item,
-                                    expandedTools = expandedTools,
-                                    light = light,
-                                )
-                                is GroupMember.Context -> DshContextRow(member.item, light)
-                            }
                         }
                     }
                 }
+            }
+            // 最新窗口：折叠态 1 / 3 条，永远跟着实时轨迹往下滚。
+            // 收成一行摘要时窗口整体不铺（少 1~3 个步骤行节点的测量与排版，长轨迹尤其明显）。
+            if (windowRows.isNotEmpty() && !summaryOnly) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(top = if (earlierRows.isEmpty()) 4.dp else 0.dp, bottom = 4.dp),
+                ) {
+                    windowRows.forEachIndexed { idx, member ->
+                        ProcessMemberRow(
+                            member = member,
+                            // 窗口末行就是整组最后一步，连线在此收尾
+                            isLast = idx == windowRows.lastIndex,
+                            groupRunning = isRunning,
+                            autoExpandTool = autoExpandTool,
+                            expandedTools = expandedTools,
+                            light = light,
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+/**
+ * 过程组内的一行轨迹：左侧图标 + 竖线，右侧按成员类型渲染思考 / 工具 / 上下文。
+ * 抽出来供「折叠态已铺行」与「展开后缀行」共用，保证连线与状态色一致。
+ */
+@Composable
+private fun ProcessMemberRow(
+    member: GroupMember,
+    isLast: Boolean,
+    groupRunning: Boolean,
+    autoExpandTool: Boolean,
+    expandedTools: MutableMap<String, Boolean>,
+    light: Boolean,
+) {
+    val mutedText = if (light) Color(0xFF8C93A1) else Color(0xFF8E95A5)
+    val guideColor = if (light) Color(0xFFE5E7EB) else Color(0xFF282C3A)
+    val (nodeGlyph, isNodeError, isNodeRunning) = when (member) {
+        is GroupMember.Thinking -> Triple(
+            AgentTraceGlyph.THINKING_REASONING,
+            false,
+            member.item.streaming || (groupRunning && isLast),
+        )
+        is GroupMember.Context -> Triple(
+            AgentTraceGlyph.CONTEXT_INJECTION,
+            false,
+            false,
+        )
+        is GroupMember.Tool -> {
+            val st = member.item.toolStatus
+            val err = DshChatModel.toolHasError(member.item)
+            val run = st == ToolStatus.RUNNING || st == ToolStatus.STREAMING
+            Triple(
+                glyphForActivity(DshChatModel.classifyActivity(member.item.tool?.name.orEmpty()), isError = err),
+                err,
+                run,
+            )
+        }
+    }
+    val nodeIconTint = if (isNodeError) TraceErrorRed else mutedText
+
+    Row(
+        modifier = Modifier
+            .fillMaxWidth(),
+    ) {
+        // 左侧图标 + 连接线：用 drawBehind 画整列竖线，替代 height(IntrinsicSize.Min)。
+        // IntrinsicSize.Min 会对组内每个 member 做两次完整 intrinsic 测量，
+        // 长轨迹展开时是 O(n) × 2 的昂贵操作 —— 直接导致展开卡顿掉帧。
+        Column(
+            horizontalAlignment = Alignment.CenterHorizontally,
+            modifier = Modifier
+                .width(18.dp)
+                .drawBehind {
+                    if (!isLast) {
+                        drawLine(
+                            color = guideColor.copy(alpha = 0.65f),
+                            start = Offset(size.width / 2f, 0f),
+                            end = Offset(size.width / 2f, size.height),
+                            strokeWidth = 1f,
+                        )
+                    }
+                },
+        ) {
+            Spacer(Modifier.height(4.dp))
+            Icon(
+                imageVector = nodeGlyph.imageVector,
+                contentDescription = null,
+                tint = nodeIconTint,
+                modifier = Modifier.size(15.dp),
+            )
+            if (!isLast) Spacer(Modifier.height(3.dp))
+        }
+        Spacer(Modifier.width(8.dp))
+        Box(
+            modifier = Modifier
+                .weight(1f)
+                .padding(bottom = if (isLast) 2.dp else 5.dp),
+        ) {
+            when (member) {
+                is GroupMember.Thinking -> DshThinkingRow(
+                    member = member,
+                    light = light,
+                    forceRunning = isNodeRunning,
+                    autoOpen = autoExpandTool,
+                )
+                is GroupMember.Tool -> DshToolRow(
+                    item = member.item,
+                    expandedTools = expandedTools,
+                    light = light,
+                    autoExpand = autoExpandTool,
+                )
+                is GroupMember.Context -> DshContextRow(member.item, light)
             }
         }
     }
@@ -310,20 +401,35 @@ internal fun ShimmerSweepText(
     )
 }
 
+/**
+ * 思考行：运行时只露「最新三行」并随流式滚动刷新（高度锁死 3 行，始终停在文字末尾），
+ * 点一下展开成全高滚动 / 结束后展开成 Markdown 全文；完全展开档自动打开。
+ */
 @Composable
-internal fun DshThinkingRow(member: GroupMember.Thinking, light: Boolean, forceRunning: Boolean = false) {
+internal fun DshThinkingRow(
+    member: GroupMember.Thinking,
+    light: Boolean,
+    forceRunning: Boolean = false,
+    autoOpen: Boolean = false,
+) {
     var open by remember(member.item.key) { mutableStateOf(false) }
+    val expanded = open || autoOpen
     val muted = if (light) Color(0xFF8C93A1) else Color(0xFF8E95A5)
     val shimmerHighlight = if (light) Color(0xFF1F2937) else Color(0xFFFFFFFF)
     val isRunning = member.item.streaming || forceRunning
     val previewScroll = rememberScrollState()
-    LaunchedEffect(member.cleanText.length, isRunning) {
-        if (isRunning && member.cleanText.isNotEmpty()) {
+    // 长思考只把尾部送进布局：滚动窗口只需要最新内容，截断尾部之外的字符，
+    // 可以把每帧的 Text 测量成本压到常数级，长轨迹展开不掉帧。
+    val previewTail = remember(member.cleanText) {
+        if (member.cleanText.length > 1200) member.cleanText.takeLast(1200) else member.cleanText
+    }
+    LaunchedEffect(previewTail.length, isRunning, expanded) {
+        if (isRunning && previewTail.isNotEmpty()) {
             previewScroll.scrollTo(previewScroll.maxValue)
         }
     }
     val chevronRot by animateFloatAsState(
-        targetValue = if (open) 180f else 0f,
+        targetValue = if (expanded) 180f else 0f,
         animationSpec = tween(200),
         label = "thinkChevron",
     )
@@ -331,7 +437,7 @@ internal fun DshThinkingRow(member: GroupMember.Thinking, light: Boolean, forceR
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .clickable { open = !open }
+            .clickable(enabled = member.cleanText.isNotBlank()) { open = !open }
             .padding(vertical = 3.dp),
     ) {
         Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
@@ -351,11 +457,11 @@ internal fun DshThinkingRow(member: GroupMember.Thinking, light: Boolean, forceR
                 maxLines = 1,
                 modifier = Modifier.weight(1f),
             )
-            if (!isRunning && member.cleanText.isNotBlank()) {
+            if (member.cleanText.isNotBlank()) {
                 Spacer(Modifier.width(4.dp))
                 Icon(
                     imageVector = Icons.Filled.KeyboardArrowDown,
-                    contentDescription = null,
+                    contentDescription = if (expanded) "收起思考" else "展开思考",
                     tint = muted.copy(alpha = 0.8f),
                     modifier = Modifier
                         .size(15.dp)
@@ -363,30 +469,32 @@ internal fun DshThinkingRow(member: GroupMember.Thinking, light: Boolean, forceR
                 )
             }
         }
-        // 正在思考时自动向下展开三排并滚动刷新；思考结束后自动收起
+        // 正在思考：固定三行高的滚动窗口（展开后放开到 240dp），滚动条始终贴底 → 只看到最新三行
         AnimatedVisibility(
             visible = isRunning && member.cleanText.isNotBlank(),
             enter = expandVertically(tween(180)) + fadeIn(tween(150)),
             exit = shrinkVertically(tween(180)) + fadeOut(tween(120)),
         ) {
+            val thinkSp = (DshTheme.terminalFontSizeSp - 1f).coerceIn(10f, 19f)
+            val lineHeight = thinkSp * 1.5f
+            val windowMax = if (expanded) 240.dp else (lineHeight * 3f).dp
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
                     .padding(top = 4.dp)
-                    .heightIn(max = 56.dp)
+                    .heightIn(max = windowMax)
                     .verticalScroll(previewScroll),
             ) {
-                val thinkSp = (DshTheme.terminalFontSizeSp - 1f).coerceIn(10f, 19f)
                 Text(
-                    text = member.cleanText,
+                    text = previewTail,
                     fontSize = thinkSp.sp,
-                    lineHeight = (thinkSp * 1.5f).sp,
+                    lineHeight = lineHeight.sp,
                     color = muted,
                     modifier = Modifier.fillMaxWidth(),
                 )
             }
         }
-        AnimatedVisibility(visible = !isRunning && open && member.cleanText.isNotBlank()) {
+        AnimatedVisibility(visible = !isRunning && expanded && member.cleanText.isNotBlank()) {
             Column(Modifier.padding(top = 6.dp)) {
                 MarkdownBody(member.cleanText, streaming = false)
             }
@@ -441,26 +549,27 @@ internal fun DshToolRow(
     expandedTools: MutableMap<String, Boolean>,
     light: Boolean,
     depth: Int = 0,
+    autoExpand: Boolean = false,
 ) {
     val info = item.tool ?: return
     val cardKey = "${item.key}:$depth"
-    val expanded = expandedTools[cardKey] ?: false
+    // 完全展开档默认把每条工具详情铺开；用户单条点收后仍以手动状态为准
+    val expanded = expandedTools[cardKey] ?: autoExpand
     val activity = DshChatModel.classifyActivity(info.name)
     val title = DshChatModel.toolDisplayTitle(info.name)
+
+    // 标题副行的 detail 必须实时：流式 tool-call 的 arguments 每帧追加，副行文字要跟着更新。
+    // liveToolDetail 内部已有 parseJsonObj LRU 缓存，成本低，不做外层 remember。
     val detail = DshChatModel.liveToolDetail(info.name, info.arguments)
-
-    val webSearch = remember(item) { DshChatModel.webSearchCard(item) }
-    val webFetch = remember(item) { DshChatModel.webFetchCard(item) }
-    val search = remember(item) { DshChatModel.searchCard(item) }
-    val terminal = remember(item) { DshChatModel.terminalCard(item) }
-    val read = remember(item) { DshChatModel.readCard(item) }
-    val diffs = remember(item) { DshChatModel.diffHunks(item) }
-
-    val isErrorState = item.toolStatus == ToolStatus.FAILED ||
-        item.toolStatus == ToolStatus.DENIED ||
-        (terminal != null && terminal.exitCode != null && terminal.exitCode != 0) ||
-        (terminal != null && terminal.signal != null) ||
-        (webFetch?.statusCode != null && webFetch.statusCode >= 400)
+    // 错误标识 / 匹配摘要用的卡片较重（会解析整段 output / 匹配数组），用逻辑内容做 key 缓存；
+    // arguments.length 纳入 key —— 流式追加参数时重算，避免副行停在旧摘要。
+    val cardKeySuffix = "${item.key}|${item.toolStatus}|${item.toolResult.length}|${info.arguments.length}"
+    val terminalSub = remember(cardKeySuffix) { DshChatModel.terminalCard(item) }
+    val webFetchSub = remember(cardKeySuffix) { DshChatModel.webFetchCard(item) }
+    val searchSub = remember(cardKeySuffix) { DshChatModel.searchCard(item) }
+    val readSub = remember(cardKeySuffix) { DshChatModel.readCard(item) }
+    // 错误态只用轻量判定，避免为折叠行构造完整卡片（连带解析整段 arguments 与 output）。
+    val isErrorState = DshChatModel.toolHasError(item)
     val isRunningState = item.toolStatus == ToolStatus.RUNNING || item.toolStatus == ToolStatus.STREAMING
     val glyph = glyphForActivity(activity, isError = isErrorState)
 
@@ -473,19 +582,19 @@ internal fun DshToolRow(
         item.toolStatus == ToolStatus.DENIED -> "已拒绝"
         item.toolStatus == ToolStatus.CANCELLED -> "已停止"
         item.toolStatus == ToolStatus.FAILED -> "失败"
-        terminal != null && terminal.exitCode != null && terminal.exitCode != 0 -> "退出码 ${terminal.exitCode}"
-        terminal != null && terminal.signal != null -> "信号 ${terminal.signal}"
-        webFetch?.statusCode != null && webFetch.statusCode >= 400 -> "HTTP ${webFetch.statusCode}"
+        terminalSub != null && terminalSub.exitCode != null && terminalSub.exitCode != 0 -> "退出码 ${terminalSub.exitCode}"
+        terminalSub != null && terminalSub.signal != null -> "信号 ${terminalSub.signal}"
+        webFetchSub != null && webFetchSub.statusCode != null && webFetchSub.statusCode >= 400 -> "HTTP ${webFetchSub.statusCode}"
         else -> null
     }
 
     val summarySuffix: String? = when {
-        search != null && search.isMatches -> {
-            val shown = search.files.sumOf { it.matches.size }
-            "${shown}处匹配·${search.files.size}文件"
+        searchSub != null && searchSub.isMatches -> {
+            val shown = searchSub.files.sumOf { it.matches.size }
+            "${shown}处匹配·${searchSub.files.size}文件"
         }
-        search != null -> "${search.paths.size}个路径"
-        read != null && read.totalLines > 0 -> "${read.lines.size}/${read.totalLines}行"
+        searchSub != null -> "${searchSub.paths.size}个路径"
+        readSub != null && readSub.totalLines > 0 -> "${readSub.lines.size}/${readSub.totalLines}行"
         else -> null
     }
 
@@ -558,13 +667,17 @@ internal fun DshToolRow(
         }
 
         AnimatedVisibility(visible = expanded) {
+            // 正文卡片只在展开时解析；webFetch/search/terminal/read 复用副行已算好的结果，
+            // 这里只多解析 webSearch 与 diffs。折叠态完全不进这个分支。
+            val webSearch = remember(item) { DshChatModel.webSearchCard(item) }
+            val diffs = remember(item) { DshChatModel.diffHunks(item) }
             Column(Modifier.padding(top = 6.dp, bottom = 2.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 when {
                     webSearch != null -> WebSearchBody(webSearch, item.toolResult, light)
-                    webFetch != null -> WebFetchBody(webFetch, item.toolResult, light)
-                    search != null -> SearchBody(search, light)
-                    terminal != null -> TerminalBody(terminal, light)
-                    read != null -> ReadBody(read, light)
+                    webFetchSub != null -> WebFetchBody(webFetchSub, item.toolResult, light)
+                    searchSub != null -> SearchBody(searchSub, light)
+                    terminalSub != null -> TerminalBody(terminalSub, light)
+                    readSub != null -> ReadBody(readSub, light)
                     diffs.isNotEmpty() -> DiffBody(diffs, light)
                     else -> GenericToolBody(item, light)
                 }
@@ -576,6 +689,7 @@ internal fun DshToolRow(
                             expandedTools = expandedTools,
                             light = light,
                             depth = depth + 1,
+                            autoExpand = autoExpand,
                         )
                     }
                 }

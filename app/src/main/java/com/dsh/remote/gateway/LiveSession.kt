@@ -1,5 +1,6 @@
 package com.dsh.remote.gateway
 
+import com.dsh.remote.net.AccountCallbackRelay
 import com.dsh.remote.net.DshMux
 import com.dsh.remote.net.DshRpc
 import com.dsh.remote.net.MemoryCookieJar
@@ -331,6 +332,8 @@ class LiveSession(
         var seenInQueue: Boolean = false,
         /** 已判定服务端不会执行这条：聊天流撤下、原文回填输入框（服务端没有这条，重发不会重复）。 */
         var orphaned: Boolean = false,
+        /** 这次发送的本地起点（毫秒）：内容兜底对账只认“这条之后才出现的真实行”。 */
+        val createdAt: Long = System.currentTimeMillis(),
     )
     private val optimistic = java.util.concurrent.CopyOnWriteArrayList<Optimistic>()
 
@@ -452,6 +455,15 @@ class LiveSession(
         val extra = optimistic.mapNotNull { o ->
             // 已判定服务端不会执行（孤儿）→ 撤下气泡，原文已回填输入框；
             // 已回灌成真实行 / 仍在 inbox 或本地队列里 → 交给聊天流或 QueueDock 表示，不重复画气泡。
+            // 旧磁盘缓存可能只有文本/附件数而没有 rpcId；仅认“本次发送之后”落地的同内容真实行，
+            // 既补上这条消重路径，也不会把用户后来有意重发的相同文案误判成旧消息。
+            val sameContentAttempts = optimistic.count { candidate ->
+                candidate.failed == null && candidate.text == o.text &&
+                    candidate.images == o.images && candidate.files == o.files
+            }
+            val confirmedByContent = o.failed == null && sameContentAttempts == 1 && base.any { item ->
+                isMatchingDeliveredUser(item, o.text, o.images, o.files, o.createdAt, o.requestId)
+            }
             if (shouldHideOptimistic(
                     failed = o.failed,
                     orphaned = o.orphaned,
@@ -459,6 +471,7 @@ class LiveSession(
                     confirmedRpcIds = confirmedRpcIds,
                     queuedRpcIds = queuedRpcIds,
                     pendingIds = pendingRpcIds,
+                    confirmedByContent = confirmedByContent,
                 )
             ) {
                 return@mapNotNull null
@@ -507,15 +520,32 @@ class LiveSession(
      * 无 requestId（老网关/合成消息）时退回按内容配对。
      * @return 是否移除了乐观项
      */
-    private fun confirmOptimistic(text: String, images: Int, files: Int = 0, rpcId: String = ""): Boolean {
-        val match = (if (rpcId.isNotBlank()) {
-            optimistic.firstOrNull { it.failed == null && it.requestId == rpcId }
-        } else null)
-            ?: optimistic.firstOrNull {
-                it.failed == null && it.text == text && it.images == images && it.files == files
+    private fun confirmOptimistic(
+        text: String,
+        images: Int,
+        files: Int = 0,
+        rpcId: String = "",
+        realTimeMillis: Long = 0L,
+    ): Boolean {
+        // 同 requestId 的「失败红条」一并撤下：RPC 报错但 Host 收下了，
+        // 流里既保留真实气泡又挂一条失败提示，就是“发了却说没发”的现场。
+        if (rpcId.isNotBlank()) {
+            val staleFailed = optimistic.filter { shouldClearFailedNotice(it.requestId, rpcId) }
+            if (staleFailed.isNotEmpty()) {
+                optimistic.removeAll(staleFailed.toSet())
+                emitItemsChanged(force = true)
             }
-            ?: optimistic.firstOrNull { it.failed == null && it.text == text && it.images == images }
-            ?: return false
+        }
+        val match = if (rpcId.isNotBlank()) {
+            // 真实行已经带身份时只接受精确配对；不能按内容删掉另一个 requestId 的在途项。
+            optimistic.firstOrNull { it.failed == null && it.requestId == rpcId }
+        } else {
+            // 老网关无 rpcId：只有内容候选唯一时才使用兜底，避免连续两条“继续”互相误配。
+            optimistic.filter {
+                it.failed == null && it.text == text && it.images == images && it.files == files &&
+                    (realTimeMillis <= 0L || it.createdAt <= realTimeMillis + 5_000L)
+            }.singleOrNull()
+        } ?: return false
         optimistic.remove(match)
         return true
     }
@@ -533,10 +563,8 @@ class LiveSession(
             val src = e.data["source"] as? JsonObject ?: continue
             if (src.str("kind") != "user") continue
             val rpcId = src.str("rpcId").orEmpty()
-            if (rpcId.isBlank()) continue
-            if (optimistic.any { it.failed == null && it.requestId == rpcId }) {
-                // 直接删，统一在末尾刷一次 UI
-                optimistic.removeAll { it.failed == null && it.requestId == rpcId }
+            // 与增量路径共用同一套配对：rpcId 精确；缺失时仅唯一内容候选可兜底。
+            if (confirmOptimistic(mdTextOf(e.data), mdImageCountOf(e.data), mdFileCountOf(e.data), rpcId, e.time)) {
                 changed = true
             }
         }
@@ -547,6 +575,27 @@ class LiveSession(
     private fun isPromptConfirmed(requestId: String): Boolean =
         requestId.isNotBlank() &&
             transcript.items().any { it.rpcId.isNotEmpty() && it.rpcId == requestId }
+
+    /**
+     * 内容兜底：就算这条真实行没有带 rpcId（老网关 / snapshot 重放 / 投影与事件两条通道的字段差异），
+     * 只要流里出现了「这条之后」的、内容完全一致的真实 user 行，就说明它已经被 claim 并执行了。
+     *
+     * 没有这层兜底，被服务端 claim 掉（inbox 里消失）但 rpcId 没认出来的排队消息，
+     * 会被「排队消息未被执行」误判成孤儿：气泡明明已经在流里、回合已经在跑，
+     * 却把原文又塞回输入框，并弹一条「排队消息未被执行」。
+     */
+    private fun isContentDelivered(o: Optimistic): Boolean {
+        if (o.text.isBlank() && o.images == 0 && o.files == 0) return false
+        // 多个同内容 attempt 同时在途时不猜 FIFO；只有 requestId 或稳定 key 才能证明归属。
+        val sameContentAttempts = optimistic.count { candidate ->
+            candidate.failed == null && candidate.text == o.text &&
+                candidate.images == o.images && candidate.files == o.files
+        }
+        if (sameContentAttempts != 1) return false
+        return transcript.items().any { item ->
+            isMatchingDeliveredUser(item, o.text, o.images, o.files, o.createdAt, o.requestId)
+        }
+    }
 
     /**
      * 同 [refreshProjections]，但把“这次刷新到底成没成功”返回给调用方。
@@ -568,19 +617,41 @@ class LiveSession(
      * 复核“这条 prompt 服务端到底执行没执行”。
      * claim（把 inbox 项搬进 transcript）与 inbox 投影刷新是两条通道，事件可能乱序到达：
      * 只看一次容易把“刚被 claim”误判成“被丢弃”，所以刷新投影 + 等一小段再各确认一次。
+     *
+     * 三条硬门槛（缺一条就会把“已经执行”的消息误判成孤儿）：
+     * 1. rpcId 认出来了，或者内容兜底认出来了 → 已经落地，绝不是孤儿；
+     * 2. 会话正在跑（有回合在动）→ 绝不下“没被执行”的结论，claim 与事件回灌存在毫秒级时序差；
+     * 3. 投影没刷成功 → 证明不了服务端没有它，按“仍在排队”处理。
      * @return true 表示仍在排队（inbox 里还有 / 无法证明服务端没有它），调用方不要当成丢弃。
      */
-    private suspend fun promptStillPending(requestId: String): Boolean {
+    private suspend fun promptStillPending(o: Optimistic): Boolean {
+        val requestId = o.requestId
         if (isPromptConfirmed(requestId)) return false
+        if (isContentDelivered(o)) return false
+        if (agentIsRunning()) return true
         val refreshed = refreshProjectionsChecked()
         if (isPromptConfirmed(requestId)) return false
+        if (isContentDelivered(o)) return false
+        if (agentIsRunning()) return true
         if (projectedInboxItems.any { it.requestId == requestId }) return true
-        // 投影没刷成功 → 证明不了“服务端没有这条”，按仍在排队处理，绝不能误撤用户的消息。
         if (!refreshed) return true
         kotlinx.coroutines.delay(700)
-        if (isPromptConfirmed(requestId)) return false
-        return projectedInboxItems.any { it.requestId == requestId }
+        val declared = shouldDeclareOrphan(
+            delivered = hasDeliveryProof(o),
+            running = agentIsRunning(),
+            inInbox = projectedInboxItems.any { it.requestId == requestId },
+            projectionsFresh = true,
+        )
+        return !declared
     }
+
+    /** 当前会话是否真的在跑（本地 running 标记 + transcript 的回合状态，两者任一即可）。 */
+    private fun agentIsRunning(): Boolean = _runningFlow.value || transcript.running
+
+    /** 这条 attempt 是否已有落地证据（rpcId 精确命中，或内容兜底命中）。 */
+    private fun hasDeliveryProof(o: Optimistic): Boolean =
+        isPromptConfirmed(o.requestId) ||
+            isContentDelivered(o)
 
     /**
      * 判定服务端不会执行这条 prompt：撤下聊天流里的假气泡、清掉本地队列占位，原文交回输入框。
@@ -589,6 +660,16 @@ class LiveSession(
     private fun markOrphaned(requestId: String, localKey: String, reason: String) {
         if (isPromptConfirmed(requestId)) return
         val o = optimistic.firstOrNull { it.localKey == localKey }?.takeIf { !it.orphaned } ?: return
+        // 双保险：真实行已经在流里（哪怕 rpcId 没认出来）→ 消息确实发出去了，
+        // 只清掉乐观项，绝不把原文再塞回输入框（那会让同一条消息在气泡和输入框里各出现一次）。
+        if (isContentDelivered(o)) {
+            o.orphaned = true
+            optimistic.remove(o)
+            pendingQueueSubmissions.removeAll { it.requestId == requestId }
+            publishQueue()
+            emitItemsChanged(force = true)
+            return
+        }
         o.orphaned = true
         optimistic.remove(o)
         pendingQueueSubmissions.removeAll { it.requestId == requestId }
@@ -618,7 +699,7 @@ class LiveSession(
             if (!verifyingOrphans.add(o.requestId)) continue
             scope.launch {
                 try {
-                    if (!promptStillPending(o.requestId)) {
+                    if (!promptStillPending(o)) {
                         markOrphaned(o.requestId, o.localKey, "排队消息未被执行")
                     }
                 } finally {
@@ -644,7 +725,7 @@ class LiveSession(
                 continue
             }
             if (o.seenInQueue) {
-                if (!promptStillPending(requestId)) {
+                if (!promptStillPending(o)) {
                     markOrphaned(requestId, localKey, "排队消息未被执行")
                 }
                 return
@@ -656,14 +737,10 @@ class LiveSession(
             o.seenInQueue = true
             return
         }
-        if (!promptStillPending(requestId)) {
+        if (!promptStillPending(o)) {
             markOrphaned(requestId, localKey, "发送未确认")
         }
     }
-
-    // 兼容旧 UI 的流（reducer 切换完成后可删）：只发一个轻量信号
-    private val _chat = MutableSharedFlow<ChatItem>(extraBufferCapacity = 16)
-    val chat: SharedFlow<ChatItem> = _chat
 
     /** 会话目录变化信号（新增/删除/标题/运行状态）→ 选择页据此实时刷新。 */
     private val _catalogDirty = MutableSharedFlow<Unit>(extraBufferCapacity = 16)
@@ -1267,6 +1344,31 @@ class LiveSession(
 
     /** 本次 openSession 是否已被更新的切换取代。 */
     private fun superseded(gen: Int): Boolean = gen != openGeneration
+
+    /**
+     * “新建会话”单飞锁。
+     *
+     * 以前 `openSession(null)` 没有任何互斥：连点新建 / 连接页与手动新建并发 / 超时重试
+     * 都会各自打一发 `session/create`，Host 上就留下一个永远没有消息的空白会话 ——
+     * 手机上看到的就是列表底部那个“占着位置但不执行”的死会话。
+     * 现在同一时刻只允许一次创建，后来者等锁并复用同一个空白会话。
+     */
+    private val blankSessionMutex = Mutex()
+
+    /**
+     * 已经创建（或正在创建）但还没有任何消息落地的空白会话 id。
+     *
+     * 先落号再发 `session/create`：RPC 被 `withTimeoutOrNull` 取消、隧道闪断重试、
+     * 用户连点新建，都会带同一个 id 回去，避免每次重试都在 Host 上多留一个孤儿会话。
+     * 消息真正发进这个会话后清空：下一次“新建会话”才允许开出新的一张。
+     *
+     * 注意 Host 的复用条件包含「**必须属于请求的目录**」：把别的目录里的空白号带过来会
+     * 直接报 `session/conflict`（见 [resolveBlankReuseId]）。所以号必须和目录成对记录。
+     */
+    @Volatile private var pendingBlankSessionId: String = ""
+
+    /** [pendingBlankSessionId] 对应的目录（空串 = 请求未指定 cwd，由 Host 决定）。 */
+    @Volatile private var pendingBlankSessionCwd: String = ""
 
     @Volatile var sessionCwd: String = ""
         private set
@@ -1950,6 +2052,7 @@ class LiveSession(
                 latestCompactionObj = null
                 publishApprovals()
                 _runningFlow.value = false
+                clearRunnerState()
                 _turnStartTimeFlow.value = null
                 // 交付产物 / 改动摘要缓存必须随会话一起清空：它们是按「事件 seq」缓存的，
                 // 不同会话的 seq 会撞号，残留下来就会把上一会话的产物卡片、文件差异显示到新会话。
@@ -2030,7 +2133,40 @@ class LiveSession(
                 if (!::mux.isInitialized || !_generationReady()) {
                     if (!startReady()) return false
                 }
-                val createdId = createSession(cwd, agentPreset)
+                // 单飞：并发“新建会话”只在 Host 上建一个空白会话。
+                // 等锁期间先到的那次已经建好同一代空白会话 → 这里直接复用它，绝不再 mint 第二个。
+                val createdId = blankSessionMutex.withLock {
+                    var result = ""
+                    var reuseId = resolveBlankReuseId(cwd)
+                    var conflictRetried = false
+                    while (true) {
+                        try {
+                            result = createSession(cwd, agentPreset, reuseId)
+                            break
+                        } catch (e: Exception) {
+                            // 复用号失效（Host 侧它在别的目录 / 已被别的写者占用 / 归属已变）：
+                            // 作废换新号再试一次。新建会话不该被一个陈旧号直接打成失败。
+                            val conflict = (e as? DshRpc.RpcError)?.code == "session/conflict" ||
+                                e.message?.contains("session/conflict", ignoreCase = true) == true
+                            if (conflict && !conflictRetried) {
+                                conflictRetried = true
+                                forgetPendingBlankSession()
+                                // 第二次干脆不带 sessionId，让 Host 自己 mint：彻底绕开命名会话
+                                // 「必须属于请求目录」的校验，保证新建会话一定成功。
+                                reuseId = ""
+                                continue
+                            }
+                            throw e
+                        }
+                    }
+                    result
+                }
+                // 即使这次已经被更新的切换取代（superseded），也要把建出来的 id 记下来：
+                // 下次新建带同一个 id + 同一个目录回去就是“复用这张空白会话”，而不是又留一个孤儿。
+                if (createdId.isNotBlank()) {
+                    pendingBlankSessionId = createdId
+                    pendingBlankSessionCwd = cwd.orEmpty()
+                }
                 if (createdId.isBlank() || superseded(myGen)) return false
                 if (!cwd.isNullOrBlank()) sessionCwd = cwd
                 _agentPresetFlow.value = agentPreset?.takeIf { it.isNotBlank() }
@@ -2065,6 +2201,7 @@ class LiveSession(
                 pendingSummarySeqs.clear()
                 lastDeliverablesVersion = -1
                 _runningFlow.value = false
+                clearRunnerState()
                 _turnStartTimeFlow.value = null
                 transcript.reset()
                 _itemsFlow.value = if (clearOptimistic) emptyList() else mergedItems()
@@ -2693,9 +2830,64 @@ class LiveSession(
 
     @Volatile private var lastSignInAttemptId: String? = null
     @Volatile private var activeTurnEpoch: Int = 0
+    /** 网关直连/局域网桥接模式的本地登录回调转发器；登录结束或取消时关闭。 */
+    @Volatile private var accountRelay: AccountCallbackRelay? = null
 
     fun clearSignInAttemptCache() {
         lastSignInAttemptId = null
+    }
+
+    /** 关掉登录回调转发器（登录成功、失败、取消或超时后由 UI 层调用）。 */
+    fun stopAccountRelay() {
+        accountRelay?.close()
+        accountRelay = null
+    }
+
+    /** 回调转发时附带的 Host fence 与已兑换 cookie（宿主 `/oauth/callback` 不校验它们，但保持链路一致）。 */
+    private fun accountRelayHeaders(): Map<String, String> = buildMap {
+        if (hostHeader.isNotBlank()) put("Host", hostHeader)
+        runCatching { cookieJar.loadAllAsHeader() }.getOrNull()
+            ?.takeIf { it.isNotBlank() }
+            ?.let { put("Cookie", it) }
+    }
+
+    /**
+     * 解析本次登录要交给 DSH 的 callbackOrigin。
+     *
+     * DSH `loginOrigin` 只接受 loopback HTTP + 显式端口，并把 `${origin}/oauth/callback` 当
+     * OAuth redirect_uri，所以这里不能再用网关 baseUrl（`http://10.0.0.140:3080` 会被拒成
+     * `account: protocol`）：
+     * - SSH 隧道：手机自带 `127.0.0.1:<localPort>` 转发口，浏览器直达宿主，直接用；
+     * - 网关直连 / 局域网桥接：起本地回调转发器，把浏览器回调按原路径转给宿主。
+     */
+    private fun ensureAccountCallbackOrigin(): String? {
+        val tunnelPort = tunnel?.localPort()?.takeIf { it > 0 }
+        if (tunnelPort != null) {
+            // 隧道口已经能直达宿主 webServer，不需要本地代理
+            accountRelay?.close()
+            accountRelay = null
+            val direct = AccountCallbackRelay.loopbackOrigin(tunnelPort)
+            return direct.takeIf { AccountCallbackRelay.isAcceptedCallbackOrigin(it) }
+        }
+        accountRelay?.let { return it.origin }
+        // 网关 baseUrl 本身就是 loopback 且无挂载路径时可直接当回调口
+        val baseOrigin = baseUrl?.trimEnd('/')?.takeIf { it.isNotBlank() }
+        if (baseOrigin != null && AccountCallbackRelay.isAcceptedCallbackOrigin(baseOrigin)) return baseOrigin
+        val target = baseOrigin
+            ?: localPort.takeIf { it > 0 }?.let { AccountCallbackRelay.loopbackOrigin(it) }
+            ?: return null
+        val relay = runCatching {
+            AccountCallbackRelay.start(target, ::accountRelayHeaders, allowInsecureTls)
+        }.onFailure {
+            android.util.Log.w("DshAccount", "callback relay start failed: ${it.message}")
+        }.getOrNull() ?: return null
+        if (!AccountCallbackRelay.isAcceptedCallbackOrigin(relay.origin)) {
+            relay.close()
+            return null
+        }
+        accountRelay = relay
+        android.util.Log.i("DshAccount", "callback relay ${relay.origin} -> $target")
+        return relay.origin
     }
 
     /** Agent 预设条目（来自 `agentPresetRegistry/list`）。 */
@@ -2976,12 +3168,12 @@ class LiveSession(
      */
     suspend fun startAccountLogin(): Result<String> {
         if (!::rpc.isInitialized) return Result.failure(IllegalStateException("RPC 尚未就绪"))
-        val origin = baseUrl?.trimEnd('/')?.takeIf { it.isNotBlank() }?.let { raw ->
-            runCatching {
-                val u = java.net.URI(raw)
-                if (!u.scheme.isNullOrBlank() && !u.authority.isNullOrBlank()) "${u.scheme}://${u.authority}" else raw
-            }.getOrDefault(raw)
-        } ?: "http://127.0.0.1:$localPort"
+        // 网关（dsh-deepseek-account `loginOrigin`）只认 loopback HTTP + 显式端口；
+        // 旧实现把网关 baseUrl 原样当 callbackOrigin，局域网/隧道直连时必然
+        // `gateway/internal: account: protocol`。改由 ensureAccountCallbackOrigin 提供
+        // 手机侧 loopback 入口（SSH 隧道口或本地回调转发器）。
+        val origin = ensureAccountCallbackOrigin()
+            ?: return Result.failure(IllegalStateException("当前连接没有可用的登录回调入口"))
         val signInArgs = buildJsonObject {
             put("client", accountClientMetadata())
             put("callbackOrigin", origin)
@@ -3129,6 +3321,8 @@ class LiveSession(
 
     /** 退出 DeepSeek 账号登录（对齐 `dsh-deepseek-account`：`account/signOut({ client: AccountClientMetadata })`）。 */
     suspend fun signOutAccount(): Result<Unit> {
+        // 退出登录即终止任何进行中的授权尝试，本地回调转发器一并回收
+        stopAccountRelay()
         if (!::rpc.isInitialized) return Result.failure(IllegalStateException("RPC 尚未就绪"))
         val client = accountClientMetadata()
         val clientArgs = buildJsonObject { put("client", client) }
@@ -3692,15 +3886,53 @@ class LiveSession(
         }
     }
 
-    private suspend fun createSession(cwd: String? = null, agentPreset: String? = null): String {
+    /**
+     * `session/create`。
+     *
+     * @param reuseId 客户端先落号的空白会话 id。Host 的 claim 语义：这个 id 仍然是空白会话
+     *   （没有 turn/start）就复用，否则照常 mint 一个新会话；即“重复请求幂等”，不会每次重试都多一个死会话。
+     */
+    private suspend fun createSession(
+        cwd: String? = null,
+        agentPreset: String? = null,
+        reuseId: String = "",
+    ): String {
         val args = buildJsonObject {
             put("request", buildJsonObject {
                 cwd?.takeIf { it.isNotBlank() }?.let { put("cwd", it) }
                 agentPreset?.takeIf { it.isNotBlank() }?.let { put("agentPreset", it) }
+                reuseId.takeIf { it.isNotBlank() }?.let { put("sessionId", it) }
             })
         }
         val v = rpc.call("session/create", args)
         return v.str("sessionId") ?: ""
+    }
+
+    /** 与 Host mint 的会话 id 同形（`session-<uuid>`），便于日志与列表核对。 */
+    private fun mintBlankSessionId(): String = "session-${UUID.randomUUID()}"
+
+    /**
+     * 取「本次新建会话要带回去的空白会话 id」。
+     *
+     * Host 的 `session/create` 只在命名会话**仍空白、且属于请求目录**时复用；命名会话属于
+     * 另一个目录会直接报 `session/conflict`（不是 mint 新的）。所以这里必须让号与目录成对：
+     * - 目录一致（都为未指定也算一致）→ 复用同一个号，避免连点/重试留孤儿；
+     * - 目录变了（换工作区新建）→ 丢弃旧号、换新号，绝不复用别的目录里的空白会话。
+     */
+    private fun resolveBlankReuseId(cwd: String?): String {
+        val want = cwd.orEmpty()
+        val existing = pendingBlankSessionId
+        if (existing.isNotBlank() && pendingBlankSessionCwd == want) return existing
+        return mintBlankSessionId().also {
+            pendingBlankSessionId = it
+            pendingBlankSessionCwd = want
+        }
+    }
+
+    /** 作废当前空白会话号（用掉 / 目录不匹配 / Host 报冲突时调用）。 */
+    private fun forgetPendingBlankSession() {
+        pendingBlankSessionId = ""
+        pendingBlankSessionCwd = ""
     }
 
     private val historyBuffer = mutableListOf<ChatItem>()
@@ -4686,7 +4918,7 @@ class LiveSession(
         if (!::mux.isInitialized || !::rpc.isInitialized) {
             if (!startReady()) {
                 abandonBeforeSend()
-                throw IllegalStateException("网关连接尚未就绪")
+                throw SendAttemptFailed(id, text, IllegalStateException("网关连接尚未就绪"))
             }
         }
         if (!mux.isHealthy()) {
@@ -4695,12 +4927,12 @@ class LiveSession(
         }
         if (!::rpc.isInitialized) {
             abandonBeforeSend()
-            throw IllegalStateException("RPC 通道尚未初始化")
+            throw SendAttemptFailed(id, text, IllegalStateException("RPC 通道尚未初始化"))
         }
         // 会话已切换：这条消息既不能发给新会话，也不能留在队列/乐观层里冒充本会话内容。
         if (sessionId != boundSessionId) {
             abandonBeforeSend()
-            throw IllegalStateException("会话已切换，消息未发送")
+            throw SendAttemptFailed(id, text, IllegalStateException("会话已切换，消息未发送"))
         }
         if (boundSessionId.isNotBlank() && followJobs.none { it.isActive }) {
             runCatching { resyncFollow(force = false) }
@@ -4735,9 +4967,12 @@ class LiveSession(
             // 「原样再发一次」会让 Host 真的收到两条同 requestId 的 prompt，聊天气泡就翻倍。
             // 失败时交给上层提示，真实结果由 follow 回灌的 source.rpcId 对账。
             rpc.call("session/prompt", args, retryOnTransportError = false)
+            // 这条空白会话已经吃到第一条消息：号被消费掉，下一次「新建会话」必须开新的一张，
+            // 否则用户会以为新建了，实际又落回这张已有内容的会话里。
+            if (boundSessionId == pendingBlankSessionId) forgetPendingBlankSession()
         } catch (t: Throwable) {
             abandonBeforeSend()
-            throw t
+            throw SendAttemptFailed(id, text, t)
         }
         if (addedToQueue) {
             // 严格对齐 DSH InputHub：session/prompt(mode="steer") 由服务端 agent.steer 在下一 step 边界直接消化，
@@ -4755,12 +4990,45 @@ class LiveSession(
                     pendingQueueSubmissions.removeAll { it.requestId == id }
                     publishQueue()
                 }
+                // 兜底：排队占位不许永久挂在 Dock 上（见 sweepStaleQueueSubmission）。
+                kotlinx.coroutines.delay(30_000)
+                runCatching { sweepStaleQueueSubmission(id) }
             }
         }
         // 看门狗：盯住这条 prompt 的最终归属（进了 inbox / 回灌成 user/message / 两者都没有）。
         // “两者都没有”说明服务端并不存在这条消息 —— 撤掉假气泡并把原文交回输入框，用户一键重发即可。
         scope.launch { watchOptimistic(id, localKey) }
         return id
+    }
+
+    /**
+     * 排队占位收尾：服务端既没把它留在 inbox、也没有 claim 成真实 user 行，
+     * 而当前会话又已经不在运行 —— 这条排队项永远不会被执行。
+     *
+     * 不撤的话它会永久占着输入框上方那条 Dock 的位置：看着像“还有一条在排队”，
+     * 但既不能执行也不会消失；用户再发消息就会叠在它后面排队。
+     */
+    private suspend fun sweepStaleQueueSubmission(requestId: String) {
+        if (requestId.isBlank()) return
+        if (pendingQueueSubmissions.none { it.requestId == requestId }) return
+        val confirmed = isPromptConfirmed(requestId)
+        // 还在跑，或者投影证明它还在 inbox → 它在正常排队，不能动。
+        var fresh = false
+        var inInbox = confirmed
+        if (!confirmed && !_runningFlow.value) {
+            fresh = refreshProjectionsChecked()
+            inInbox = projectedInboxItems.any { it.requestId == requestId }
+        }
+        if (!shouldSweepQueueEntry(
+                confirmed = confirmed,
+                running = _runningFlow.value,
+                projectionsFresh = fresh,
+                inInbox = inInbox,
+            )
+        ) {
+            return
+        }
+        if (pendingQueueSubmissions.removeAll { it.requestId == requestId }) publishQueue()
     }
 
     /** 操作排队中的消息：edit（修改纯文本）/ remove（移除）/ steer（转为立即插话），对齐 `session/updateQueue`。 */
@@ -4836,14 +5104,28 @@ class LiveSession(
         images: List<OutImage>,
         reason: String,
         files: List<OutFile> = emptyList(),
+        requestId: String = "",
     ) {
-        val match = optimistic.lastOrNull {
-            it.failed == null && it.text == text && it.images == images.size && it.files == files.size
+        // 这条 attempt 的回执已经回灌成真实行 → 消息其实发出去了，不能再挂「发送失败」。
+        if (shouldClearFailedNotice(requestId, transcript.items().firstOrNull { it.rpcId == requestId }?.rpcId.orEmpty())) {
+            android.util.Log.i("DshPrompt", "send failure ignored: request already delivered")
+            return
         }
+        val match = (if (requestId.isNotBlank()) {
+            optimistic.firstOrNull { it.requestId == requestId && it.failed == null }
+        } else null)
+            ?: optimistic.lastOrNull {
+                it.failed == null && it.text == text && it.images == images.size && it.files == files.size
+            }
         if (match != null) {
             match.failed = reason
         } else {
-            optimistic.add(Optimistic("opt-fail-${UUID.randomUUID()}", text, images.size, files.size, buildOptimisticAttachments(images, files), failed = reason))
+            optimistic.add(
+                Optimistic(
+                    "opt-fail-${UUID.randomUUID()}", text, images.size, files.size,
+                    buildOptimisticAttachments(images, files), failed = reason, requestId = requestId,
+                )
+            )
         }
         emitItemsChanged(force = true)
     }
@@ -4854,6 +5136,20 @@ class LiveSession(
      * 后者才是「指令发送失败」。
      */
     class CommandRejected(val text: String) : Exception(text)
+
+    /**
+     * 一次 prompt 投递失败，带着本次 attempt 的 requestId。
+     *
+     * 为什么必须带：同一条消息会出现「已经发出去」和「这次没发出去」两种真相互相打架 ——
+     * Host 收下后 follow 回灌一条真实行，而这次 RPC 又在挂起期间被「会话已切换」或传输超时打断。
+     * 只按 (文本 + 图片数) 配对失败提示，就会在已经落地的气泡下面再挂一条「⚠ 发送失败」，
+     * 用户据此重发，服务端真的收到两条。带上 requestId 后：这条 attempt 到底有没有回执，一查即知。
+     */
+    class SendAttemptFailed(
+        val requestId: String,
+        val sendText: String,
+        cause: Throwable,
+    ) : Exception(cause.message ?: cause.javaClass.simpleName, cause)
 
     /**
      * 执行 DSH 斜杠指令（新内核 `commands/execute`，旧内核回退 `session/command`），返回服务端结果摘要。
@@ -5075,7 +5371,10 @@ class LiveSession(
      * 远程下载交付产物文件的完整原始字节（支持代码/文档/压缩包/图片等任意文件）：
      * 首选官方 `workspaceFiles/readBytes` 二进制 RPC；失败且存在 SSH 隧道时自动降级为 SSH 读取。
      */
-    suspend fun downloadDeliverableBytes(path: String): Result<ByteArray> = withContext(Dispatchers.IO) {
+    suspend fun downloadDeliverableBytes(
+        path: String,
+        onProgress: (suspend (received: Long, total: Long) -> Unit)? = null,
+    ): Result<ByteArray> = withContext(Dispatchers.IO) {
         runCatching {
             val sid = sessionId
             if (sid.isBlank() || !::rpc.isInitialized) throw IllegalStateException("会话未就绪")
@@ -5090,6 +5389,7 @@ class LiveSession(
                         put("options", buildJsonObject {})
                     },
                     timeoutMs = 60_000,
+                    onProgress = onProgress,
                 )
                 attachments.values.firstOrNull()
                     ?: throw IllegalStateException("服务端未返回文件内容")
@@ -5235,6 +5535,21 @@ class LiveSession(
         })
     }
 
+    /**
+     * 切会话 / 新建会话时清掉「上一会话的运行痕迹」。
+     *
+     * `_jobsFlow` 与 `_runningCommandsFlow` 是 LiveSession 级、不随 `transcript.reset()` 清空，
+     * 上一会话那条「XX · 8秒 · 中断」会原样留在输入框上方：位置一直被占着，
+     * 命令早就不在执行，点中断也不会结束 —— 看起来就是一条死掉的运行条目。
+     * 同时在途的作业订阅也必须停掉，否则它还会把旧会话的 job 行灌回来。
+     */
+    private fun clearRunnerState() {
+        jobsWatchJob?.cancel()
+        jobsWatchJob = null
+        _jobsFlow.value = emptyList()
+        _runningCommandsFlow.value = emptyList()
+    }
+
     /** 订阅 DSH `job/list` 实时流，跟踪当前会话正在运行或停止中的外部异步作业。 */
     private fun startJobsWatcher(targetSid: String) {
         jobsWatchJob?.cancel()
@@ -5328,6 +5643,7 @@ class LiveSession(
         BotModeClient(rpc).fetchSystemInfo(diskPath)
 
     fun close() {
+        stopAccountRelay()
         saveCache()
         sessionClosed = true
         usageRefreshJob?.cancel()
@@ -5405,6 +5721,7 @@ class LiveSession(
                 // 将快照中已有的阻塞式工具卡片记为已见，避免切回历史会话时反复触发旧卡片通知
                 for (cid in toolCards.keys) notifiedCardIds.add(cid)
                 publishApprovals()
+                publishRunningCommands()
                 emitItemsChanged(force = true)
                 saveCache()
             }
@@ -5417,6 +5734,12 @@ class LiveSession(
                     data = ev["data"] as? JsonObject ?: JsonObject(emptyMap()),
                 )
                 transcript.applyEvent(e)
+                // 运行命令列表只受工具/回合事件影响；普通文本与思考 delta 不扫描历史。
+                if (e.type == "tool/call" || e.type == "tool/result" ||
+                    e.type == "turn/start" || e.type == "turn/end"
+                ) {
+                    publishRunningCommands()
+                }
                 if (e.type == "turn/start") {
                     activeTurnEpoch += 1
                     if (sessionId.isNotBlank()) {
@@ -5512,11 +5835,15 @@ class LiveSession(
                     val mImgs = mdImageCountOf(e.data)
                     val mFiles = mdFileCountOf(e.data)
                     val mRpcId = (e.data["source"] as? JsonObject)?.str("rpcId")
-                    val removedOptimistic = confirmOptimistic(mText, mImgs, mFiles, mRpcId.orEmpty())
+                    val removedOptimistic = confirmOptimistic(mText, mImgs, mFiles, mRpcId.orEmpty(), e.time)
                     if (removedOptimistic) emitItemsChanged(force = true)
-                    val removedPending = pendingQueueSubmissions.removeAll { p ->
-                        (mRpcId != null && p.requestId == mRpcId) ||
-                            (p.text == mText && p.imageCount == mImgs && p.fileCount == mFiles)
+                    val removedPending = if (!mRpcId.isNullOrBlank()) {
+                        pendingQueueSubmissions.removeAll { p -> p.requestId == mRpcId }
+                    } else {
+                        val candidates = pendingQueueSubmissions.filter { p ->
+                            p.text == mText && p.imageCount == mImgs && p.fileCount == mFiles
+                        }
+                        if (candidates.size == 1) pendingQueueSubmissions.remove(candidates.single()) else false
                     }
                     if (removedPending) publishQueue()
                 }
@@ -5569,13 +5896,21 @@ class LiveSession(
                     }
                     "chunk" -> {
                         val chunk = ChatTranscript.parseChunk(frame)
-                        if (transcript.applyChunk(attemptId, chunk.seqIndex, chunk)) emitItemsChanged()
+                        if (transcript.applyChunk(attemptId, chunk.seqIndex, chunk)) {
+                            if (chunk.type == "block-start" || chunk.type == "block-end" ||
+                                chunk.type == "tool-call-delta"
+                            ) {
+                                publishRunningCommands()
+                            }
+                            emitItemsChanged()
+                        }
                     }
                     "end" -> {
                         val outcome = frame["outcome"] as? JsonObject
                         val committed = outcome.str("kind") == "committed"
                         val cseq = outcome.int("seq")
                         transcript.applyStreamEnded(attemptId, committed, cseq)
+                        publishRunningCommands()
                         emitItemsChanged(force = true)
                     }
                 }
@@ -5606,16 +5941,11 @@ class LiveSession(
                 if (itemsDirty.getAndSet(false)) {
                     runCatching { _itemsFlow.value = mergedItems() }
                 }
-                // 会话目录信号的旧流（可选保留）
-                if (catalogSignalDirty.getAndSet(false)) {
-                    _chat.tryEmit(ChatItem("assistant", "__ITEMS__", blockId = "signal"))
-                }
             }
         }
     }
 
     private val renderPumpStarted = java.util.concurrent.atomic.AtomicBoolean(false)
-    private val catalogSignalDirty = java.util.concurrent.atomic.AtomicBoolean(false)
 
     private fun refreshDeliverablesIfChanged() {
         val ver = transcript.deliverablesVersion
@@ -5641,9 +5971,7 @@ class LiveSession(
         _runningFlow.value = transcript.running
         _turnStartTimeFlow.value = transcript.activeTurnStartTime
         refreshDeliverablesIfChanged()
-        publishRunningCommands()
         itemsDirty.set(true)
-        catalogSignalDirty.set(true)
         if (force) {
             itemsDirty.set(false)
             _itemsFlow.value = mergedItems()
@@ -5667,6 +5995,50 @@ class LiveSession(
          * 四类互斥来源：孤儿（服务端没有这条，原文已回填输入框）/ 已回灌真实行 /
          * 仍在服务端 inbox / 仍在本地队列占位。失败提示（failed）始终保留，方便用户重试。
          */
+        /**
+         * 「发送失败」提示是否必须撤下：真实 user 行已经带着同一个 requestId 回灌了。
+         *
+         * 现场（手机截图）：带 2 张图的消息已被 Host 收下并起跑 turn 8，
+         * 同一 attempt 的 RPC 在挂起期间被「会话已切换」打断 → 又补一条
+         * 「⚠ 发送失败：会话已切换，消息未发送（可重新输入）」，底部出现气泡 + 红条两条自相矛盾的行。
+         */
+        internal fun shouldClearFailedNotice(failedRequestId: String, deliveredRpcId: String): Boolean =
+            failedRequestId.isNotBlank() && failedRequestId == deliveredRpcId
+
+        /**
+         * 是否可以判定“服务端根本没执行这条消息”（孤儿）。
+         *
+         * 四个条件必须同时成立，缺一个就是误杀：
+         * `delivered=false`（没有落地证据）、`running=false`（会话真的停了）、
+         * `inInbox=false`（投影里也没有它）、`projectionsFresh=true`（这次投影确实刷成功）。
+         * 缺了 `running` 这条就是手机现场那个 bug：消息刚被 claim 进回合、user/message 还没回灌，
+         * 被当成“排队消息未被执行”，原文又塞回输入框 + 弹一条提示。
+         */
+        internal fun shouldDeclareOrphan(
+            delivered: Boolean,
+            running: Boolean,
+            inInbox: Boolean,
+            projectionsFresh: Boolean,
+        ): Boolean = !delivered && !running && !inInbox && projectionsFresh
+
+        /**
+         * 排队占位是否该从 Dock 上撤掉。
+         *
+         * 撤的条件只有两种：真实行已经落地（占位纯属重复）；
+         * 或者会话已不在运行 + 投影刷新成功且 inbox 里没有它（服务端既没收下也没留下）。
+         * 其余一律保留 —— 宁可多显示一条正在排队的，也不能把用户真在排队的消息抹掉。
+         */
+        internal fun shouldSweepQueueEntry(
+            confirmed: Boolean,
+            running: Boolean,
+            projectionsFresh: Boolean,
+            inInbox: Boolean,
+        ): Boolean {
+            if (confirmed) return true
+            if (running) return false
+            return projectionsFresh && !inInbox
+        }
+
         internal fun shouldHideOptimistic(
             failed: String?,
             orphaned: Boolean,
@@ -5674,14 +6046,36 @@ class LiveSession(
             confirmedRpcIds: Set<String>,
             queuedRpcIds: Set<String>,
             pendingIds: Set<String>,
+            confirmedByContent: Boolean = false,
         ): Boolean {
             if (orphaned) return true
+            if (failed == null && confirmedByContent) return true
             if (failed == null && requestId.isNotBlank()) {
                 if (requestId in confirmedRpcIds) return true
                 if (requestId in queuedRpcIds) return true
                 if (requestId in pendingIds) return true
             }
             return false
+        }
+
+        /** 真实用户行是否能证明本次发送已落地；时间门槛保护“同文案再次发送”。 */
+        internal fun isMatchingDeliveredUser(
+            item: ChatTranscript.ChatItem,
+            text: String,
+            images: Int,
+            files: Int,
+            sentAtMillis: Long,
+            requestId: String,
+        ): Boolean {
+            if (item.kind != ChatTranscript.Kind.User || item.optimistic) return false
+            // 有 rpcId 时身份优先：不同 requestId 的同文案消息绝不能互相配对。
+            if (item.rpcId.isNotBlank()) return item.rpcId == requestId
+            // 旧缓存可能漏了 rpcId 字段，但稳定 key 仍保留完整身份。
+            if (item.key == "u:$requestId") return true
+            return item.text == text &&
+                item.images == images &&
+                item.files == files &&
+                item.time > 0L && item.time >= sentAtMillis - 5_000L
         }
 
         /** 工作区三种默认权限预设（简体中文）。 */

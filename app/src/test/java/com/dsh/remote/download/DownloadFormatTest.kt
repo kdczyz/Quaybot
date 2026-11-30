@@ -93,6 +93,14 @@ class DownloadFormatTest {
     }
 
     @Test
+    fun `打开文件时使用明确且稳定的查看器 MIME`() {
+        assertEquals("application/vnd.android.package-archive", DownloadFormat.viewMime("QuayBot.apk", "application/octet-stream"))
+        assertEquals("text/plain", DownloadFormat.viewMime("README.md", ""))
+        assertEquals("application/zip", DownloadFormat.viewMime("bundle.zip", ""))
+        assertEquals("application/pdf", DownloadFormat.viewMime("report.bin", "application/pdf; charset=binary"))
+    }
+
+    @Test
     fun `下载任务键保持稳定`() {
         assertEquals("artifact:abc", artifactDownloadKey(" abc "))
         assertEquals("presented:/tmp/报告.pdf", presentedDownloadKey("/tmp/报告.pdf"))

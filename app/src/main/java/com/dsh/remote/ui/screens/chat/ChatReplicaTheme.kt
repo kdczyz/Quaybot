@@ -10,6 +10,9 @@ import com.dsh.remote.gateway.DshSettingsSnapshot.UiPreferences
 /**
  * 全局动态主题与展示偏好状态（支持浅色 / 深色 / 跟随系统实时切换，以及字号/字体/工作步骤详略定制）。
  * 各界面组件直接读取 `BgBlack` / `SurfaceWhite` / `TextWhite` 等属性即可自动随设置页实时重组切换。
+ *
+ * 深浅色解析全部收敛到纯函数 [paletteFor] / [isLightFor]：决议只依赖「偏好 + 系统是否深色」两个入参，
+ * 不读也不写任何组合期状态，因此可以在单元测试里逐档断言，也不会在切换系统深浅色时踩组合期写状态。
  */
 internal object DshTheme {
     data class Palette(
@@ -61,9 +64,40 @@ internal object DshTheme {
     )
 
     var palette by mutableStateOf(LightPalette)
+        private set
     var prefs by mutableStateOf(UiPreferences())
+        private set
 
     val isLight: Boolean get() = palette.isLight
+
+    /** 纯函数：把任意来源（本地偏好 / DSH 服务端配置）的外观值归一成 light / dark / system。 */
+    fun normalizeMode(raw: String?): String = com.dsh.remote.gateway.DshSettingsSnapshot.normalizeAppearance(raw)
+
+    /**
+     * 纯函数：按「偏好 + 系统深色状态」解析最终调色板。
+     * 跟随系统（system）以外一律以偏好为准；偏好非法值回落到跟随系统，避免出现「哪档都不亮」的灰态。
+     */
+    fun paletteFor(uiPrefs: UiPreferences, systemDark: Boolean): Palette =
+        when (normalizeMode(uiPrefs.appearance)) {
+            "light" -> LightPalette
+            "dark" -> DarkPalette
+            else -> if (systemDark) DarkPalette else LightPalette
+        }
+
+    /** 纯函数：本帧是否浅色（MaterialTheme / 系统栏图标都用它，保证与 [paletteFor] 永远不会不一致）。 */
+    fun isLightFor(uiPrefs: UiPreferences, systemDark: Boolean): Boolean = paletteFor(uiPrefs, systemDark).isLight
+
+    /**
+     * 把偏好与调色板同步到全局可观察状态。
+     * 只能在组合提交之后（SideEffect / 进入组合之前）调用：在组合函数体里写 Compose 状态会引发
+     * 「组合期状态被并发修改」类异常，深浅色切换闪退就出在这里。
+     */
+    fun apply(uiPrefs: UiPreferences, systemDark: Boolean) {
+        if (prefs != uiPrefs) prefs = uiPrefs
+        val next = paletteFor(uiPrefs, systemDark)
+        if (palette != next) palette = next
+    }
+
     val textFontSizeSp: Float get() = prefs.fontSize.toFloat().coerceIn(10f, 22f)
     val codeFontSizeSp: Float get() = prefs.codeFontSize.toFloat().coerceIn(10f, 20f)
     val terminalFontSizeSp: Float get() = prefs.terminalFontSize.toFloat().coerceIn(10f, 20f)
@@ -92,16 +126,6 @@ internal object DshTheme {
             "mono" -> 1.66f
             else -> 1.62f
         }
-
-    fun apply(uiPrefs: UiPreferences, systemDark: Boolean) {
-        prefs = uiPrefs
-        val useDark = when (uiPrefs.appearance) {
-            "dark" -> true
-            "light" -> false
-            else -> systemDark
-        }
-        palette = if (useDark) DarkPalette else LightPalette
-    }
 }
 
 internal val BgBlack: Color get() = DshTheme.palette.bgBlack

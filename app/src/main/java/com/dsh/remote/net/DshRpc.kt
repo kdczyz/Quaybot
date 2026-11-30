@@ -305,12 +305,14 @@ class DshRpc(
      * - 成功时 Host 返回 `multipart/form-data`，包含 `metadata` JSON part 与 `attachments[].part` 二进制字节流；
      * - 失败或纯 JSON 响应时自动解析 `server-response` 错误并抛出 [RpcError]。
      * @return Pair(result.value 对象, partName -> 原始二进制字节)
+     * @param onProgress 响应体接收进度回调 (已接收字节, 声明总长；未知为 0)，供下载百分比使用
      */
     suspend fun callBinary(
         endpoint: String,
         args: JsonObject,
         timeoutMs: Long = 30_000,
         retryOnTransportError: Boolean = true,
+        onProgress: (suspend (received: Long, total: Long) -> Unit)? = null,
     ): Pair<JsonObject, Map<String, ByteArray>> = withContext(Dispatchers.IO) {
         val effectiveTimeout = timeoutMs.coerceAtLeast(1_000L)
         val callClient = client.newBuilder()
@@ -352,7 +354,7 @@ class DshRpc(
                     }
                 }
                 val contentType = r.header("Content-Type").orEmpty()
-                val rawBytes = r.body?.bytes() ?: ByteArray(0)
+                val rawBytes = readBodyWithProgress(r, onProgress)
                 if (r.code != 200) {
                     val preview = String(rawBytes, Charsets.UTF_8).take(200)
                     throw ProtocolException("HTTP ${r.code} from /api/$endpoint: $preview")
@@ -448,6 +450,48 @@ class DshRpc(
                 out.toByteArray()
             }
         }
+    }
+
+    /**
+     * 把响应体读成字节，并按 `Content-Length` 汇报接收进度。
+     *
+     * `workspaceFiles/readBytes` 这类二进制 RPC 是一次请求拿全量，没有分段回调；
+     * 但响应体的 Content-Length 是可信的，因此边读边报就能给出真实百分比
+     * （收到的字节 / 声明总长），不再是「下载中…」转圈到底。
+     */
+    private suspend fun readBodyWithProgress(
+        resp: okhttp3.Response,
+        onProgress: (suspend (received: Long, total: Long) -> Unit)?,
+    ): ByteArray {
+        val body = resp.body ?: return ByteArray(0)
+        if (onProgress == null) return body.bytes()
+        val declaredTotal = body.contentLength().takeIf { it > 0L } ?: 0L
+        if (declaredTotal > Int.MAX_VALUE) throw ProtocolException("响应体过大（${declaredTotal} 字节）")
+        val out = java.io.ByteArrayOutputStream(
+            if (declaredTotal > 0L) declaredTotal.toInt() else 32 * 1024,
+        )
+        val stream = body.byteStream()
+        val buf = ByteArray(64 * 1024)
+        var received = 0L
+        var lastEmitAt = 0L
+        while (true) {
+            val n = try {
+                stream.read(buf)
+            } catch (e: java.io.IOException) {
+                if (received > 0L) break else throw e
+            }
+            if (n <= 0) break
+            out.write(buf, 0, n)
+            received += n
+            val now = System.currentTimeMillis()
+            if (now - lastEmitAt >= 120L) {
+                lastEmitAt = now
+                onProgress(received, declaredTotal)
+            }
+        }
+        // 收尾：总长未知时用实收字节补齐，让 UI 能落到 100%
+        onProgress(received, if (declaredTotal > 0L) declaredTotal else received)
+        return out.toByteArray()
     }
 
     private fun extractMultipartBoundary(contentType: String): String? {

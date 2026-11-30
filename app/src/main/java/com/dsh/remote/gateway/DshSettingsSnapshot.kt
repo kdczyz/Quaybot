@@ -17,6 +17,44 @@ import kotlinx.serialization.json.jsonPrimitive
  * - namespaces[]：ns / autoGenerate / schema ({ uid, refs }) / value / base / user / applies / secrets / revision
  */
 object DshSettingsSnapshot {
+    /**
+     * 外观档位归一：只有 light / dark / system 合法，其它（含 null、空串、大小写差异、脏值）
+     * 一律回落到「跟随系统」，保证界面不会停在一个既不浅色也不深色的灰态上。
+     */
+    fun normalizeAppearance(raw: String?): String = when (raw?.trim()?.lowercase()) {
+        "light" -> "light"
+        "dark" -> "dark"
+        else -> "system"
+    }
+
+    /**
+     * 外观合并策略（纯函数，可单测）：
+     * - 服务端没有该键（serverAppearance == null）：完全用本地。
+     * - 服务端值自上轮同步以来发生了变化：说明用户在桌面端改过，采纳服务端。
+     * - 服务端值与上轮一致：说明只是旧值回声，保留本机用户的选择（否则「跟随系统」会被旧值反复改回去）。
+     */
+    fun mergeAppearance(
+        localAppearance: String?,
+        serverAppearance: String?,
+        lastServerSeen: String?,
+    ): String {
+        val local = normalizeAppearance(localAppearance)
+        val server = serverAppearance?.let { normalizeAppearance(it) } ?: return local
+        val seen = lastServerSeen?.let { normalizeAppearance(it) }
+        return if (server != seen) server else local
+    }
+
+    /**
+     * 存量外观值的一次性迁移（纯函数）：
+     * 0.1.9 及更早把「浅色」写成了默认值，老用户因此永远跟不上系统深浅色切换。
+     * 只有「从没存过」或「存的还是那个默认浅色」才改成跟随系统；已显式选 dark / system 的一律不动。
+     */
+    fun migrateLegacyAppearance(raw: String?): String =
+        when (raw?.trim()?.lowercase()) {
+            null, "", "light" -> "system"
+            else -> normalizeAppearance(raw)
+        }
+
     data class SecretSlot(val path: List<String>, val set: Boolean)
 
     data class SchemaField(
@@ -47,7 +85,7 @@ object DshSettingsSnapshot {
 
     /** DSH 官方「通用设置」聚合偏好（来自 `ui-theme`/`ui-chat`/`ui-settings`/`ui-conversation`/`permission-presets`/`locale`/`session-log-deepseek`/`agent-preset-registry`）。 */
     data class UiPreferences(
-        val appearance: String = "light",           // light / dark / system
+        val appearance: String = "system",           // light / dark / system（默认跟随系统）
         val fontSize: Int = 14,                     // 10..22
         val codeFontSize: Int = 12,                 // 10..16
         val terminalFontSize: Int = 13,             // 10..20
@@ -75,8 +113,7 @@ object DshSettingsSnapshot {
         val logUp = settings.find("session-log-deepseek")?.value
         val preset = settings.find("agent-preset-registry")?.value
 
-        val rawAppearance = theme.str("preference")
-        val appearance = if (rawAppearance in setOf("light", "dark", "system")) rawAppearance!! else "system"
+        val appearance = normalizeAppearance(theme.str("preference"))
         val rawTranscript = chat.str("transcriptView")
         val transcriptView = when (rawTranscript) {
             "compact", "standard", "detailed", "verbose" -> rawTranscript

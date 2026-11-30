@@ -6,9 +6,8 @@ import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.gestures.Orientation
-import androidx.compose.foundation.gestures.draggable
-import androidx.compose.foundation.gestures.rememberDraggableState
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.fillMaxSize
@@ -34,6 +33,7 @@ import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
@@ -49,11 +49,21 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.graphics.Shape
+import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.changedToUpIgnoreConsumed
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.positionChange
+import androidx.compose.ui.input.pointer.positionChangeIgnoreConsumed
+import androidx.compose.ui.input.pointer.util.VelocityTracker
+import androidx.compose.ui.input.pointer.util.addPointerInputChange
 import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.layout.positionInRoot
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalHapticFeedback
@@ -69,7 +79,9 @@ import kotlin.math.roundToInt
 import com.dsh.remote.ui.screens.chat.BgBlack
 import com.dsh.remote.ui.screens.chat.BorderLight
 import com.dsh.remote.ui.screens.chat.BotAvatarModule
-import com.dsh.remote.ui.screens.chat.BotAvatarModuleReservedHeight
+import com.dsh.remote.ui.screens.chat.ChatContentTopPadding
+import com.dsh.remote.ui.screens.chat.ChatTopFadeHeightDp
+import com.dsh.remote.ui.screens.chat.chatBottomContentPaddingPx
 import com.dsh.remote.ui.screens.chat.activityText
 import com.dsh.remote.ui.screens.chat.avatarSignals
 import com.dsh.remote.ui.screens.chat.speakerBotOrNull
@@ -162,6 +174,16 @@ import kotlinx.coroutines.launch
 // v8：侧边栏显隐看总偏移（收起动画里主页面完全盖住前不卸载，侧边栏不再先消失）；
 // draggable 从主页面盒子移到根容器，全屏任意位置都能左右滑开/收起侧边栏
 // （顶栏、输入框、侧边栏区域都行；竖向滑动、点按不受影响）。
+// v11（2026-11-30）：draggable 换成 sidebarSwipeGesture，语义从 v10 的「过阈值立刻补齐位移」
+// 改成「缓冲区不跟手 + 零补发」—— v10 会在页面本该静止的时候突然跳到手指位置，视觉上有顿挫；
+// 现在按下后有一小段缓冲区（系统 touchSlop ≈ 8dp）页面零位移，过缓冲才从 0 平滑起步跟手，
+// 缓冲区那段位移不补发。缓冲区内还会提前预挂载对应侧侧栏、冻结流式刷新、收起键盘，
+// 把首次挂载整棵侧栏的开销落在页面静止的帧里（第一帧不再掉）；竖向滚动/子层已消费时自动放手；
+// 抬手用 VelocityTracker 真实速度判定惯性。
+// 同一版加了侧栏展开层 sidebarRevealLayer：展开过程由深到浅（压暗 0.55×(1-f)² 逐渐退掉）
+// + 从屏幕内向外推出（scale 0.90→1.00、向内侧压 28dp 归零，锚点固定在屏幕外缘），
+// 全部在 graphicsLayer / drawWithContent 里算，拖动中每帧只重绘侧栏图层，0 次内容重组。
+// 另：拖动开始时键盘没开就跳过 IME 收起（窗口 resize + 列表重排会撞上拖动的第一帧）。
 @Composable
 fun ChatReplicaScreen(
     state: ChatReplicaUiState,
@@ -184,7 +206,7 @@ fun ChatReplicaScreen(
             // 顶部预留出 bot 形象卡的位置（真实链路由 RemoteMessageList 的 contentPadding 预留）
             modifier = Modifier
                 .fillMaxSize()
-                .padding(top = 88.dp + BotAvatarModuleReservedHeight)
+                .padding(top = ChatContentTopPadding)
         )
     }
 ) {
@@ -200,6 +222,9 @@ fun ChatReplicaScreen(
     // 不能一次滑到另一侧；想去另一侧必须再滑一次（中间页 → 另一侧）
     var dragStartOffsetPx by remember { mutableFloatStateOf(0f) }
     var dragExpandHapticFired by remember { mutableStateOf(false) }
+    // 缓冲区预挂载方向：0 无 / 1 左栏（右拖）/ -1 右栏（左拖）。
+    // 只用于提前把侧栏组合出来，不参与位移计算。
+    var swipeArmedSide by remember { mutableIntStateOf(0) }
     val offsetAnim = remember { Animatable(0f) }
     val haptic = LocalHapticFeedback.current
     // 会话栏列表状态按会话重建：切会话绝不能继承上一会话的像素位置（否则进新会话先闪在旧位置，
@@ -218,9 +243,13 @@ fun ChatReplicaScreen(
     val focusManager = LocalFocusManager.current
     val keyboardController = LocalSoftwareKeyboardController.current
     var inputBarHeightPx by remember { mutableIntStateOf(0) }
-    // 「主输入卡片」自身高度（不含队列/待办 dock 与斜杠菜单）：底部渐隐遮罩按它定位
-    // 折叠态卡片中线，保证会话内容不会越过输入框的中线。
+    // 「主输入卡片」自身高度（不含队列/待办 dock 与斜杠菜单）：底部实色遮罩的兜底定位口径。
     var composerHeightPx by remember { mutableIntStateOf(0) }
+    // 主输入卡片上边缘的实测位置（窗口坐标）与遮罩画布的窗口原点：
+    // 遮罩只在「实测到卡片上沿」时才按它画，避免用「底距 + 卡片高」推算时把边界算进卡片内部
+    // （实机上那会表现为遮罩从输入框中间开始、字还露在卡片上沿）。
+    var composerTopInRootPx by remember { mutableFloatStateOf(-1f) }
+    var veilOriginInRootPx by remember { mutableFloatStateOf(0f) }
     // 输入栏整摞高度（斜杠菜单 + 队列/待办 dock + 输入卡片），只用于把「回到底部」箭头
     // 摆到整个输入栏正上方：斜杠菜单弹出时输入卡片本身高度不变，但挡住箭头的区域变高了。
     var inputStackHeightPx by remember { mutableIntStateOf(0) }
@@ -257,13 +286,21 @@ fun ChatReplicaScreen(
     // 现在只更新 contentPadding：LazyColumn 在贴底状态下会自动把末项顶上来，零命令式滚动。
     LaunchedEffect(density, listState) {
         snapshotFlow {
-            val imePx = if (sidebarActive) 0 else imeInsets.getBottom(density)
-            val navPx = navInsets.getBottom(density)
-            maxOf(imePx, navPx) + inputBarHeightPx
-        }.collect { totalPx ->
-            bottomContentPaddingState.value = with(density) { totalPx.toDp() } + 16.dp
+            chatBottomContentPaddingPx(
+                imeBottomPx = imeInsets.getBottom(density),
+                navigationBottomPx = navInsets.getBottom(density),
+                inputBarHeightPx = inputBarHeightPx,
+                barPaddingPx = with(density) { 16.dp.roundToPx() },
+                ignoreIme = sidebarActive,
+            )
+        }.collect { totalPx: Int ->
+            bottomContentPaddingState.value = with(density) { totalPx.toDp() }
         }
     }
+    // 手势 lambda 只在首次组合挂上去（pointerInput key 不含 state），
+    // 而 state 每次重组都是新快照：用 rememberUpdatedState 兜住，松手判定永远读最新一份
+    val latestState = rememberUpdatedState(state)
+
     // 落位动画的唯一入口：先取消上一次，再把静止位 snap 到当前总偏移（手指位置），
     // 然后清手指位、动画到目标。snap 这一步是关键 —— 不先对齐就清手指位，
     // 松手瞬间页面会跳回旧静止位（回弹），动画再把它推开。
@@ -296,7 +333,7 @@ fun ChatReplicaScreen(
     }
 
     // 侧边栏宽按屏幕宽算（根容器是 fillMaxSize，maxWidth 就是屏幕宽）：
-    // draggable 要挂在根容器上（全屏任意位置都能左右滑），
+    // 侧栏滑动手势挂在根容器上（全屏任意位置都能左右滑），
     // 根容器的 modifier 在 BoxWithConstraints 内容跑起来之前就定下来了，
     // 等不到里面的 maxWidth，所以宽在这里先算好。
     // 右侧侧边栏和左侧一样宽：82%（90% 时主页面窄条比 48px 圆角还窄，圆角描边显不出来）
@@ -304,6 +341,72 @@ fun ChatReplicaScreen(
         LocalConfiguration.current.screenWidthDp.dp.toPx() * 0.82f
     }
     val rightSidebarWidthPx = sidebarWidthPx
+
+    // ---- 跟手拖拽：位移钳位（两次滑动规则）+ 展开阈值触感 ----
+    // 从中间页出发可去任意一侧；从左栏/右栏出发，这一程只能回中间页
+    // （总偏移钳在 [0, +82%] 或 [-82%, 0]），想去另一侧必须松手回到中间页后再滑一次。
+    fun applySwipeDelta(deltaPx: Float) {
+        val (minTotal, maxTotal) = when {
+            dragStartOffsetPx > 0f -> 0f to sidebarWidthPx
+            dragStartOffsetPx < 0f -> -rightSidebarWidthPx to 0f
+            else -> -rightSidebarWidthPx to sidebarWidthPx
+        }
+        dragOffsetPx = (dragOffsetPx + deltaPx).coerceIn(
+            minTotal - offsetAnim.value,
+            maxTotal - offsetAnim.value
+        )
+        if (dragStartOffsetPx == 0f && !dragExpandHapticFired) {
+            val totalNow = offsetAnim.value + dragOffsetPx
+            val threshold = if (totalNow >= 0f) sidebarWidthPx * 0.5f else rightSidebarWidthPx * 0.5f
+            if (totalNow.absoluteValue >= threshold) {
+                dragExpandHapticFired = true
+                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+            }
+        }
+    }
+
+    // ---- 松手落位：先按速度、再按距离判定开/合，落位动画统一走 animateOffsetTo ----
+    fun finishSwipe(velocityPx: Float) {
+        isDragging = false
+        val startPx = dragStartOffsetPx
+        val currentPx = offsetAnim.value + dragOffsetPx
+        // 注意：这里不把 dragOffsetPx 清零，留给 animateOffsetTo：
+        // 它先把静止位 snap 到 currentPx，再清手指位，松手不跳变。
+        // 之前是先清零再改布尔，松手瞬间页面先跳回静止位（回弹：关一下再展开），
+        // 落位动画再把它推开 —— 这就是手动拉开完全展开后松手的回弹。
+        // 惯性：速度快按方向开/合，速度慢按拖过一半判断，否则弹回；
+        // 从左栏/右栏出发的这一下只能回左栏/右栏或中间页，绝不到另一侧
+        val targetPx = when {
+            startPx > 0f -> {
+                if (velocityPx < -400f || currentPx < sidebarWidthPx * 0.5f) {
+                    showSidebar = false; showRightSidebar = false
+                    if (latestState.value.accountPanelExpanded) actions.onAccountCollapse()
+                    actions.onCloseSidebar()
+                    0f
+                } else {
+                    showSidebar = true; showRightSidebar = false; sidebarWidthPx
+                }
+            }
+            startPx < 0f -> {
+                if (velocityPx > 400f || currentPx > -rightSidebarWidthPx * 0.5f) {
+                    showSidebar = false; showRightSidebar = false; 0f
+                } else {
+                    showSidebar = false; showRightSidebar = true; -rightSidebarWidthPx
+                }
+            }
+            velocityPx > 400f -> { showSidebar = true; showRightSidebar = false; sidebarWidthPx }
+            velocityPx < -400f -> { showSidebar = false; showRightSidebar = true; -rightSidebarWidthPx }
+            currentPx > sidebarWidthPx * 0.5f -> { showSidebar = true; showRightSidebar = false; sidebarWidthPx }
+            currentPx < -rightSidebarWidthPx * 0.5f -> { showSidebar = false; showRightSidebar = true; -rightSidebarWidthPx }
+            else -> { showSidebar = false; showRightSidebar = false; 0f }
+        }
+        if (startPx == 0f && targetPx != 0f && !dragExpandHapticFired) {
+            dragExpandHapticFired = true
+            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+        }
+        animateOffsetTo(targetPx)
+    }
+
     LaunchedEffect(state.openRightSidebarNonce) {
         if (state.openRightSidebarNonce > 0) {
             showSidebar = false
@@ -319,79 +422,42 @@ fun ChatReplicaScreen(
             // 左右滑动跟手 + 惯性：挂在根容器上，全屏任意位置都能左右滑开/收起侧边栏
             // （顶栏、输入框、侧边栏区域都行；竖向滑动、点按不受影响）。
             // 之前挂在主页面盒子上，只有主页面区域能滑，顶栏和侧边栏区域滑不动。
-            .draggable(
-                state = rememberDraggableState { deltaPx ->
-                    // 两次滑动规则：从中间页出发可去任意一侧；从左栏/右栏出发，
-                    // 这一程只能回中间页（总偏移钳在 [0, +82%] 或 [-82%, 0]），
-                    // 想去另一侧必须松手回到中间页后再滑一次
-                    val (minTotal, maxTotal) = when {
-                        dragStartOffsetPx > 0f -> 0f to sidebarWidthPx
-                        dragStartOffsetPx < 0f -> -rightSidebarWidthPx to 0f
-                        else -> -rightSidebarWidthPx to sidebarWidthPx
+            // v11：不用 Modifier.draggable，自己接管（sidebarSwipeGesture）。
+            // 按下后有一段缓冲区（系统 touchSlop ≈ 8dp）：这段距离页面一动不动、位移不补发，
+            // 过缓冲才从当前位置平滑起步按 delta 1:1 跟手 —— 不会出现「先不动、然后突然
+            // 跳到手指处」的顿挫。缓冲区里同时预挂载侧栏 / 解冻与收起键盘，开销压在静止帧。
+            .sidebarSwipeGesture(
+                // 屏幕宽/旋转变化时重启手势，避免闭包抓到旧宽度
+                key = sidebarWidthPx,
+                // 缓冲区第一段（方向已知、还没开始移动）：先把这一侧的侧栏挂上，
+                // 并冻结流式刷新和键盘，全部开销落在页面静止的帧里
+                onSwipeArmed = { dxTotal ->
+                    // 页面停在中间页才需要预挂载；已经开着侧栏时就不再挂另一侧
+                    if (offsetAnim.value == 0f) {
+                        swipeArmedSide = if (dxTotal > 0f) 1 else -1
                     }
-                    dragOffsetPx = (dragOffsetPx + deltaPx).coerceIn(
-                        minTotal - offsetAnim.value,
-                        maxTotal - offsetAnim.value
-                    )
-                    if (dragStartOffsetPx == 0f && !dragExpandHapticFired) {
-                        val totalNow = offsetAnim.value + dragOffsetPx
-                        val threshold = if (totalNow >= 0f) sidebarWidthPx * 0.5f else rightSidebarWidthPx * 0.5f
-                        if (totalNow.absoluteValue >= threshold) {
-                            dragExpandHapticFired = true
-                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                    if (!isDragging) {
+                        isDragging = true
+                        // 键盘没开就别走一遍 IME 收起：收起键盘会触发窗口 resize + 列表重排
+                        if (imeInsets.getBottom(density) > 0) {
+                            focusManager.clearFocus(force = true)
+                            keyboardController?.hide()
                         }
                     }
                 },
-                orientation = Orientation.Horizontal,
-                onDragStarted = {
+                // 缓冲区走完、真正开始跟手：这一笔不再补发缓冲区那段位移（避免页面「突然跳过去」）
+                onSwipeStarted = {
                     dragStartOffsetPx = offsetAnim.value
                     dragExpandHapticFired = false
                     // 落位动画中途再上手抓：取消它，直接跟手，不跟动画较劲
                     snapJob?.cancel()
-                    isDragging = true
-                    focusManager.clearFocus(force = true)
-                    keyboardController?.hide()
                 },
-                onDragStopped = { velocityPx ->
+                onSwipeDelta = { deltaPx -> applySwipeDelta(deltaPx) },
+                onSwipeFinished = { velocityPx, wasSwiping ->
+                    if (wasSwiping) finishSwipe(velocityPx)
                     isDragging = false
-                    val startPx = dragStartOffsetPx
-                    val currentPx = offsetAnim.value + dragOffsetPx
-                    // 注意：这里不把 dragOffsetPx 清零，留给 animateOffsetTo：
-                    // 它先把静止位 snap 到 currentPx，再清手指位，松手不跳变。
-                    // 之前是先清零再改布尔，松手瞬间页面先跳回静止位（回弹：关一下再展开），
-                    // 落位动画再把它推开 —— 这就是手动拉开完全展开后松手的回弹。
-                    // 惯性：速度快按方向开/合，速度慢按拖过一半判断，否则弹回；
-                    // 从左栏/右栏出发的这一下只能回左栏/右栏或中间页，绝不到另一侧
-                    val targetPx = when {
-                        startPx > 0f -> {
-                            if (velocityPx < -400f || currentPx < sidebarWidthPx * 0.5f) {
-                                showSidebar = false; showRightSidebar = false
-                                if (state.accountPanelExpanded) actions.onAccountCollapse()
-                                actions.onCloseSidebar()
-                                0f
-                            } else {
-                                showSidebar = true; showRightSidebar = false; sidebarWidthPx
-                            }
-                        }
-                        startPx < 0f -> {
-                            if (velocityPx > 400f || currentPx > -rightSidebarWidthPx * 0.5f) {
-                                showSidebar = false; showRightSidebar = false; 0f
-                            } else {
-                                showSidebar = false; showRightSidebar = true; -rightSidebarWidthPx
-                            }
-                        }
-                        velocityPx > 400f -> { showSidebar = true; showRightSidebar = false; sidebarWidthPx }
-                        velocityPx < -400f -> { showSidebar = false; showRightSidebar = true; -rightSidebarWidthPx }
-                        currentPx > sidebarWidthPx * 0.5f -> { showSidebar = true; showRightSidebar = false; sidebarWidthPx }
-                        currentPx < -rightSidebarWidthPx * 0.5f -> { showSidebar = false; showRightSidebar = true; -rightSidebarWidthPx }
-                        else -> { showSidebar = false; showRightSidebar = false; 0f }
-                    }
-                    if (startPx == 0f && targetPx != 0f && !dragExpandHapticFired) {
-                        dragExpandHapticFired = true
-                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                    }
-                    animateOffsetTo(targetPx)
-                }
+                    swipeArmedSide = 0
+                },
             )
     ) {
         val density = LocalDensity.current
@@ -414,8 +480,10 @@ fun ChatReplicaScreen(
         // 所以只要页面还偏着（总偏移 > 0.5px），对应侧的侧边栏就一直留着，
         // 偏移回到 0（主页面完全盖住）那一刻才卸载。
         // derivedStateOf 只在 0.5px 边界变化时重组，拖动/动画中每帧不重组。
+        // v11：缓冲区预挂载 —— 手指在缓冲区里（还没开始跟手）时就把对应侧侧栏组合好，
+        // 让「首次挂载整棵侧栏」的开销落在页面静止的这几帧，而不是落在真正开始移动的那一帧。
         val showLeft by remember {
-            derivedStateOf { showSidebar || (offsetAnim.value + dragOffsetPx) > 0.5f }
+            derivedStateOf { showSidebar || swipeArmedSide > 0 || (offsetAnim.value + dragOffsetPx) > 0.5f }
         }
         LaunchedEffect(showLeft) {
             if (!showLeft && state.leftSidebarSettingsOpen) {
@@ -423,7 +491,7 @@ fun ChatReplicaScreen(
             }
         }
         val showRight by remember {
-            derivedStateOf { showRightSidebar || (offsetAnim.value + dragOffsetPx) < -0.5f }
+            derivedStateOf { showRightSidebar || swipeArmedSide < 0 || (offsetAnim.value + dragOffsetPx) < -0.5f }
         }
         // 点主页面收起的遮罩：展开中或拖动中才有，只在偏移过 0 的边界变化时重组
         val overlayVisible by remember {
@@ -438,11 +506,26 @@ fun ChatReplicaScreen(
         val borderStrokePx = with(density) { 2.dp.toPx() }
         val verticalShrinkPx = with(density) { 24.dp.toPx() }
         val maxCornerShape = remember { RoundedCornerShape(28.dp) }
+        // 侧栏「从屏幕内向外推出」的起始压深：展开初段先向屏幕内侧压 28dp，到位归 0
+        val revealDepthShiftPx = with(density) { 28.dp.toPx() }
+
+        // 侧栏展开进度：0 = 完全收起（整层被主页面盖住），1 = 完全展开。
+        // 只在 graphicsLayer / drawWithContent 的 lambda 里读：拖动中每帧只重绘侧栏图层，
+        // 不触发任何内容重组（和主页面位移同一套口径）。
+        fun sidebarRevealFraction(): Float =
+            ((offsetAnim.value + dragOffsetPx).absoluteValue / sidebarWidthPx).coerceIn(0f, 1f)
 
         // ---- 左侧边栏（在主页面下层），只在左开或向右拖时渲染 ----
         if (showLeft) {
             ReplicaLeftSidebar(
-                modifier = Modifier.statusBarsPadding(),
+                // 展开层：由深到浅 + 从屏幕内向外推出（缩放/位移/压暗全在绘制阶段算）
+                modifier = Modifier
+                    .statusBarsPadding()
+                    .sidebarRevealLayer(
+                        isRightSide = false,
+                        reveal = { sidebarRevealFraction() },
+                        depthShiftPx = revealDepthShiftPx,
+                    ),
                 selectedMode = state.selectedMode,
                 onModeToggle = { actions.onModeToggle() },
                 onSelectMode = { actions.onSelectMode(it) },
@@ -539,12 +622,28 @@ fun ChatReplicaScreen(
         if (showRight) {
             androidx.compose.runtime.CompositionLocalProvider(LocalSidebarMoving provides sidebarMoving) {
                 if (rightSidebarContent != null) {
-                    Box(modifier = Modifier.align(Alignment.CenterEnd).statusBarsPadding()) {
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.CenterEnd)
+                            .statusBarsPadding()
+                            .sidebarRevealLayer(
+                                isRightSide = true,
+                                reveal = { sidebarRevealFraction() },
+                                depthShiftPx = revealDepthShiftPx,
+                            )
+                    ) {
                         rightSidebarContent()
                     }
                 } else {
                     ReplicaRightSidebar(
-                        modifier = Modifier.align(Alignment.CenterEnd).statusBarsPadding(),
+                        modifier = Modifier
+                            .align(Alignment.CenterEnd)
+                            .statusBarsPadding()
+                            .sidebarRevealLayer(
+                                isRightSide = true,
+                                reveal = { sidebarRevealFraction() },
+                                depthShiftPx = revealDepthShiftPx,
+                            ),
                         events = state.traceEvents,
                         items = state.traceChatItems,
                         hasMoreHistory = state.traceHasMoreHistory,
@@ -614,11 +713,12 @@ fun ChatReplicaScreen(
             }
 
             // 顶部渐变虚化：消息滚动到顶栏 / 形象后面时柔和消隐，形成毛玻璃式过渡
+            // 雾化带高度 = ChatTopFadeHeightDp（原 156dp 的一半），渐隐过渡更快收干净。
             Box(
                 modifier = Modifier
                     .align(Alignment.TopCenter)
                     .fillMaxWidth()
-                    .height(156.dp)
+                    .height(ChatTopFadeHeightDp)
                     .background(
                         Brush.verticalGradient(
                             colorStops = arrayOf(
@@ -631,43 +731,30 @@ fun ChatReplicaScreen(
                     )
             )
 
-            // 背板遮罩（按红线口径）：红线 = 收起态输入卡片的垂直中线。
-            //   · 红线以下：整片实色页面底，任何会话内容（气泡 / 工具卡片 / 代码块）都不再透出，
-            //     连卡片两侧 16dp 留白、卡片下方 16dp+导航栏那一段也一并盖掉；
-            //   · 红线以上：44dp 渐隐带，气泡是「化开」而不是被卡片上边缘切一刀。
+            // 背板遮罩（纯实色，无渐隐）：底部只做「盖住」，不做「雾化」。
+            //   · 上边界抬到收起态输入卡片的上边缘：卡片两侧 16dp 留白、卡片下方 16dp+导航栏
+            //     那一整片都是实色页面底，任何会话内容都不透出；
+            //   · 卡片上边缘以上不再留 44dp 渐隐带 —— 浅色主题下那层带子表现为输入栏上方
+            //     一层白雾（状态行、气泡末行发灰），已按要求去掉；渐隐只保留在顶栏那一处。
             // 全部在绘制阶段算（键盘/导航栏 inset、实测卡片高度）：键盘动画期间只重绘、不重组整屏。
             Box(
                 modifier = Modifier
                     .matchParentSize()
+                    .onGloballyPositioned { veilOriginInRootPx = it.positionInRoot().y }
                     .drawBehind {
                         val imePx = if (sidebarActive) 0 else imeInsets.getBottom(this)
                         val bottomPx = maxOf(imePx, navInsets.getBottom(this))
-                        val cardHalfPx = composerHeightPx / 2f
-                        // 卡片底边距屏幕底 = bottomPx + 16dp；再抬半个卡片高就是卡片中线（红线）
-                        val lineY = size.height - bottomPx - 16.dp.toPx() - cardHalfPx
-                        if (lineY < size.height) {
-                            val fadePx = ChatComposerVeilFadeDp.toPx() + cardHalfPx
-                            val fadeTop = (lineY - fadePx).coerceAtLeast(0f)
-                            if (lineY > fadeTop) {
-                                drawRect(
-                                    brush = Brush.verticalGradient(
-                                        colorStops = arrayOf(
-                                            0.00f to BgBlack.copy(alpha = 0f),
-                                            0.45f to BgBlack.copy(alpha = 0.55f),
-                                            0.78f to BgBlack.copy(alpha = 0.90f),
-                                            1.00f to BgBlack,
-                                        ),
-                                        startY = fadeTop,
-                                        endY = lineY,
-                                    ),
-                                    topLeft = Offset(0f, fadeTop),
-                                    size = Size(size.width, lineY - fadeTop),
-                                )
-                            }
+                        // 首选实测：主输入卡片上边缘（换算到这张画布的坐标）就是遮罩上边界，
+                        // 遮罩严格从输入框上沿拉起，不进入卡片内部。
+                        val measuredTop = composerTopInRootPx - veilOriginInRootPx
+                        // 兜底（卡片还没上屏的头几帧）：底距 16dp + 卡片高度推出来的卡片上边缘。
+                        val fallbackTop = size.height - bottomPx - 16.dp.toPx() - composerHeightPx
+                        val veilTop = (if (measuredTop >= 0f) measuredTop else fallbackTop).coerceAtLeast(0f)
+                        if (veilTop < size.height) {
                             drawRect(
                                 color = BgBlack,
-                                topLeft = Offset(0f, lineY),
-                                size = Size(size.width, size.height - lineY),
+                                topLeft = Offset(0f, veilTop),
+                                size = Size(size.width, size.height - veilTop),
                             )
                         }
                     }
@@ -737,6 +824,7 @@ fun ChatReplicaScreen(
                 ignoreIme = sidebarActive,
                 onCardHeightChanged = { inputBarHeightPx = it },
                 onComposerHeightChanged = { composerHeightPx = it },
+                onComposerTopChanged = { composerTopInRootPx = it },
                 modifier = Modifier
                     .fillMaxWidth()
                     .align(Alignment.BottomCenter)
@@ -1004,9 +1092,6 @@ fun ChatReplicaScreen(
 // 接 remote 时换成 GatewayChatReplicaDataSource（见 INTERFACE.md 第 5 节）。
 internal val LocalSidebarMoving = androidx.compose.runtime.compositionLocalOf { false }
 
-/** 红线上方渐隐带的可见高度（卡片中线之上）：会话内容柔和消隐，而不是被硬切一刀。 */
-private val ChatComposerVeilFadeDp = 44.dp
-
 internal class LocalChatReplicaDataSource(
     initial: List<ReplicaMessage> = initialMessages()
 ) : ChatReplicaDataSource {
@@ -1020,3 +1105,133 @@ internal class LocalChatReplicaDataSource(
 
     override fun cancel() {}
 }
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 侧边栏跟手拖拽 + 展开层（v10）
+// ─────────────────────────────────────────────────────────────────────────────
+
+/**
+ * 缓冲区里的「方向已定」阈值：横向位移过这么一点就认定是横滑，
+ * 用来在真正开始跟手之前把对应侧侧栏预挂载（视频见 sidebarSwipeGesture 第 3 步）。
+ */
+private val SidebarSwipeArmSlop = 2.5.dp
+
+/**
+ * 侧边栏跟手拖拽手势（v11：缓冲区不跟手 + 零补发，目标是抹掉视觉顿挫）。
+ *
+ * v10 的做法是「过阈值立刻把按下至今的位移一次补齐」—— 手指走了一小段，页面在本该静止的
+ * 时候突然跳过去，视觉上就是一次顿挫。v11 换成「缓冲区」语义：
+ *
+ *  1. 按下即取样（VelocityTracker + 记录累计位移），但**页面一动不动**；
+ *  2. 横向位移过 [SidebarSwipeArmSlop] 且横向占优 → onSwipeArmed：
+ *     提前挂载对应侧侧栏、冻结流式刷新、收起键盘 —— 这些开销全部落在页面静止的帧里；
+ *  3. 横向位移过缓冲区（系统 touchSlop，约 8dp）且横向占优 → onSwipeStarted：
+ *     从这一笔开始按 delta 1:1 跟手。**缓冲区那段位移不补发**，页面从 0 平滑起步，
+ *     不会出现「突然跳到手指位置」的顿挫；缓冲区就是缓冲区，之后每帧只跟新的位移；
+ *  4. 竖向先过缓冲区且明显竖向 → 判定列表滚动，直接放手、不消费；
+ *  5. 没开始跟手就被子层消费（列表滚动 / 文本框选字）→ 同样放手；
+ *  6. 抬手（含未进入跟手就结束）一律回调 onSwipeFinished：进入过的走速度落位，
+ *     没进入的只做收尾（解冻 + 撤销预挂载），页面不动。
+ */
+private fun Modifier.sidebarSwipeGesture(
+    key: Any?,
+    onSwipeArmed: (Float) -> Unit,
+    onSwipeStarted: () -> Unit,
+    onSwipeDelta: (Float) -> Unit,
+    onSwipeFinished: (velocityPx: Float, wasSwiping: Boolean) -> Unit,
+): Modifier = this.pointerInput(key) {
+    // 缓冲区宽度：系统 touchSlop（约 8dp）。这段距离内页面零位移，过了才开始跟手。
+    // 想更「跟手」就乘 0.8，想更「稳」就乘 1.2 —— 调这一个数即可。
+    val bufferPx = viewConfiguration.touchSlop
+    val armPx = SidebarSwipeArmSlop.toPx()
+    awaitEachGesture {
+        val down = awaitFirstDown(requireUnconsumed = false)
+        val tracker = VelocityTracker()
+        tracker.addPointerInputChange(down)
+        var dxTotal = 0f
+        var dyTotal = 0f
+        var armed = false
+        var swiping = false
+        while (true) {
+            val event = awaitPointerEvent(PointerEventPass.Main)
+            val change = event.changes.firstOrNull { it.id == down.id } ?: break
+            if (change.changedToUpIgnoreConsumed()) break
+            // 还没开始跟手就被子层接管：这一下属于列表滚动 / 文本框选字，不属于侧边栏
+            if (!swiping && change.isConsumed) break
+            val delta = if (swiping) change.positionChangeIgnoreConsumed() else change.positionChange()
+            tracker.addPointerInputChange(change)
+            if (swiping) {
+                if (delta.x != 0f) {
+                    onSwipeDelta(delta.x)
+                    change.consume()
+                }
+            } else {
+                dxTotal += delta.x
+                dyTotal += delta.y
+                val adx = dxTotal.absoluteValue
+                val ady = dyTotal.absoluteValue
+                // 竖向优先：上下滑列表，放手
+                if (ady > bufferPx && ady >= adx) break
+                // 缓冲区第一段：方向已定，先把侧栏挂上（页面仍然不动）。
+                // 1.5 倍横向占优才认，避免竖向滑动开头的一点横向抖动也去挂侧栏
+                if (!armed && adx >= armPx && adx > ady * 1.5f) {
+                    armed = true
+                    onSwipeArmed(dxTotal)
+                }
+                // 缓冲区走完：从下一笔位移开始跟手，缓冲区那段位移不补发
+                if (adx >= bufferPx && adx > ady) {
+                    swiping = true
+                    dxTotal = 0f
+                    dyTotal = 0f
+                    onSwipeStarted()
+                    change.consume()
+                }
+            }
+        }
+        onSwipeFinished(if (swiping) tracker.calculateVelocity().x else 0f, swiping)
+    }
+}
+
+/**
+ * 侧边栏展开层：「由深到浅 + 从屏幕内向外推出」。
+ *
+ * 全部读写都在绘制阶段（graphicsLayer / drawWithContent）完成：拖动中每帧只重绘这一层，
+ * 不触发任何内容重组 —— 和主页面位移同一套口径，保证 60/120fps 满帧跟手。
+ *   · scale：0.90 → 1.00，锚点固定在屏幕外缘，像被从屏幕深处推到台前；
+ *   · translateX：展开前向屏幕内侧压 [depthShiftPx]，到位归 0（「推出来」的那口气）；
+ *   · veil：整层压暗 0.55 × (1-f)²，越开越亮，完全展开时归零（由深到浅）；
+ *   · edge：屏幕外缘一侧再叠 0.30 × (1-f) 的横向渐隐，强化纵深。
+ *
+ * @param isRightSide 右侧栏锚点在屏幕右缘，缩放/位移方向与左侧栏镜像。
+ * @param reveal 展开进度 0..1（在绘制阶段调用，读的是拖动/落位的位移状态）。
+ * @param depthShiftPx 展开初段向屏幕内侧的压深（px）。
+ */
+private fun Modifier.sidebarRevealLayer(
+    isRightSide: Boolean,
+    reveal: () -> Float,
+    depthShiftPx: Float,
+): Modifier = this
+    .graphicsLayer {
+        val f = reveal().coerceIn(0f, 1f)
+        val dir = if (isRightSide) 1f else -1f
+        transformOrigin = TransformOrigin(if (isRightSide) 1f else 0f, 0.5f)
+        scaleX = 0.90f + 0.10f * f
+        scaleY = 0.94f + 0.06f * f
+        translationX = dir * depthShiftPx * (1f - f)
+    }
+    .drawWithContent {
+        drawContent()
+        val depth = (1f - reveal()).coerceIn(0f, 1f)
+        if (depth <= 0.002f) return@drawWithContent
+        // 由深到浅：展开初段整层压暗，开到位彻底透亮
+        drawRect(color = Color.Black, alpha = 0.55f * depth * depth)
+        // 屏幕外缘更深、向内侧渐浅：纵深
+        val edgeAlpha = 0.30f * depth
+        val edgeColor = Color.Black.copy(alpha = edgeAlpha)
+        drawRect(
+            brush = Brush.horizontalGradient(
+                colors = if (isRightSide) listOf(Color.Transparent, edgeColor) else listOf(edgeColor, Color.Transparent),
+            ),
+            size = size,
+        )
+    }

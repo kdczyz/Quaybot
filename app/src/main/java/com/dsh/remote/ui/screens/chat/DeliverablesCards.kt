@@ -93,6 +93,25 @@ private fun fileBadgeTheme(path: String): FileBadgeTheme {
 }
 
 /**
+ * 这一轮的产物区**有没有东西可画**（纯函数）：交付文件、改动文件、写入产物，三者任一非空。
+ *
+ * 图片也计入：交付卡本身会把图片过滤掉（交给下方「堆叠图片卡片」），但那一轮仍然是
+ * 「有产物的一轮」，尾部要能挂住它。用来挑「会话尾部挂哪一轮」，没有内容的轮次
+ * 不能把尾部抢过去（否则新一轮一开始、还没产出东西时尾部整块消失）。
+ */
+internal fun hasRenderableArtifacts(
+    deliverables: DshDeliverables.TurnDeliverables?,
+    changesSummary: DshDeliverables.ChangesSummary?,
+): Boolean {
+    if (deliverables != null &&
+        (deliverables.presentedFiles.isNotEmpty() || deliverables.producedPaths.isNotEmpty())
+    ) {
+        return true
+    }
+    return changesSummary?.files?.isNotEmpty() == true
+}
+
+/**
  * AI 回复收尾后的官方交付产物与本轮改动区（1:1 对齐 `@deepseek-ai/dsh-client-ui-deliverables` `Deliverables`）：
  * - 上方：本轮已编辑文件汇总卡（`workspace/changes` + `/api/changes.summary`，单文件或折叠多文件列表 + 增删行数）
  * - 下方：最终产物交付卡片（`deliverables/presented`，超过 4 个自动折叠为「全部 N 个文件」）
@@ -101,11 +120,9 @@ private fun fileBadgeTheme(path: String): FileBadgeTheme {
 internal fun TurnDeliverablesTail(
     deliverables: DshDeliverables.TurnDeliverables,
     changesSummary: DshDeliverables.ChangesSummary?,
-    hostDesktop: DshDeliverables.HostDesktopInfo?,
     light: Boolean,
     onOpenDiff: (seq: Int, fileIndex: Int, file: DshDeliverables.ChangedFile) -> Unit,
     onPreviewPresented: (file: DshDeliverables.PresentedFile) -> Unit,
-    onOpenPresentedOnHost: (file: DshDeliverables.PresentedFile) -> Unit,
     onDownloadPresented: ((file: DshDeliverables.PresentedFile) -> Unit)? = null,
     /** 各下载任务的实时状态（进度 / 完成 / 失败），key 由 `presented:<path>` 生成。 */
     downloadTasks: Map<String, DownloadTaskState> = emptyMap(),
@@ -142,10 +159,8 @@ internal fun TurnDeliverablesTail(
         if (nonImagePresented.isNotEmpty()) {
             PresentedFilesList(
                 files = nonImagePresented,
-                hostDesktop = hostDesktop,
                 light = light,
                 onPreview = onPreviewPresented,
-                onOpenOnHost = onOpenPresentedOnHost,
                 onDownload = onDownloadPresented,
                 downloadTasks = downloadTasks,
                 onOpenDownloaded = onOpenDownloaded,
@@ -176,8 +191,14 @@ private fun ChangedFilesCard(
     val totalAdded = remember(indexedFiles) { indexedFiles.sumOf { it.second.added } }
     val totalDeleted = remember(indexedFiles) { indexedFiles.sumOf { it.second.deleted } }
     val single = if (totalCount == 1) indexedFiles.firstOrNull() else null
-    val foldable = indexedFiles.size > COLLAPSED_DELIVERABLES_COUNT
-    val visibleFiles = if (foldable && !expanded) indexedFiles.take(COLLAPSED_DELIVERABLES_COUNT) else indexedFiles
+    // 多文件（≥2）默认完全折叠：只留标题行（「已编辑 N 个文件 +x -y」已把总量交代清楚），
+    // 点「全部 N 个文件」才展开逐条 —— 不再默认摊开占屏幕。
+    val foldable = indexedFiles.size > 1
+    val visibleFiles = when {
+        !foldable -> indexedFiles
+        expanded -> indexedFiles
+        else -> emptyList()
+    }
 
     Surface(
         shape = RoundedCornerShape(14.dp),
@@ -232,7 +253,7 @@ private fun ChangedFilesCard(
             }
 
             if (single == null) {
-                HorizontalDivider(color = border)
+                if (visibleFiles.isNotEmpty()) HorizontalDivider(color = border)
                 visibleFiles.forEach { (origIdx, f) ->
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
@@ -291,10 +312,8 @@ private fun ChangedFilesCard(
 @Composable
 private fun PresentedFilesList(
     files: List<DshDeliverables.PresentedFile>,
-    hostDesktop: DshDeliverables.HostDesktopInfo?,
     light: Boolean,
     onPreview: (DshDeliverables.PresentedFile) -> Unit,
-    onOpenOnHost: (DshDeliverables.PresentedFile) -> Unit,
     onDownload: ((DshDeliverables.PresentedFile) -> Unit)? = null,
     downloadTasks: Map<String, DownloadTaskState> = emptyMap(),
     onOpenDownloaded: (key: String) -> Unit = {},
@@ -400,13 +419,19 @@ private fun PresentedFilesList(
                                     }
                                 }
                             }
-                            running -> Text(
-                                text = task?.percentText ?: "下载中…",
-                                color = LinkBlue,
-                                fontSize = 12.sp,
-                                fontWeight = FontWeight.Medium,
-                                modifier = Modifier.padding(horizontal = 4.dp),
-                            )
+                            running -> Surface(
+                                shape = RoundedCornerShape(9.dp),
+                                color = LinkBlue.copy(alpha = 0.12f),
+                            ) {
+                                Text(
+                                    text = task?.percentText?.takeIf { it.isNotBlank() } ?: "下载中…",
+                                    color = LinkBlue,
+                                    fontSize = 11.5.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    maxLines = 1,
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp),
+                                )
+                            }
                             onDownload != null -> Surface(
                                 shape = RoundedCornerShape(9.dp),
                                 color = LinkBlue.copy(alpha = 0.12f),
@@ -428,23 +453,9 @@ private fun PresentedFilesList(
                             }
                         }
                         Spacer(Modifier.width(6.dp))
-                        if (hostDesktop?.available == true) {
-                            Surface(
-                                shape = RoundedCornerShape(9.dp),
-                                color = LinkBlue.copy(alpha = 0.12f),
-                                modifier = Modifier
-                                    .clip(RoundedCornerShape(9.dp))
-                                    .clickable { onOpenOnHost(file) },
-                            ) {
-                                Text(
-                                    text = "在主机打开",
-                                    color = LinkBlue,
-                                    fontSize = 11.5.sp,
-                                    fontWeight = FontWeight.Medium,
-                                    modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp),
-                                )
-                            }
-                        } else if (downloaded == null && !running) {
+                        // 手机上只保留「下载 → 百分比 → 打开」这一条链：不再提供「在主机打开」，
+                        // 交付物一律落在手机上，点打开交给系统挑选可用的 app。
+                        if (downloaded == null && !running) {
                             Text(
                                 text = "预览",
                                 color = LinkBlue,
@@ -546,10 +557,8 @@ internal suspend fun saveDeliverableToLocalDownloads(
 @Composable
 internal fun DeliverablePreviewSheet(
     file: DshDeliverables.PresentedFile,
-    hostAvailable: Boolean,
     loadContent: suspend (String) -> Result<String>,
     loadBytes: suspend (String) -> Result<ByteArray> = { Result.failure(IllegalStateException("暂不支持远程下载")) },
-    onOpenOnHost: () -> Unit,
     onDismiss: () -> Unit,
     /** 该文件的下载任务状态（由 ViewModel 驱动，含进度与完成后的可打开文件）。 */
     downloadTask: DownloadTaskState? = null,
@@ -733,11 +742,6 @@ internal fun DeliverablePreviewSheet(
                 }
                 TextButton(onClick = { clipboard.setText(AnnotatedString(file.path)); copiedPath = true }) {
                     Text(if (copiedPath) "已复制路径" else "复制路径", color = LinkBlue, fontSize = 12.5.sp)
-                }
-                if (hostAvailable) {
-                    TextButton(onClick = onOpenOnHost) {
-                        Text("主机打开", color = LinkBlue, fontSize = 12.5.sp)
-                    }
                 }
             }
             if (taskRunning) {

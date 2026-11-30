@@ -167,6 +167,50 @@ object DownloadFormat {
         return if (ext.isBlank()) fileName else "$fileName.$ext"
     }
 
+    /**
+     * 外部查看器 MIME 的纯逻辑部分：优先修正常见扩展名，其次采用服务端明确提示。
+     * 返回空串时由 Android 的 MimeTypeMap 继续识别图片、PDF 等系统已知类型。
+     */
+    fun viewMime(fileName: String, hint: String = ""): String {
+        VIEW_MIME_OVERRIDES[extensionOf(fileName)]?.let { return it }
+        return hint.substringBefore(';').trim()
+            .takeIf { it.isNotBlank() && it != "application/octet-stream" }
+            .orEmpty()
+    }
+
+    private val VIEW_MIME_OVERRIDES: Map<String, String> = mapOf(
+        "md" to "text/plain",
+        "markdown" to "text/plain",
+        "kt" to "text/plain",
+        "kts" to "text/plain",
+        "java" to "text/plain",
+        "ts" to "text/plain",
+        "tsx" to "text/plain",
+        "js" to "text/plain",
+        "jsx" to "text/plain",
+        "py" to "text/plain",
+        "rs" to "text/plain",
+        "go" to "text/plain",
+        "c" to "text/plain",
+        "cpp" to "text/plain",
+        "h" to "text/plain",
+        "hpp" to "text/plain",
+        "sh" to "text/plain",
+        "sql" to "text/plain",
+        "yaml" to "text/plain",
+        "yml" to "text/plain",
+        "toml" to "text/plain",
+        "ini" to "text/plain",
+        "log" to "text/plain",
+        "json" to "application/json",
+        "xml" to "application/xml",
+        "csv" to "text/csv",
+        "html" to "text/html",
+        "htm" to "text/html",
+        "zip" to "application/zip",
+        "apk" to "application/vnd.android.package-archive",
+    )
+
     fun isImage(mimeType: String, fileName: String): Boolean =
         mimeType.startsWith("image/", ignoreCase = true) ||
             extensionOf(fileName) in setOf("png", "jpg", "jpeg", "webp", "gif", "bmp", "heic", "heif", "svg")

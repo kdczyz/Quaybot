@@ -182,4 +182,61 @@ class DshChatModelTest {
         assertTrue(entries1[2] === entries2[2])
         assertEquals("正在流式回复中…", (entries2[4] as DshChatModel.FlowEntry.AssistantRow).item.text)
     }
+
+    @Test
+    fun `raw item window keeps newest logical rows and whole boundary process group`() {
+        val items = buildList {
+            add(ChatItem(Kind.User, 1, "u1", text = "old", turn = 1))
+            repeat(100) { n ->
+                add(ChatItem(Kind.Tool, 10 + n, "t$n", turn = 1, tool = ToolInfo("c$n", "read", "{}")))
+            }
+            add(ChatItem(Kind.Assistant, 200, "a1", text = "old reply", turn = 1))
+            add(ChatItem(Kind.User, 201, "u2", text = "new", turn = 2))
+            add(ChatItem(Kind.Thinking, 202, "th2", text = "thinking", turn = 2))
+            add(ChatItem(Kind.Tool, 203, "t-new", turn = 2, tool = ToolInfo("new", "bash", "{}")))
+        }
+
+        // 最新三行 = u2 + 当前过程组 + a1；更早的百步过程组完全在窗外。
+        assertEquals(101, DshChatModel.flowItemWindowStart(items, maxFlowEntries = 3))
+        // 最新两行落在同一个新过程组里时，从 u2 开始；不把过程组裁成半组。
+        assertEquals(102, DshChatModel.flowItemWindowStart(items, maxFlowEntries = 2))
+        assertEquals(0, DshChatModel.flowItemWindowStart(items, maxFlowEntries = 20))
+    }
+
+    // ---- 轻量错误判定：工具行/过程组每帧都要判，不能构造完整卡片 ----
+
+    @Test
+    fun `toolHasError reads only status enum and lightweight meta fields`() {
+        // FAILED / DENIED 直接判错，无需 tool 信息
+        assertTrue(DshChatModel.toolHasError(ChatItem(Kind.Tool, 1, "t1", toolStatus = ToolStatus.FAILED)))
+        assertTrue(DshChatModel.toolHasError(ChatItem(Kind.Tool, 2, "t2", toolStatus = ToolStatus.DENIED)))
+        // 成功态无错误
+        assertFalse(
+            DshChatModel.toolHasError(
+                ChatItem(Kind.Tool, 3, "t3", tool = ToolInfo("c3", "bash", "{}"), toolStatus = ToolStatus.SUCCEEDED),
+            ),
+        )
+    }
+
+    @Test
+    fun `toolHasError detects nonzero exit code and http error from meta`() {
+        val badExit = Json.parseToJsonElement("""{"exitCode":2}""").jsonObject
+        assertTrue(
+            DshChatModel.toolHasError(
+                ChatItem(Kind.Tool, 4, "t4", tool = ToolInfo("c4", "bash", "{}"), toolStatus = ToolStatus.SUCCEEDED, toolMeta = badExit),
+            ),
+        )
+        val http500 = Json.parseToJsonElement("""{"statusCode":500}""").jsonObject
+        assertTrue(
+            DshChatModel.toolHasError(
+                ChatItem(Kind.Tool, 5, "t5", tool = ToolInfo("c5", "web_fetch", "{}"), toolStatus = ToolStatus.SUCCEEDED, toolMeta = http500),
+            ),
+        )
+        val http200 = Json.parseToJsonElement("""{"statusCode":200}""").jsonObject
+        assertFalse(
+            DshChatModel.toolHasError(
+                ChatItem(Kind.Tool, 6, "t6", tool = ToolInfo("c6", "web_fetch", "{}"), toolStatus = ToolStatus.SUCCEEDED, toolMeta = http200),
+            ),
+        )
+    }
 }

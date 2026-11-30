@@ -96,6 +96,7 @@ import com.dsh.remote.ui.md.MarkdownBody
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.SolidColor
@@ -180,6 +181,7 @@ private enum class SettingsPage(val title: String) {
     PERMISSIONS("权限"),
     PERSONALIZATION("个性化"),
     CHAT_DISPLAY("工作步骤与展示"),
+    PERFORMANCE("性能与用量"),
     CONVERSATION("发送行为"),
     USER_PLUGINS("插件"),
     PLUGINS("内置插件"),
@@ -906,8 +908,11 @@ internal fun SettingsScreen(
                             SearchSettingEntry("个性化", "浅色、深色、跟随系统与字号字体", Icons.Filled.Palette, iconBlueBg, iconBlueTint, "个性化 外观 主题 深色 浅色 系统 字号 字体") {
                                 currentPage = SettingsPage.PERSONALIZATION
                             },
-                            SearchSettingEntry("工作步骤展示与回复", "过程细节、自动收起时机、性能与用量", Icons.Filled.Tune, iconAmberBg, iconAmberTint, "工作步骤 展开 收起 简洁 标准 详细 回复 性能 用量") {
+                            SearchSettingEntry("工作步骤展示与回复", "过程细节、收起时机与回复保留", Icons.Filled.Tune, iconAmberBg, iconAmberTint, "工作步骤 展开 收起 简洁 标准 详细 回复") {
                                 currentPage = SettingsPage.CHAT_DISPLAY
+                            },
+                            SearchSettingEntry("性能与用量", "轨迹统计、Token、缓存与上下文用量", Icons.Filled.Speed, iconPurpleBg, iconPurpleTint, "性能 用量 统计 token 缓存 上下文") {
+                                currentPage = SettingsPage.PERFORMANCE
                             },
                             SearchSettingEntry("繁忙时发送行为", "排队发送或立即插话", Icons.Filled.SwapHoriz, iconBlueBg, iconBlueTint, "发送 排队 插话 繁忙 投递") {
                                 currentPage = SettingsPage.CONVERSATION
@@ -1120,7 +1125,7 @@ internal fun SettingsScreen(
                                     iconBg = iconAmberBg,
                                     iconTint = iconAmberTint,
                                     title = "工作步骤展示",
-                                    trailingText = "$transcriptDisplay · $perfDisplay",
+                                    trailingText = transcriptDisplay,
                                     onClick = { currentPage = SettingsPage.CHAT_DISPLAY },
                                 )
                                 SettingsRowDivider()
@@ -1173,7 +1178,7 @@ internal fun SettingsScreen(
                                     iconTint = iconPurpleTint,
                                     title = "性能与用量",
                                     trailingText = perfDisplay,
-                                    onClick = { currentPage = SettingsPage.CHAT_DISPLAY },
+                                    onClick = { currentPage = SettingsPage.PERFORMANCE },
                                 )
                                 SettingsRowDivider()
                                 SettingsNavRow(
@@ -1374,6 +1379,17 @@ internal fun SettingsScreen(
                                     onMutateSetting("ui-theme", listOf("preference"), JsonPrimitive("system"), false)
                                 }
                             }
+                            Spacer(Modifier.height(8.dp))
+                            Text(
+                                text = if (uiPrefs.appearance == "system") {
+                                    "当前跟随手机：在系统设置里切换深色/浅色，本界面立即跟着变，不用重开 App。"
+                                } else {
+                                    "选了浅色/深色后界面固定这一档；想跟着手机走就点「跟随系统」。"
+                                },
+                                fontSize = 11.5.sp,
+                                lineHeight = 16.sp,
+                                color = TextGray,
+                            )
                         }
                     }
 
@@ -1498,45 +1514,32 @@ internal fun SettingsScreen(
                 // ==================== 二级页：工作步骤与展示 ====================
                 SettingsPage.CHAT_DISPLAY -> {
                     item(key = "sub-chat-steps") {
-                        SettingsCard {
-                            SettingChipPickerRow(
-                                title = "工作步骤展示",
-                                subtitle = "选择希望看到多少工具调用细节",
-                                options = listOf("compact" to "简洁", "standard" to "标准", "detailed" to "详细", "verbose" to "完全展开"),
-                                selectedId = uiPrefs.transcriptView,
-                                enabled = true,
-                                onSelect = { onMutateSetting("ui-chat", listOf("transcriptView"), JsonPrimitive(it), false) },
-                            )
-                            if (uiPrefs.transcriptView != "verbose") {
-                                HorizontalDivider(Modifier.padding(vertical = 12.dp), color = BorderLight.copy(alpha = 0.6f))
-                                SettingSegmentRow(
-                                    title = "工作步骤收起时机",
-                                    subtitle = "选择何时自动收起工作步骤",
-                                    options = listOf("completion" to "回答结束后", "next-input" to "下次有新消息时"),
-                                    selectedId = uiPrefs.collapseTiming,
-                                    enabled = true,
-                                    onSelect = { onMutateSetting("ui-chat", listOf("collapseTiming"), JsonPrimitive(it), false) },
-                                )
-                                HorizontalDivider(Modifier.padding(vertical = 12.dp), color = BorderLight.copy(alpha = 0.6f))
-                                SettingSegmentRow(
-                                    title = "收起后显示的回复",
-                                    subtitle = "工作步骤收起后，保留哪些助手回复",
-                                    options = listOf("all" to "全部回复", "final" to "仅最终回答"),
-                                    selectedId = uiPrefs.foldedReplies,
-                                    enabled = true,
-                                    onSelect = { onMutateSetting("ui-chat", listOf("foldedReplies"), JsonPrimitive(it), false) },
-                                )
-                            }
-                            HorizontalDivider(Modifier.padding(vertical = 12.dp), color = BorderLight.copy(alpha = 0.6f))
-                            SettingSegmentRow(
-                                title = "性能与用量",
-                                subtitle = "选择性能与用量信息展示的详细程度",
-                                options = listOf("compact" to "简洁", "detailed" to "详细"),
-                                selectedId = uiPrefs.performanceUsage,
-                                enabled = true,
-                                onSelect = { onMutateSetting("ui-chat", listOf("performanceUsage"), JsonPrimitive(it), false) },
-                            )
-                        }
+                        WorkStepsSettings(
+                            transcriptView = uiPrefs.transcriptView,
+                            collapseTiming = uiPrefs.collapseTiming,
+                            foldedReplies = uiPrefs.foldedReplies,
+                            onTranscriptViewChange = {
+                                onMutateSetting("ui-chat", listOf("transcriptView"), JsonPrimitive(it), false)
+                            },
+                            onCollapseTimingChange = {
+                                onMutateSetting("ui-chat", listOf("collapseTiming"), JsonPrimitive(it), false)
+                            },
+                            onFoldedRepliesChange = {
+                                onMutateSetting("ui-chat", listOf("foldedReplies"), JsonPrimitive(it), false)
+                            },
+                        )
+                    }
+                }
+
+                // ==================== 二级页：性能与用量 ====================
+                SettingsPage.PERFORMANCE -> {
+                    item(key = "sub-performance") {
+                        PerformanceUsageSettings(
+                            selectedMode = uiPrefs.performanceUsage,
+                            onSelect = {
+                                onMutateSetting("ui-chat", listOf("performanceUsage"), JsonPrimitive(it), false)
+                            },
+                        )
                     }
                 }
 
@@ -3509,7 +3512,8 @@ private fun SettingSegmentRow(
     enabled: Boolean,
     onSelect: (String) -> Unit,
 ) {
-    Column(Modifier.fillMaxWidth()) {
+    // 未启用时整行变暗并拒绝点击；具体原因由该设置项的说明文字承担。
+    Column(Modifier.fillMaxWidth().alpha(if (enabled) 1f else 0.45f)) {
         Text(title, fontSize = 14.5.sp, fontWeight = FontWeight.Medium, color = TextWhite)
         if (subtitle.isNotBlank()) Text(subtitle, fontSize = 12.sp, color = TextGray, lineHeight = 17.sp)
         Spacer(Modifier.height(8.dp))

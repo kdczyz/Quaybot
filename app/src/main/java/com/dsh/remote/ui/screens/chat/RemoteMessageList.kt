@@ -166,24 +166,26 @@ internal fun RemoteMessageList(
     val fontFam = DshTheme.fontFamily
     val letterSp = DshTheme.letterSpacingSp
     val lineMult = DshTheme.lineHeightMultiplier
-    val scheme = if (light) {
-        lightColorScheme(
-            primary = LinkBlue,
-            onSurface = TextWhite,
-            onSurfaceVariant = TextGray,
-            surface = SurfaceWhite,
-            surfaceVariant = ChipBg,
-            outlineVariant = BorderLight,
-        )
-    } else {
-        darkColorScheme(
-            primary = LinkBlue,
-            onSurface = TextWhite,
-            onSurfaceVariant = TextGray,
-            surface = SurfaceWhite,
-            surfaceVariant = ChipBg,
-            outlineVariant = BorderLight,
-        )
+    val scheme = remember(light) {
+        if (light) {
+            lightColorScheme(
+                primary = LinkBlue,
+                onSurface = TextWhite,
+                onSurfaceVariant = TextGray,
+                surface = SurfaceWhite,
+                surfaceVariant = ChipBg,
+                outlineVariant = BorderLight,
+            )
+        } else {
+            darkColorScheme(
+                primary = LinkBlue,
+                onSurface = TextWhite,
+                onSurfaceVariant = TextGray,
+                surface = SurfaceWhite,
+                surfaceVariant = ChipBg,
+                outlineVariant = BorderLight,
+            )
+        }
     }
     MaterialTheme(colorScheme = scheme) {
         CompositionLocalProvider(
@@ -316,27 +318,75 @@ private fun RemoteMessageListContent(
     /** 交付文件下载入口（由 ViewModel 驱动，带进度与通知）。 */
     onDownloadPresentedFile: ((DshDeliverables.PresentedFile) -> Unit)? = null,
 ) {
-    // autoFollow 必须早于 items 声明：倒置列表里索引 0 的消息继续长高会把上方内容顶动，
-    // 用户正在上翻读历史时把增量冻在上一次快照即可（同时顺带冻结侧栏拖动期间的流式重组）。
+    // 倒置列表里索引 0 的消息继续长高会把上方内容顶动。上翻读历史 / 拖动侧栏时，
+    // 不 collectAsState 读取每一帧，而是在协程里只保留最新快照；恢复跟随时一次接上。
+    val activeSessionId by live.sessionIdFlow.collectAsState()
     var autoFollow by remember(live) { mutableStateOf(true) }
-    val rawItems by live.itemsFlow.collectAsState()
-    var frozenItems by remember(live) { mutableStateOf(rawItems) }
-    if (!sidebarMoving && autoFollow) {
-        frozenItems = rawItems
+    var items by remember(live, activeSessionId) { mutableStateOf(live.itemsFlow.value) }
+    val followNow by rememberUpdatedState(autoFollow)
+    val sidebarMovingNow by rememberUpdatedState(sidebarMoving)
+    LaunchedEffect(live, activeSessionId) {
+        live.itemsFlow.collect { raw ->
+            val sentOptimistic = raw.lastOrNull()
+                ?.takeIf { it.optimistic && it.kind == ChatTranscript.Kind.User } != null
+            if (sentOptimistic) autoFollow = true
+            if (!sidebarMovingNow && (followNow || sentOptimistic)) items = raw
+        }
     }
-    val items = if (sidebarMoving || !autoFollow) frozenItems else rawItems
+    LaunchedEffect(live, activeSessionId, autoFollow, sidebarMoving) {
+        if (!sidebarMoving && autoFollow) items = live.itemsFlow.value
+    }
     val running by live.runningFlow.collectAsState()
     val turnStartTime by live.turnStartTimeFlow.collectAsState()
-    val activeSessionId by live.sessionIdFlow.collectAsState()
     val deliverablesByTurn by live.deliverablesFlow.collectAsState()
     val changesSummaries by live.changesSummaryFlow.collectAsState()
-    val hostDesktop by live.hostDesktopFlow.collectAsState()
     var previewPresented by remember(live, activeSessionId) { mutableStateOf<DshDeliverables.PresentedFile?>(null) }
     var previewDiffTarget by remember(live, activeSessionId) { mutableStateOf<Triple<Int, Int, DshDeliverables.ChangedFile>?>(null) }
     val msgScope = rememberCoroutineScope()
     val context = androidx.compose.ui.platform.LocalContext.current
+    val uriHandler = androidx.compose.ui.platform.LocalUriHandler.current
     val effectiveDownloadBytes: suspend (String) -> Result<ByteArray> = remember(live, downloadDeliverableBytes) {
         downloadDeliverableBytes ?: { p -> live.downloadDeliverableBytes(p) }
+    }
+    // 回复正文里的蓝色链接：网页交给系统；宿主机文件进入与交付卡一致的预览/下载/打开链路。
+    val openReplyLink: (String) -> Unit = remember(
+        uriHandler,
+        context,
+        downloadTasks,
+        onOpenDownloaded,
+    ) {
+        { target ->
+            when {
+                isExternalReplyLink(target) -> {
+                    runCatching { uriHandler.openUri(target) }.onFailure { err ->
+                        android.widget.Toast.makeText(
+                            context,
+                            "打开链接失败：${err.message ?: "请重试"}",
+                            android.widget.Toast.LENGTH_SHORT,
+                        ).show()
+                    }
+                }
+                isHostFileReplyLink(target) -> {
+                    val path = normalizeReplyFileTarget(target)
+                    val key = com.dsh.remote.download.presentedDownloadKey(path)
+                    if (downloadTasks[key]?.isFinished == true) {
+                        onOpenDownloaded(key)
+                    } else {
+                        previewPresented = DshDeliverables.PresentedFile(
+                            path = path,
+                            description = "回复中的文件 · 可下载到本地",
+                            seq = 0,
+                            index = 0,
+                        )
+                    }
+                }
+                else -> android.widget.Toast.makeText(
+                    context,
+                    "暂不支持打开该链接",
+                    android.widget.Toast.LENGTH_SHORT,
+                ).show()
+            }
+        }
     }
 
     if (isBotMode && activeRoom != null) {
@@ -376,7 +426,20 @@ private fun RemoteMessageListContent(
             onDeleteArtifact = onDeleteBotArtifact,
             downloadTasks = downloadTasks,
             onOpenDownloaded = onOpenDownloaded,
+            onLinkClick = openReplyLink,
         )
+        previewPresented?.let { file ->
+            val sheetKey = com.dsh.remote.download.presentedDownloadKey(file.path)
+            DeliverablePreviewSheet(
+                file = file,
+                loadContent = { p -> live.readDeliverableText(p) },
+                loadBytes = { p -> effectiveDownloadBytes(p) },
+                onDismiss = { previewPresented = null },
+                downloadTask = downloadTasks[sheetKey],
+                onStartDownload = onDownloadPresentedFile?.let { { it(file) } },
+                onOpenDownloaded = { onOpenDownloaded(sheetKey) },
+            )
+        }
         return
     }
 
@@ -399,79 +462,74 @@ private fun RemoteMessageListContent(
         BotModeCardDedup.dedupApprovals(approvals, singleChatBotApprovals)
     }
 
-    val flowEntries = remember(items, running, transcriptView, foldedReplies) {
-        DshChatModel.buildFlowEntries(items, running, transcriptView, foldedReplies)
-    }
-
     // ---- 倒置列表（索引 0 = 最新）----
-    // 数据源按「旧 → 新」拍平，喂给 LazyColumn 前反转一次，配合 reverseLayout = true：
-    // 索引 0 落在视口底边，LazyListState 初值 (0, 0) 就是「停在最新内容上」——
-    // 切会话不需要 scrollToItem、不需要补溢出像素、也不会先落在中段再被拖到底。
-    // 窗口化：只把最新的一段拍成行（分页懒加载的 UI 侧半边），滑到最旧端再扩窗 / 拉历史。
+    // 窗口必须前移到分组之前：旧实现先对全历史 buildFlowEntries，再裁 80 条，
+    // 绘制虽少，流式每帧的模型计算仍随会话长度线性增长。
     var windowSize by remember(live, activeSessionId) {
         mutableIntStateOf(ChatMessageWindowInitial)
     }
-    val windowedFlowEntries = remember(flowEntries, windowSize) {
-        val from = chatMessageWindowStart(flowEntries.size, windowSize)
-        if (from == 0) flowEntries else flowEntries.subList(from, flowEntries.size)
+    val rawWindowStart = remember(items, windowSize) {
+        DshChatModel.flowItemWindowStart(items, windowSize)
     }
-    val displayEntries = remember(windowedFlowEntries) { windowedFlowEntries.asReversed() }
+    val windowedItems = remember(items, rawWindowStart) {
+        if (rawWindowStart == 0) items else items.subList(rawWindowStart, items.size)
+    }
+    val expandedGroups = remember(live, activeSessionId, collapseTiming, transcriptView) { mutableStateMapOf<String, Boolean>() }
+    // 手动展开流程时也要恢复该轮的中间 Assistant 回复；按 turn 投影，兼容一轮多个过程组。
+    var expandedReplyTurns by remember(live, activeSessionId, collapseTiming, transcriptView) {
+        mutableStateOf<Set<Int>>(emptySet())
+    }
+    val flowEntries = remember(windowedItems, running, transcriptView, foldedReplies, collapseTiming, expandedReplyTurns) {
+        DshChatModel.buildFlowEntries(windowedItems, running, transcriptView, foldedReplies, collapseTiming, expandedReplyTurns)
+    }
+    val displayEntries = remember(flowEntries) { flowEntries.asReversed() }
 
-    // 每轮「最新那一行」的下标：展示序（新→旧）里第一次出现该轮的位置，
-    // 回复尾部的交付卡 / 引用图挂在它上面（视觉上就在这条回复下方）。
-    val tailEntryIdxByTurn = remember(displayEntries) {
-        val map = LinkedHashMap<Int, Int>()
-        displayEntries.forEachIndexed { idx, entry ->
-            val turn = when (entry) {
-                is DshChatModel.FlowEntry.UserRow -> entry.item.turn
-                is DshChatModel.FlowEntry.AssistantRow -> entry.item.turn
-                is DshChatModel.FlowEntry.ProcessGroup -> entry.turn
-                is DshChatModel.FlowEntry.RetryRow -> entry.item.turn
-                is DshChatModel.FlowEntry.CompactionRow -> entry.item.turn
-                is DshChatModel.FlowEntry.NoticeRow -> entry.item.turn
-            }
-            if (turn >= 1 && !map.containsKey(turn)) map[turn] = idx
+    // ---- 产物区跟随「本轮最终回答」----
+    //
+    // 交付卡 / 改动卡 / 引用图不再挂在会话最底部的一个独立条目上（那样与产生它的那条回答
+    // 脱节、还会跨轮次串在一起）。现在它们直接渲染在**本轮最终回答那一行内部、回答正文
+    // 之下**：谁的回复产出，就贴在哪条回复下面；天然只属于当前会话，不跨会话/跨轮次聚合。
+    //
+    // 注意倒置列表的条目内部排布是「先铺的子组件贴底」（LazyListMeasuredItem 对每个
+    // placeable 取 mainAxisLayoutSize - offset - size）。所以必须把「回答 + 产物」包进
+    // **一个根 Column**（对外只算一个 placeable），内部才按正常的自上而下顺序；若把产物
+    // 当成回答之外的第二个顶层子组件，它会被顶到回答上方。
+    //
+    // 引用图按「条目恒等」记忆：同一 ChatItem 实例只跑一次三条正则，避免每帧全量重扫掉帧。
+    val referencedImageMemo = remember(live, activeSessionId) { ReferencedImageMemo() }
+    // 哪些轮次「看起来」有引用图：只看 Assistant 条目的位图引用标记与两三个子串，
+    // 不做正则（真正的提取在上面的 memo 里按需做）。
+    val referenceImageTurns = remember(windowedItems) {
+        val out = HashSet<Int>()
+        for (item in windowedItems) {
+            if (item.kind != ChatTranscript.Kind.Assistant || item.turn < 1) continue
+            if (item.inlineImageRefs.isNotEmpty() || looksLikeImageAnswer(item.text)) out += item.turn
         }
-        map
+        out
     }
-    val turnReferencedImages = remember(flowEntries, deliverablesByTurn, changesSummaries) {
-        val assistantByTurn = LinkedHashMap<Int, MutableList<ChatTranscript.ChatItem>>()
-        for (entry in flowEntries) {
-            if (entry is DshChatModel.FlowEntry.AssistantRow && entry.item.turn >= 1) {
-                assistantByTurn.getOrPut(entry.item.turn) { mutableListOf() }.add(entry.item)
-            }
-        }
-        val allTurns = (assistantByTurn.keys + deliverablesByTurn.keys).distinct()
-        val result = HashMap<Int, List<TurnImageRef>>()
-        for (t in allTurns) {
-            val deliv = deliverablesByTurn[t]
-            val summary = deliv?.changesSeq?.let { changesSummaries[it] }
-            val imgs = extractTurnReferencedImages(
-                assistantItems = assistantByTurn[t].orEmpty(),
-                deliverables = deliv,
-                changesSummary = summary,
-            )
-            if (imgs.isNotEmpty()) {
-                result[t] = imgs
-            }
-        }
-        result
-    }
-    val latestTurn = remember(flowEntries) {
-        flowEntries.maxOfOrNull {
-            when (it) {
-                is DshChatModel.FlowEntry.UserRow -> it.item.turn
-                is DshChatModel.FlowEntry.AssistantRow -> it.item.turn
-                is DshChatModel.FlowEntry.ProcessGroup -> it.turn
-                else -> 0
-            }
-        } ?: 0
-    }
+    val latestTurn = remember(flowEntries) { DshChatModel.latestFlowTurn(flowEntries) }
     val entryKeys = remember(displayEntries) { uniqueKeysFor(displayEntries) { it.key } }
     val approvalKeys = remember(shownApprovals) { uniqueKeysFor(shownApprovals) { "approval#${it.eventId}" } }
     val cardKeys = remember(shownCards) { uniqueKeysFor(shownCards) { "card#${it.callId}#${it.phase}" } }
 
-    val expandedGroups = remember(live, activeSessionId) { mutableStateMapOf<String, Boolean>() }
+    // 每一轮「最终回答」那一行的 key：displayEntries 是「新→旧」，同一轮最先遇到的
+    // AssistantRow 就是该轮最终回答（也是视觉上最贴底、最靠后的一条）。产物卡只挂在这一条
+    // 回答下面，避免一轮里有多个 assistant 文本片段时重复挂载。
+    val finalAssistantEntryKeys = remember(displayEntries) {
+        val seenTurns = HashSet<Int>()
+        val keys = HashSet<String>()
+        for (entry in displayEntries) {
+            if (entry is DshChatModel.FlowEntry.AssistantRow) {
+                val turn = entry.item.turn
+                if (turn >= 1 && seenTurns.add(turn)) keys.add(entry.key)
+            }
+        }
+        keys
+    }
+
+    // 展开态缓存必须在「收起时机 / 展示档位」变化时重置：
+    // 旧实现只按会话重建，用户点开过某组后改设置，手动状态会一直覆盖 defaultOpen，
+    // 表现为「选中态变了但画面没变」。把这两项纳入 key 即可让改设置立即生效。
     val expandedTools = remember(live, activeSessionId) { mutableStateMapOf<String, Boolean>() }
     val density = androidx.compose.ui.platform.LocalDensity.current
     val bottomThresholdPx = remember(density) { with(density) { ChatBottomThresholdDp.roundToPx() } }
@@ -498,7 +556,7 @@ private fun RemoteMessageListContent(
     // 上滑到最旧端：先扩 UI 窗口（纯本地，不发网络），窗口已到底再静默翻页 session/page。
     // 倒置列表里「最旧端」就是索引最大的那一头，和正序列表的「顶部」是同一条物理边。
     var loadingOlder by remember(live, activeSessionId) { mutableStateOf(false) }
-    LaunchedEffect(listState, activeSessionId, displayEntries.size, windowSize, flowEntries.size) {
+    LaunchedEffect(listState, activeSessionId, displayEntries.size, windowSize, rawWindowStart) {
         snapshotFlow {
             val info = listState.layoutInfo
             val total = info.totalItemsCount
@@ -506,8 +564,8 @@ private fun RemoteMessageListContent(
             total > 5 && lastVisible >= total - 2
         }.collect { nearOldest ->
             if (!nearOldest || loadingOlder) return@collect
-            if (windowSize < flowEntries.size) {
-                windowSize = (windowSize + ChatMessageWindowStep).coerceAtMost(flowEntries.size)
+            if (rawWindowStart > 0) {
+                windowSize += ChatMessageWindowStep
                 delay(180)
             } else if (live.transcript.hasMoreHistory) {
                 loadingOlder = true
@@ -527,13 +585,6 @@ private fun RemoteMessageListContent(
     LaunchedEffect(activeSessionId) {
         autoFollow = true
         windowSize = ChatMessageWindowInitial
-    }
-
-    val lastOptKey = rawItems.lastOrNull()
-        ?.takeIf { it.optimistic && it.kind == ChatTranscript.Kind.User }
-        ?.localKey
-    LaunchedEffect(lastOptKey) {
-        if (lastOptKey != null) autoFollow = true
     }
 
     // 追踪主聊天视口当前停留的消息轮次与 seq，供右侧轨迹侧边栏打开时自动定位。
@@ -613,18 +664,44 @@ private fun RemoteMessageListContent(
         return
     }
 
+    // 交付文件下载入口：记住一次，列表每帧重组时不重新构造闭包（也免得 remember 里捕获一堆局部量）。
+    val downloadPresentedFile: (DshDeliverables.PresentedFile) -> Unit = remember(
+        context,
+        onDownloadPresentedFile,
+        effectiveDownloadBytes,
+        downloadTasks,
+    ) {
+        { file ->
+            val direct = onDownloadPresentedFile
+            if (direct != null) {
+                direct(file)
+            } else {
+                msgScope.launch {
+                    val res = effectiveDownloadBytes(file.path).fold(
+                        onSuccess = { bytes -> saveDeliverableToLocalDownloads(context, file.fileName, bytes) },
+                        onFailure = { Result.failure(it) },
+                    )
+                    res.onSuccess { saved ->
+                        android.widget.Toast.makeText(context, "已下载到本地：$saved", android.widget.Toast.LENGTH_SHORT).show()
+                    }.onFailure { err ->
+                        android.widget.Toast.makeText(context, "下载失败：${err.message ?: "请重试"}", android.widget.Toast.LENGTH_SHORT).show()
+                    }
+                }
+            }
+        }
+    }
+
     LazyColumn(
         modifier = modifier.padding(horizontal = 14.dp),
         state = listState,
         // 倒置：索引 0 = 最新，布局从底边开始。LazyListState 初值 (0, 0) 就在底部，
         // 切会话零定位；新内容插在索引 0、末条长高都从底边向上长，不产生任何滚动指令。
         reverseLayout = true,
-        // reverseLayout 下 layout 起点在底边：把「输入栏让位」放 top、「顶栏 + 形象预留」放 bottom，
-        // 视觉位置与正序时保持一致。
-        contentPadding = PaddingValues(
-            top = contentPadding.calculateBottomPadding(),
-            bottom = contentPadding.calculateTopPadding(),
-        ),
+        // reverseLayout 只反转条目顺序，不反转 PaddingValues 的物理边缘：
+        // top 仍是「最早消息上方」的形象预留，bottom 仍是「最新消息下方」的输入栏让位。
+        // 旧代码在这里把 top/bottom 交换了一次，导致顶部只分到输入栏高度（< 78dp 雾化带）、
+        // 底部却分到形象整段预留 —— 正是「最早消息被雾化遮住 + 最新底部留白过多」的根因。
+        contentPadding = transcriptPhysicalPadding(contentPadding),
     ) {
         if (running) {
             item(key = "dsh-running-status") {
@@ -677,20 +754,13 @@ private fun RemoteMessageListContent(
                 )
             }
         }
+        // 产物区不再作为列表尾部的独立条目：交付卡 / 改动卡 / 引用图已改为挂在「本轮最终
+        // 回答」那一行内部（见下方 AssistantRow 分支），谁的回复产出就贴在哪条回复下面。
         itemsIndexed(
             items = displayEntries,
             key = { idx, _ -> entryKeys[idx] },
             contentType = { _, entry -> entry::class.simpleName ?: "row" },
-        ) { idx, entry ->
-            // itemsIndexed 的 idx 是本块内部下标（0 = 最新一条），正好等于展示序下标
-            val entryTurn = when (entry) {
-                is DshChatModel.FlowEntry.UserRow -> entry.item.turn
-                is DshChatModel.FlowEntry.AssistantRow -> entry.item.turn
-                is DshChatModel.FlowEntry.ProcessGroup -> entry.turn
-                is DshChatModel.FlowEntry.RetryRow -> entry.item.turn
-                is DshChatModel.FlowEntry.CompactionRow -> entry.item.turn
-                is DshChatModel.FlowEntry.NoticeRow -> entry.item.turn
-            }
+        ) { _, entry ->
             when (entry) {
                 is DshChatModel.FlowEntry.UserRow -> {
                     UserBubble(
@@ -704,26 +774,101 @@ private fun RemoteMessageListContent(
                     Spacer(Modifier.height(10.dp))
                 }
                 is DshChatModel.FlowEntry.AssistantRow -> {
-                    AssistantReplyView(
-                        text = entry.item.text,
-                        streaming = entry.item.streaming,
-                        interrupted = entry.item.interrupted,
-                        assistantImages = entry.item.assistantImages,
-                        light = light,
-                        vaultRpc = vaultRpc,
-                    )
-                    Spacer(Modifier.height(10.dp))
+                    val turn = entry.item.turn
+                    val isFinalAssistantOfTurn = entry.key in finalAssistantEntryKeys
+                    val deliv = if (isFinalAssistantOfTurn) deliverablesByTurn[turn] else null
+                    val changesSummary = deliv?.changesSeq?.let { changesSummaries[it] }
+                    val hasArtifacts = isFinalAssistantOfTurn && (deliv != null || turn in referenceImageTurns)
+                    // 关键：回答正文 + 产物区必须包在同一个根 Column 里（对倒置列表只算一个
+                    // placeable），否则产物会被倒置排布顶到回答上方。Column 内部按正常上下顺序
+                    // 排：先回答正文，后产物卡 —— 即「产物在回复内容下边」。
+                    Column(Modifier.fillMaxWidth()) {
+                        AssistantReplyView(
+                            text = entry.item.text,
+                            streaming = entry.item.streaming,
+                            interrupted = entry.item.interrupted,
+                            assistantImages = entry.item.assistantImages,
+                            light = light,
+                            vaultRpc = vaultRpc,
+                            onLinkClick = openReplyLink,
+                        )
+                        if (hasArtifacts) {
+                            SessionArtifactsTail(
+                                deliverables = deliv,
+                                changesSummary = changesSummary,
+                                images = remember(turn, windowedItems, deliverablesByTurn, changesSummaries, referencedImageMemo) {
+                                    referencedImageMemo.refsForTurn(
+                                        items = windowedItems,
+                                        turn = turn,
+                                        deliverables = deliv,
+                                        changesSummary = changesSummary,
+                                    )
+                                },
+                                light = light,
+                                onOpenDiff = { seq, fileIdx, file -> previewDiffTarget = Triple(seq, fileIdx, file) },
+                                onPreviewPresented = { file -> previewPresented = file },
+                                onDownloadPresented = downloadPresentedFile,
+                                downloadTasks = downloadTasks,
+                                onOpenDownloaded = onOpenDownloaded,
+                                loadReferencedImageBytes = { src -> live.loadReferencedImageBytes(src) },
+                            )
+                        }
+                        Spacer(Modifier.height(10.dp))
+                    }
                 }
                 is DshChatModel.FlowEntry.ProcessGroup -> {
-                    val defaultOpen = transcriptView == "verbose" ||
-                        (collapseTiming == "next-input" && entry.turn > 0 && entry.turn == latestTurn)
+                    val isLatestTurn = entry.turn > 0 && entry.turn == latestTurn
+                    // 「收起后显示的回复」= 仅最终回答 且 时机=回答结束后：组刚结束就清掉流式期间
+                    // 的手动展开态，让它回到摘要；其它组合（全部回复 / next-input）保持不动。
+                    LaunchedEffect(entry.key, entry.closed, collapseTiming, transcriptView, isLatestTurn, running) {
+                        if (DshChatModel.TranscriptViewMode.shouldClearManualExpansionOnClose(foldedReplies, collapseTiming, entry.closed, isLatestTurn, running, transcriptView)) {
+                            expandedGroups.remove(entry.key)
+                        }
+                    }
+                    // 「工作步骤展示」四档的可见步数/详情策略在 DshProcessGroupRow 内落地，
+                    // 这里只负责默认展开态：未结束展示实时流程；结束后按显示模式与时机收起。
+                    val defaultOpen = DshChatModel.TranscriptViewMode.processGroupDefaultExpanded(
+                        view = transcriptView,
+                        foldedReplies = foldedReplies,
+                        collapseTiming = collapseTiming,
+                        groupClosed = entry.closed,
+                        isLatestTurn = isLatestTurn,
+                        running = running,
+                        memberCount = entry.members.size,
+                    )
                     val curExpanded = expandedGroups[entry.key] ?: defaultOpen
                     DshProcessGroupRow(
                         group = entry,
                         expanded = curExpanded,
-                        onToggle = { expandedGroups[entry.key] = !curExpanded },
+                        onToggle = {
+                            val nextExpanded = !curExpanded
+                            expandedGroups[entry.key] = nextExpanded
+                            expandedReplyTurns = when {
+                                entry.turn <= 0 -> expandedReplyTurns
+                                nextExpanded -> expandedReplyTurns + entry.turn
+                                else -> {
+                                    val anotherOpenGroup = flowEntries.any { candidate ->
+                                        candidate is DshChatModel.FlowEntry.ProcessGroup &&
+                                            candidate.turn == entry.turn && candidate.key != entry.key &&
+                                            expandedGroups[candidate.key] == true
+                                    }
+                                    if (anotherOpenGroup) expandedReplyTurns else expandedReplyTurns - entry.turn
+                                }
+                            }
+                        },
                         expandedTools = expandedTools,
                         light = light,
+                        view = transcriptView,
+                        // 收起只由显示模式、整轮状态和时机决定；回复保留项不参与流程开关。
+                        collapseToSummary = DshChatModel.TranscriptViewMode.collapsesToSummary(
+                            view = transcriptView,
+                            foldedReplies = foldedReplies,
+                            collapseTiming = collapseTiming,
+                            groupClosed = entry.closed,
+                            isLatestTurn = isLatestTurn,
+                            running = running,
+                            expanded = curExpanded,
+                        ),
                     )
                     Spacer(Modifier.height(4.dp))
                 }
@@ -740,79 +885,15 @@ private fun RemoteMessageListContent(
                     Spacer(Modifier.height(8.dp))
                 }
             }
-            val turnDeliv = if (entryTurn >= 1 && tailEntryIdxByTurn[entryTurn] == idx && (!running || entryTurn != latestTurn)) {
-                deliverablesByTurn[entryTurn]
-            } else null
-            if (turnDeliv != null) {
-                TurnDeliverablesTail(
-                    deliverables = turnDeliv,
-                    changesSummary = turnDeliv.changesSeq?.let { changesSummaries[it] },
-                    hostDesktop = hostDesktop,
-                    light = light,
-                    onOpenDiff = { seq, fileIdx, file ->
-                        previewDiffTarget = Triple(seq, fileIdx, file)
-                    },
-                    onPreviewPresented = { file -> previewPresented = file },
-                    onOpenPresentedOnHost = { file ->
-                        msgScope.launch {
-                            live.openPresentedFile(file.seq, file.index, file.path, action = "open")
-                        }
-                    },
-                    onDownloadPresented = { file ->
-                        if (onDownloadPresentedFile != null) {
-                            onDownloadPresentedFile.invoke(file)
-                        } else {
-                            msgScope.launch {
-                                val res = effectiveDownloadBytes(file.path).fold(
-                                    onSuccess = { bytes ->
-                                        saveDeliverableToLocalDownloads(context, file.fileName, bytes)
-                                    },
-                                    onFailure = { Result.failure(it) },
-                                )
-                                res.onSuccess { saved ->
-                                    android.widget.Toast.makeText(context, "已下载到本地：$saved", android.widget.Toast.LENGTH_SHORT).show()
-                                }.onFailure { err ->
-                                    android.widget.Toast.makeText(context, "下载失败：${err.message ?: "请重试"}", android.widget.Toast.LENGTH_SHORT).show()
-                                }
-                            }
-                        }
-                    },
-                    downloadTasks = downloadTasks,
-                    onOpenDownloaded = onOpenDownloaded,
-                )
-                Spacer(Modifier.height(8.dp))
-            }
-            val turnImages: List<TurnImageRef> = when {
-                entryTurn >= 1 && tailEntryIdxByTurn[entryTurn] == idx ->
-                    turnReferencedImages[entryTurn].orEmpty()
-                entryTurn <= 0 && entry is DshChatModel.FlowEntry.AssistantRow ->
-                    remember(entry.item.key, entry.item.text, entry.item.inlineImageRefs) {
-                        extractTurnReferencedImages(listOf(entry.item))
-                    }
-                else -> emptyList()
-            }
-            if (turnImages.isNotEmpty()) {
-                TurnStackedImageDeck(
-                    images = turnImages,
-                    light = light,
-                    loadBytes = { src -> live.loadReferencedImageBytes(src) },
-                )
-                Spacer(Modifier.height(8.dp))
-            }
         }
-
     }
 
     previewPresented?.let { file ->
         val sheetKey = com.dsh.remote.download.presentedDownloadKey(file.path)
         DeliverablePreviewSheet(
             file = file,
-            hostAvailable = hostDesktop?.available == true,
             loadContent = { p -> live.readDeliverableText(p) },
             loadBytes = { p -> effectiveDownloadBytes(p) },
-            onOpenOnHost = {
-                msgScope.launch { live.openPresentedFile(file.seq, file.index, file.path, action = "open") }
-            },
             onDismiss = { previewPresented = null },
             downloadTask = downloadTasks[sheetKey],
             onStartDownload = onDownloadPresentedFile?.let { { it(file) } },
@@ -1165,8 +1246,12 @@ private fun AssistantReplyView(
     assistantImages: Int,
     light: Boolean,
     vaultRpc: com.dsh.remote.net.DshRpc? = null,
+    onLinkClick: (String) -> Unit = {},
 ) {
-    val vaultCards = remember(text) { VaultClient.markersIn(text) }
+    // 流式期间不提取最终卡片；正文清洗内部有廉价标记预检，普通回复零正则。
+    val vaultCards = remember(text, streaming) {
+        if (streaming) emptyList() else VaultClient.markersIn(text)
+    }
     val bodyText = remember(text) { VaultClient.stripMarkers(text) }
     Column(
         Modifier
@@ -1178,7 +1263,7 @@ private fun AssistantReplyView(
                 StreamingPlainText(bodyText)
             } else {
                 SelectionContainer {
-                    MarkdownBlock(bodyText, streaming = false)
+                    MarkdownBlock(bodyText, streaming = false, onLinkClick = onLinkClick)
                 }
             }
         }
@@ -1597,7 +1682,8 @@ private fun StreamingPlainText(text: String) {
     // 每帧只重测「最后一个未完成段落」那一小段。否则一条 5k 字的回复会被 20fps 全量重排
     // （每字一帧 → 渲染泵 50ms 一次），长回复流式期间的主线程开销主要在这里。
     val split = remember(text) { streamingStablePrefix(text) }
-    val stable = text.substring(0, split)
+    // 同一段落内 split 不变时复用前缀 String，不再每个 50ms 帧复制整段历史文本。
+    val stable = remember(split) { text.substring(0, split) }
     val active = text.substring(split)
     Column(Modifier.fillMaxWidth()) {
         if (stable.isNotEmpty()) {
@@ -1628,11 +1714,68 @@ internal fun streamingStablePrefix(text: String): Int {
     return if (idx < 0) 0 else idx + 2
 }
 
+private val REPLY_URI_SCHEME = Regex("^[A-Za-z][A-Za-z0-9+.-]*:")
+
+/** HTTP 等由系统处理的链接；其它自定义 scheme 不冒充宿主机文件路径。 */
+internal fun isExternalReplyLink(target: String): Boolean {
+    val value = target.trim()
+    return value.startsWith("http://", ignoreCase = true) ||
+        value.startsWith("https://", ignoreCase = true) ||
+        value.startsWith("mailto:", ignoreCase = true) ||
+        value.startsWith("tel:", ignoreCase = true)
+}
+
+/** 回复里可由 DSH `workspaceFiles/read*` 读取的宿主机文件目标。 */
+internal fun isHostFileReplyLink(target: String): Boolean {
+    val value = target.trim()
+    if (value.isBlank() || value.startsWith("#")) return false
+    if (value.startsWith("file://", ignoreCase = true) ||
+        value.startsWith("dsh-resource://file/", ignoreCase = true)
+    ) return true
+    if (value.startsWith("/") || value.startsWith("~/") || value.startsWith("./") ||
+        value.startsWith("../") || value.startsWith("\\\\")
+    ) return true
+    if (value.length >= 3 && value[0].isLetter() && value[1] == ':' &&
+        (value[2] == '/' || value[2] == '\\')
+    ) return true
+    return !REPLY_URI_SCHEME.containsMatchIn(value)
+}
+
+/** 将 file/dsh-resource URI 统一为读取接口接受的路径，保留空格与中文。 */
+internal fun normalizeReplyFileTarget(target: String): String {
+    var value = target.trim()
+    if (value.startsWith('<') && value.endsWith('>') && value.length >= 2) {
+        value = value.substring(1, value.lastIndex)
+    }
+    when {
+        value.startsWith("dsh-resource://file/absolute/", ignoreCase = true) -> {
+            value = value.substring("dsh-resource://file/absolute/".length)
+            if (!value.startsWith("/") && !(value.length >= 2 && value[1] == ':')) value = "/$value"
+        }
+        value.startsWith("dsh-resource://file/session/", ignoreCase = true) -> {
+            val rest = value.substring("dsh-resource://file/session/".length)
+            val slash = rest.indexOf('/')
+            if (slash >= 0) value = rest.substring(slash + 1)
+        }
+        value.startsWith("file://", ignoreCase = true) -> {
+            value = value.substring("file://".length)
+            if (value.startsWith("localhost/")) value = value.substring("localhost".length)
+            if (value.length >= 3 && value[0] == '/' && value[1].isLetter() && value[2] == ':') {
+                value = value.substring(1)
+            }
+        }
+    }
+    if (value.contains('%')) {
+        value = runCatching { java.net.URLDecoder.decode(value, "UTF-8") }.getOrDefault(value)
+    }
+    return value.trim()
+}
+
 @Composable
-private fun MarkdownBlock(text: String, streaming: Boolean) {
+private fun MarkdownBlock(text: String, streaming: Boolean, onLinkClick: (String) -> Unit = {}) {
     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.Start) {
         Column(Modifier.fillMaxWidth()) {
-            MarkdownBody(text, streaming = streaming)
+            MarkdownBody(text, streaming = streaming, onLinkClick = onLinkClick)
             if (streaming) Text("▍", color = MaterialTheme.colorScheme.primary, fontSize = 15.sp)
         }
     }
@@ -1748,6 +1891,7 @@ private fun BotRoomTranscriptView(
     onDeleteArtifact: (artifactId: String, botId: String?) -> Unit = { _, _ -> },
     downloadTasks: Map<String, com.dsh.remote.download.DownloadTaskState> = emptyMap(),
     onOpenDownloaded: (String) -> Unit = {},
+    onLinkClick: (String) -> Unit = {},
 ) {
     val listState = androidx.compose.foundation.lazy.rememberLazyListState()
     var roomArtifactsOpen by remember(room.id) { mutableStateOf(false) }
@@ -1759,10 +1903,8 @@ private fun BotRoomTranscriptView(
     LazyColumn(
         state = listState,
         reverseLayout = true,
-        contentPadding = PaddingValues(
-            top = contentPadding.calculateBottomPadding(),
-            bottom = contentPadding.calculateTopPadding(),
-        ),
+        // 与单聊一致：倒置不交换物理边缘，top = 顶部形象预留，bottom = 输入栏让位。
+        contentPadding = transcriptPhysicalPadding(contentPadding),
         verticalArrangement = Arrangement.spacedBy(10.dp),
         modifier = modifier
             .fillMaxSize()
@@ -1891,7 +2033,7 @@ private fun BotRoomTranscriptView(
                                 Column {
                                     if (bodyText.isNotBlank()) {
                                         SelectionContainer {
-                                            MarkdownBody(md = bodyText)
+                                            MarkdownBody(md = bodyText, onLinkClick = onLinkClick)
                                         }
                                     }
                                     vaultCards.forEach { cardId ->
@@ -2221,5 +2363,122 @@ private fun BotQuestionSessionCard(
                 Text("提交回答", color = Color.White, fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp))
             }
         }
+    }
+}
+
+/**
+ * 回复里有没有图片引用标记（`![alt](…)` / `<img …>`）。
+ *
+ * 只做子串判断，不做正则：这个函数被每帧、每条助手回复调用，是「这一轮要不要挂引用图」的廉价筛。
+ * 真正的提取在 [ReferencedImageMemo] 里按条目恒等做一次。
+ */
+internal fun looksLikeImageAnswer(text: String): Boolean =
+    text.contains("![") || text.contains("<img", ignoreCase = true)
+
+/**
+ * 引用图缓存（配合「每轮产物区」）：同一 `ChatItem` 实例只跑一次三条正则。
+ *
+ * 之前是每帧把**全部历史**助手回复重扫一遍求 `turnReferencedImages`（流式时 20fps 触发），
+ * 长会话里就是稳定的掉帧来源。现在：
+ * - 助手文本按 `item === cached` 恒等判断，流式时只有正在写的那一条会重新提取；
+ * - 交付物（present / producedPaths）那部分按对象恒等单独缓存；
+ * - 只算「当前可见到、需要挂产物区的那些轮次」，历史轮次完全不碰。
+ */
+internal class ReferencedImageMemo {
+    private val byItem = LinkedHashMap<String, Pair<ChatTranscript.ChatItem, List<TurnImageRef>>>()
+    private var deliverablesKey: Any? = null
+    private var summaryKey: Any? = null
+    private var deliverablesRefs: List<TurnImageRef> = emptyList()
+
+    fun refsForTurn(
+        items: List<ChatTranscript.ChatItem>,
+        turn: Int,
+        deliverables: DshDeliverables.TurnDeliverables?,
+        changesSummary: DshDeliverables.ChangesSummary?,
+    ): List<TurnImageRef> {
+        if (deliverables !== deliverablesKey || changesSummary !== summaryKey) {
+            deliverablesKey = deliverables
+            summaryKey = changesSummary
+            deliverablesRefs = extractTurnReferencedImages(
+                assistantItems = emptyList(),
+                deliverables = deliverables,
+                changesSummary = changesSummary,
+            )
+        }
+        // 顺序：先回复正文里点到的图（用户读到的是这些），再本轮交付/产出里的图。
+        var merged: ArrayList<TurnImageRef>? = null
+        for (item in items) {
+            if (item.turn != turn || item.kind != ChatTranscript.Kind.Assistant) continue
+            val cached = byItem[item.key]
+            val refs = if (cached != null && cached.first === item) {
+                cached.second
+            } else {
+                extractTurnReferencedImages(listOf(item)).also { byItem[item.key] = item to it }
+            }
+            if (refs.isEmpty()) continue
+            val target = merged ?: ArrayList<TurnImageRef>().also { merged = it }
+            target.addAll(refs)
+        }
+        if (deliverablesRefs.isNotEmpty()) {
+            val target = merged ?: ArrayList<TurnImageRef>().also { merged = it }
+            target.addAll(deliverablesRefs)
+        }
+        val out = merged ?: return emptyList()
+        return if (out.size <= 1) out else out.distinctBy { it.source }
+    }
+
+    /** 换会话 / 关闭会话时把引用放掉，别让旧会话的字符串一直挂在缓存里。 */
+    fun clear() {
+        byItem.clear()
+        deliverablesRefs = emptyList()
+        deliverablesKey = null
+        summaryKey = null
+    }
+}
+
+/**
+ * 本轮产物区：这一轮「最终回答」的交付卡 + 改动卡 + 引用图，直接贴在回答正文之下。
+ *
+ * 由 [AssistantRow][DshChatModel.FlowEntry.AssistantRow] 分支在本行内部渲染，不是列表尾部
+ * 的独立条目 —— 谁的回复产出就贴在哪条回复下面，只属于当前会话、不跨轮次聚合。
+ *
+ * 渲染时调用方已把「回答 + 本区」包在同一个根 `Column` 里，因此这里再套一层 Column 也只是
+ * 正常的自上而下顺序，不受倒置列表的条目内排布影响。
+ */
+@Composable
+private fun SessionArtifactsTail(
+    deliverables: DshDeliverables.TurnDeliverables?,
+    changesSummary: DshDeliverables.ChangesSummary?,
+    images: List<TurnImageRef>,
+    light: Boolean,
+    onOpenDiff: (seq: Int, fileIdx: Int, file: DshDeliverables.ChangedFile) -> Unit,
+    onPreviewPresented: (DshDeliverables.PresentedFile) -> Unit,
+    onDownloadPresented: (DshDeliverables.PresentedFile) -> Unit,
+    downloadTasks: Map<String, com.dsh.remote.download.DownloadTaskState>,
+    onOpenDownloaded: (String) -> Unit,
+    loadReferencedImageBytes: suspend (String) -> Result<ByteArray>,
+) {
+    if (deliverables == null && images.isEmpty()) return
+    Column(modifier = Modifier.fillMaxWidth()) {
+        if (deliverables != null) {
+            TurnDeliverablesTail(
+                deliverables = deliverables,
+                changesSummary = changesSummary,
+                light = light,
+                onOpenDiff = onOpenDiff,
+                onPreviewPresented = onPreviewPresented,
+                onDownloadPresented = onDownloadPresented,
+                downloadTasks = downloadTasks,
+                onOpenDownloaded = onOpenDownloaded,
+            )
+        }
+        if (images.isNotEmpty()) {
+            TurnStackedImageDeck(
+                images = images,
+                light = light,
+                loadBytes = loadReferencedImageBytes,
+            )
+        }
+        Spacer(Modifier.height(8.dp))
     }
 }

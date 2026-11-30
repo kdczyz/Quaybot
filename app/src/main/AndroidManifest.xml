@@ -8,6 +8,8 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_REMOTE_MESSAGING" />
     <!-- 扫码添加主机：相机为可选能力，无相机时可改用相册导入图片识别 -->
     <uses-permission android:name="android.permission.CAMERA" />
+    <!-- 已下载 APK 点「打开」时，允许调起系统软件包安装器并走 Android 8+ 的按来源授权。 -->
+    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
     <uses-feature
         android:name="android.hardware.camera"
         android:required="false" />
@@ -22,11 +24,14 @@
         android:networkSecurityConfig="@xml/network_security_config"
         tools:targetApi="34">
 
+        <!-- 自己处理深浅色（uiMode）配置变化：系统切换深/浅色时不再销毁重建 Activity，
+             否则正在运行的 WebSocket/SSH 会话与整棵 Compose 树会被拆掉重来（表现为闪退/闪一下）。
+             Compose 会通过 LocalConfiguration 就近重组，并跟随系统深浅色实时换肤。 -->
         <activity
             android:name=".ui.MainActivity"
             android:exported="true"
             android:launchMode="singleTop"
-            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|uiMode"
             android:windowSoftInputMode="adjustResize">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />

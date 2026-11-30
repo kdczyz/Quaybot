@@ -13,6 +13,7 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.dsh.remote.SshKeyStore
 import com.dsh.remote.download.DownloadFormat
+import com.dsh.remote.download.DownloadHistoryStore
 import com.dsh.remote.download.DownloadPhase
 import com.dsh.remote.download.DownloadPreferences
 import com.dsh.remote.download.DownloadPrefsStore
@@ -1292,23 +1293,35 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
     var uiPrefs by mutableStateOf(loadSavedUiPrefs())
         private set
 
-    private fun loadSavedUiPrefs() = DshSettingsSnapshot.UiPreferences(
-        appearance = prefs.getString("ui_appearance", "light") ?: "light",
-        fontSize = prefs.getInt("ui_font_size", 14).coerceIn(10, 22),
-        codeFontSize = prefs.getInt("ui_code_font_size", 12).coerceIn(10, 20),
-        terminalFontSize = prefs.getInt("ui_terminal_font_size", 13).coerceIn(10, 20),
-        textFontFamily = prefs.getString("ui_text_font_family", "").orEmpty(),
-        transcriptView = prefs.getString("ui_transcript_view", "detailed") ?: "detailed",
-        collapseTiming = prefs.getString("ui_collapse_timing", "completion") ?: "completion",
-        foldedReplies = prefs.getString("ui_folded_replies", "all") ?: "all",
-        performanceUsage = prefs.getString("ui_perf_usage", "detailed") ?: "detailed",
-        showCodeView = prefs.getBoolean("ui_show_code_view", true),
-        busyEnter = prefs.getString("ui_busy_enter", "queue") ?: "queue",
-        defaultPermission = prefs.getString("ui_default_perm", "workspace-write") ?: "workspace-write",
-        language = prefs.getString("ui_language", "zh") ?: "zh",
-        uploadSessionLog = prefs.getBoolean("ui_upload_session_log", false),
-        defaultPreset = prefs.getString("ui_default_preset", "standard") ?: "standard",
-    )
+    private fun loadSavedUiPrefs(): DshSettingsSnapshot.UiPreferences {
+        // 0.1.9 及更早把「浅色」当成默认值写进本地，老用户因此永远跟不上系统深浅色。
+        // 这里一次性迁移（只动「没存过」或「还是默认浅色」的存量值），迁移标记保证只做一次。
+        if (!prefs.getBoolean("ui_appearance_migrated_system_v1", false)) {
+            val migrated = DshSettingsSnapshot.migrateLegacyAppearance(prefs.getString("ui_appearance", null))
+            prefs.edit()
+                .putString("ui_appearance", migrated)
+                .putBoolean("ui_appearance_migrated_system_v1", true)
+                .apply()
+        }
+        return DshSettingsSnapshot.UiPreferences(
+            // 外观默认跟随系统：新装/未设置时手机切深浅色，App 就应该跟着变。
+            appearance = DshSettingsSnapshot.normalizeAppearance(prefs.getString("ui_appearance", null)),
+            fontSize = prefs.getInt("ui_font_size", 14).coerceIn(10, 22),
+            codeFontSize = prefs.getInt("ui_code_font_size", 12).coerceIn(10, 20),
+            terminalFontSize = prefs.getInt("ui_terminal_font_size", 13).coerceIn(10, 20),
+            textFontFamily = prefs.getString("ui_text_font_family", "").orEmpty(),
+            transcriptView = prefs.getString("ui_transcript_view", "detailed") ?: "detailed",
+            collapseTiming = prefs.getString("ui_collapse_timing", "completion") ?: "completion",
+            foldedReplies = prefs.getString("ui_folded_replies", "all") ?: "all",
+            performanceUsage = prefs.getString("ui_perf_usage", "detailed") ?: "detailed",
+            showCodeView = prefs.getBoolean("ui_show_code_view", true),
+            busyEnter = prefs.getString("ui_busy_enter", "queue") ?: "queue",
+            defaultPermission = prefs.getString("ui_default_perm", "workspace-write") ?: "workspace-write",
+            language = prefs.getString("ui_language", "zh") ?: "zh",
+            uploadSessionLog = prefs.getBoolean("ui_upload_session_log", false),
+            defaultPreset = prefs.getString("ui_default_preset", "standard") ?: "standard",
+        )
+    }
 
     private fun saveUiPrefsLocal(p: DshSettingsSnapshot.UiPreferences) {
         uiPrefs = p
@@ -1335,10 +1348,26 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
         val server = DshSettingsSnapshot.extractUiPreferences(parsed)
         val themeVal = parsed.find("ui-theme")?.value
         val hasThemeNs = themeVal != null
+        // 外观单独走合并策略：DSH 服务端会把 ui-theme.preference 反复广播回来（设置变更回声），
+        // 之前直接以服务端为准，导致本机选了「跟随系统」又被旧值改回浅色/深色 —— 表现就是
+        // 「用着 App 时系统深浅色切不动」。现在只有服务端值真的变了（桌面端改过）才采纳。
+        val serverAppearance = if (hasThemeNs && themeVal.containsKey("preference")) {
+            server.appearance
+        } else {
+            null
+        }
+        val appearance = DshSettingsSnapshot.mergeAppearance(
+            localAppearance = uiPrefs.appearance,
+            serverAppearance = serverAppearance,
+            lastServerSeen = prefs.getString("ui_appearance_server_seen", null),
+        )
+        if (serverAppearance != null &&
+            serverAppearance != prefs.getString("ui_appearance_server_seen", null)
+        ) {
+            prefs.edit().putString("ui_appearance_server_seen", serverAppearance).apply()
+        }
         val merged = server.copy(
-            appearance = if (hasThemeNs && themeVal.containsKey("preference")) {
-                server.appearance
-            } else uiPrefs.appearance,
+            appearance = appearance,
             fontSize = if (hasThemeNs && themeVal.containsKey("fontSize")) {
                 server.fontSize
             } else uiPrefs.fontSize,
@@ -1371,7 +1400,7 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
         val key = path.singleOrNull() ?: return
         val next = when (ns) {
             "ui-theme" -> when (key) {
-                "preference" -> strVal?.let { p.copy(appearance = it) } ?: p
+                "preference" -> strVal?.let { p.copy(appearance = DshSettingsSnapshot.normalizeAppearance(it)) } ?: p
                 "fontSize" -> intVal?.let { p.copy(fontSize = it.coerceIn(10, 22)) } ?: p
                 "codeFontSize" -> intVal?.let { p.copy(codeFontSize = it.coerceIn(10, 20)) } ?: p
                 "terminalFontSize" -> intVal?.let { p.copy(terminalFontSize = it.coerceIn(10, 20)) } ?: p
@@ -2058,6 +2087,7 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
                     if (status == "credential-stored") {
                         val (profile, balance) = live.fetchAccountDetails()
                         dshAccount = DshAccountSnapshot.parse(st, profile, balance)
+                        live.stopAccountRelay()
                         accountAuthBusy = false
                         accountAuthStatus = null
                         actionMessage = "DeepSeek 账号已登录"
@@ -2067,6 +2097,7 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
                     val attempt = live.parseAccountAttempt(st)
                     val phase = attempt?.phase.orEmpty()
                     if (phase in setOf("failed", "error", "cancelled", "expired")) {
+                        live.stopAccountRelay()
                         accountAuthBusy = false
                         accountAuthStatus = null
                         actionMessage = attempt?.error?.takeIf { it.isNotBlank() } ?: "授权登录未完成"
@@ -2074,6 +2105,7 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
                         return@launch
                     }
                 }
+                live.stopAccountRelay()
                 accountAuthBusy = false
                 accountAuthStatus = null
                 actionMessage = "授权等待超时，请重试"
@@ -2083,11 +2115,13 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
                     val st = live.fetchAccountState()
                     val (profile, balance) = live.fetchAccountDetails()
                     dshAccount = DshAccountSnapshot.parse(st, profile, balance)
+                    live.stopAccountRelay()
                     accountAuthBusy = false
                     accountAuthStatus = null
                     actionMessage = "DeepSeek 账号已登录"
                     actionUndo = null
                 } else {
+                    live.stopAccountRelay()
                     accountAuthBusy = false
                     accountAuthStatus = null
                     actionMessage = "发起登录失败：${e.message ?: "未知错误"}"
@@ -2106,6 +2140,7 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
         val live = activeLive ?: return
         viewModelScope.launch(kotlinx.coroutines.Dispatchers.IO) {
             live.cancelAccountLogin()
+            live.stopAccountRelay()
         }
     }
 
@@ -2937,6 +2972,16 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     /** 发送复刻输入栏消息或斜杠指令（支持图片/文件附件、`/` 命令分派与本次排队/插话模式覆写）。 */
+    /**
+     * 失败提示要带上本次 attempt 的 requestId。
+     *
+     * 只有带着它，[LiveSession.notifySendFailed] 才能判断“这条其实已经落地”——
+     * 否则 RPC 报错（超时 / 会话已切换）但 Host 已经收下的消息，会在真实气泡下面
+     * 再挂一条「⚠ 发送失败」，用户据此重发就真的发出两条。
+     */
+    private fun requestIdOf(e: Throwable): String =
+        (e as? LiveSession.SendAttemptFailed)?.requestId.orEmpty()
+
     fun sendComposerInput(
         rawText: String,
         onPickFile: () -> Unit,
@@ -3008,7 +3053,7 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
                         runCatching { live.prompt(fresh.line, images, files, modeOverride = modeOverride) }
                             .onFailure { e ->
                                 android.util.Log.e("DshPrompt", "prompt failed", e)
-                                live.notifySendFailed(fresh.line, images, e.message ?: e.javaClass.simpleName, files)
+                                live.notifySendFailed(fresh.line, images, e.message ?: e.javaClass.simpleName, files, requestIdOf(e))
                             }
                     }
                 }
@@ -3040,7 +3085,7 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
                 runCatching { live.prompt(line, images, files, modeOverride = modeOverride) }
                     .onFailure { e ->
                         android.util.Log.e("DshPrompt", "prompt failed", e)
-                        live.notifySendFailed(line, images, e.message ?: e.javaClass.simpleName, files)
+                        live.notifySendFailed(line, images, e.message ?: e.javaClass.simpleName, files, requestIdOf(e))
                     }
             }
             return true
@@ -3052,7 +3097,7 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
             runCatching { live.prompt(trimmed, images, files, modeOverride = modeOverride) }
                 .onFailure { e ->
                     android.util.Log.e("DshPrompt", "prompt failed", e)
-                    live.notifySendFailed(trimmed, images, e.message ?: e.javaClass.simpleName, files)
+                    live.notifySendFailed(trimmed, images, e.message ?: e.javaClass.simpleName, files, requestIdOf(e))
                 }
         }
         return true
@@ -3109,7 +3154,7 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
                 .onFailure { e ->
                     android.util.Log.e("DshPrompt", "prompt failed", e)
                     // 发送失败 → 聊天流里可见的错误提示 + 保留原文供重发
-                    live.notifySendFailed(text, images, e.message ?: e.javaClass.simpleName)
+                    live.notifySendFailed(text, images, e.message ?: e.javaClass.simpleName, requestId = requestIdOf(e))
                 }
         }
     }
@@ -4526,10 +4571,10 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
         private set
 
     /**
-     * 进行中与刚完成的下载任务表：key = `artifact:<id>` / `bundle` / `presented:<path>`。
-     * UI（产物面板、交付卡、预览抽屉）与通知共用这一份状态。
+     * 进行中与已完成的下载任务表：key = `artifact:<id>` / `bundle` / `presented:<path>`。
+     * 完成态初始化时从本地索引恢复，切会话、页面重建或进程重启后仍保留「已保存 / 打开」。
      */
-    var downloadTasks by mutableStateOf<Map<String, DownloadTaskState>>(emptyMap())
+    var downloadTasks by mutableStateOf<Map<String, DownloadTaskState>>(DownloadHistoryStore.load(app))
         private set
 
     fun updateDownloadPrefs(transform: (DownloadPreferences) -> DownloadPreferences) {
@@ -4576,10 +4621,19 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
 
     /** 打开已下载好的产物（下载完成后的「打开」按钮与完成通知共用）。 */
     fun openDownloadedFile(key: String) {
-        val task = downloadTasks[key] ?: return
+        val task = downloadTasks[key]
+        if (task == null) {
+            actionMessage = "找不到这条下载记录，请重新下载"
+            actionUndo = null
+            return
+        }
         val saved = task.saved
         if (saved == null) {
-            actionMessage = "文件还未下载完成"
+            actionMessage = if (task.isFailed) {
+                "这条文件的下载失败了，请重新下载"
+            } else {
+                "文件还未下载完成"
+            }
             actionUndo = null
             return
         }
@@ -4605,16 +4659,9 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
         val app = getApplication<Application>()
         val safeName = fileName.ifBlank { "artifact.bin" }
         botArtifactBusyId = busyId
-        // 状态表只保留进行中的任务与最近几条完成态，避免长期使用后无限增长
-        val retained = downloadTasks.entries
-            .filter { it.value.isRunning }
-            .associate { it.key to it.value }
-        val recentDone = downloadTasks.entries
-            .filter { !it.value.isRunning && it.key != key }
-            .sortedByDescending { it.value.startedAt }
-            .take(6)
-            .associate { it.key to it.value }
-        downloadTasks = retained + recentDone + (key to DownloadTaskState(key = key, fileName = safeName))
+        // 新任务只覆盖同 key 的旧状态；其它完成记录继续保留并持久化。
+        // 旧逻辑每下载一个文件就只留最近 6 条完成态，会让仍在本地的文件重新显示成未下载。
+        downloadTasks = downloadTasks + (key to DownloadTaskState(key = key, fileName = safeName))
         DshNotificationManager.postDownloadProgress(app, key, safeName, 0L, 0L)
 
         viewModelScope.launch(Dispatchers.IO) {
@@ -4669,16 +4716,16 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
                 botArtifactBusyId = null
                 saveResult.onSuccess { (saved, dl) ->
                     val cur = downloadTasks[key]
-                    downloadTasks = downloadTasks + (
-                        key to (cur ?: DownloadTaskState(key, saved.fileName)).copy(
-                            fileName = saved.fileName,
-                            phase = DownloadPhase.DONE,
-                            bytesReceived = saved.sizeBytes,
-                            bytesTotal = saved.sizeBytes,
-                            saved = saved,
-                            error = null,
-                        )
-                        )
+                    val completed = (cur ?: DownloadTaskState(key, saved.fileName)).copy(
+                        fileName = saved.fileName,
+                        phase = DownloadPhase.DONE,
+                        bytesReceived = saved.sizeBytes,
+                        bytesTotal = saved.sizeBytes,
+                        saved = saved,
+                        error = null,
+                    )
+                    DownloadHistoryStore.save(app, completed)
+                    downloadTasks = downloadTasks + (key to completed)
                     DshNotificationManager.postDownloadComplete(app, key, saved)
                     val size = DownloadFormat.formatBytes(saved.sizeBytes)
                     actionMessage = buildString {

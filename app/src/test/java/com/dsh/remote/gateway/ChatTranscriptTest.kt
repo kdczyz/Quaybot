@@ -302,6 +302,18 @@ class ChatTranscriptTest {
     }
 
     @Test
+    fun `stream text deltas do not invalidate durable sidebar revision`() {
+        val t = ChatTranscript()
+        val initial = t.durableVersion.value
+        t.applyStreamStarted("att1", turn = 1, step = 0)
+        t.applyChunk("att1", 0, ChatTranscript.StreamChunk("text-delta", blockIndex = 0, text = "hello"))
+        assertEquals(initial, t.durableVersion.value)
+
+        t.applyEvent(ev(1, "assistant/message", """{"turn":1,"step":0,"message":{"content":[{"type":"text","text":"hello"}]}}"""))
+        assertEquals(initial + 1, t.durableVersion.value)
+    }
+
+    @Test
     fun `concurrent mutations and reads do not throw ConcurrentModificationException`() {
         val t = ChatTranscript()
         val errors = java.util.concurrent.CopyOnWriteArrayList<Throwable>()

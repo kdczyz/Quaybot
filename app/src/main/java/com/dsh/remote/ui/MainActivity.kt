@@ -2,6 +2,7 @@ package com.dsh.remote.ui
 
 import android.Manifest
 import android.content.Intent
+import android.content.res.Configuration
 import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
@@ -19,10 +20,12 @@ import androidx.compose.ui.node.DelegatableNode
 import androidx.compose.ui.node.DrawModifierNode
 import androidx.compose.ui.Modifier
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
+import androidx.core.view.WindowCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.ViewModelProvider
@@ -108,14 +111,26 @@ class MainActivity : ComponentActivity() {
         // 处理通过点击系统通知冷启动进入指定会话
         vm.handleNotificationIntent(intent)
 
+        // 主题预置：在进入组合之前先算好全局调色板。
+        // 组合函数体里绝不能写 Compose 状态（DshTheme.palette 是全局 snapshot state），
+        // 否则系统深色/浅色切换触发重组时会出现「组合期状态被并发修改」，表现为 App 闪退。
+        DshTheme.apply(vm.uiPrefs, isSystemDarkNow())
+
         setContent {
+            // 跟随系统：uiMode 已声明在 AndroidManifest 的 configChanges 中，
+            // 系统切深浅色时 Activity 不重建（不再闪一下/闪退），Compose 通过 LocalConfiguration
+            // 感知配置变化就地重组，本行随即可拿到新的系统深色状态。
             val sysDark = isSystemInDarkTheme()
             val prefs = vm.uiPrefs
-            DshTheme.apply(prefs, sysDark)
-            LaunchedEffect(prefs, sysDark) {
-                DshTheme.apply(prefs, sysDark)
-            }
-            val colorScheme = if (DshTheme.isLight) lightColorScheme() else darkColorScheme()
+            // 组合提交后再把调色板写回全局状态：BgBlack / TextWhite / SurfaceWhite 等颜色读取点
+            // 下一帧统一换色，既有确定顺序，也不会在组合期改状态（组合期写状态正是闪退的根因）。
+            SideEffect { DshTheme.apply(prefs, sysDark) }
+            // MaterialTheme 与自绘颜色都只读这一份全局调色板，换肤因此是一次原子翻转，
+            // 不会出现「背景已变深、文字还是浅色」的中间帧。
+            val palette = DshTheme.palette
+            // 系统栏图标（时间/电量/手势条）跟着界面深浅色走：深色界面用亮图标，浅色用暗图标。
+            LaunchedEffect(palette.isLight) { applySystemBarAppearance(palette.isLight) }
+            val colorScheme = if (palette.isLight) lightColorScheme() else darkColorScheme()
             MaterialTheme(colorScheme = colorScheme) {
                 // 全局取消灰色点击涟漪反馈：切换主机、按钮、列表等所有可点击组件统一无 ripple。
                 // 自实现空 Indication：不绘制任何按压效果，覆盖 Material3 默认的灰块涟漪。
@@ -125,6 +140,22 @@ class MainActivity : ComponentActivity() {
                     }
                 }
             }
+        }
+    }
+
+    /** 非组合环境（onCreate 预置主题）读取系统深色状态：uiMode 的 night 位。 */
+    private fun isSystemDarkNow(): Boolean =
+        (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES
+
+    /**
+     * 统一设置系统栏图标的明暗（edge-to-edge 下状态栏/导航栏背景透明，只由图标颜色表达深浅）。
+     * 深浅色切换不再重建 Activity，所以这里必须在每次界面变色时主动同步一次。
+     */
+    private fun applySystemBarAppearance(light: Boolean) {
+        runCatching {
+            val controller = WindowCompat.getInsetsController(window, window.decorView)
+            controller.isAppearanceLightStatusBars = light
+            controller.isAppearanceLightNavigationBars = light
         }
     }
 

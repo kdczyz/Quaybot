@@ -1,5 +1,7 @@
 package com.dsh.remote.ui.screens.chat
 
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.ui.unit.dp
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -102,5 +104,54 @@ class ChatScrollBottomTest {
         assertEquals(idle - 800, keyboard)
         // 斜杠菜单弹出把整摞输入栏撑高多少，箭头就再上抬多少（始终压在菜单上方）
         assertEquals(idle - 140, slashMenu)
+    }
+
+    // ---- 倒置列表的物理上下边距与键盘视口 ----
+
+    @Test
+    fun reverseListKeepsVisualTopAndBottomPadding() {
+        val padding = transcriptPhysicalPadding(PaddingValues(top = 200.dp, bottom = 84.dp))
+        // 倒置只改变消息顺序，不改变物理边缘：最早消息上方仍是 200dp，最新下方仍是 84dp。
+        assertEquals(200.dp, padding.calculateTopPadding())
+        assertEquals(84.dp, padding.calculateBottomPadding())
+    }
+
+    @Test
+    fun topContentStartsBelowTheWholeTopVeil() {
+        assertEquals(200.dp, ChatContentTopPadding)
+        // 顶部雾化带压缩到原高度的一半（156dp → 78dp）后，最早消息仍必须完整落在雾化带下方。
+        assertEquals(78.dp, ChatTopFadeHeightDp)
+        assertTrue(ChatContentTopPadding > ChatTopFadeHeightDp)
+    }
+
+    @Test
+    fun transcriptBottomPaddingTracksTheInputBar() {
+        // 输入栏动画每帧长高，底部留白必须同帧同步，会话内容才随输入框一起上移不被盖住。
+        val collapsed = chatBottomContentPaddingPx(0, 100, 120, 16)
+        val expanded = chatBottomContentPaddingPx(0, 100, 240, 16)
+        assertEquals(expanded - collapsed, 120)
+        assertEquals(236, collapsed)
+    }
+
+    @Test
+    fun keyboardLiftsTranscriptByTheSameDistanceAsTheInputBar() {
+        // 输入栏底部偏移从 -100 变为 -800（上移 700px），列表底部留白也必须 +700px。
+        val idle = chatBottomContentPaddingPx(100, 100, 120, 16)
+        val keyboard = chatBottomContentPaddingPx(800, 100, 120, 16)
+        assertEquals(idle + 700, keyboard)
+    }
+
+    @Test
+    fun sidebarAndSmallImeDoNotDoubleCountTheNavigationBar() {
+        // 键盘比导航栏矮（尚未覆盖）时取导航栏高度，不重复叠加。
+        assertEquals(
+            chatBottomContentPaddingPx(100, 100, 120, 16),
+            chatBottomContentPaddingPx(80, 100, 120, 16),
+        )
+        // 侧边栏激活时忽略键盘高度：侧栏搜索框弹键盘不会误抬主会话页。
+        assertEquals(
+            chatBottomContentPaddingPx(100, 100, 120, 16),
+            chatBottomContentPaddingPx(800, 100, 120, 16, ignoreIme = true),
+        )
     }
 }

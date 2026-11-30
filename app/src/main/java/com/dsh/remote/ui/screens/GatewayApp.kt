@@ -61,7 +61,7 @@ import com.dsh.remote.ui.screens.chat.BgBlack
 import com.dsh.remote.ui.screens.chat.BorderLight
 import com.dsh.remote.ui.screens.chat.BotAvatarPrefs
 import com.dsh.remote.ui.screens.chat.effectiveAvatarPrefs
-import com.dsh.remote.ui.screens.chat.BotAvatarModuleReservedHeight
+import com.dsh.remote.ui.screens.chat.ChatContentTopPadding
 import com.dsh.remote.ui.screens.chat.BotAvatarSignals
 import com.dsh.remote.ui.screens.chat.BotSettingsScreen
 import com.dsh.remote.ui.screens.chat.BotVirtualScreenSidebar
@@ -883,16 +883,22 @@ fun GatewayApp(vm: GatewayViewModel = viewModel()) {
             },
             rightSidebarContent = {
                 val usage by live.usageFlow.collectAsState()
-                val traceItemsList by live.itemsFlow.collectAsState()
+                val traceRevision by live.transcript.durableVersion.collectAsState()
                 val sidebarMoving = LocalSidebarMoving.current
                 var traceEvents by remember(live, sessionId) {
                     mutableStateOf<List<com.dsh.remote.gateway.ChatTranscript.Event>>(emptyList())
                 }
-                LaunchedEffect(traceItemsList, sessionId, sidebarMoving) {
+                var traceItemsList by remember(live, sessionId) {
+                    mutableStateOf<List<com.dsh.remote.gateway.ChatTranscript.ChatItem>>(emptyList())
+                }
+                // 纯 assistant-stream 文本 delta 不增加 durableVersion：右侧栏打开时也不复制全量原始日志。
+                LaunchedEffect(traceRevision, sessionId, sidebarMoving) {
                     if (sidebarMoving && traceEvents.isNotEmpty()) return@LaunchedEffect
-                    traceEvents = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
-                        live.rawEventsSnapshot()
+                    val snapshot = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
+                        live.rawEventsSnapshot() to live.itemsFlow.value
                     }
+                    traceEvents = snapshot.first
+                    traceItemsList = snapshot.second
                 }
                 val fetchGatewayStats = remember(vm, live) {
                     suspend { vm.fetchGatewaySystemStats() }
@@ -1070,7 +1076,7 @@ fun GatewayApp(vm: GatewayViewModel = viewModel()) {
                 live = live,
                 listState = listState,
                 modifier = Modifier.fillMaxSize(),
-                contentPadding = PaddingValues(top = 88.dp + BotAvatarModuleReservedHeight, bottom = bottomPadding),
+                contentPadding = PaddingValues(top = ChatContentTopPadding, bottom = bottomPadding),
                 light = com.dsh.remote.ui.screens.chat.DshTheme.isLight,
                 cards = cards,
                 todos = todos,

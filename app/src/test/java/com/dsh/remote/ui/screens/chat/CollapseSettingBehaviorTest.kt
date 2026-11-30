@@ -1,0 +1,213 @@
+package com.dsh.remote.ui.screens.chat
+
+import com.dsh.remote.gateway.ChatTranscript.ChatItem
+import com.dsh.remote.gateway.ChatTranscript.Kind
+import com.dsh.remote.gateway.ChatTranscript.ToolInfo
+import com.dsh.remote.gateway.ChatTranscript.ToolStatus
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+/**
+ * 「工作步骤收起时机 / 收起后显示的回复」两项设置的渲染行为验证。
+ *
+ * 用真实会话结构（一轮 = user + 多步工具 + 多条助手回复 + 最终回答）验证：
+ * - foldedReplies=final 是否真的只保留最后一条助手回复；
+ * - collapseTiming 决定当前轮默认展开还是收起时，group 的 turn 是否可靠。
+ */
+class CollapseSettingBehaviorTest {
+
+    private fun conversation(): List<ChatItem> = listOf(
+        ChatItem(Kind.User, 1, "u1", text = "帮我查文件", turn = 1),
+        ChatItem(Kind.Thinking, 2, "th1", text = "先看看目录", turn = 1),
+        ChatItem(
+            Kind.Tool, 3, "t1", turn = 1,
+            tool = ToolInfo("c1", "bash", """{"command":"ls"}"""),
+            toolStatus = ToolStatus.SUCCEEDED,
+        ),
+        ChatItem(Kind.Assistant, 4, "a1", text = "目录里有这些文件", turn = 1),
+        ChatItem(
+            Kind.Tool, 5, "t2", turn = 1,
+            tool = ToolInfo("c2", "read", """{"file_path":"a.txt"}"""),
+            toolStatus = ToolStatus.SUCCEEDED,
+        ),
+        ChatItem(Kind.Assistant, 6, "a2", text = "最终结论：文件正常", turn = 1),
+    )
+
+    @Test
+    fun `final folded replies keeps only the last assistant reply per turn`() {
+        val items = conversation()
+        val all = DshChatModel.buildFlowEntries(items, sessionRunning = false, transcriptView = "standard", foldedReplies = "all")
+        val final = DshChatModel.buildFlowEntries(items, sessionRunning = false, transcriptView = "standard", foldedReplies = "final")
+        assertEquals(2, all.count { it is DshChatModel.FlowEntry.AssistantRow })
+        val kept = final.filterIsInstance<DshChatModel.FlowEntry.AssistantRow>()
+        assertEquals(1, kept.size)
+        assertEquals("a2", kept.single().item.key)
+    }
+
+    @Test
+    fun `final folded replies keeps completed turn process groups (collapsed to summary, not deleted)`() {
+        // 文档语义：已结束轮次的过程组不删除，而是由 collapsesToSummary 收成一行摘要。
+        val items = conversation()
+        val final = DshChatModel.buildFlowEntries(items, sessionRunning = false, transcriptView = "standard", foldedReplies = "final")
+        val groups = final.filterIsInstance<DshChatModel.FlowEntry.ProcessGroup>()
+        assertTrue("completed turn process groups must survive (rendered as one-line summary) in final mode", groups.isNotEmpty())
+        assertTrue("the kept group should be closed so collapse applies", groups.any { it.closed })
+    }
+
+    @Test
+    fun `collapse timing controls process expansion independently of reply preference`() {
+        fun expanded(view: String, folded: String, timing: String, closed: Boolean, latest: Boolean, running: Boolean) =
+            DshChatModel.TranscriptViewMode.processGroupDefaultExpanded(
+                view = view, foldedReplies = folded, collapseTiming = timing, groupClosed = closed,
+                isLatestTurn = latest, running = running,
+            )
+        // 总开关=仅最终回答 + completion：运行中的组展开（看实时步骤），一轮结束即收起
+        assertTrue(expanded("standard", "final", "completion", closed = false, latest = true, running = true))
+        assertEquals(false, expanded("standard", "final", "completion", closed = true, latest = true, running = false))
+        // 总开关=仅最终回答 + next-input：最新一轮保持展开，直到下一轮消息进来
+        assertTrue(expanded("standard", "final", "next-input", closed = true, latest = true, running = false))
+        assertEquals(false, expanded("standard", "final", "next-input", closed = true, latest = false, running = false))
+        // 完全展开档永远展开
+        assertTrue(expanded("verbose", "final", "completion", closed = true, latest = false, running = false))
+        // 全部回复不改变流程时机：运行中展开，next-input 下最新轮结束后仍保持展开
+        assertTrue(expanded("standard", "all", "completion", closed = false, latest = true, running = true))
+        assertTrue(expanded("standard", "all", "next-input", closed = true, latest = true, running = false))
+    }
+
+    @Test
+    fun `final mode keeps the final answer and does not drop the process group`() {
+        // 复现截图：正在处理的一轮里，已完成的工具步骤应保留（收成摘要行），最终回答必须保留。
+        val items = conversation()
+        val final = DshChatModel.buildFlowEntries(items, sessionRunning = true, transcriptView = "standard", foldedReplies = "final")
+        val groups = final.filterIsInstance<DshChatModel.FlowEntry.ProcessGroup>()
+        assertTrue("process groups must survive so they can collapse to summary", groups.isNotEmpty())
+        val replies = final.filterIsInstance<DshChatModel.FlowEntry.AssistantRow>()
+        assertTrue("final answer must survive", replies.any { it.item.key == "a2" })
+    }
+
+    @Test
+    fun `completion mode clears manual expansion only when collapse is enabled`() {
+        fun fn(folded: String, timing: String, closed: Boolean, latest: Boolean, running: Boolean) =
+            DshChatModel.TranscriptViewMode.shouldClearManualExpansionOnClose(
+                folded, timing, closed, latest, running, view = "standard",
+            )
+        // 回答已结束（running=false）才清
+        assertTrue(fn("final", "completion", true, true, false))
+        // 回答仍在流式：不清，继续展示流程
+        assertEquals(false, fn("final", "completion", true, true, true))
+        assertEquals(false, fn("final", "completion", false, true, false))
+        // next-input：最新轮不清，等不再是最新轮才清（下条消息进来）
+        assertEquals(false, fn("final", "next-input", true, true, false))
+        assertTrue(fn("final", "next-input", true, false, true))
+        // 全部回复只保留所有 Assistant 文本；流程仍按 completion 收起并清掉旧手动展开态
+        assertTrue(fn("all", "completion", true, true, false))
+    }
+
+    @Test
+    fun `reply visibility preference does not disable process folding`() {
+        val collapsed = DshChatModel.TranscriptViewMode.collapsesToSummary(
+            view = "standard",
+            foldedReplies = "all",
+            collapseTiming = "completion",
+            groupClosed = true,
+            isLatestTurn = true,
+            running = false,
+            expanded = false,
+        )
+        assertTrue("all replies only controls assistant visibility; the process still folds", collapsed)
+    }
+
+    @Test
+    fun `detailed history folds while verbose remains expanded`() {
+        assertEquals(false, DshChatModel.TranscriptViewMode.alwaysOpen("detailed"))
+        assertTrue(
+            DshChatModel.TranscriptViewMode.collapsesToSummary(
+                view = "detailed", foldedReplies = "all", collapseTiming = "completion",
+                groupClosed = true, isLatestTurn = false, running = false, expanded = false,
+            ),
+        )
+        assertEquals(
+            false,
+            DshChatModel.TranscriptViewMode.collapsesToSummary(
+                view = "verbose", foldedReplies = "final", collapseTiming = "completion",
+                groupClosed = true, isLatestTurn = false, running = false, expanded = false,
+            ),
+        )
+    }
+
+    @Test
+    fun `next input timing keeps every latest reply until a new turn arrives`() {
+        val current = DshChatModel.buildFlowEntries(
+            conversation(), sessionRunning = false, transcriptView = "standard",
+            foldedReplies = "final", collapseTiming = "next-input",
+        )
+        assertEquals(2, current.count { it is DshChatModel.FlowEntry.AssistantRow })
+
+        val withNextTurn = conversation() + ChatItem(Kind.User, 7, "u2", text = "下一条", turn = 2)
+        val folded = DshChatModel.buildFlowEntries(
+            withNextTurn, sessionRunning = false, transcriptView = "standard",
+            foldedReplies = "final", collapseTiming = "next-input",
+        )
+        val oldTurnReplies = folded.filterIsInstance<DshChatModel.FlowEntry.AssistantRow>()
+            .filter { it.item.turn == 1 }
+        assertEquals(1, oldTurnReplies.size)
+        assertEquals("a2", oldTurnReplies.single().item.key)
+    }
+
+    @Test
+    fun `notice retry and compaction rows advance the shared latest turn`() {
+        val rows = listOf(
+            DshChatModel.FlowEntry.NoticeRow(ChatItem(Kind.Notice, 7, "n2", text = "失败", turn = 2)),
+            DshChatModel.FlowEntry.RetryRow(ChatItem(Kind.Retry, 8, "r3", turn = 3)),
+            DshChatModel.FlowEntry.CompactionRow(ChatItem(Kind.Compaction, 9, "c4", turn = 4)),
+        )
+        assertEquals(4, DshChatModel.latestFlowTurn(rows))
+
+        val entries = DshChatModel.buildFlowEntries(
+            conversation() + ChatItem(Kind.Notice, 7, "n2", text = "新轮次通知", turn = 2),
+            sessionRunning = false, transcriptView = "standard",
+            foldedReplies = "final", collapseTiming = "next-input",
+        )
+        val oldReplies = entries.filterIsInstance<DshChatModel.FlowEntry.AssistantRow>()
+            .filter { it.item.turn == 1 }
+        assertEquals(1, oldReplies.size)
+        assertEquals("a2", oldReplies.single().item.key)
+    }
+
+    @Test
+    fun `manually expanded turn restores intermediate assistant replies`() {
+        val collapsed = DshChatModel.buildFlowEntries(
+            conversation(), sessionRunning = false, transcriptView = "standard",
+            foldedReplies = "final", collapseTiming = "completion",
+        )
+        assertEquals(1, collapsed.count { it is DshChatModel.FlowEntry.AssistantRow })
+
+        val expanded = DshChatModel.buildFlowEntries(
+            conversation(), sessionRunning = false, transcriptView = "standard",
+            foldedReplies = "final", collapseTiming = "completion", expandedTurns = setOf(1),
+        )
+        assertEquals(2, expanded.count { it is DshChatModel.FlowEntry.AssistantRow })
+    }
+
+    @Test
+    fun `deliverables anchor points to the first entry of each turn in newest-first order`() {
+        // 展示序（新→旧）：该轮第一次出现的是最终回答（idx 最小，视觉最底部），
+        // 产物卡挂在这条之后，视觉上落到回答下方，而不是夹在过程步骤之间。
+        val turnsNewToOld = listOf(2, 2, 2, 1, 1, 1)  // turn2 的 [最终回答, 过程, User]，turn1 类似
+        val anchor = DshChatModel.deliverablesAnchorByTurn(turnsNewToOld)
+        assertEquals(0, anchor[2])  // turn2 最终回答 idx0
+        assertEquals(3, anchor[1])  // turn1 最终回答 idx3
+    }
+
+    @Test
+    fun `process group carries a positive turn so collapse timing can target latest turn`() {
+        val items = conversation()
+        val entries = DshChatModel.buildFlowEntries(items, sessionRunning = false, transcriptView = "standard", foldedReplies = "all")
+        val groups = entries.filterIsInstance<DshChatModel.FlowEntry.ProcessGroup>()
+        assertTrue("expected at least one process group", groups.isNotEmpty())
+        // collapseTiming=next-input 的 defaultOpen 判定是 entry.turn > 0 && turn == latestTurn。
+        // 只要 group.turn > 0，这项设置就能命中最新轮。
+        assertTrue("group turn must be positive for next-input to work", groups.all { it.turn > 0 })
+    }
+}

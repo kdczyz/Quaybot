@@ -94,7 +94,9 @@ import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.layout.positionInRoot
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.text.TextRange
@@ -194,8 +196,10 @@ internal fun ReplicaInputBar(
     onInterruptCommand: (LiveSession.RunningCommandItem) -> Unit = {},
     ignoreIme: Boolean = false,
     onCardHeightChanged: (Int) -> Unit = {},
-    // 仅「主输入卡片」自身高度（不含队列/待办/斜杠菜单），消息区底部渐隐遮罩靠它算卡片中线
+    // 仅「主输入卡片」自身高度（不含队列/待办/斜杠菜单），消息区底部实色遮罩的兜底口径
     onComposerHeightChanged: (Int) -> Unit = {},
+    /** 主输入卡片上边缘的实测窗口坐标：底部遮罩严格从这条线上沿开始，不再从卡片中间切。 */
+    onComposerTopChanged: (Float) -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     var isFocused by remember { mutableStateOf(false) }
@@ -470,6 +474,7 @@ internal fun ReplicaInputBar(
                 modifier = Modifier
                     .fillMaxWidth()
                     .onSizeChanged { onComposerHeightChanged(it.height) }
+                    .onGloballyPositioned { onComposerTopChanged(it.positionInRoot().y) }
                     .shadow(
                         elevation = if (isLight) 4.dp else 0.dp,
                         shape = cardShape,

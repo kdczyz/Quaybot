@@ -10,6 +10,7 @@ import androidx.compose.foundation.border
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.clip
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -22,7 +23,10 @@ import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.LinkAnnotation
+import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontFamily
@@ -31,6 +35,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.dsh.remote.ui.screens.chat.DshTheme
 
 /**
  * 轻量 Markdown 渲染（对齐 DSH 回复的编码格式）。
@@ -348,6 +353,7 @@ fun inlineMarkdown(
     linkColor: Color,
     codeTextColor: Color = Color.Unspecified,
     inlineCodeSizeSp: Float = 13f,
+    onLinkClick: ((String) -> Unit)? = null,
 ): AnnotatedString = buildAnnotatedString {
     val text = src
     var i = 0
@@ -382,7 +388,7 @@ fun inlineMarkdown(
             if (end > i + 2) {
                 flush()
                 pushStyle(SpanStyle(fontWeight = FontWeight.Bold))
-                append(inlineMarkdown(text.substring(i + 2, end), codeBg, linkColor, codeTextColor))
+                append(inlineMarkdown(text.substring(i + 2, end), codeBg, linkColor, codeTextColor, onLinkClick = onLinkClick))
                 pop()
                 i = end + 2; continue
             }
@@ -408,24 +414,58 @@ fun inlineMarkdown(
                 i = end + 1; continue
             }
         }
-        // 链接 [t](u)
+        // 链接 [t](u)，同时支持 CommonMark 的 [t](<带空格路径>)
         if (text[i] == '[') {
             val rb = text.indexOf(']', i + 1)
             if (rb > 0 && rb + 1 < text.length && text[rb + 1] == '(') {
-                val rp = text.indexOf(')', rb + 2)
+                val angleWrapped = rb + 2 < text.length && text[rb + 2] == '<'
+                val angleEnd = if (angleWrapped) text.indexOf('>', rb + 3) else -1
+                val rp = if (angleWrapped && angleEnd > rb + 2) {
+                    text.indexOf(')', angleEnd + 1)
+                } else {
+                    var depth = 1
+                    var pos = rb + 2
+                    var close = -1
+                    while (pos < text.length) {
+                        when (text[pos]) {
+                            '\\' -> pos++
+                            '(' -> depth++
+                            ')' -> {
+                                depth--
+                                if (depth == 0) {
+                                    close = pos
+                                    break
+                                }
+                            }
+                        }
+                        pos++
+                    }
+                    close
+                }
                 if (rp > rb) {
                     flush()
                     val label = text.substring(i + 1, rb)
-                    val url = text.substring(rb + 2, rp)
-                    if (url.startsWith("http://") || url.startsWith("https://")) {
+                    val url = if (angleWrapped && angleEnd in (rb + 3) until rp) {
+                        text.substring(rb + 3, angleEnd)
+                    } else {
+                        text.substring(rb + 2, rp)
+                    }
+                    val clickable = onLinkClick != null
+                    val web = url.startsWith("http://") || url.startsWith("https://")
+                    if (clickable) {
+                        pushLink(
+                            androidx.compose.ui.text.LinkAnnotation.Clickable(
+                                tag = url,
+                                linkInteractionListener = { onLinkClick?.invoke(url) },
+                            )
+                        )
+                    } else if (web) {
                         pushLink(androidx.compose.ui.text.LinkAnnotation.Url(url))
                     }
                     pushStyle(SpanStyle(color = linkColor, textDecoration = TextDecoration.Underline))
                     append(label)
                     pop()
-                    if (url.startsWith("http://") || url.startsWith("https://")) {
-                        pop()
-                    }
+                    if (clickable || web) pop()
                     i = rp + 1; continue
                 }
             }
@@ -435,15 +475,83 @@ fun inlineMarkdown(
     flush()
 }
 
-/**
- * DSH 风格 Markdown 渲染：标题分级、代码块卡片（语言标签）、等宽表格、引用块、列表。
- */
+/** 按实际触摸到的字符位置分派链接，给 Compose 内置链接覆盖层加一道手机端兜底。 */
+fun dispatchMarkdownLinkAt(text: AnnotatedString, offset: Int): Boolean {
+    if (offset < 0 || offset > text.length) return false
+    val link = text.getLinkAnnotations(offset, offset)
+        .firstOrNull()?.item as? LinkAnnotation.Clickable ?: return false
+    val listener = link.linkInteractionListener ?: return false
+    listener.onClick(link)
+    return true
+}
+
+private class MarkdownLinkTap(
+    val modifier: Modifier,
+    val onTextLayout: (TextLayoutResult) -> Unit,
+)
+
+@Composable
+private fun rememberMarkdownLinkTap(
+    text: AnnotatedString,
+    enabled: Boolean,
+): MarkdownLinkTap {
+    var layout by remember(text) { mutableStateOf<TextLayoutResult?>(null) }
+    val active = enabled && text.hasLinkAnnotations(0, text.length)
+    val modifier = if (active) {
+        Modifier.pointerInput(text) {
+            detectTapGestures { position ->
+                val result = layout ?: return@detectTapGestures
+                dispatchMarkdownLinkAt(text, result.getOffsetForPosition(position))
+            }
+        }
+    } else Modifier
+    return MarkdownLinkTap(modifier) { layout = it }
+}
+
+/** 链接所在 Text 退出选择手势竞争，并按字符坐标兜底处理真实点击。 */
+@Composable
+private fun MarkdownInlineText(
+    text: AnnotatedString,
+    onLinkClick: ((String) -> Unit)?,
+    modifier: Modifier = Modifier,
+    color: Color = Color.Unspecified,
+    fontSize: androidx.compose.ui.unit.TextUnit = androidx.compose.ui.unit.TextUnit.Unspecified,
+    fontFamily: FontFamily? = null,
+    fontWeight: FontWeight? = null,
+    letterSpacing: androidx.compose.ui.unit.TextUnit = androidx.compose.ui.unit.TextUnit.Unspecified,
+    lineHeight: androidx.compose.ui.unit.TextUnit = androidx.compose.ui.unit.TextUnit.Unspecified,
+    textAlign: androidx.compose.ui.text.style.TextAlign? = null,
+    maxLines: Int = Int.MAX_VALUE,
+    overflow: androidx.compose.ui.text.style.TextOverflow = androidx.compose.ui.text.style.TextOverflow.Clip,
+) {
+    val hasCustomLinks = onLinkClick != null && text.hasLinkAnnotations(0, text.length)
+    val tap = rememberMarkdownLinkTap(text, hasCustomLinks)
+    val content = @Composable {
+        Text(
+            text = text,
+            modifier = modifier.then(tap.modifier),
+            color = color,
+            fontSize = fontSize,
+            fontFamily = fontFamily,
+            fontWeight = fontWeight,
+            letterSpacing = letterSpacing,
+            lineHeight = lineHeight,
+            textAlign = textAlign,
+            maxLines = maxLines,
+            overflow = overflow,
+            onTextLayout = tap.onTextLayout,
+        )
+    }
+    if (hasCustomLinks) DisableSelection { content() } else content()
+}
+
 @Composable
 fun MarkdownBody(
     md: String,
     modifier: Modifier = Modifier,
     maxBlocks: Int = 200,
     streaming: Boolean = false,
+    onLinkClick: ((String) -> Unit)? = null,
 ) {
     // 流式文本每帧都变，走缓存会持续 churn（每次新 key）→ 直接解析
     // streaming=true 时表格解析容忍缺失的分隔行，边收边渲染成表格
@@ -476,11 +584,12 @@ fun MarkdownBody(
                         3 -> bodySp + 1.5f
                         else -> bodySp + 0.5f
                     }
-                    val rendered = remember(b.text, codeBg, linkColor, codeTextColor, inlineCodeSp) {
-                        inlineMarkdown(b.text, codeBg, linkColor, codeTextColor, inlineCodeSp)
+                    val rendered = remember(b.text, codeBg, linkColor, codeTextColor, inlineCodeSp, onLinkClick) {
+                        inlineMarkdown(b.text, codeBg, linkColor, codeTextColor, inlineCodeSp, onLinkClick)
                     }
-                    Text(
+                    MarkdownInlineText(
                         text = rendered,
+                        onLinkClick = onLinkClick,
                         fontWeight = FontWeight.Bold,
                         fontFamily = fontFam,
                         fontSize = hSp.sp,
@@ -490,11 +599,12 @@ fun MarkdownBody(
                     )
                 }
                 MdBlocks.Kind.Paragraph -> {
-                    val rendered = remember(b.text, codeBg, linkColor, codeTextColor, inlineCodeSp) {
-                        inlineMarkdown(b.text, codeBg, linkColor, codeTextColor, inlineCodeSp)
+                    val rendered = remember(b.text, codeBg, linkColor, codeTextColor, inlineCodeSp, onLinkClick) {
+                        inlineMarkdown(b.text, codeBg, linkColor, codeTextColor, inlineCodeSp, onLinkClick)
                     }
-                    Text(
+                    MarkdownInlineText(
                         text = rendered,
+                        onLinkClick = onLinkClick,
                         fontFamily = fontFam,
                         fontSize = bodySp.sp,
                         letterSpacing = letterSp.sp,
@@ -504,16 +614,17 @@ fun MarkdownBody(
                 }
                 MdBlocks.Kind.Code -> CodeCard(b.lang, b.text)
                 MdBlocks.Kind.BulletList -> Column(Modifier.padding(vertical = 2.dp)) {
-                    val renderedItems = remember(b.items, codeBg, linkColor, codeTextColor, inlineCodeSp) {
-                        b.items.map { inlineMarkdown(it.trim(), codeBg, linkColor, codeTextColor, inlineCodeSp) }
+                    val renderedItems = remember(b.items, codeBg, linkColor, codeTextColor, inlineCodeSp, onLinkClick) {
+                        b.items.map { inlineMarkdown(it.trim(), codeBg, linkColor, codeTextColor, inlineCodeSp, onLinkClick) }
                     }
                     renderedItems.forEach { rendered ->
                         Row(Modifier.padding(bottom = 3.dp)) {
                             Text("•", fontFamily = fontFam, fontSize = bodySp.sp, lineHeight = bodyLineSp.sp,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 modifier = Modifier.padding(end = 10.dp))
-                            Text(
-                                rendered,
+                            MarkdownInlineText(
+                                text = rendered,
+                                onLinkClick = onLinkClick,
                                 fontFamily = fontFam,
                                 fontSize = bodySp.sp,
                                 letterSpacing = letterSp.sp,
@@ -523,15 +634,16 @@ fun MarkdownBody(
                     }
                 }
                 MdBlocks.Kind.OrderedList -> Column(Modifier.padding(vertical = 2.dp)) {
-                    val renderedItems = remember(b.items, codeBg, linkColor, codeTextColor, inlineCodeSp) {
-                        b.items.map { inlineMarkdown(it, codeBg, linkColor, codeTextColor, inlineCodeSp) }
+                    val renderedItems = remember(b.items, codeBg, linkColor, codeTextColor, inlineCodeSp, onLinkClick) {
+                        b.items.map { inlineMarkdown(it, codeBg, linkColor, codeTextColor, inlineCodeSp, onLinkClick) }
                     }
                     renderedItems.forEachIndexed { n, rendered ->
                         Row(Modifier.padding(bottom = 3.dp)) {
                             Text("${n + 1}.", fontFamily = fontFam, fontSize = bodySp.sp, lineHeight = bodyLineSp.sp,
                                 color = muted, modifier = Modifier.padding(end = 8.dp))
-                            Text(
-                                rendered,
+                            MarkdownInlineText(
+                                text = rendered,
+                                onLinkClick = onLinkClick,
                                 fontFamily = fontFam,
                                 fontSize = bodySp.sp,
                                 letterSpacing = letterSp.sp,
@@ -540,21 +652,22 @@ fun MarkdownBody(
                         }
                     }
                 }
-                MdBlocks.Kind.Table -> TableView(b.header, b.body, b.aligns, codeBg, linkColor)
-                MdBlocks.Kind.Callout -> CalloutView(b.callout, b.text, codeBg, linkColor)
-                MdBlocks.Kind.Accordion -> AccordionView(b.summary, b.text, b.defaultOpen)
+                MdBlocks.Kind.Table -> TableView(b.header, b.body, b.aligns, codeBg, linkColor, onLinkClick)
+                MdBlocks.Kind.Callout -> CalloutView(b.callout, b.text, codeBg, linkColor, onLinkClick)
+                MdBlocks.Kind.Accordion -> AccordionView(b.summary, b.text, b.defaultOpen, onLinkClick)
                 MdBlocks.Kind.MathBlock -> MathView(b.text)
                 MdBlocks.Kind.Quote -> Row(Modifier.height(IntrinsicSize.Min).padding(vertical = 4.dp)) {
-                    val rendered = remember(b.text, codeBg, linkColor, codeTextColor, inlineCodeSp) {
-                        inlineMarkdown(b.text, codeBg, linkColor, codeTextColor, inlineCodeSp)
+                    val rendered = remember(b.text, codeBg, linkColor, codeTextColor, inlineCodeSp, onLinkClick) {
+                        inlineMarkdown(b.text, codeBg, linkColor, codeTextColor, inlineCodeSp, onLinkClick)
                     }
                     Box(
                         Modifier.width(3.dp).fillMaxHeight()
                             .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.5f), RoundedCornerShape(2.dp))
                     )
                     Spacer(Modifier.width(10.dp))
-                    Text(
-                        rendered,
+                    MarkdownInlineText(
+                        text = rendered,
+                        onLinkClick = onLinkClick,
                         fontFamily = fontFam,
                         fontSize = (bodySp - 1f).coerceAtLeast(10f).sp,
                         letterSpacing = letterSp.sp,
@@ -844,48 +957,52 @@ private fun heightReportScript(maxPx: Int): String = """
 @Composable
 private fun MermaidView(code: String) {
     val scheme = MaterialTheme.colorScheme
+    // 图表的 mermaid 主题必须在初始化时定下来，深浅色切换时重建 WebView 才能真的换色
+    val lightTheme = DshTheme.isLight
     var webOk by remember(code) { mutableStateOf(true) }
     var heightPx by remember(code) { mutableStateOf(360) }
     if (!webOk) {
         CodeCardFallback(code, scheme)
         return
     }
-    androidx.compose.ui.viewinterop.AndroidView(
-        factory = { ctx ->
-            android.webkit.WebView(ctx).apply {
-                setBackgroundColor(android.graphics.Color.TRANSPARENT)
-                hardenForOfflineContent()
-                settings.useWideViewPort = true
-                settings.loadWithOverviewMode = true
-                attachHeightReporter(this) { heightPx = it.coerceIn(120, 2400) }
-                webViewClient = object : android.webkit.WebViewClient() {
-                    override fun onReceivedError(
-                        view: android.webkit.WebView, request: android.webkit.WebResourceRequest,
-                        error: android.webkit.WebResourceError,
-                    ) {
-                        if (request.isForMainFrame) webOk = false
+    androidx.compose.runtime.key(lightTheme) {
+        androidx.compose.ui.viewinterop.AndroidView(
+            factory = { ctx ->
+                android.webkit.WebView(ctx).apply {
+                    setBackgroundColor(android.graphics.Color.TRANSPARENT)
+                    hardenForOfflineContent()
+                    settings.useWideViewPort = true
+                    settings.loadWithOverviewMode = true
+                    attachHeightReporter(this) { heightPx = it.coerceIn(120, 2400) }
+                    webViewClient = object : android.webkit.WebViewClient() {
+                        override fun onReceivedError(
+                            view: android.webkit.WebView, request: android.webkit.WebResourceRequest,
+                            error: android.webkit.WebResourceError,
+                        ) {
+                            if (request.isForMainFrame) webOk = false
+                        }
                     }
+                    val escaped = escapeForInlineScript(code)
+                    val html = """
+                        <!doctype html><html><head><meta charset="utf-8">
+                        <meta name="viewport" content="width=device-width, initial-scale=1">
+                        <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self' data:">
+                        <style>html,body{margin:0;padding:8px;background:transparent;overflow-x:auto}
+                        .mermaid{background:transparent}</style>
+                        <script src="mermaid.min.js"></script>
+                        </head><body>
+                        <pre class="mermaid">`$escaped`</pre>
+                        <script>
+                          mermaid.initialize({startOnLoad:true, theme:${if (lightTheme) "'default'" else "'dark'"}, securityLevel:'strict', htmlLabels:false});
+                          ${heightReportScript(2400)}
+                        </script></body></html>
+                    """.trimIndent()
+                    loadDataWithBaseURL(WEB_ASSET_BASE, html, "text/html", "utf-8", null)
                 }
-                val escaped = escapeForInlineScript(code)
-                val html = """
-                    <!doctype html><html><head><meta charset="utf-8">
-                    <meta name="viewport" content="width=device-width, initial-scale=1">
-                    <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self' data:">
-                    <style>html,body{margin:0;padding:8px;background:transparent;overflow-x:auto}
-                    .mermaid{background:transparent}</style>
-                    <script src="mermaid.min.js"></script>
-                    </head><body>
-                    <pre class="mermaid">`$escaped`</pre>
-                    <script>
-                      mermaid.initialize({startOnLoad:true, theme:'dark', securityLevel:'strict', htmlLabels:false});
-                      ${heightReportScript(2400)}
-                    </script></body></html>
-                """.trimIndent()
-                loadDataWithBaseURL(WEB_ASSET_BASE, html, "text/html", "utf-8", null)
-            }
-        },
-        modifier = Modifier.fillMaxWidth().padding(vertical = 6.dp).height((heightPx / 2.4f).dp),
-    )
+            },
+            modifier = Modifier.fillMaxWidth().padding(vertical = 6.dp).height((heightPx / 2.4f).dp),
+        )
+    }
 }
 
 @Composable
@@ -914,6 +1031,7 @@ private fun TableView(
     aligns: List<MdBlocks.Align>,
     codeBg: Color,
     linkColor: Color,
+    onLinkClick: ((String) -> Unit)? = null,
 ) {
     if (header.isEmpty()) return
     val cols = maxOf(header.size, body.maxOfOrNull { it.size } ?: 0).coerceAtLeast(1)
@@ -987,8 +1105,9 @@ private fun TableView(
                     for (c in 0 until cols) {
                         val cell = row.getOrNull(c) ?: ""
                         val align = aligns.getOrNull(c) ?: MdBlocks.Align.Start
-                        Text(
-                            text = inlineMarkdown(cell, MaterialTheme.colorScheme.surface, linkColor, MaterialTheme.colorScheme.onSurface, tableCodeSp),
+                        MarkdownInlineText(
+                            text = inlineMarkdown(cell, MaterialTheme.colorScheme.surface, linkColor, MaterialTheme.colorScheme.onSurface, tableCodeSp, onLinkClick),
+                            onLinkClick = onLinkClick,
                             fontFamily = tableFontFam,
                             fontSize = tableSp.sp,
                             letterSpacing = tableLetterSp.sp,
@@ -1059,7 +1178,7 @@ private fun TableBlock(rows: List<String>, codeBg: Color, linkColor: Color) {
 private data class CalloutStyle(val label: String, val icon: String, val color: Color)
 
 @Composable
-private fun CalloutView(kind: MdBlocks.CalloutKind, body: String, codeBg: Color, linkColor: Color) {
+private fun CalloutView(kind: MdBlocks.CalloutKind, body: String, codeBg: Color, linkColor: Color, onLinkClick: ((String) -> Unit)? = null) {
     val scheme = MaterialTheme.colorScheme
     val style = when (kind) {
         MdBlocks.CalloutKind.NOTE -> CalloutStyle("注意", "ℹ️", scheme.primary)
@@ -1106,8 +1225,9 @@ private fun CalloutView(kind: MdBlocks.CalloutKind, body: String, codeBg: Color,
                                         Text("•", fontFamily = fontFam, fontSize = bodySp.sp, lineHeight = bodyLineSp.sp,
                                             color = scheme.onSurfaceVariant,
                                             modifier = Modifier.padding(end = 8.dp))
-                                        Text(
-                                            inlineMarkdown(item.trim(), codeBg, linkColor, scheme.onSurface, inlineCodeSp),
+                                        MarkdownInlineText(
+                                            text = inlineMarkdown(item.trim(), codeBg, linkColor, scheme.onSurface, inlineCodeSp, onLinkClick),
+                                            onLinkClick = onLinkClick,
                                             fontFamily = fontFam,
                                             fontSize = bodySp.sp,
                                             letterSpacing = letterSp.sp,
@@ -1118,8 +1238,9 @@ private fun CalloutView(kind: MdBlocks.CalloutKind, body: String, codeBg: Color,
                             }
                             MdBlocks.Kind.Code -> CodeCard(b.lang, b.text)
                             MdBlocks.Kind.Blank -> {}
-                            else -> Text(
-                                inlineMarkdown(b.text, codeBg, linkColor, scheme.onSurface, inlineCodeSp),
+                            else -> MarkdownInlineText(
+                                text = inlineMarkdown(b.text, codeBg, linkColor, scheme.onSurface, inlineCodeSp, onLinkClick),
+                                onLinkClick = onLinkClick,
                                 fontFamily = fontFam,
                                 fontSize = bodySp.sp,
                                 letterSpacing = letterSp.sp,
@@ -1137,7 +1258,7 @@ private fun CalloutView(kind: MdBlocks.CalloutKind, body: String, codeBg: Color,
 // ---------------------------------------------------------------- 可折叠面板（Accordion）
 
 @Composable
-private fun AccordionView(summary: String, body: String, defaultOpen: Boolean) {
+private fun AccordionView(summary: String, body: String, defaultOpen: Boolean, onLinkClick: ((String) -> Unit)? = null) {
     var open by remember(body.hashCode()) { mutableStateOf(defaultOpen) }
     val scheme = MaterialTheme.colorScheme
     Column(
@@ -1185,8 +1306,9 @@ private fun AccordionView(summary: String, body: String, defaultOpen: Boolean) {
                         when (b.kind) {
                             MdBlocks.Kind.Blank -> Spacer(Modifier.height(4.dp))
                             MdBlocks.Kind.Code -> CodeCard(b.lang, b.text)
-                            else -> Text(
-                                inlineMarkdown(b.text, scheme.surface, scheme.primary, scheme.onSurface, accCodeSp),
+                            else -> MarkdownInlineText(
+                                text = inlineMarkdown(b.text, scheme.surface, scheme.primary, scheme.onSurface, accCodeSp, onLinkClick),
+                                onLinkClick = onLinkClick,
                                 fontFamily = accFont,
                                 fontSize = accBodySp.sp,
                                 letterSpacing = accLetterSp.sp,
@@ -1211,47 +1333,50 @@ private fun AccordionView(summary: String, body: String, defaultOpen: Boolean) {
 @Composable
 private fun MathView(formula: String) {
     val scheme = MaterialTheme.colorScheme
+    val lightTheme = DshTheme.isLight
     var webOk by remember(formula) { mutableStateOf(true) }
     var heightPx by remember(formula) { mutableStateOf(120) }
     if (webOk) {
-        androidx.compose.ui.viewinterop.AndroidView(
-            factory = { ctx ->
-                android.webkit.WebView(ctx).apply {
-                    setBackgroundColor(android.graphics.Color.TRANSPARENT)
-                    hardenForOfflineContent()
-                    attachHeightReporter(this) { heightPx = it.coerceIn(60, 2000) }
-                    webViewClient = object : android.webkit.WebViewClient() {
-                        override fun onReceivedError(
-                            view: android.webkit.WebView, request: android.webkit.WebResourceRequest,
-                            error: android.webkit.WebResourceError,
-                        ) {
-                            if (request.isForMainFrame) webOk = false
+        androidx.compose.runtime.key(lightTheme) {
+            androidx.compose.ui.viewinterop.AndroidView(
+                factory = { ctx ->
+                    android.webkit.WebView(ctx).apply {
+                        setBackgroundColor(android.graphics.Color.TRANSPARENT)
+                        hardenForOfflineContent()
+                        attachHeightReporter(this) { heightPx = it.coerceIn(60, 2000) }
+                        webViewClient = object : android.webkit.WebViewClient() {
+                            override fun onReceivedError(
+                                view: android.webkit.WebView, request: android.webkit.WebResourceRequest,
+                                error: android.webkit.WebResourceError,
+                            ) {
+                                if (request.isForMainFrame) webOk = false
+                            }
                         }
+                        val escaped = escapeForInlineScript(formula)
+                        val html = """
+                            <!doctype html><html><head><meta charset="utf-8">
+                            <meta name="viewport" content="width=device-width, initial-scale=1">
+                            <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self' data:">
+                            <link rel="stylesheet" href="katex.min.css">
+                            <script src="katex.min.js"></script>
+                            <style>body{margin:0;padding:6px 2px;background:transparent;color:${if (lightTheme) "#1F2329" else "#ddd"};
+                              font-size:15px;overflow-x:auto}
+                              .katex{color:${if (lightTheme) "#1F2329" else "#e6e6e6"}}</style></head><body>
+                            <div id="m"></div>
+                            <script>
+                              try {
+                                katex.render(`$escaped`, document.getElementById('m'),
+                                  {displayMode:true, throwOnError:false});
+                              } catch(e) { document.getElementById('m').textContent = `$escaped`; }
+                              ${heightReportScript(2000)}
+                            </script></body></html>
+                        """.trimIndent()
+                        loadDataWithBaseURL(WEB_ASSET_BASE, html, "text/html", "utf-8", null)
                     }
-                    val escaped = escapeForInlineScript(formula)
-                    val html = """
-                        <!doctype html><html><head><meta charset="utf-8">
-                        <meta name="viewport" content="width=device-width, initial-scale=1">
-                        <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self' data:">
-                        <link rel="stylesheet" href="katex.min.css">
-                        <script src="katex.min.js"></script>
-                        <style>body{margin:0;padding:6px 2px;background:transparent;color:#ddd;
-                          font-size:15px;overflow-x:auto}
-                          .katex{color:#e6e6e6}</style></head><body>
-                        <div id="m"></div>
-                        <script>
-                          try {
-                            katex.render(`$escaped`, document.getElementById('m'),
-                              {displayMode:true, throwOnError:false});
-                          } catch(e) { document.getElementById('m').textContent = `$escaped`; }
-                          ${heightReportScript(2000)}
-                        </script></body></html>
-                    """.trimIndent()
-                    loadDataWithBaseURL(WEB_ASSET_BASE, html, "text/html", "utf-8", null)
-                }
-            },
-            modifier = Modifier.fillMaxWidth().padding(vertical = 6.dp).height((heightPx / 2.4f).dp),
-        )
+                },
+                modifier = Modifier.fillMaxWidth().padding(vertical = 6.dp).height((heightPx / 2.4f).dp),
+            )
+        }
     } else {
         // 降级：等宽文本块
         Column(

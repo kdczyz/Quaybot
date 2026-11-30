@@ -1,5 +1,6 @@
 package com.dsh.remote.download
 
+import android.content.ActivityNotFoundException
 import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
@@ -67,27 +68,97 @@ object LocalDownloadStore {
         }
     }
 
-    /** 打开已下载的文件：优先系统查看器，没有可用查看器时退回「分享」面板。 */
+    /**
+     * 打开已下载的文件：交给手机上能处理这种文件类型的 app。
+     *
+     * 产物卡片点「打开」没反应，实测有三类原因，这里逐条兜住：
+     * 1. 自定义下载目录留下的是 SAF 文档 URI（`…documents/tree/…`），第三方查看器拿到这种 URI
+     *    读不出内容，表现就是「点了没反应」——这种情况先在应用私有缓存里落一份，改用自家
+     *    FileProvider URI 交付；
+     * 2. 扩展名不在系统 MimeTypeMap 里（.md/.kt/.py/.zip…）时 MIME 退成 octet-stream，
+     *    没有 app 声明能处理，系统直接抛 ActivityNotFoundException —— 这里按扩展名补 MIME，
+     *    并退一步放开类型（通配 MIME），让系统把所有「能看文件」的 app 列出来给用户挑；
+     * 3. 连通配 MIME 都没有 app 接，最后走分享面板，并把失败原因抛回给调用方（Toast 可见）。
+     */
     fun open(context: Context, saved: SavedDownload): Result<Unit> = runCatching {
         if (!saved.canOpen) throw IllegalStateException("该文件没有可打开的本地路径")
-        val uri = Uri.parse(saved.uriString)
-        val mime = saved.mimeType.ifBlank { "application/octet-stream" }
+        val rawUri = Uri.parse(saved.uriString)
+        val mime = viewMime(saved)
+
+        val isSafDocument = rawUri.scheme == "content" &&
+            rawUri.authority?.contains("documents", ignoreCase = true) == true
+        val usableScheme = rawUri.scheme == "content" || rawUri.scheme == "file"
+
+        // 第一轮：原 URI 直接交给系统（自家 FileProvider / MediaStore 下载项都能被查看器读到）。
+        // SAF 文档 URI 跳过这一轮：第三方 app 读不出内容，只会静默失败。
+        if (usableScheme && !isSafDocument) {
+            if (startView(context, rawUri, mime)) return@runCatching Unit
+            // MIME 精确匹配无果：放开类型，让系统列出可用的 app 由用户挑
+            if (startView(context, rawUri, "*/*")) return@runCatching Unit
+        }
+
+        // 第二轮：在应用私有缓存里落一份副本，用自家 FileProvider URI 交付（授权最可靠）。
+        val copy = privateCopyUri(context, rawUri, saved.fileName).getOrNull()
+            ?: throw IllegalStateException("无法准备可打开的文件副本")
+        if (startView(context, copy, mime)) return@runCatching Unit
+        if (startView(context, copy, "*/*")) return@runCatching Unit
+
+        // 第三轮：分享面板兜底，任何能接收文件的 app 都能拿到。
+        if (startSend(context, copy, mime)) return@runCatching Unit
+        throw IllegalStateException("手机上暂无可以打开 ${saved.fileName} 的应用，文件已保存在 ${saved.location}")
+    }
+
+    /** 交给系统「用哪个 app 打开」的入口：显式 ACTION_VIEW，失败时由调用方降级。 */
+    private fun startView(context: Context, uri: Uri, mime: String): Boolean = try {
         val view = Intent(Intent.ACTION_VIEW).apply {
             setDataAndType(uri, mime)
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
         }
-        val launched = runCatching { context.startActivity(view) }.isSuccess
-        if (!launched) {
-            val share = Intent(Intent.ACTION_SEND).apply {
-                type = mime
-                putExtra(Intent.EXTRA_STREAM, uri)
-                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-            }
-            val chooser = Intent.createChooser(share, "打开 ${saved.fileName}").apply {
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_GRANT_READ_URI_PERMISSION)
-            }
-            context.startActivity(chooser)
+        context.startActivity(view)
+        true
+    } catch (e: ActivityNotFoundException) {
+        false
+    } catch (e: SecurityException) {
+        false
+    } catch (e: Exception) {
+        false
+    }
+
+    /** 兜底：分享面板（任何能接收文件的 app 都能拿到这份文件）。 */
+    private fun startSend(context: Context, uri: Uri, mime: String): Boolean = try {
+        val share = Intent(Intent.ACTION_SEND).apply {
+            type = mime
+            putExtra(Intent.EXTRA_STREAM, uri)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
         }
+        val chooser = Intent.createChooser(share, "打开文件").apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        context.startActivity(chooser)
+        true
+    } catch (e: Exception) {
+        false
+    }
+
+    /** 查看器能读懂的 URI：把已保存文件复制到应用私有缓存，用自家 FileProvider 交付。 */
+    private fun privateCopyUri(context: Context, source: Uri, fileName: String): Result<Uri> = runCatching {
+        val safeName = DownloadFormat.sanitizeFileName(fileName.ifBlank { "open-${System.currentTimeMillis()}" }, "open-file")
+        val dir = File(context.cacheDir, "open")
+        if (!dir.exists() && !dir.mkdirs()) throw IllegalStateException("无法创建临时目录")
+        val target = File(dir, safeName)
+        context.contentResolver.openInputStream(source)?.use { input ->
+            java.io.FileOutputStream(target).use { out -> input.copyTo(out, 64 * 1024) }
+        } ?: throw IllegalStateException("无法读取已保存的文件")
+        FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", target)
+    }
+
+    /**
+     * 打开用的 MIME：纯逻辑表修正常见扩展名，再让系统映射处理图片、PDF 等其它类型。
+     */
+    private fun viewMime(saved: SavedDownload): String {
+        return DownloadFormat.viewMime(saved.fileName, saved.mimeType)
+            .ifBlank { resolveMime(saved.fileName) }
+            .ifBlank { "application/octet-stream" }
     }
 
     /**

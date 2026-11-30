@@ -26,6 +26,172 @@ object DshChatModel {
 
     private val json = Json { ignoreUnknownKeys = true }
 
+    /**
+     * 「工作步骤展示」四档的渲染策略（Settings → 工作步骤与展示，键 `ui-chat.transcriptView`）。
+     *
+     * 四档只决定**折叠态可见多少步、详情是否常驻**，不改变同轮内过程分组的行为：
+     * - [COMPACT] 简洁：工作轨迹折叠态只留「最新 1 条」步骤，点标题展开才看到其余（更早的步骤补在上方）。
+     * - [STANDARD] 标准：折叠态只铺「最新 3 条」步骤，点标题展开看全部。
+     * - [DETAILED] 详细：运行中铺开全部步骤，隐藏思考与工具详情；历史流程可收起。
+     * - [VERBOSE] 完全展开：全部步骤行常显，工具详情与思考全文一并自动展开。
+     *
+     * 折叠窗口取的是**尾部**（`takeLast`）——正在跑的轨迹永远显示最新那几步，而不是这组最早的那几步。
+     *
+     * 思考行自身的「运行时三行最新内容滚动 + 点开全文」是独立行为，这里只决定它是否出现：
+     * 详细档按要求隐藏思考，其余三档保留。
+     */
+    object TranscriptViewMode {
+        const val COMPACT = "compact"
+        const val STANDARD = "standard"
+        const val DETAILED = "detailed"
+        const val VERBOSE = "verbose"
+
+        val ALL: List<String> = listOf(COMPACT, STANDARD, DETAILED, VERBOSE)
+
+        /** 未知 / 缺省一律按「详细」渲染，与 DshSettingsSnapshot 的默认值保持一致。 */
+        fun normalize(view: String?): String = if (view in ALL) view!! else DETAILED
+
+        /** 折叠态最多显示几条步骤行：简洁 1、标准 3（都取最新那几条），详细/完全展开不限。 */
+        fun collapsedStepLimit(view: String): Int = when (normalize(view)) {
+            COMPACT -> 1
+            STANDARD -> 3
+            else -> Int.MAX_VALUE
+        }
+
+        /**
+         * 折叠态可见窗口：永远取**尾部**（最新那几条），实时跑起来时窗口跟着往下滚，
+         * 而不是钉在这组最早的几条上。步数不足时原样返回。
+         */
+        fun <T> latestWindow(items: List<T>, view: String): List<T> {
+            val limit = collapsedStepLimit(view)
+            return if (items.size <= limit) items else items.takeLast(limit)
+        }
+
+        /**
+         * 运行中长轨迹的防卡顿窗口：一个过程组里超过这么多步时，运行态只铺最后这么多步。
+         *
+         * 一个过程组是 LazyColumn 里的**一个条目**，条目内部的步骤行不走虚拟化：
+         * 200 步的工具循环如果整组铺开，就是一次 200 个子组件的测量 + 排版。
+         * 折叠态本来就一行摘要，运行态这里只做「尾部窗口」，剩下的在用户点开后铺。
+         */
+        const val RUNNING_STEP_WINDOW = 12
+
+        /**
+         * 运行中（未结束）的过程组实际铺的行：档位窗口与 [RUNNING_STEP_WINDOW] 取小。
+         * 详细 / 完全展开档在运行态也不整组铺开 —— 长轨迹的流畅优先，点开仍可看全部。
+         */
+        fun <T> liveWindow(items: List<T>, view: String): List<T> {
+            val limit = minOf(collapsedStepLimit(view), RUNNING_STEP_WINDOW)
+            return if (items.size <= limit) items else items.takeLast(limit)
+        }
+
+        /** 只有完全展开档强制常开；详细档的历史流程仍可按时机收成摘要。 */
+        fun alwaysOpen(view: String): Boolean = normalize(view) == VERBOSE
+
+        /** 是否渲染思考行：详细档「思考不可见」，其余三档保留（简单/标准随步骤行一起显示）。 */
+        fun showsThinkingRows(view: String): Boolean = normalize(view) != DETAILED
+
+        /** 工具详情是否默认展开：只有完全展开档。 */
+        fun autoExpandsToolDetail(view: String): Boolean = normalize(view) == VERBOSE
+
+        /**
+         * 某个过程组的默认展开态（纯函数，便于单测）。
+         *
+         * - 完全展开档恒展开；其余档位由 collapseTiming 独立决定；
+         * - `completion`：回答结束后收起；`next-input`：下一次新消息进入后收起；
+         * - foldedReplies 只控制 Assistant 回复保留，不参与流程开关；
+         * - 回答未结束前一律展示实时流程，超长运行组仍受尾部窗口保护。
+         *
+         * [groupClosed] = 本轮是否已结束；[isLatestTurn] = 该组是否属于最新一轮；[running] = 会话是否正在流式。
+         */
+        fun processGroupDefaultExpanded(
+            view: String,
+            foldedReplies: String,
+            collapseTiming: String,
+            groupClosed: Boolean,
+            isLatestTurn: Boolean,
+            running: Boolean,
+            /**
+             * 这一组有多少步。运行中的超长轨迹（> [RUNNING_STEP_WINDOW]）默认不整组铺开，
+             * 只铺尾部窗口 —— 一个过程组是一个 LazyColumn 条目，条目内不做虚拟化。
+             */
+            memberCount: Int = 0,
+        ): Boolean {
+            // 完全展开档是「一律常开」的承诺，这里不拦；它的长轨迹由 [liveWindow] 兜底。
+            if (normalize(view) == VERBOSE) return true
+            // 「这一轮回答还没结束」= 会话仍在流式 且 这一组属于最新轮。只要还有回答在产出，
+            // 中途刷出来的组（closed=true）也必须继续展示流程，不能提前收起。
+            val turnStillRunning = running && isLatestTurn
+            if (collapseTiming == "next-input") {
+                // 最新一轮保持展开（无论是否仍在流式）；下一轮消息进来后它不再是 latestTurn，自然收起。
+                return isLatestTurn && memberCount <= RUNNING_STEP_WINDOW
+            }
+            // completion：回答未结束一律展开看实时；整轮回答结束后才收起。
+            return turnStillRunning && memberCount <= RUNNING_STEP_WINDOW
+        }
+
+        /**
+         * 何时要清掉用户/默认存下的手动展开态，好让收起真正发生。
+         *
+         * - 完全展开或组尚未结束：不清手动状态；
+         * - `completion`：整轮回答结束后清，避免旧展开态盖过摘要；
+         * - `next-input`：该轮不再是最新轮时清。
+         * foldedReplies 不影响流程收起。清理后用户仍可手动点开。
+         */
+        fun shouldClearManualExpansionOnClose(
+            foldedReplies: String,
+            collapseTiming: String,
+            groupClosed: Boolean,
+            isLatestTurn: Boolean,
+            running: Boolean,
+            view: String = STANDARD,
+        ): Boolean {
+            if (alwaysOpen(view) || !groupClosed) return false
+            val turnStillRunning = running && isLatestTurn
+            return if (collapseTiming == "next-input") !isLatestTurn else !turnStillRunning
+        }
+
+        /**
+         * 这一组现在是否已经「收起成一行摘要」——本轮结束、用户没点开时，过程不再铺任何步骤行，
+         * 只留标题 + 计数（`执行了命令并修改了文件 · 5 次工具调用`）。点开才按档位铺行。
+         *
+         * 对齐 dsh-Go 的 `TurnProcessRow`（foldCompletedTurns）：一轮结束后整段工作过程收成
+         * 一行，最终回答留在外面。这里的过程组就是那一行，只是按档位决定点开后铺多少行。
+         *
+         * - 完全展开档恒 false；详细档的历史流程允许收起；
+         * - `completion`：整轮回答结束且用户未展开时为 true；
+         * - `next-input`：下一次新消息进入、该轮不再是最新轮时为 true；
+         * - foldedReplies 只控制回复保留，不改变这里的结果。
+         */
+        fun collapsesToSummary(
+            view: String,
+            foldedReplies: String,
+            collapseTiming: String,
+            groupClosed: Boolean,
+            isLatestTurn: Boolean,
+            running: Boolean,
+            expanded: Boolean,
+        ): Boolean {
+            if (alwaysOpen(view)) return false
+            if (!groupClosed || expanded) return false
+            val turnStillRunning = running && isLatestTurn
+            return when (collapseTiming) {
+                // 最新一轮保持展开，等不再是最新轮（下条消息进来）才收成摘要
+                "next-input" -> !isLatestTurn
+                // 只有整轮回答结束之后才收起；流式中途刷出的已结束组不提前收
+                else -> !turnStillRunning
+            }
+        }
+
+        /** 设置页脚注：把四档的实际渲染规则写清楚，避免只靠名字猜。 */
+        fun hint(view: String): String = when (normalize(view)) {
+            COMPACT -> "结束后收起为一行摘要（标题 + 工具调用次数）；点标题展开，铺最新 1 条步骤、更早的在其上方补出；工具详情再点单条展开。"
+            STANDARD -> "结束后收起为一行摘要（标题 + 工具调用次数）；点标题展开，铺最新 3 条步骤、更早的在其上方补出；工具详情仍需单条点开。"
+            DETAILED -> "运行中显示全部步骤，隐藏思考内容与工具详情；历史流程按收起时机收成摘要，点开查看完整步骤。"
+            else -> "全部步骤常显，工具调用的详情内容与思考全文一并展开，适合排查问题。"
+        }
+    }
+
     enum class ActivityKind {
         THINKING, READ, READ_IMAGE, SEARCH, WRITE, EDIT,
         COMMANDS, CODE, WEB_SEARCH, WEB_FETCH, SUBAGENTS,
@@ -171,11 +337,52 @@ object DshChatModel {
 
     @Volatile private var prefixFlowCache: PrefixFlowCache? = null
 
+    /**
+     * 在分组前先裁出最新窗口，返回原始 items 的起点。
+     *
+     * 从尾部按逻辑行计数：User/Assistant/Retry/Compaction/Notice 各一行，连续
+     * Thinking/Tool/Context 合成一个过程组。达到窗口上限时若正落在过程组上，
+     * 反向扫描已经纳完整组，避免标题、计数和展开内容只剩半组。
+     */
+    fun flowItemWindowStart(items: List<ChatItem>, maxFlowEntries: Int): Int {
+        if (items.isEmpty()) return 0
+        var remaining = maxFlowEntries.coerceAtLeast(1)
+        var i = items.lastIndex
+        while (i >= 0) {
+            when (items[i].kind) {
+                Kind.Thinking, Kind.Tool, Kind.Context -> {
+                    while (i >= 0 && when (items[i].kind) {
+                        Kind.Thinking, Kind.Tool, Kind.Context -> true
+                        else -> false
+                    }) i--
+                }
+                else -> i--
+            }
+            remaining--
+            if (remaining == 0) return i + 1
+        }
+        return 0
+    }
+
+    /** 所有行类型共享同一个最新轮次口径，供回复过滤和流程收起共同使用。 */
+    fun latestFlowTurn(entries: List<FlowEntry>): Int = entries.maxOfOrNull { entry ->
+        when (entry) {
+            is FlowEntry.UserRow -> entry.item.turn
+            is FlowEntry.AssistantRow -> entry.item.turn
+            is FlowEntry.ProcessGroup -> entry.turn
+            is FlowEntry.RetryRow -> entry.item.turn
+            is FlowEntry.CompactionRow -> entry.item.turn
+            is FlowEntry.NoticeRow -> entry.item.turn
+        }
+    } ?: 0
+
     fun buildFlowEntries(
         items: List<ChatItem>,
         sessionRunning: Boolean,
         transcriptView: String = "detailed",
         foldedReplies: String = "all",
+        collapseTiming: String = "completion",
+        expandedTurns: Set<Int> = emptySet(),
     ): List<FlowEntry> {
         val out = ArrayList<FlowEntry>(items.size)
         val pending = mutableListOf<GroupMember>()
@@ -183,7 +390,8 @@ object DshChatModel {
 
         fun flush(closed: Boolean) {
             if (pending.isEmpty()) return
-            val members = if (transcriptView == "compact") {
+            val view = TranscriptViewMode.normalize(transcriptView)
+            val members = if (view == TranscriptViewMode.COMPACT) {
                 pending.filter { it !is GroupMember.Context }
             } else {
                 pending.toList()
@@ -192,9 +400,9 @@ object DshChatModel {
                 val first = members.first().item
                 val key = "grp:${first.key.ifBlank { "${first.seq}" }}"
                 val (title, rawDetail, lead) = summarizeGroup(members, closed)
-                val detail = when (transcriptView) {
-                    "compact" -> ""
-                    "standard" -> if (lead == ActivityKind.THINKING) "" else rawDetail
+                val detail = when (view) {
+                    TranscriptViewMode.COMPACT -> ""
+                    TranscriptViewMode.STANDARD -> if (lead == ActivityKind.THINKING) "" else rawDetail
                     else -> rawDetail
                 }
                 out += FlowEntry.ProcessGroup(
@@ -297,8 +505,10 @@ object DshChatModel {
         flush(closed = !sessionRunning)
 
         // 若设为「仅最终回答」（且非完全展开）：已结束轮次只保留最后一个 AssistantRow
-        if (foldedReplies == "final" && transcriptView != "verbose") {
-            val lastTurnIdx = out.indexOfLast { it is FlowEntry.UserRow }.coerceAtLeast(0)
+        // （中间过程性回复折叠掉）。**过程组不删除**——它由 collapsesToSummary 在渲染时收成
+        // 一行摘要，这样「收起会话流程」才是「收起来」而不是「整段消失」。
+        if (foldedReplies == "final" && TranscriptViewMode.normalize(transcriptView) != TranscriptViewMode.VERBOSE) {
+            val latestTurn = latestFlowTurn(out)
             val lastAssistantIdxByTurn = HashMap<Int, Int>()
             out.forEachIndexed { idx, entry ->
                 if (entry is FlowEntry.AssistantRow && entry.item.turn > 0) {
@@ -306,11 +516,19 @@ object DshChatModel {
                 }
             }
             return out.filterIndexed { idx, entry ->
-                if (entry !is FlowEntry.AssistantRow) true
-                else if (sessionRunning && idx >= lastTurnIdx) true
-                else {
-                    val t = entry.item.turn
-                    t <= 0 || lastAssistantIdxByTurn[t] == idx
+                when (entry) {
+                    is FlowEntry.AssistantRow -> {
+                        val t = entry.item.turn
+                        // 最新轮正在运行，或 next-input 尚未等到下一条消息时，流程尚未收起，
+                        // 因而全部回复仍保留；下一轮进入后才应用“仅最终回答”。
+                        val latestTurnStillExpanded = t == latestTurn &&
+                            (sessionRunning || collapseTiming == "next-input")
+                        if (latestTurnStillExpanded || t in expandedTurns) true
+                        else t <= 0 || lastAssistantIdxByTurn[t] == idx
+                    }
+                    // User / ProcessGroup / Retry / Compaction / Notice 一律保留；
+                    // 已结束的过程组在渲染层按 collapseTiming 收成一行摘要。
+                    else -> true
                 }
             }
         }
@@ -442,6 +660,81 @@ object DshChatModel {
             }
         }
         return ""
+    }
+
+    /**
+     * 每轮交付卡/引用图的挂载点（纯函数，便于单测）。
+     *
+     * 入参 [turnOfEntry] 是展示序（新→旧）里每个 entry 的 turn（<=0 表示不属于任何轮）。
+     * 倒置列表 idx 越小视觉越靠下；一轮里最终回答是该轮最小 idx，视觉最底部。
+     * 返回 turn -> 该轮最小 idx 的映射。
+     *
+     * 现状：交付卡挂在「本轮最终回答」那一行内部（回答正文之下），见 RemoteMessageList 的
+     * AssistantRow 分支。**回答 + 产物必须包在同一个根 Column 里**（对倒置列表只算一个
+     * placeable），否则倒置排布会把产物顶到回答上方。这个纯函数保留下来用于「哪一条是最终
+     * 回答」的判定参考与单测。
+     */
+    fun deliverablesAnchorByTurn(turnOfEntry: List<Int>): Map<Int, Int> {
+        val map = LinkedHashMap<Int, Int>()
+        turnOfEntry.forEachIndexed { idx, turn ->
+            if (turn >= 1 && !map.containsKey(turn)) map[turn] = idx  // 第一次出现 = 最小 idx = 最终回答
+        }
+        return map
+    }
+
+    /**
+     * 会话尾部产物区的轮次（纯函数，便于单测）：取**仍然有可显示产物**的最大轮次。
+     *
+     * 语义（对应「产物在会话最下边、后续不消失」）：
+     * - 本轮产物出来后一直挂在会话底部；
+     * - 下一轮开始（`latestTurn` 变大）但还没产出任何东西时，**继续显示上一轮的产物**，
+     *   不因为「不再是最新轮」而消失；
+     * - 新的一轮真的交付了新产物，尾部才切到新轮（同一个 item，内容原地更新，不重建、不闪）。
+     *
+     * 旧实现用 `entryTurn == latestTurn` 过滤，最新轮一变产物整块消失，且挂在回答内部导致
+     * 显示在「会话结果」上方 —— 这两个问题都由这里 + 独立尾部 item 一起解决。
+     *
+     * @param turns 候选轮次（来自 deliverables 与引用图投影，可含 <=0 的无效值）
+     * @param hasVisible 该轮是否有可渲染内容（非图片交付文件 / 有改动文件 / 有引用图）
+     */
+    fun artifactsTailTurn(turns: Iterable<Int>, hasVisible: (Int) -> Boolean): Int? =
+        turns.filter { it >= 1 && hasVisible(it) }.maxOrNull()
+
+    /** 过程组里的工具调用次数（摘要行上的「N 次工具调用」，纯函数便于单测）。 */
+    fun toolCallCount(members: List<GroupMember>): Int = members.count { it is GroupMember.Tool }
+
+    /**
+     * 收起态摘要行的计数后缀：`· 5 次工具调用`（没有工具调用时不追加）。
+     * 对齐 dsh-Go `turnProcessLabel` 的「已完成 · N 次工具调用」。
+     */
+    fun toolCallSummarySuffix(members: List<GroupMember>): String {
+        val calls = toolCallCount(members)
+        return if (calls > 0) " · $calls 次工具调用" else ""
+    }
+
+    /**
+     * 轻量错误判定（纯函数）：只看状态枚举与 meta 里的退出码/信号/HTTP 状态，
+     * 不构造 TerminalCard / WebFetchCard（那会连带解析整段 arguments 与 output）。
+     * 过程组标题、工具行每帧都要判错误，必须用这个而不是重解析。
+     */
+    fun toolHasError(item: ChatItem): Boolean {
+        if (item.toolStatus == ToolStatus.FAILED || item.toolStatus == ToolStatus.DENIED) return true
+        val info = item.tool ?: return false
+        val meta = item.toolMeta
+        if (info.name == "bash" || info.name == "pwsh" || info.name == "exec_command") {
+            if (meta != null) {
+                val exit = (meta["exitCode"] as? JsonPrimitive)?.intOrNull
+                if (exit != null && exit != 0) return true
+                val signal = jstr(meta, "signal")
+                if (signal != null) return true
+            }
+            return false
+        }
+        if (info.name == "web_fetch" || info.name == "webfetch") {
+            val code = (meta?.get("statusCode") as? JsonPrimitive)?.intOrNull
+            if (code != null && code >= 400) return true
+        }
+        return false
     }
 
     fun toolDisplayTitle(name: String): String = when (name) {
