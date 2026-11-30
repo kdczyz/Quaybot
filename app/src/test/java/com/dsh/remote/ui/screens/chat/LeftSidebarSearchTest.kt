@@ -86,4 +86,29 @@ class LeftSidebarSearchTest {
         assertEquals(0f, expanded.sideIconAlpha, 0.001f)
         assertEquals(1f, expanded.panelContentAlpha, 0.001f)
     }
+
+    @Test
+    fun folderSessionsViewFoldsOlderSessionsInHarnessOnly() {
+        val sessions = (1..8).map { ReplicaSession(id = "s$it", title = "会话 $it") }
+
+        // 普通模式：默认只显示前 5 条，其余 3 条折叠
+        val harness = folderSessionsView(sessions, limitEnabled = true, showAll = false)
+        assertEquals((1..5).map { "s$it" }, harness.visible.map { it.id })
+        assertEquals(3, harness.foldedCount)
+
+        // 点「展开全部」后显示所有，折叠数归零
+        val shownAll = folderSessionsView(sessions, limitEnabled = true, showAll = true)
+        assertEquals(sessions.map { it.id }, shownAll.visible.map { it.id })
+        assertEquals(0, shownAll.foldedCount)
+
+        // bot 模式 / 搜索结果：不折叠
+        val unlimted = folderSessionsView(sessions, limitEnabled = false, showAll = false)
+        assertEquals(sessions.map { it.id }, unlimted.visible.map { it.id })
+        assertEquals(0, unlimted.foldedCount)
+
+        // 不超过上限时不折叠
+        val few = folderSessionsView(sessions.take(3), limitEnabled = true, showAll = false)
+        assertEquals(3, few.visible.size)
+        assertEquals(0, few.foldedCount)
+    }
 }

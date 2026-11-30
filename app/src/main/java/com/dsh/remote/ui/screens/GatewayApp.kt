@@ -330,7 +330,11 @@ fun GatewayApp(vm: GatewayViewModel = viewModel()) {
         val liveSessions by live.sessionsFlow.collectAsState()
         var summaries by remember(live) { mutableStateOf(live.sessionsFlow.value) }
         var sessionsVersion by remember(live) { mutableStateOf(0) }
-        var collapsedFolders by remember(live) { mutableStateOf(setOf<String>()) }
+        // 「未分组」与「已归档」默认折叠，需用户手动点击文件夹头才展开；
+        // 其余置顶/工作区文件夹默认展开。用户手动点击后 collapsedFolders 会相应增删，保持用户选择。
+        var collapsedFolders by remember(live) {
+            mutableStateOf(setOf("ungrouped", "archived"))
+        }
         fun shouldUpdateSummaries(old: List<LiveSession.SessionSummary>, next: List<LiveSession.SessionSummary>): Boolean {
             if (old.size != next.size) return true
             for (i in old.indices) {
@@ -961,7 +965,7 @@ fun GatewayApp(vm: GatewayViewModel = viewModel()) {
                         errorMessage = vm.botScreenError,
                         fetchPreview = { botId, cached -> vm.fetchBotScreenPreview(botId, cached) },
                         openTileStream = { botId -> vm.openBotTileStream(botId) },
-                        openScreenWs = { botId, onFrame, onState -> vm.openBotScreenWs(botId, onFrame, onState) },
+                        openScreenWs = { botId, onFrame, onState, onError -> vm.openBotScreenWs(botId, onFrame, onState, onError) },
                         onCloseScreenWs = { vm.closeBotScreenWs() },
                         onStartScreen = { vm.startBotScreen(it) },
                         onFreezeScreen = { vm.freezeBotScreen(it) },

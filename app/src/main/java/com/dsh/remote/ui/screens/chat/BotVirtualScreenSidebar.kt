@@ -325,7 +325,7 @@ internal fun BotVirtualScreenSidebar(
     // 虚拟屏脏块增量流；提供时画面优先走它，连不上才回退 [fetchPreview] 整帧轮询。
     openTileStream: (suspend (botId: String) -> okhttp3.Response?)? = null,
     // 虚拟屏 WebSocket 双向流（画面下行 + 输入上行同一连接）；优先级最高，最跟手。
-    openScreenWs: ((botId: String, onFrame: (com.dsh.remote.gateway.Dsh1.Frame) -> Unit, onState: (Boolean) -> Unit) -> Boolean)? = null,
+    openScreenWs: ((botId: String, onFrame: (com.dsh.remote.gateway.Dsh1.Frame) -> Unit, onState: (Boolean) -> Unit, onError: (String) -> Unit) -> Boolean)? = null,
     onCloseScreenWs: () -> Unit = {},
     onStartScreen: (String) -> Unit,
     onFreezeScreen: (String) -> Unit = {},
@@ -372,6 +372,9 @@ internal fun BotVirtualScreenSidebar(
     val scope = rememberCoroutineScope()
 
     var previewBitmap by remember(bot?.id) { mutableStateOf<ImageBitmap?>(null) }
+    /** 当前实际使用的画面通道，显示在「更多」菜单：设置是否生效，先看走的是哪条通道 */
+    var streamDiag by remember(bot?.id) { mutableStateOf("未连接") }
+    var streamNonce by remember(bot?.id) { mutableIntStateOf(0) }
     var screenWidth by remember(bot?.id) { mutableIntStateOf(1280) }
     var screenHeight by remember(bot?.id) { mutableIntStateOf(720) }
     var pointerX by remember(bot?.id) { mutableStateOf<Int?>(null) }
@@ -445,7 +448,7 @@ internal fun BotVirtualScreenSidebar(
     // 虚拟屏取帧：WS 双向流 > HTTP 脏块流 > 整帧轮询。
     // 关键：key 里不含 refreshNonce / sidebarMoving / fullscreenOpen —— 输入与侧栏滑动不再触发
     // 取流协程重建（重建=断流重连=黑屏等待），这是"操作不跟手"的主因之一。
-    LaunchedEffect(bot?.id, isRunning, isFrozen) {
+    LaunchedEffect(bot?.id, isRunning, isFrozen, streamNonce) {
         val targetBot = bot ?: return@LaunchedEffect
         // 只有「明确拿到状态且说 STOPPED」才停止取帧。状态请求失败（screen == null）时不能停，
         // 否则会永久停在「正在获取画面…」——此前就是因为 healthy 字段根本不存在而踩了这个坑。
@@ -472,10 +475,33 @@ internal fun BotVirtualScreenSidebar(
         // ① 最高优先：WebSocket 双向流（画面下行 + 输入上行同一连接，最跟手）。
         //    WS 流由 ViewModel 持有并在 Effect 取消时关闭；这里只负责收帧。
         if (openScreenWs != null) {
-            val started = openScreenWs.invoke(targetBot.id, frameHandler) { _ -> }
+            var wsFrames = 0
+            val started = openScreenWs.invoke(
+                targetBot.id,
+                { f -> wsFrames++; frameHandler(f) },
+                { _ -> },
+            ) { _ ->
+                // WS 断开/解码连续失败：1.2 秒后整条通道重建，否则画面永久停在最后一帧
+                streamDiag = "WS 断开，重连中"
+                scope.launch {
+                    delay(1200)
+                    streamNonce++
+                }
+            }
             if (started) {
-                awaitCancellation()
-                return@LaunchedEffect
+                streamDiag = "WebSocket 增量流"
+                // 首帧看门狗：TCP 连上但 6 秒不出帧（例如中继不支持 upgrade）时回退 HTTP，不死等黑屏
+                var waitedMs = 0
+                while (isActive && wsFrames == 0 && waitedMs < 6000) {
+                    delay(200)
+                    waitedMs += 200
+                }
+                if (wsFrames > 0) {
+                    awaitCancellation()
+                    return@LaunchedEffect
+                }
+                streamDiag = "WS 无帧，回退 HTTP"
+                onCloseScreenWs()
             }
         }
 
@@ -483,6 +509,7 @@ internal fun BotVirtualScreenSidebar(
         // 整帧轮询 60KB/帧 + 请求往返 + delay，实际只有 3fps 左右，是接管画面卡顿的主因。
         var streamGotFrame = false
         if (openTileStream != null) {
+            streamDiag = "HTTP 增量流"
             while (isActive) {
                 var framesThisConn = 0
                 val ok = runCatching {
@@ -542,6 +569,7 @@ internal fun BotVirtualScreenSidebar(
         }
         var lastBytesLength = -1
         var lastBytesHash = 0
+        streamDiag = "整帧轮询（低帧率兜底）"
         while (isActive) {
             // 侧栏滑动期间不再冻结取帧（此前 sidebarMoving 会让回退轮询整段停摆，
             // 表现为滑出侧栏后画面停在旧帧）；Compose 重组节流已由 sidebarMoving 在上游处理。
@@ -583,7 +611,9 @@ internal fun BotVirtualScreenSidebar(
             }
             if (isFrozen) break
             // 回退轮询提速：侧栏 1200ms→500ms、全屏 200ms→120ms，降低落到回退时的卡顿感。
-            delay(if (fullscreenOpen) 120L else 500L)
+            // 轮询同样遵守帧率上限：15 档时不再 120ms 猛刷
+            val pollIntervalMs = (1000L / screenFrameRate.coerceIn(5, 60)).coerceAtLeast(16L)
+            delay(if (fullscreenOpen) maxOf(120L, pollIntervalMs) else 500L)
         }
     }
 
@@ -888,6 +918,7 @@ internal fun BotVirtualScreenSidebar(
         BotScreenFullscreenDialog(
             bot = targetBot,
             screen = screen,
+            streamDiag = streamDiag,
             bitmap = previewBitmap,
             screenWidth = screenWidth,
             screenHeight = screenHeight,
@@ -1096,6 +1127,7 @@ private fun BotScreenFullscreenDialog(
     onRelease: () -> Unit,
     onBrake: () -> Unit,
     onDismiss: () -> Unit,
+    streamDiag: String = "未连接",
     streamFps: Int = 0,
     gatewayLatencyMs: Long? = null,
     screenQuality: String = "high",
@@ -1904,6 +1936,19 @@ private fun BotScreenFullscreenDialog(
                                 onDismissRequest = { moreMenuExpanded = false },
                                 containerColor = SurfaceWhite,
                             ) {
+                                // 传输诊断：设置「没效果」时先看这里走的是哪条通道（轮询兜底天然只有几 fps）
+                                Text(
+                                    text = "画面通道：$streamDiag",
+                                    color = TextWhite.copy(alpha = 0.55f),
+                                    fontSize = 11.sp,
+                                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 2.dp),
+                                )
+                                Text(
+                                    text = "档位：${screenFrameRate}fps · $screenQuality（网关全局）",
+                                    color = TextWhite.copy(alpha = 0.55f),
+                                    fontSize = 11.sp,
+                                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 2.dp),
+                                )
                                 DropdownMenuItem(
                                     text = {
                                         Column {

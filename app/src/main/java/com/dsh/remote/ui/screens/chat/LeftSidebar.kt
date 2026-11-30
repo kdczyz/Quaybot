@@ -353,6 +353,35 @@ internal fun filterSidebarFolders(
     }
 }
 
+/** 普通模式下每个工作区文件夹默认最多显示的会话数，其余较旧会话折叠。 */
+internal const val SIDEBAR_MAX_VISIBLE_SESSIONS = 5
+
+/** 一个文件夹最终展示的会话与折叠数量。 */
+internal data class FolderSessionsView(
+    val visible: List<ReplicaSession>,
+    val foldedCount: Int,
+)
+
+/**
+ * 计算文件夹会话展示：
+ * - limitEnabled=false（bot 模式 / 搜索中 / 特殊组）或 showAll=true：全部展示；
+ * - 否则只展示前 [SIDEBAR_MAX_VISIBLE_SESSIONS] 条（调用方已按最新活动排序），
+ *   foldedCount 为剩余较旧会话数。
+ */
+internal fun folderSessionsView(
+    ordered: List<ReplicaSession>,
+    limitEnabled: Boolean,
+    showAll: Boolean,
+): FolderSessionsView {
+    if (!limitEnabled || showAll || ordered.size <= SIDEBAR_MAX_VISIBLE_SESSIONS) {
+        return FolderSessionsView(ordered, 0)
+    }
+    return FolderSessionsView(
+        ordered.take(SIDEBAR_MAX_VISIBLE_SESSIONS),
+        ordered.size - SIDEBAR_MAX_VISIBLE_SESSIONS,
+    )
+}
+
 /**
  * 左侧边栏：
  * - 顶部：模式切换 + 新建会话
@@ -471,6 +500,8 @@ internal fun ReplicaLeftSidebar(
 ) {
     var searchOpen by remember { mutableStateOf(false) }
     var searchQuery by remember { mutableStateOf("") }
+    // 普通模式下每个工作区已点「展开全部会话」的文件夹 id 集合；切文件夹/搜索不影响。
+    var foldersShowAll by remember { mutableStateOf<Set<String>>(emptySet()) }
     val searchFocusRequester = remember { FocusRequester() }
     LaunchedEffect(searchOpen) {
         if (searchOpen) runCatching { searchFocusRequester.requestFocus() }
@@ -1158,6 +1189,16 @@ internal fun ReplicaLeftSidebar(
                                 val visibleSessions = if (folder.id == "archived") folder.sessions
                                 else folder.sessions.filter { !it.archived }
                                 val orderedSessions = visibleSessions.sortedByDescending { it.pinned }
+                                // 普通模式下，仅工作区文件夹（非置顶/归档/未分组等特殊组）限制默认可见会话数。
+                                // bot 模式与搜索结果不折叠；入口已按最近活动排序，这里取前 5 条即最新 5 个。
+                                val searching = searchOpen && searchQuery.isNotBlank()
+                                val limitSessions = selectedMode == ChatMode.HARNESS &&
+                                    !folder.isSpecialGroup && !searching
+                                val sessionsView = folderSessionsView(
+                                    ordered = orderedSessions,
+                                    limitEnabled = limitSessions,
+                                    showAll = folder.id in foldersShowAll,
+                                )
                                 item(key = "header-${folder.id}") {
                                     FolderHeader(
                                         folderId = folder.id,
@@ -1173,7 +1214,7 @@ internal fun ReplicaLeftSidebar(
                                     )
                                 }
                                 if (folder.expanded) {
-                                    items(orderedSessions, key = { it.id }) { item ->
+                                    items(sessionsView.visible, key = { it.id }) { item ->
                                         Box(modifier = Modifier.padding(start = 10.dp, bottom = 2.dp)) {
                                             SessionRow(
                                                 item = item,
@@ -1185,6 +1226,19 @@ internal fun ReplicaLeftSidebar(
                                                     onSessionClick(item.id)
                                                 },
                                                 onLongClick = { actionCardSession = item },
+                                            )
+                                        }
+                                    }
+                                    if (sessionsView.foldedCount > 0) {
+                                        item(key = "more-${folder.id}") {
+                                            MoreSessionsRow(
+                                                expanded = folder.id in foldersShowAll,
+                                                foldedCount = sessionsView.foldedCount,
+                                                onClick = {
+                                                    foldersShowAll = if (folder.id in foldersShowAll) {
+                                                        foldersShowAll - folder.id
+                                                    } else foldersShowAll + folder.id
+                                                },
                                             )
                                         }
                                     }
@@ -2010,6 +2064,41 @@ private fun LiquidAccountDock(
                 y = layoutH - baseH,
             )
         }
+    }
+}
+
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun MoreSessionsRow(
+    expanded: Boolean,
+    foldedCount: Int,
+    onClick: () -> Unit,
+) {
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(start = 10.dp, bottom = 2.dp)
+            .clip(RoundedCornerShape(11.dp))
+            .clickable(
+                interactionSource = remember { MutableInteractionSource() },
+                indication = null,
+                onClick = onClick,
+            )
+            .padding(horizontal = 11.dp, vertical = 7.dp),
+    ) {
+        Icon(
+            imageVector = if (expanded) Icons.Filled.KeyboardArrowUp else Icons.Filled.KeyboardArrowDown,
+            contentDescription = if (expanded) "收起较早会话" else "展开较早会话",
+            tint = TextGray.copy(alpha = 0.8f),
+            modifier = Modifier.size(15.dp),
+        )
+        Spacer(modifier = Modifier.width(8.dp))
+        Text(
+            text = if (expanded) "收起较早会话" else "还有 $foldedCount 个较早会话",
+            color = TextGray.copy(alpha = 0.9f),
+            fontSize = 12.5.sp,
+        )
     }
 }
 
