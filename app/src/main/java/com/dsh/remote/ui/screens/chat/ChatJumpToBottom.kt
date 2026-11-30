@@ -68,10 +68,10 @@ internal fun chatJumpArrowBottomPx(
  *
  * 行为：
  * - 用户上滑离开底部（超出 [ChatBottomThresholdDp] 容差）时淡入 + 缩放进场，落回底部自动淡出；
- * - 点击后调用 [scrollToLatest] 柔和滚到最新内容，并补齐长回复撑出视口的溢出像素；
+ * - 点击后调用 [scrollToLatest] 柔和滚回索引 0（倒置列表的最新一条），无需补溢出像素；
  * - 只订阅 `listState.layoutInfo`（snapshotFlow），流式吐字期间不触发本组件外的任何重组。
  *
- * 隐藏时机：贴底、列表为空（`isLazyListNearBottom` 对空列表返回 true）；侧边栏拉开时主页面整体右移，
+ * 隐藏时机：停在最新端（[isInvertedListAtLatest] 对空列表返回 true）；侧边栏拉开时主页面整体右移，
  * 箭头跟着一起移出屏幕，不需要额外做显隐。
  */
 @Composable
@@ -86,15 +86,25 @@ internal fun ChatJumpToLatestButton(
         // 离开底部要滞后 120ms 再亮箭头：自动跟随新消息的那 200ms 滚动动画里，视口必然经过
         // “不在底部”的几个中间帧，不压这一下箭头会在每条新消息时闪一下（这里重查一次当前布局，
         // 只有真的还停在中间才亮）。
-        snapshotFlow { isLazyListNearBottom(listState.layoutInfo, thresholdPx) }
-            .collect { nearBottom ->
-                if (nearBottom) {
-                    atBottom = true
-                } else {
-                    delay(120)
-                    if (!isLazyListNearBottom(listState.layoutInfo, thresholdPx)) atBottom = false
-                }
+        snapshotFlow {
+            isInvertedListAtLatest(
+                firstVisibleIndex = listState.firstVisibleItemIndex,
+                firstVisibleOffsetPx = listState.firstVisibleItemScrollOffset,
+                thresholdPx = thresholdPx,
+            )
+        }.collect { atLatest ->
+            if (atLatest) {
+                atBottom = true
+            } else {
+                delay(120)
+                if (!isInvertedListAtLatest(
+                        firstVisibleIndex = listState.firstVisibleItemIndex,
+                        firstVisibleOffsetPx = listState.firstVisibleItemScrollOffset,
+                        thresholdPx = thresholdPx,
+                    )
+                ) atBottom = false
             }
+        }
     }
     val haptic = LocalHapticFeedback.current
     val scope = rememberCoroutineScope()

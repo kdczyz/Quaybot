@@ -1,138 +1,81 @@
 package com.dsh.remote.ui.screens.chat
 
-import androidx.compose.foundation.lazy.LazyListItemInfo
-import androidx.compose.foundation.lazy.LazyListLayoutInfo
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /**
- * 会话栏「进会话贴底 + 回到底部箭头」的纯逻辑单测：
- * - 贴底判定（isLazyListNearBottom）必须与 autoFollow 同口径，长回复撑出视口时不能误判为贴底；
- * - 末项溢出量（lastItemBottomOverflowPx）决定点箭头后还要不要再补一段像素；
+ * 会话栏「倒置列表 + 回到底部箭头 + 窗口化」的纯逻辑单测：
+ * - 倒置语义下的「停在最新端」判定（isInvertedListAtLatest）与箭头显隐、autoFollow 同口径；
+ * - 窗口切点（chatMessageWindowStart）决定进会话只拍平最新多少条；
+ * - 流式稳定前缀切点（streamingStablePrefix）决定每帧只重排哪一段；
  * - 箭头偏移（chatJumpArrowBottomPx）必须永远落在整摞输入栏上方，并随键盘/输入栏长高同步上抬。
  */
 class ChatScrollBottomTest {
 
-    private class FakeItem(
-        override val index: Int,
-        override val offset: Int,
-        override val size: Int,
-    ) : LazyListItemInfo {
-        override val key: Any = index
-    }
-
-    private class FakeLayout(
-        override val visibleItemsInfo: List<LazyListItemInfo>,
-        override val totalItemsCount: Int,
-        override val viewportStartOffset: Int = 0,
-        override val viewportEndOffset: Int = 2000,
-    ) : LazyListLayoutInfo
-
-    // ---- 贴底判定 ----
+    // ---- 倒置列表：是否停在最新端 ----
 
     @Test
-    fun emptyConversationCountsAsBottomSoNoArrowIsShown() {
-        assertTrue(isLazyListNearBottom(FakeLayout(emptyList(), 0), thresholdPx = 56))
+    fun initialInvertedStateIsAtLatest() {
+        // LazyListState 初值 (0, 0)：索引 0 = 最新一条，偏移 0 = 它贴住视口底边
+        assertTrue(isInvertedListAtLatest(firstVisibleIndex = 0, firstVisibleOffsetPx = 0, thresholdPx = 56))
     }
 
     @Test
-    fun listAnchoredAtBottomCountsAsBottom() {
-        val layout = FakeLayout(
-            visibleItemsInfo = listOf(FakeItem(index = 9, offset = 1400, size = 600)),
-            totalItemsCount = 10,
-        )
-        assertTrue(isLazyListNearBottom(layout, thresholdPx = 56))
+    fun smallOffsetInsideToleranceStillCountsAsLatest() {
+        // 流式吐字会让同一行在容差内轻微位移，不能因此闪出箭头
+        assertTrue(isInvertedListAtLatest(firstVisibleIndex = 0, firstVisibleOffsetPx = 40, thresholdPx = 56))
     }
 
     @Test
-    fun longReplyOvershootingViewportIsNotBottom() {
-        // 末项是几千像素的长回复：整屏上滑后底边溢出 900px，绝不能被误判为贴底
-        val layout = FakeLayout(
-            visibleItemsInfo = listOf(FakeItem(index = 9, offset = 0, size = 2900)),
-            totalItemsCount = 10,
-        )
-        assertFalse(isLazyListNearBottom(layout, thresholdPx = 56))
-        assertEquals(900, lastItemBottomOverflowPx(layout, lastIndex = 9))
+    fun scrolledPastTheNewestRowIsNotLatest() {
+        assertFalse(isInvertedListAtLatest(firstVisibleIndex = 0, firstVisibleOffsetPx = 57, thresholdPx = 56))
+        // 索引 0 已经整条滚出视口（上翻历史）：一定不在最新端
+        assertFalse(isInvertedListAtLatest(firstVisibleIndex = 1, firstVisibleOffsetPx = 0, thresholdPx = 56))
+        assertFalse(isInvertedListAtLatest(firstVisibleIndex = 6, firstVisibleOffsetPx = 12, thresholdPx = 56))
+    }
+
+    // ---- 窗口化：进会话只拍平最新一段 ----
+
+    @Test
+    fun windowKeepsTheNewestSlice() {
+        assertEquals(120, chatMessageWindowStart(total = 200, windowSize = 80))
+        // 窗口退化到 0 时至少保留最新一条，绝不把列表切成空的
+        assertEquals(199, chatMessageWindowStart(total = 200, windowSize = 0))
     }
 
     @Test
-    fun toleranceBoundaryFollowsThreshold() {
-        val inside = FakeLayout(
-            visibleItemsInfo = listOf(FakeItem(index = 9, offset = 1400, size = 640)),
-            totalItemsCount = 10,
-        )
-        val outside = FakeLayout(
-            visibleItemsInfo = listOf(FakeItem(index = 9, offset = 1400, size = 700)),
-            totalItemsCount = 10,
-        )
-        // 溢出 40 < 56：仍算贴底（避免流式吐字时箭头闪烁）
-        assertTrue(isLazyListNearBottom(inside, thresholdPx = 56))
-        // 溢出 100 > 56：箭头出现
-        assertFalse(isLazyListNearBottom(outside, thresholdPx = 56))
+    fun shortConversationNeedsNoWindow() {
+        assertEquals(0, chatMessageWindowStart(total = 50, windowSize = 80))
+        assertEquals(0, chatMessageWindowStart(total = 80, windowSize = 80))
     }
 
     @Test
-    fun moreItemsBelowViewportIsNotBottom() {
-        val layout = FakeLayout(
-            visibleItemsInfo = listOf(
-                FakeItem(index = 3, offset = 0, size = 800),
-                FakeItem(index = 4, offset = 900, size = 800),
-            ),
-            totalItemsCount = 12,
-        )
-        assertFalse(isLazyListNearBottom(layout, thresholdPx = 56))
+    fun emptyConversationWindowStartsAtZero() {
+        assertEquals(0, chatMessageWindowStart(total = 0, windowSize = 80))
     }
 
     @Test
-    fun noMeasuredItemsIsTreatedAsBottomToAvoidFlicker() {
-        assertTrue(isLazyListNearBottom(FakeLayout(emptyList(), 10), thresholdPx = 56))
+    fun windowStepOnlyGrows() {
+        // 滑到最旧端时窗口按步长增长，但不会越过总条目数
+        val start = chatMessageWindowStart(total = 200, windowSize = ChatMessageWindowInitial + ChatMessageWindowStep)
+        assertEquals(40, start)
     }
 
-    // ---- 末项溢出量 ----
+    // ---- 流式稳定前缀 ----
 
     @Test
-    fun overflowIsZeroWhenLastItemIsNotTheOneInView() {
-        val layout = FakeLayout(
-            visibleItemsInfo = listOf(FakeItem(index = 4, offset = 0, size = 800)),
-            totalItemsCount = 12,
-        )
-        assertEquals(0, lastItemBottomOverflowPx(layout, lastIndex = 11))
-    }
-
-    @Test
-    fun overflowIsZeroWhenLastItemFitsInsideViewport() {
-        val layout = FakeLayout(
-            visibleItemsInfo = listOf(FakeItem(index = 11, offset = 1200, size = 400)),
-            totalItemsCount = 12,
-        )
-        assertEquals(0, lastItemBottomOverflowPx(layout, lastIndex = 11))
-    }
-
-    // ---- 进会话贴底是否算完成 ----
-
-    @Test
-    fun unmeasuredListIsNotTreatedAsLanded() {
-        // 空 layoutInfo 的贴底判定是真空态语义，绝不能拿来清「进会话贴底」标记
-        assertFalse(enterJumpLanded(laidOutCount = 0, totalRenderCount = 8, nearBottom = true))
+    fun stablePrefixEndsAtLastBlankLine() {
+        assertEquals(4, streamingStablePrefix("ab\n\ncd"))
+        assertEquals(0, streamingStablePrefix("单段文字\n只有换行"))
+        assertEquals(0, streamingStablePrefix(""))
     }
 
     @Test
-    fun partiallyLaidOutListIsNotLandedEvenIfViewportLooksBottom() {
-        assertFalse(enterJumpLanded(laidOutCount = 5, totalRenderCount = 8, nearBottom = true))
-    }
-
-    @Test
-    fun fullyLaidOutButScrolledUpIsNotLanded() {
-        assertFalse(enterJumpLanded(laidOutCount = 8, totalRenderCount = 8, nearBottom = false))
-    }
-
-    @Test
-    fun fullyLaidOutAndAtBottomIsLanded() {
-        assertTrue(enterJumpLanded(laidOutCount = 8, totalRenderCount = 8, nearBottom = true))
-        // 布局比本次渲染知道的条目还多（多出来的拉进来了）：同样算落地
-        assertTrue(enterJumpLanded(laidOutCount = 9, totalRenderCount = 8, nearBottom = true))
+    fun stablePrefixTakesTheLastParagraphBoundary() {
+        val text = "第一段\n\n第二段\n\n正在写的第三段"
+        assertEquals("第一段\n\n第二段\n\n", text.substring(0, streamingStablePrefix(text)))
     }
 
     // ---- 箭头偏移 ----

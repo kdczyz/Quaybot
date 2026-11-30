@@ -316,12 +316,15 @@ private fun RemoteMessageListContent(
     /** 交付文件下载入口（由 ViewModel 驱动，带进度与通知）。 */
     onDownloadPresentedFile: ((DshDeliverables.PresentedFile) -> Unit)? = null,
 ) {
+    // autoFollow 必须早于 items 声明：倒置列表里索引 0 的消息继续长高会把上方内容顶动，
+    // 用户正在上翻读历史时把增量冻在上一次快照即可（同时顺带冻结侧栏拖动期间的流式重组）。
+    var autoFollow by remember(live) { mutableStateOf(true) }
     val rawItems by live.itemsFlow.collectAsState()
     var frozenItems by remember(live) { mutableStateOf(rawItems) }
-    if (!sidebarMoving) {
+    if (!sidebarMoving && autoFollow) {
         frozenItems = rawItems
     }
-    val items = if (sidebarMoving) frozenItems else rawItems
+    val items = if (sidebarMoving || !autoFollow) frozenItems else rawItems
     val running by live.runningFlow.collectAsState()
     val turnStartTime by live.turnStartTimeFlow.collectAsState()
     val activeSessionId by live.sessionIdFlow.collectAsState()
@@ -399,9 +402,26 @@ private fun RemoteMessageListContent(
     val flowEntries = remember(items, running, transcriptView, foldedReplies) {
         DshChatModel.buildFlowEntries(items, running, transcriptView, foldedReplies)
     }
-    val tailEntryIdxByTurn = remember(flowEntries) {
+
+    // ---- 倒置列表（索引 0 = 最新）----
+    // 数据源按「旧 → 新」拍平，喂给 LazyColumn 前反转一次，配合 reverseLayout = true：
+    // 索引 0 落在视口底边，LazyListState 初值 (0, 0) 就是「停在最新内容上」——
+    // 切会话不需要 scrollToItem、不需要补溢出像素、也不会先落在中段再被拖到底。
+    // 窗口化：只把最新的一段拍成行（分页懒加载的 UI 侧半边），滑到最旧端再扩窗 / 拉历史。
+    var windowSize by remember(live, activeSessionId) {
+        mutableIntStateOf(ChatMessageWindowInitial)
+    }
+    val windowedFlowEntries = remember(flowEntries, windowSize) {
+        val from = chatMessageWindowStart(flowEntries.size, windowSize)
+        if (from == 0) flowEntries else flowEntries.subList(from, flowEntries.size)
+    }
+    val displayEntries = remember(windowedFlowEntries) { windowedFlowEntries.asReversed() }
+
+    // 每轮「最新那一行」的下标：展示序（新→旧）里第一次出现该轮的位置，
+    // 回复尾部的交付卡 / 引用图挂在它上面（视觉上就在这条回复下方）。
+    val tailEntryIdxByTurn = remember(displayEntries) {
         val map = LinkedHashMap<Int, Int>()
-        flowEntries.forEachIndexed { idx, entry ->
+        displayEntries.forEachIndexed { idx, entry ->
             val turn = when (entry) {
                 is DshChatModel.FlowEntry.UserRow -> entry.item.turn
                 is DshChatModel.FlowEntry.AssistantRow -> entry.item.turn
@@ -410,7 +430,7 @@ private fun RemoteMessageListContent(
                 is DshChatModel.FlowEntry.CompactionRow -> entry.item.turn
                 is DshChatModel.FlowEntry.NoticeRow -> entry.item.turn
             }
-            if (turn >= 1) map[turn] = idx
+            if (turn >= 1 && !map.containsKey(turn)) map[turn] = idx
         }
         map
     }
@@ -447,60 +467,53 @@ private fun RemoteMessageListContent(
             }
         } ?: 0
     }
-    val entryKeys = remember(flowEntries) { uniqueKeysFor(flowEntries) { it.key } }
+    val entryKeys = remember(displayEntries) { uniqueKeysFor(displayEntries) { it.key } }
     val approvalKeys = remember(shownApprovals) { uniqueKeysFor(shownApprovals) { "approval#${it.eventId}" } }
     val cardKeys = remember(shownCards) { uniqueKeysFor(shownCards) { "card#${it.callId}#${it.phase}" } }
 
     val expandedGroups = remember(live, activeSessionId) { mutableStateMapOf<String, Boolean>() }
     val expandedTools = remember(live, activeSessionId) { mutableStateMapOf<String, Boolean>() }
-    var autoFollow by remember(live) { mutableStateOf(true) }
-    var rememberedCount by remember(live) { mutableIntStateOf(0) }
-    // 进会话贴底标记：切换 / 打开会话的那一下，列表状态还停在上一会话的像素位置，
-    // 而缓存快照是一次性整段抵达的。若按「新消息柔和滚动」走 animate，用户进会话会先落在
-    // 中段、再被缓慢拖到底（长历史会话尤其明显）。标记期间所有贴底滚动一律瞬时完成：
-    // 一落到最底部就清掉，恢复与新消息一致的柔和动画。
-    var enterJumpPending by remember(live) { mutableStateOf(true) }
     val density = androidx.compose.ui.platform.LocalDensity.current
     val bottomThresholdPx = remember(density) { with(density) { ChatBottomThresholdDp.roundToPx() } }
 
-    // 仅在用户主动触摸/惯性滑动期间检测视口是否偏离底边，避免流式单帧暴涨导致误关 autoFollow，
-    // 同时用户一旦上滑离开底边即刻关闭 autoFollow，绝不在滑动中和用户手势抢夺控制权。
+    // 倒置语义下的「停在最新内容上」：索引 0 且滚动偏移在容差内。
+    // 这里不再有「进会话贴底」标记、也不再补溢出像素 —— reverseLayout 的滚动原点是底边，
+    // 新消息插在索引 0、末条流式长高都是从底边向上长，视口本身不动，不需要任何命令式滚动。
     LaunchedEffect(listState, bottomThresholdPx) {
         snapshotFlow {
-            val scrolling = listState.isScrollInProgress
-            val nearBottom = isLazyListNearBottom(listState.layoutInfo, bottomThresholdPx)
-            scrolling to nearBottom
-        }.collect { (scrolling, nearBottom) ->
+            isInvertedListAtLatest(
+                firstVisibleIndex = listState.firstVisibleItemIndex,
+                firstVisibleOffsetPx = listState.firstVisibleItemScrollOffset,
+                thresholdPx = bottomThresholdPx,
+            ) to listState.isScrollInProgress
+        }.collect { (atLatest, scrolling) ->
             if (scrolling) {
-                autoFollow = nearBottom
-            } else if (nearBottom && !autoFollow) {
+                autoFollow = atLatest
+            } else if (atLatest && !autoFollow) {
                 autoFollow = true
             }
         }
     }
 
-    // 手指真正开始拖动列表（而不是我们自己的 scrollToItem / animateScrollToItem）：
-    // 一上手就放弃「进会话瞬时贴底」，之后完全按普通 autoFollow 规则走，
-    // 绝不在用户上翻历史时把列表拽回底部。
-    LaunchedEffect(listState) {
-        listState.interactionSource.interactions.collect { interaction ->
-            if (interaction is DragInteraction.Start) enterJumpPending = false
-        }
-    }
-
-    // 用户上滑到列表顶部且远端仍有更早历史时，静默向前分页补齐（session/page）
+    // 上滑到最旧端：先扩 UI 窗口（纯本地，不发网络），窗口已到底再静默翻页 session/page。
+    // 倒置列表里「最旧端」就是索引最大的那一头，和正序列表的「顶部」是同一条物理边。
     var loadingOlder by remember(live, activeSessionId) { mutableStateOf(false) }
-    LaunchedEffect(listState, activeSessionId) {
+    LaunchedEffect(listState, activeSessionId, displayEntries.size, windowSize, flowEntries.size) {
         snapshotFlow {
             val info = listState.layoutInfo
-            val first = info.visibleItemsInfo.firstOrNull()?.index ?: Int.MAX_VALUE
             val total = info.totalItemsCount
-            total > 5 && first <= 1
-        }.collect { nearTop ->
-            if (nearTop && !autoFollow && !loadingOlder && live.transcript.hasMoreHistory) {
+            val lastVisible = info.visibleItemsInfo.lastOrNull()?.index ?: -1
+            total > 5 && lastVisible >= total - 2
+        }.collect { nearOldest ->
+            if (!nearOldest || loadingOlder) return@collect
+            if (windowSize < flowEntries.size) {
+                windowSize = (windowSize + ChatMessageWindowStep).coerceAtMost(flowEntries.size)
+                delay(180)
+            } else if (live.transcript.hasMoreHistory) {
                 loadingOlder = true
                 try {
                     live.loadMoreHistory()
+                    delay(180)
                 } catch (e: CancellationException) {
                     throw e
                 } catch (_: Throwable) {
@@ -513,107 +526,45 @@ private fun RemoteMessageListContent(
 
     LaunchedEffect(activeSessionId) {
         autoFollow = true
-        enterJumpPending = true
-        rememberedCount = 0
-        // 切会话只标记一次「待贴底」，真正的贴底统一由下方单一协程完成。
-        // 旧实现在这里额外 scrollToItem 一次（对变高行是 O(n) 全量 measure），
-        // 与下方 while+另两个 effect 抢同一个 MutatorMutex，反复取消、反复重排 → 切会话卡顿。
+        windowSize = ChatMessageWindowInitial
     }
 
-    val lastOptKey = items.lastOrNull()
+    val lastOptKey = rawItems.lastOrNull()
         ?.takeIf { it.optimistic && it.kind == ChatTranscript.Kind.User }
         ?.localKey
     LaunchedEffect(lastOptKey) {
         if (lastOptKey != null) autoFollow = true
     }
 
-    val totalRenderCount = flowEntries.size +
-        (if (running) 1 else 0) +
-        shownCards.size +
-        shownApprovals.size +
-        // BOT 单聊的求助/审批/提问卡片同样占 LazyColumn 条目，必须计入，
-        // 否则贴底判定会漏算它们，过早结束进会话贴底、误判「新增消息」。
+    // 追踪主聊天视口当前停留的消息轮次与 seq，供右侧轨迹侧边栏打开时自动定位。
+    // 倒置后「中部可见行」的 index 要先减去前沿条目数（运行计时 / 审批 / 卡片 / BOT 卡）
+    // 才是 displayEntries 下标；不在最新端时锚点取视口正中那一行，在最新端时直接取最新一行。
+    val leadingItemCount = (if (running) 1 else 0) + shownApprovals.size + shownCards.size +
         (if (isBotMode && activeBot != null) {
             botScreenHelps.count { it.botId == activeBot.id && it.roomId.isBlank() } +
                 botApprovals.count { it.botId == activeBot.id && it.roomId.isBlank() } +
                 botQuestions.count { it.botId == activeBot.id && it.roomId.isBlank() }
         } else 0)
-    // 统一的贴底调度：一个协程接管「进会话贴底」+「新消息/流式跟随」。
-    // 关键修复：切会话不再 while 循环 12 次 scrollToItem（每次都对变高行做 O(n) 全量 measure），
-    // 也不再与另外两个 effect 抢 MutatorMutex。改为监听 layoutInfo，布局稳定后只发一次 scroll。
-    LaunchedEffect(listState, activeSessionId, bottomThresholdPx) {
-        var lastScrolledTotal = -1
-        var lastOverflowKey = -1L
-        data class ScrollSnap(val total: Int, val nearBottom: Boolean, val scrolling: Boolean, val lastSize: Int)
-        snapshotFlow {
-            val info = listState.layoutInfo
-            val total = info.totalItemsCount
-            ScrollSnap(total, isLazyListNearBottom(info, bottomThresholdPx), listState.isScrollInProgress, info.visibleItemsInfo.lastOrNull()?.size ?: 0)
-        }.collect { snap ->
-            val (total, nearBottom, scrolling, lastSize) = snap
-            if (total <= 0 || scrolling) return@collect
-            if (enterJumpPending) {
-                // 进会话：条目排齐且确实到底才算完成；scrollToItem 只发一次，不循环。
-                if (total >= totalRenderCount && nearBottom) {
-                    enterJumpPending = false
-                    autoFollow = true
-                    rememberedCount = totalRenderCount
-                    lastScrolledTotal = total
-                } else if (lastScrolledTotal != total) {
-                    lastScrolledTotal = total
-                    safeJumpScroll(listState, total - 1, animate = false)
-                }
-                return@collect
-            }
-            if (!autoFollow) return@collect
-            when {
-                // 新增独立消息：柔和滚动一次（按 total 去重）
-                total > rememberedCount && total > 1 && !running -> {
-                    rememberedCount = total
-                    lastScrolledTotal = total
-                    safeJumpScroll(listState, total - 1, animate = true)
-                }
-                // 流式变高（同一条末项变长）：只补溢出像素，幂等、不占 scroll 互斥锁。
-                // 用 (total,lastSize) 去重，避免每个 layoutInfo 抖动都重复 dispatch。
-                !nearBottom -> {
-                    val overflowKey = total * 1_000_000L + lastSize
-                    if (overflowKey != lastOverflowKey && lastScrolledTotal == total) {
-                        lastOverflowKey = overflowKey
-                        val info = listState.layoutInfo
-                        val lastVis = info.visibleItemsInfo.lastOrNull()
-                        if (lastVis != null && lastVis.index == total - 1) {
-                            val overflow = (lastVis.offset + lastVis.size) - info.viewportEndOffset
-                            if (overflow > 0) listState.dispatchRawDelta(overflow.toFloat())
-                        }
-                    }
-                }
-                else -> rememberedCount = total
-            }
-        }
-    }
-
-    // 追踪主聊天视口当前停留的消息轮次与 seq，供右侧轨迹侧边栏打开时自动定位（不以 flowEntries 为 key，避免流式每 50ms 重启协程）
-    val todosOffset = 0
     val anchorCallback by rememberUpdatedState(onVisibleAnchorChanged)
-    val latestFlowEntries by rememberUpdatedState(flowEntries)
-    LaunchedEffect(listState, todosOffset, autoFollow) {
+    val latestDisplayEntries by rememberUpdatedState(displayEntries)
+    LaunchedEffect(listState, leadingItemCount, autoFollow) {
         snapshotFlow {
-            val entries = latestFlowEntries
+            val entries = latestDisplayEntries
             if (entries.isEmpty()) return@snapshotFlow null
             val entry = if (autoFollow) {
-                entries.last()
+                entries.first()
             } else {
                 val info = listState.layoutInfo
                 val visible = info.visibleItemsInfo
                 if (visible.isEmpty()) {
-                    entries.last()
+                    entries.first()
                 } else {
                     val midY = (info.viewportStartOffset + info.viewportEndOffset) / 2
                     val picked = visible.minByOrNull { item ->
                         val center = item.offset + item.size / 2
                         kotlin.math.abs(center - midY)
                     } ?: visible.first()
-                    val flowIdx = (picked.index - todosOffset).coerceIn(0, entries.lastIndex)
+                    val flowIdx = (picked.index - leadingItemCount).coerceIn(0, entries.lastIndex)
                     entries[flowIdx]
                 }
             }
@@ -665,13 +616,73 @@ private fun RemoteMessageListContent(
     LazyColumn(
         modifier = modifier.padding(horizontal = 14.dp),
         state = listState,
-        contentPadding = contentPadding,
+        // 倒置：索引 0 = 最新，布局从底边开始。LazyListState 初值 (0, 0) 就在底部，
+        // 切会话零定位；新内容插在索引 0、末条长高都从底边向上长，不产生任何滚动指令。
+        reverseLayout = true,
+        // reverseLayout 下 layout 起点在底边：把「输入栏让位」放 top、「顶栏 + 形象预留」放 bottom，
+        // 视觉位置与正序时保持一致。
+        contentPadding = PaddingValues(
+            top = contentPadding.calculateBottomPadding(),
+            bottom = contentPadding.calculateTopPadding(),
+        ),
     ) {
+        if (running) {
+            item(key = "dsh-running-status") {
+                DshElapsedTimerTail(startTime = turnStartTime, light = light)
+                Spacer(Modifier.height(6.dp))
+            }
+        }
+
+        itemsIndexed(shownApprovals, key = { idx, _ -> approvalKeys[idx] }) { _, approval ->
+            DshApprovalCard(
+                approval = approval,
+                onRespond = { allow -> onApprovalRespond(approval.eventId, allow) },
+                light = light,
+            )
+        }
+
+        itemsIndexed(shownCards, key = { idx, _ -> cardKeys[idx] }) { _, card ->
+            DshCardView(
+                card = card,
+                onSubmit = { answers -> onCardAnswer(card.callId, answers) },
+                onAct = { verb -> onCardAct(card.callId, verb) },
+                light = light,
+            )
+        }
+
+        if (isBotMode && activeBot != null) {
+            val activeBotHelps = botScreenHelps.filter { it.botId == activeBot.id && it.roomId.isBlank() }
+
+            itemsIndexed(activeBotHelps, key = { _, h -> "bot-help-${h.id}" }) { _, help ->
+                BotScreenHelpSessionCard(
+                    help = help,
+                    light = light,
+                    onOpenTakeover = { onOpenVirtualScreenTakeover(help.botId) },
+                    onRelease = { note -> onDecideBotScreenHelp(help.id, "release", note) },
+                    onCancel = { note -> onDecideBotScreenHelp(help.id, "cancel", note) },
+                )
+            }
+            itemsIndexed(singleChatBotApprovals, key = { _, ap -> "bot-ap-${ap.id}" }) { _, ap ->
+                BotApprovalSessionCard(
+                    approval = ap,
+                    light = light,
+                    onDecide = { dec -> onDecideBotApproval(ap.id, dec) },
+                )
+            }
+            itemsIndexed(singleChatBotQuestions, key = { _, q -> "bot-q-${q.id}" }) { _, q ->
+                BotQuestionSessionCard(
+                    question = q,
+                    light = light,
+                    onSubmit = { answers -> onDecideBotQuestion(q.id, answers) },
+                )
+            }
+        }
         itemsIndexed(
-            items = flowEntries,
+            items = displayEntries,
             key = { idx, _ -> entryKeys[idx] },
             contentType = { _, entry -> entry::class.simpleName ?: "row" },
         ) { idx, entry ->
+            // itemsIndexed 的 idx 是本块内部下标（0 = 最新一条），正好等于展示序下标
             val entryTurn = when (entry) {
                 is DshChatModel.FlowEntry.UserRow -> entry.item.turn
                 is DshChatModel.FlowEntry.AssistantRow -> entry.item.turn
@@ -790,57 +801,6 @@ private fun RemoteMessageListContent(
             }
         }
 
-        if (running) {
-            item(key = "dsh-running-status") {
-                DshElapsedTimerTail(startTime = turnStartTime, light = light)
-                Spacer(Modifier.height(6.dp))
-            }
-        }
-
-        itemsIndexed(shownApprovals, key = { idx, _ -> approvalKeys[idx] }) { _, approval ->
-            DshApprovalCard(
-                approval = approval,
-                onRespond = { allow -> onApprovalRespond(approval.eventId, allow) },
-                light = light,
-            )
-        }
-
-        itemsIndexed(shownCards, key = { idx, _ -> cardKeys[idx] }) { _, card ->
-            DshCardView(
-                card = card,
-                onSubmit = { answers -> onCardAnswer(card.callId, answers) },
-                onAct = { verb -> onCardAct(card.callId, verb) },
-                light = light,
-            )
-        }
-
-        if (isBotMode && activeBot != null) {
-            val activeBotHelps = botScreenHelps.filter { it.botId == activeBot.id && it.roomId.isBlank() }
-
-            itemsIndexed(activeBotHelps, key = { idx, h -> "bot-help-${h.id}#$idx" }) { _, help ->
-                BotScreenHelpSessionCard(
-                    help = help,
-                    light = light,
-                    onOpenTakeover = { onOpenVirtualScreenTakeover(help.botId) },
-                    onRelease = { note -> onDecideBotScreenHelp(help.id, "release", note) },
-                    onCancel = { note -> onDecideBotScreenHelp(help.id, "cancel", note) },
-                )
-            }
-            itemsIndexed(singleChatBotApprovals, key = { idx, ap -> "bot-ap-${ap.id}#$idx" }) { _, ap ->
-                BotApprovalSessionCard(
-                    approval = ap,
-                    light = light,
-                    onDecide = { dec -> onDecideBotApproval(ap.id, dec) },
-                )
-            }
-            itemsIndexed(singleChatBotQuestions, key = { idx, q -> "bot-q-${q.id}#$idx" }) { _, q ->
-                BotQuestionSessionCard(
-                    question = q,
-                    light = light,
-                    onSubmit = { answers -> onDecideBotQuestion(q.id, answers) },
-                )
-            }
-        }
     }
 
     previewPresented?.let { file ->
@@ -941,128 +901,52 @@ internal object BotModeCardDedup {
 }
 
 /**
- * 按最后一项底边与视口底边的实际像素距离判定是否贴底（纯函数，便于单测）。
- * 修复原先 `last >= total - 2` 在长文本流式回复（AssistantRow 高达上千像素）时，
- * 用户向上滑动整屏仍被误判为贴底、每 50ms 被强制拉回底部的卡顿问题。
- */
-internal fun isLazyListNearBottom(
-    info: androidx.compose.foundation.lazy.LazyListLayoutInfo,
-    thresholdPx: Int,
-): Boolean {
-    val total = info.totalItemsCount
-    if (total <= 0) return true
-    val lastVisible = info.visibleItemsInfo.lastOrNull() ?: return true
-    if (lastVisible.index < total - 1) return false
-    return lastItemBottomOverflowPx(info, total - 1) <= thresholdPx
-}
-
-/**
- * 末项底边超出视口底边的像素数（纯函数，便于单测）：> 0 表示底下还有内容没露出来，
- * 0 表示末项已经整条进视口（含内容不足一屏、底下还有余量的情况，此时不该再补像素）。
- * `lastIndex` 与视口里最后一项对不上时返回 0 —— 那说明末项还没渲染进来，
- * 由调用方按「不在底部」另行处理，不能靠溢出量判断。
- */
-internal fun lastItemBottomOverflowPx(
-    info: androidx.compose.foundation.lazy.LazyListLayoutInfo,
-    lastIndex: Int,
-): Int {
-    val lastVisible = info.visibleItemsInfo.lastOrNull() ?: return 0
-    if (lastVisible.index != lastIndex) return 0
-    return ((lastVisible.offset + lastVisible.size) - info.viewportEndOffset).coerceAtLeast(0)
-}
-
-/**
- * 进会话贴底是否算完成（纯函数，便于单测）。
+ * 倒置列表（`reverseLayout = true`，索引 0 = 最新）里的「停在最新内容上」判定。
  *
- * 三个条件缺一不可：
- * - `laidOutCount > 0`：LazyColumn 真的排过行。空 `layoutInfo` 的贴底判定是真空态语义
- *   （`total <= 0 → true`），直接拿它清标记，会把「还没测量的新列表」误当成「已经贴底」，
- *   进会话贴底就整个失效（这是最容易写错的一处，所以单拎出来测）。
- * - `laidOutCount >= totalRenderCount`：本次渲染知道的条目已经全部排进布局，末项就是真末项。
- * - `nearBottom`：视口确实落在底边容差内。
+ * 倒置后滚动原点是底边：`firstVisibleItemIndex == 0` 表示最新一条已经贴住视口底边，
+ * `firstVisibleItemScrollOffset` 是这条消息被滚过去的像素（0 = 一点没滚过去）。
+ * 容差沿用 [ChatBottomThresholdDp] 的口径 —— 箭头显隐、autoFollow、冻结流式三者同源。
+ *
+ * 纯函数，便于单测；空列表（还没排过版）按「在最新端」处理。
  */
-internal fun enterJumpLanded(
-    laidOutCount: Int,
-    totalRenderCount: Int,
-    nearBottom: Boolean,
-): Boolean = laidOutCount > 0 && laidOutCount >= totalRenderCount && nearBottom
+internal fun isInvertedListAtLatest(
+    firstVisibleIndex: Int,
+    firstVisibleOffsetPx: Int,
+    thresholdPx: Int,
+): Boolean = firstVisibleIndex <= 0 && firstVisibleOffsetPx <= thresholdPx
 
 /**
- * 「回到底部」箭头的跳转实现：动画滚到末项，再补齐末项撑出视口时的溢出像素。
- * 末项常常是几千像素的长回复，animateScrollToItem 只会把它的顶边对齐视口顶边 ——
- * 不补最后这一步，点完箭头会停在正文中间，箭头也不会消失。
+ * 倒置列表的「回到底部」：滚回索引 0 即可。
+ *
+ * 倒置列表的索引 0 就是最新一条，且滚动偏移 0 意味着这条消息的底边贴住视口底边 ——
+ * 长回复（几千像素）也不需要像正序列表那样再补溢出像素，一次 scrollToItem(0) 到位。
  * 用 animateScrollToItem 而非 scrollToItem：它会取消正在跑的惯性滑动，点击永远有效。
  */
 internal suspend fun scrollToLatest(listState: LazyListState, animate: Boolean = true) {
-    val total = listState.layoutInfo.totalItemsCount
-    if (total <= 0) return
-    val last = total - 1
+    if (listState.layoutInfo.totalItemsCount <= 0) return
     try {
-        if (animate) listState.animateScrollToItem(last) else listState.scrollToItem(last)
-        // 末项溢出补齐：动画刚结束时 layoutInfo 已是最新布局，做两轮兜住跨帧测量；
-        // 索引每轮按当前条数重算，流式期间新行插进来也不至于补到旧末项上。
-        repeat(2) {
-            val info = listState.layoutInfo
-            val overflow = lastItemBottomOverflowPx(info, info.totalItemsCount - 1)
-            if (overflow <= 0) return
-            listState.scrollBy(overflow.toFloat())
-        }
+        if (animate) listState.animateScrollToItem(0) else listState.scrollToItem(0)
     } catch (e: CancellationException) {
         throw e
     } catch (_: Throwable) {
         // 列表尚未完成首次布局或并发缩短时忽略滚动异常
     }
 }
+
+/** 窗口化初始条数：进入会话只把最新这么多条拍成行。 */
+internal const val ChatMessageWindowInitial = 80
+
+/** 滑到最旧端时每次增加的窗口条数。 */
+internal const val ChatMessageWindowStep = 80
 
 /**
- * 贴底跳转：与 [safeScrollTo] 同样必须把 CancellationException 原样抛出，
- * 否则 runCatching 会吞掉协程取消信号，切会话/离屏取消后协程还会多跑一段、
- * 与 DragInteraction 抢同一个 MutatorMutex，造成滚动错乱甚至 ANR。
+ * 窗口范围（纯函数，便于单测）：从「最新」往回截 [windowSize] 条，返回 `[start, total)`。
+ * 窗口只决定拍平多少行，不改变远端分页的窗口（`session/follow` 的 window 由 LiveSession 决定）。
  */
-private suspend fun safeJumpScroll(listState: LazyListState, index: Int, animate: Boolean) {
-    val target = index.coerceAtLeast(0)
-    try {
-        if (animate) listState.animateScrollToItem(target) else listState.scrollToItem(target)
-    } catch (e: CancellationException) {
-        throw e
-    } catch (_: Throwable) {
-        // 列表尚未完成首次布局或并发缩短时忽略滚动异常
-    }
-}
-
-private suspend fun safeScrollTo(listState: LazyListState, index: Int, animate: Boolean) {
-    if (listState.isScrollInProgress) return
-    val target = index.coerceAtLeast(0)
-    try {
-        val info = listState.layoutInfo
-        val lastVis = info.visibleItemsInfo.lastOrNull()
-        // 流式吐字期间若最后一项已在视口内，仅在换行产生底部溢出时用 dispatchRawDelta 推进像素，
-        // 不占用 scroll MutatorMutex（绝不打断用户刚发起的触摸手势，且同行吐字 0 滚动开销）
-        if (!animate && lastVis != null && lastVis.index == target) {
-            val overflow = (lastVis.offset + lastVis.size) - info.viewportEndOffset
-            if (overflow > 0) {
-                listState.dispatchRawDelta(overflow.toFloat())
-            }
-            return
-        }
-        if (animate) {
-            listState.animateScrollToItem(target)
-        } else {
-            listState.scrollToItem(target)
-            val afterInfo = listState.layoutInfo
-            val afterLast = afterInfo.visibleItemsInfo.lastOrNull()
-            if (afterLast != null && afterLast.index == target) {
-                val overflow = (afterLast.offset + afterLast.size) - afterInfo.viewportEndOffset
-                if (overflow > 0) {
-                    listState.dispatchRawDelta(overflow.toFloat())
-                }
-            }
-        }
-    } catch (e: CancellationException) {
-        throw e
-    } catch (_: Throwable) {
-        // 列表尚未完成首次布局或并发缩短时忽略滚动异常
-    }
+internal fun chatMessageWindowStart(total: Int, windowSize: Int): Int {
+    if (total <= 0) return 0
+    val w = windowSize.coerceIn(1, total)
+    return (total - w).coerceIn(0, total)
 }
 
 @OptIn(ExperimentalLayoutApi::class)
@@ -1709,14 +1593,39 @@ private fun DshNoticeRow(item: ChatTranscript.ChatItem, light: Boolean) {
 @Composable
 private fun StreamingPlainText(text: String) {
     val bodySp = DshTheme.textFontSizeSp
+    // 增量重排：稳定段落单独成一个 Text，参数不变时 Compose 直接跳过 measure/layout，
+    // 每帧只重测「最后一个未完成段落」那一小段。否则一条 5k 字的回复会被 20fps 全量重排
+    // （每字一帧 → 渲染泵 50ms 一次），长回复流式期间的主线程开销主要在这里。
+    val split = remember(text) { streamingStablePrefix(text) }
+    val stable = text.substring(0, split)
+    val active = text.substring(split)
     Column(Modifier.fillMaxWidth()) {
+        if (stable.isNotEmpty()) {
+            Text(
+                text = stable,
+                fontFamily = DshTheme.fontFamily,
+                fontSize = bodySp.sp,
+                lineHeight = (bodySp * 1.62f).sp,
+            )
+        }
         Text(
-            text = "$text ▍",
+            text = "$active ▍",
             fontFamily = DshTheme.fontFamily,
             fontSize = bodySp.sp,
             lineHeight = (bodySp * 1.62f).sp,
         )
     }
+}
+
+/**
+ * 流式文本的稳定前缀切点（纯函数，便于单测）：最后一个空行之后的偏移。
+ *
+ * 空行之前的内容不会再变（Markdown 段落边界），可以固定成静态 Text；
+ * 没有空行时返回 0，整段都算活跃尾段（与旧的整段纯文本渲染等价）。
+ */
+internal fun streamingStablePrefix(text: String): Int {
+    val idx = text.lastIndexOf("\n\n")
+    return if (idx < 0) 0 else idx + 2
 }
 
 @Composable
@@ -1842,73 +1751,46 @@ private fun BotRoomTranscriptView(
 ) {
     val listState = androidx.compose.foundation.lazy.rememberLazyListState()
     var roomArtifactsOpen by remember(room.id) { mutableStateOf(false) }
+    // 倒置列表：新消息在索引 0，所以这里按「新 → 旧」喂数据（remember 住，别每次重组都新建）
+    val transcriptDesc = remember(room.transcript) { room.transcript.asReversed() }
     val roomArtifactCount = remember(artifacts, room.id) { artifacts.count { it.roomId == room.id } }
-    val totalCount = room.transcript.size + helps.size + approvals.size + questions.size
-    LaunchedEffect(room.id, totalCount) {
-        if (totalCount > 0) {
-            runCatching { listState.scrollToItem(totalCount) }
-        }
-    }
+    // 倒置列表：索引 0 = 最新，LazyListState 初值就在底部，进群聊不再需要 scrollToItem(totalCount)。
 
     LazyColumn(
         state = listState,
-        contentPadding = contentPadding,
+        reverseLayout = true,
+        contentPadding = PaddingValues(
+            top = contentPadding.calculateBottomPadding(),
+            bottom = contentPadding.calculateTopPadding(),
+        ),
         verticalArrangement = Arrangement.spacedBy(10.dp),
         modifier = modifier
             .fillMaxSize()
             .padding(horizontal = 16.dp),
     ) {
-        item(key = "room-header-${room.id}") {
-            val roomColor = parseBotColor(room.color)
-            Surface(
-                shape = RoundedCornerShape(16.dp),
-                color = SurfaceWhite.copy(alpha = 0.85f),
-                border = BorderStroke(1.dp, BorderLight.copy(alpha = 0.6f)),
-                modifier = Modifier.fillMaxWidth().padding(bottom = 4.dp),
-            ) {
-                Column(modifier = Modifier.padding(14.dp)) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Box(
-                            contentAlignment = Alignment.Center,
-                            modifier = Modifier
-                                .size(36.dp)
-                                .clip(RoundedCornerShape(10.dp))
-                                .background(roomColor.copy(alpha = 0.2f)),
-                        ) {
-                            Text(room.name.take(1).uppercase(), color = roomColor, fontWeight = FontWeight.Bold, fontSize = 15.sp)
-                        }
-                        Spacer(Modifier.width(10.dp))
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(room.name, color = TextWhite, fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
-                            val names = room.members.joinToString(" · ") { it.name }.ifBlank { "${room.memberIds.size} 位 BOT 成员" }
-                            Text(names, color = TextGray, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        }
-                        TextButton(onClick = { roomArtifactsOpen = true }) {
-                            Text(
-                                text = if (roomArtifactCount > 0) "产物($roomArtifactCount)" else "产物",
-                                color = LinkBlue,
-                                fontSize = 12.sp,
-                                fontWeight = FontWeight.SemiBold,
-                            )
-                        }
-                        if (room.running) {
-                            TextButton(onClick = { onControlRoom(room.id, "stop") }) {
-                                Text("停止", color = Color(0xFFEF4444), fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
-                            }
-                        } else if (room.needsYou || room.status == "paused" || room.status == "stalled" || room.status == "capped") {
-                            TextButton(onClick = { onControlRoom(room.id, "continue") }) {
-                                Text("继续讨论", color = LinkBlue, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
-                            }
-                        }
-                    }
-                    if (room.purpose.isNotBlank()) {
-                        Spacer(Modifier.height(6.dp))
-                        Text(room.purpose, color = TextGray, fontSize = 12.sp, lineHeight = 17.sp)
-                    }
-                }
-            }
+        itemsIndexed(helps, key = { _, h -> "room-help-${h.id}" }) { _, help ->
+            BotScreenHelpSessionCard(
+                help = help,
+                light = light,
+                onOpenTakeover = { onOpenVirtualScreenTakeover(help.botId) },
+                onRelease = { note -> onDecideScreenHelp(help.id, "release", note) },
+                onCancel = { note -> onDecideScreenHelp(help.id, "cancel", note) },
+            )
         }
-
+        itemsIndexed(approvals, key = { _, ap -> "room-ap-${ap.id}" }) { _, ap ->
+            BotApprovalSessionCard(
+                approval = ap,
+                light = light,
+                onDecide = { dec -> onDecideApproval(ap.id, dec) },
+            )
+        }
+        itemsIndexed(questions, key = { _, q -> "room-q-${q.id}" }) { _, q ->
+            BotQuestionSessionCard(
+                question = q,
+                light = light,
+                onSubmit = { answers -> onDecideQuestion(q.id, answers) },
+            )
+        }
         if (room.transcript.isEmpty()) {
             item(key = "room-empty-${room.id}") {
                 Box(
@@ -1923,7 +1805,7 @@ private fun BotRoomTranscriptView(
                 }
             }
         } else {
-            itemsIndexed(room.transcript, key = { idx, m -> "rmsg-${m.id}#$idx" }) { _, msg ->
+            itemsIndexed(transcriptDesc, key = { _, m -> "rmsg-${m.id}" }) { _, msg ->
                 when (msg.kind) {
                     "user" -> {
                         Row(
@@ -2025,29 +1907,57 @@ private fun BotRoomTranscriptView(
 
         // 群聊「XXbot 正在干嘛」不在这里占一行：已上移到顶部 BOT 形象下方的气泡（见 BotAvatarModule.activityText）。
 
-        itemsIndexed(helps, key = { idx, h -> "room-help-${h.id}#$idx" }) { _, help ->
-            BotScreenHelpSessionCard(
-                help = help,
-                light = light,
-                onOpenTakeover = { onOpenVirtualScreenTakeover(help.botId) },
-                onRelease = { note -> onDecideScreenHelp(help.id, "release", note) },
-                onCancel = { note -> onDecideScreenHelp(help.id, "cancel", note) },
-            )
+        item(key = "room-header-${room.id}") {
+            val roomColor = parseBotColor(room.color)
+            Surface(
+                shape = RoundedCornerShape(16.dp),
+                color = SurfaceWhite.copy(alpha = 0.85f),
+                border = BorderStroke(1.dp, BorderLight.copy(alpha = 0.6f)),
+                modifier = Modifier.fillMaxWidth().padding(bottom = 4.dp),
+            ) {
+                Column(modifier = Modifier.padding(14.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Box(
+                            contentAlignment = Alignment.Center,
+                            modifier = Modifier
+                                .size(36.dp)
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(roomColor.copy(alpha = 0.2f)),
+                        ) {
+                            Text(room.name.take(1).uppercase(), color = roomColor, fontWeight = FontWeight.Bold, fontSize = 15.sp)
+                        }
+                        Spacer(Modifier.width(10.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(room.name, color = TextWhite, fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
+                            val names = room.members.joinToString(" · ") { it.name }.ifBlank { "${room.memberIds.size} 位 BOT 成员" }
+                            Text(names, color = TextGray, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        }
+                        TextButton(onClick = { roomArtifactsOpen = true }) {
+                            Text(
+                                text = if (roomArtifactCount > 0) "产物($roomArtifactCount)" else "产物",
+                                color = LinkBlue,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                        }
+                        if (room.running) {
+                            TextButton(onClick = { onControlRoom(room.id, "stop") }) {
+                                Text("停止", color = Color(0xFFEF4444), fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                            }
+                        } else if (room.needsYou || room.status == "paused" || room.status == "stalled" || room.status == "capped") {
+                            TextButton(onClick = { onControlRoom(room.id, "continue") }) {
+                                Text("继续讨论", color = LinkBlue, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                            }
+                        }
+                    }
+                    if (room.purpose.isNotBlank()) {
+                        Spacer(Modifier.height(6.dp))
+                        Text(room.purpose, color = TextGray, fontSize = 12.sp, lineHeight = 17.sp)
+                    }
+                }
+            }
         }
-        itemsIndexed(approvals, key = { idx, ap -> "room-ap-${ap.id}#$idx" }) { _, ap ->
-            BotApprovalSessionCard(
-                approval = ap,
-                light = light,
-                onDecide = { dec -> onDecideApproval(ap.id, dec) },
-            )
-        }
-        itemsIndexed(questions, key = { idx, q -> "room-q-${q.id}#$idx" }) { _, q ->
-            BotQuestionSessionCard(
-                question = q,
-                light = light,
-                onSubmit = { answers -> onDecideQuestion(q.id, answers) },
-            )
-        }
+
     }
 
     if (roomArtifactsOpen) {
