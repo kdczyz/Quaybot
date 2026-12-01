@@ -77,17 +77,17 @@ internal fun BotEditorDialog(
         sections.ifEmpty { listOf(BotModeModels.BotSection("general", "General", "常规", 0)) }
     }
 
-    var name by remember { mutableStateOf(initialBot?.name.orEmpty()) }
-    var role by remember { mutableStateOf(initialBot?.role.orEmpty()) }
-    var instructions by remember { mutableStateOf(initialBot?.instructions.orEmpty()) }
-    var color by remember {
+    var name by remember(initialBot?.id) { mutableStateOf(initialBot?.name.orEmpty()) }
+    var role by remember(initialBot?.id) { mutableStateOf(initialBot?.role.orEmpty()) }
+    var instructions by remember(initialBot?.id) { mutableStateOf(initialBot?.instructions.orEmpty()) }
+    var color by remember(initialBot?.id) {
         mutableStateOf(
             initialBot?.avatar?.color?.takeIf { it.isNotBlank() }
                 ?: initialBot?.color?.takeIf { it.isNotBlank() }
                 ?: BotModeModels.PRESET_COLORS.first(),
         )
     }
-    var avatarPrefs by remember {
+    var avatarPrefs by remember(initialBot?.id) {
         mutableStateOf(
             initialBot?.effectiveAvatarPrefs()
                 ?: BotAvatarPrefs(
@@ -98,20 +98,22 @@ internal fun BotEditorDialog(
                 ),
         )
     }
-    var avatarRandom by remember { mutableStateOf(!isEdit) }
-    var avatarCustomized by remember { mutableStateOf(isEdit && initialBot?.avatar != null) }
-    var showAvatarCustomizer by remember { mutableStateOf(false) }
-    var sectionId by remember {
+    var avatarRandom by remember(initialBot?.id) { mutableStateOf(!isEdit) }
+    var avatarCustomized by remember(initialBot?.id) { mutableStateOf(isEdit && initialBot?.avatar != null) }
+    var showAvatarCustomizer by remember(initialBot?.id) { mutableStateOf(false) }
+    var sectionId by remember(initialBot?.id) {
         mutableStateOf(
             initialBot?.sectionId?.takeIf { sid -> effectiveSections.any { it.id == sid } }
                 ?: effectiveSections.first().id,
         )
     }
-    var useCustomModel by remember { mutableStateOf(initialBot?.model?.isCustom == true) }
-    var provider by remember { mutableStateOf(initialBot?.model?.provider.orEmpty()) }
-    var modelId by remember { mutableStateOf(initialBot?.model?.model.orEmpty()) }
-    var reasoningEffort by remember { mutableStateOf(initialBot?.model?.reasoningEffort.orEmpty()) }
-    var approvalPolicy by remember { mutableStateOf(initialBot?.approvalPolicy ?: "ask") }
+    var useCustomModel by remember(initialBot?.id) { mutableStateOf(initialBot?.model?.isCustom == true) }
+    var provider by remember(initialBot?.id) { mutableStateOf(initialBot?.model?.provider.orEmpty()) }
+    var modelId by remember(initialBot?.id) { mutableStateOf(initialBot?.model?.model.orEmpty()) }
+    var reasoningEffort by remember(initialBot?.id) { mutableStateOf(initialBot?.model?.reasoningEffort.orEmpty()) }
+    var approvalPolicy by remember(initialBot?.id) {
+        mutableStateOf(com.dsh.remote.gateway.BotModeModelSync.normalizeApprovalPolicy(initialBot?.approvalPolicy))
+    }
 
     val groups = modelCatalog?.groups.orEmpty()
     val currentGroup = groups.firstOrNull { it.id == provider }
@@ -312,6 +314,7 @@ internal fun BotEditorDialog(
                                         color = hex,
                                         eyeColor = BotModeClient.autoEyeColorFor(hex),
                                     )
+                                    if (!avatarRandom) avatarCustomized = true
                                 },
                         ) {
                             if (selected) {

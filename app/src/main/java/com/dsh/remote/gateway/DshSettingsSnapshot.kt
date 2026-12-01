@@ -454,7 +454,7 @@ object DshSettingsSnapshot {
         "completion" -> "回答结束后"
         "next-input" -> "下次有新消息时"
         "all" -> "全部回复"
-        "final" -> "仅最终回答"
+        "final" -> "仅最终回答（工具记录合并为一条）"
         "sidebar" -> "应用内侧栏"
         "new-tab" -> "默认浏览器"
         "queue" -> "排队发送"

@@ -175,19 +175,96 @@ class CollapseSettingBehaviorTest {
         assertEquals("a2", oldReplies.single().item.key)
     }
 
+    /**
+     * 截图结构：一轮问答里助手边做边说，工具记录被中间回复切成三段，
+     * 最终回答是 a3。收成「仅最终回答」时这三段必须并成一条。
+     */
+    private fun multiGroupConversation(): List<ChatItem> = listOf(
+        ChatItem(Kind.User, 1, "u1", text = "改一下登录", turn = 1),
+        ChatItem(Kind.Thinking, 2, "th1", text = "先看现有实现", turn = 1),
+        ChatItem(
+            Kind.Tool, 3, "g1t1", turn = 1,
+            tool = ToolInfo("c1", "bash", """{"command":"ls"}"""),
+            toolStatus = ToolStatus.SUCCEEDED,
+        ),
+        ChatItem(
+            Kind.Tool, 4, "g1t2", turn = 1,
+            tool = ToolInfo("c2", "read", """{"file_path":"a.kt"}"""),
+            toolStatus = ToolStatus.SUCCEEDED,
+        ),
+        ChatItem(Kind.Assistant, 5, "a1", text = "找到入口了", turn = 1),
+        ChatItem(
+            Kind.Tool, 6, "g2t1", turn = 1,
+            tool = ToolInfo("c3", "edit", """{"file_path":"a.kt"}"""),
+            toolStatus = ToolStatus.SUCCEEDED,
+        ),
+        ChatItem(Kind.Assistant, 7, "a2", text = "改好了，跑一下测试", turn = 1),
+        ChatItem(Kind.Thinking, 8, "th3", text = "确认参数校验", turn = 1),
+        ChatItem(Kind.Assistant, 9, "a3", text = "完成", turn = 1),
+    )
+
     @Test
-    fun `manually expanded turn restores intermediate assistant replies`() {
-        val collapsed = DshChatModel.buildFlowEntries(
-            conversation(), sessionRunning = false, transcriptView = "standard",
+    fun `final mode merges every process group of a turn into one summary row`() {
+        // 复现截图：一轮里被中间回复隔开的多个过程组，在「仅最终回答」下必须并为一条。
+        val entries = DshChatModel.buildFlowEntries(
+            multiGroupConversation(), sessionRunning = false, transcriptView = "standard",
             foldedReplies = "final", collapseTiming = "completion",
         )
-        assertEquals(1, collapsed.count { it is DshChatModel.FlowEntry.AssistantRow })
-
-        val expanded = DshChatModel.buildFlowEntries(
-            conversation(), sessionRunning = false, transcriptView = "standard",
-            foldedReplies = "final", collapseTiming = "completion", expandedTurns = setOf(1),
+        val groups = entries.filterIsInstance<DshChatModel.FlowEntry.ProcessGroup>()
+        assertEquals("only one process row per turn", 1, groups.size)
+        val merged = groups.single()
+        assertEquals(1, merged.turn)
+        assertTrue("merged row must be closed so it renders as a summary line", merged.closed)
+        assertEquals("merged row carries every tool call of the turn", 3, DshChatModel.toolCallCount(merged.members))
+        assertEquals(" · 3 次工具调用", DshChatModel.toolCallSummarySuffix(merged.members))
+        // 合并后仍按时间顺序铺开全部步骤
+        assertEquals(
+            listOf("g1t1", "g1t2", "g2t1"),
+            merged.members.filterIsInstance<DshChatModel.GroupMember.Tool>().map { it.item.key },
         )
-        assertEquals(2, expanded.count { it is DshChatModel.FlowEntry.AssistantRow })
+        // 组排在用户消息之后、最终回答之前
+        assertEquals(DshChatModel.FlowEntry.UserRow::class.java, entries[0].javaClass)
+        assertEquals(DshChatModel.FlowEntry.ProcessGroup::class.java, entries[1].javaClass)
+        val reply = entries[2] as DshChatModel.FlowEntry.AssistantRow
+        assertEquals("a3", reply.item.key)
+        assertEquals(3, entries.size)
+    }
+
+    @Test
+    fun `all replies keep one process group per burst`() {
+        // 「全部回复」不做合并：每条中间回复之间本来就隔着一段流程，分开读更清楚。
+        val entries = DshChatModel.buildFlowEntries(
+            multiGroupConversation(), sessionRunning = false, transcriptView = "standard",
+            foldedReplies = "all", collapseTiming = "completion",
+        )
+        assertEquals(3, entries.filterIsInstance<DshChatModel.FlowEntry.ProcessGroup>().size)
+    }
+
+    @Test
+    fun `merge never crosses turn boundaries`() {
+        val turn2 = multiGroupConversation().map { it.copy(turn = 2, seq = it.seq + 100, key = "${it.key}#2") }
+        val entries = DshChatModel.buildFlowEntries(
+            multiGroupConversation() + turn2, sessionRunning = false, transcriptView = "standard",
+            foldedReplies = "final", collapseTiming = "completion",
+        )
+        val groups = entries.filterIsInstance<DshChatModel.FlowEntry.ProcessGroup>()
+        assertEquals(2, groups.size)
+        assertEquals(setOf(1, 2), groups.map { it.turn }.toSet())
+        assertTrue(
+            "each merged row keeps only its own turn's calls",
+            groups.all { DshChatModel.toolCallCount(it.members) == 3 },
+        )
+    }
+
+    @Test
+    fun `running latest turn still shows live steps instead of one merged row`() {
+        // 回答还在产出：中间回复与实时步骤都要看，此时不合并。
+        val entries = DshChatModel.buildFlowEntries(
+            multiGroupConversation(), sessionRunning = true, transcriptView = "standard",
+            foldedReplies = "final", collapseTiming = "completion",
+        )
+        assertEquals(3, entries.filterIsInstance<DshChatModel.FlowEntry.ProcessGroup>().size)
+        assertEquals(3, entries.count { it is DshChatModel.FlowEntry.AssistantRow })
     }
 
     @Test

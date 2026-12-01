@@ -27,6 +27,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -2435,7 +2436,12 @@ private fun BotSidebarRow(
 ) {
     val bgColor = if (isActive) SessionActiveGray else Color.Transparent
     val avatarColor = parseBotColor(bot.color)
-    val preview = bot.lastReply.trim().ifBlank { bot.role.trim().ifBlank { "暂无消息" } }
+    val preview = when {
+        bot.lastError.isNotBlank() -> "错误：${bot.lastError.trim()}"
+        else -> com.dsh.remote.ui.md.InjectedContext.strip(bot.lastReply).trim()
+            .ifBlank { bot.role.trim().ifBlank { "暂无消息" } }
+    }
+    val previewColor = if (bot.lastError.isNotBlank()) Color(0xFFEF4444) else TextGray
     val scrDotColor = when {
         screen == null || !screen.isRunning -> null
         screen.isFrozen -> Color(0xFF60A5FA)
@@ -2490,7 +2496,7 @@ private fun BotSidebarRow(
             Spacer(Modifier.height(2.dp))
             Text(
                 text = preview,
-                color = TextGray,
+                color = previewColor,
                 fontSize = 12.sp,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
@@ -2563,7 +2569,7 @@ private fun RoomSidebarRow(
     val avatarColor = parseBotColor(room.color)
     val lastMsg = room.transcript.lastOrNull()?.let { msg ->
         val speaker = msg.botName.ifBlank { if (msg.kind == "user") "我" else "系统" }
-        "$speaker: ${msg.text.trim()}"
+        "$speaker: ${com.dsh.remote.ui.md.InjectedContext.strip(msg.text).trim()}"
     }
     val memberSummary = room.members.joinToString("、") { it.name }.ifBlank { "${room.memberIds.size} 位成员" }
     val preview = lastMsg ?: room.purpose.trim().ifBlank { memberSummary }
@@ -2687,6 +2693,17 @@ private fun RoomEditorDialog(
                 ?: bots.take(2).map { it.id }.toSet(),
         )
     }
+    var leadBotId by remember(initialRoom) {
+        mutableStateOf(
+            initialRoom?.leadBotId?.takeIf { it.isNotBlank() }
+                ?: initialRoom?.memberIds?.firstOrNull()
+                ?: bots.firstOrNull()?.id.orEmpty(),
+        )
+    }
+    val selectedMembers = remember(bots, selectedIds) { bots.filter { it.id in selectedIds } }
+    if (mode == "lead" && selectedMembers.isNotEmpty() && selectedMembers.none { it.id == leadBotId }) {
+        leadBotId = selectedMembers.first().id
+    }
     AlertDialog(
         onDismissRequest = onDismiss,
         containerColor = SurfaceWhite,
@@ -2741,7 +2758,7 @@ private fun RoomEditorDialog(
                         }
                     }
                 }
-                Text("选择成员 BOT (${selectedIds.size})", color = TextGray, fontSize = 12.sp)
+                Text("选择成员 BOT (${selectedIds.size}，至少 2 位)", color = TextGray, fontSize = 12.sp)
                 bots.forEach { b ->
                     val checked = b.id in selectedIds
                     Row(
@@ -2766,25 +2783,57 @@ private fun RoomEditorDialog(
                         }
                     }
                 }
+                if (mode == "lead" && selectedMembers.isNotEmpty()) {
+                    Text("主控 BOT", color = TextGray, fontSize = 12.sp)
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        modifier = Modifier.horizontalScroll(rememberScrollState()),
+                    ) {
+                        selectedMembers.forEach { member ->
+                            val isLead = member.id == leadBotId
+                            Surface(
+                                shape = RoundedCornerShape(999.dp),
+                                color = if (isLead) LinkBlue.copy(alpha = 0.18f) else ChipBg,
+                                border = BorderStroke(1.dp, if (isLead) LinkBlue else BorderLight),
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(999.dp))
+                                    .clickable { leadBotId = member.id },
+                            ) {
+                                Text(
+                                    text = member.name,
+                                    color = if (isLead) LinkBlue else TextWhite,
+                                    fontSize = 12.sp,
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                                )
+                            }
+                        }
+                    }
+                }
             }
         },
         confirmButton = {
             TextButton(
-                enabled = name.isNotBlank() && selectedIds.isNotEmpty(),
+                enabled = name.isNotBlank() && selectedIds.size >= 2,
                 onClick = {
+                    val effectiveLead = if (mode == "lead") {
+                        leadBotId.takeIf { it in selectedIds } ?: selectedIds.firstOrNull().orEmpty()
+                    } else ""
                     onSave(
                         initialRoom?.id,
                         com.dsh.remote.gateway.BotModeModels.BotRoomDraft(
                             name = name.trim(),
                             memberIds = selectedIds.toList(),
                             mode = mode,
+                            leadBotId = effectiveLead,
                             purpose = purpose.trim(),
+                            notes = initialRoom?.notes.orEmpty(),
+                            workDir = initialRoom?.workDir.orEmpty(),
                             color = initialRoom?.color ?: "#d97706",
                         ),
                     )
                 },
             ) {
-                Text("保存", color = LinkBlue, fontWeight = FontWeight.SemiBold)
+                Text("保存", color = if (name.isNotBlank() && selectedIds.size >= 2) LinkBlue else TextGray, fontWeight = FontWeight.SemiBold)
             }
         },
         dismissButton = {

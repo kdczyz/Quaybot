@@ -23,6 +23,7 @@ import com.dsh.remote.download.artifactDownloadKey
 import com.dsh.remote.download.presentedDownloadKey
 import com.dsh.remote.download.LocalDownloadStore
 import com.dsh.remote.gateway.BotModeClient
+import com.dsh.remote.gateway.BotModeModelSync
 import com.dsh.remote.gateway.BotModeModels
 import com.dsh.remote.gateway.ConnectionKind
 import com.dsh.remote.gateway.ConnectionTester
@@ -3323,6 +3324,8 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
     private fun resetBotModeState() {
         botModePollJob?.cancel()
         botModePollJob = null
+        botModelSyncJob?.cancel()
+        botModelSyncJob = null
         botPluginProbeJob?.cancel()
         botPluginProbeJob = null
         selectedMode = ChatMode.HARNESS
@@ -3807,6 +3810,162 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    private var botModelSyncGen = 0
+    private var botModelSyncJob: Job? = null
+
+    /**
+     * BOT 模式专用模型切换（彻底对齐 `dsh-bot`）：
+     * 1) 乐观更新 `botModeState` 中当前 BOT 的 `model` 绑定与当前会话展示，零延迟响应；
+     * 2) 通过 `bot.save` 持久化到 `dsh-bot` `state.json`（`followDefault = true` 时三字段显式写空，跟随 DSH 默认）；
+     * 3) 若该 BOT 已有主会话打开，同步刷新 `live.selectModel` 保证内存态与下次 `bot.dispatch` 一致；
+     * 4) 失败时回滚该 BOT 的 `model` 并给出明确错误提示。
+     */
+    fun selectBotModel(
+        provider: String,
+        model: String,
+        reasoningEffort: String? = null,
+        followDefault: Boolean = false,
+    ) {
+        val client = botClient() ?: run {
+            actionMessage = "请先连接 DSH 网关"
+            actionUndo = null
+            return
+        }
+        val bot = activeBot() ?: run {
+            actionMessage = if (activeRoom() != null) {
+                "群聊内各 BOT 分别使用自己的模型，请切到对应 BOT 修改"
+            } else {
+                "请先选择一个 BOT"
+            }
+            actionUndo = null
+            return
+        }
+        val previousBinding = bot.model
+        val nextBinding = if (followDefault) {
+            BotModeModels.BotModelBinding()
+        } else {
+            val cleanProvider = provider.trim()
+            val cleanModel = model.trim()
+            if (cleanProvider.isEmpty() || cleanModel.isEmpty()) {
+                actionMessage = "请选择完整的提供方与模型"
+                actionUndo = null
+                return
+            }
+            BotModeModels.BotModelBinding(
+                provider = cleanProvider,
+                model = cleanModel,
+                reasoningEffort = reasoningEffort?.trim().orEmpty(),
+            )
+        }
+
+        val gen = ++botModelSyncGen
+        patchLocalBotModel(bot.id, nextBinding)
+        syncLiveModelProjectionForBot(bot.copy(model = nextBinding))
+
+        botModelSyncJob?.cancel()
+        botModelSyncJob = viewModelScope.launch(Dispatchers.IO) {
+            delay(50)
+            if (gen != botModelSyncGen) return@launch
+            val res = client.saveBotModel(
+                bot = bot,
+                provider = nextBinding.provider,
+                model = nextBinding.model,
+                reasoningEffort = nextBinding.reasoningEffort,
+                followDefault = followDefault,
+            )
+            if (gen != botModelSyncGen) return@launch
+            val cmd = res.getOrNull()
+            if (cmd != null) {
+                val savedBot = cmd.bot ?: cmd.state.bots.firstOrNull { it.id == bot.id }
+                val effective = BotModeModelSync.resolveEffectiveModel(
+                    bot = savedBot ?: bot.copy(model = nextBinding),
+                    botCatalog = botModelCatalog,
+                    liveCatalog = modelCatalog.value ?: activeLive?.modelCatalog?.value,
+                    liveDefault = defaultModel.value ?: activeLive?.defaultModel?.value,
+                )
+                val live = activeLive
+                if (live != null && savedBot != null && savedBot.sessionId.isNotBlank() && live.sessionId == savedBot.sessionId) {
+                    effective.selection?.let { sel ->
+                        runCatching { live.selectModel(sel.provider, sel.model, sel.reasoningEffort) }
+                    }
+                }
+                withContext(Dispatchers.Main) {
+                    if (gen != botModelSyncGen) return@withContext
+                    applyBotModeSnapshot(cmd.state)
+                    savedBot?.let { syncLiveModelProjectionForBot(it) }
+                }
+            } else {
+                val err = res.exceptionOrNull()
+                withContext(Dispatchers.Main) {
+                    if (gen != botModelSyncGen) return@withContext
+                    patchLocalBotModel(bot.id, previousBinding)
+                    syncLiveModelProjectionForBot(bot.copy(model = previousBinding))
+                    actionMessage = "切换 BOT 模型失败：${err?.message ?: "未知错误"}"
+                    actionUndo = null
+                }
+            }
+        }
+    }
+
+    /** 供 UI 展示轻提示（如群聊不支持直接切换单模型时的说明）。 */
+    fun showNotice(message: String) {
+        actionMessage = message
+        actionUndo = null
+    }
+
+    /** 切换当前 BOT 的工具审批策略（`ask` / `always` / `never`）并持久化到 `dsh-bot`。 */
+    fun setBotApprovalPolicy(policy: String) {
+        val client = botClient() ?: return
+        val bot = activeBot() ?: return
+        val normalized = BotModeModelSync.normalizeApprovalPolicy(policy)
+        val previous = bot.approvalPolicy
+        if (normalized == previous) return
+        patchLocalBotApprovalPolicy(bot.id, normalized)
+        viewModelScope.launch(Dispatchers.IO) {
+            client.saveBotApprovalPolicy(bot, normalized).onSuccess { cmd ->
+                withContext(Dispatchers.Main) {
+                    applyBotModeSnapshot(cmd.state)
+                    actionMessage = "已将「${bot.name}」审批策略设为：${BotModeModelSync.approvalPolicyLabel(normalized)}"
+                    actionUndo = null
+                }
+            }.onFailure { err ->
+                withContext(Dispatchers.Main) {
+                    patchLocalBotApprovalPolicy(bot.id, previous)
+                    actionMessage = "保存 BOT 审批策略失败：${err.message ?: "未知错误"}"
+                    actionUndo = null
+                }
+            }
+        }
+    }
+
+    private fun patchLocalBotModel(botId: String, binding: BotModeModels.BotModelBinding) {
+        val cur = botModeState ?: return
+        botModeState = cur.copy(
+            bots = cur.bots.map { b -> if (b.id == botId) b.copy(model = binding) else b },
+        )
+    }
+
+    private fun patchLocalBotApprovalPolicy(botId: String, policy: String) {
+        val cur = botModeState ?: return
+        botModeState = cur.copy(
+            bots = cur.bots.map { b -> if (b.id == botId) b.copy(approvalPolicy = policy) else b },
+        )
+    }
+
+    private fun syncLiveModelProjectionForBot(bot: BotModeModels.BotInfo) {
+        val live = activeLive ?: return
+        val effective = BotModeModelSync.resolveEffectiveModel(
+            bot = bot,
+            botCatalog = botModelCatalog,
+            liveCatalog = modelCatalog.value ?: live.modelCatalog.value,
+            liveDefault = defaultModel.value ?: live.defaultModel.value,
+        )
+        effective.selection?.let { sel ->
+            live.setOptimisticModel(sel.provider, sel.model, sel.modelName, sel.reasoningEffort)
+            currentModel.value = live.currentModel.value
+        }
+    }
+
     fun selectBot(botId: String) {
         val bot = botModeState?.visibleBots?.firstOrNull { it.id == botId } ?: return
         activeRoomId = null
@@ -3815,10 +3974,12 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
         botScreenFiles = emptyList()
         clearPendingAttachments()
         activeLive?.let { prefs.edit().putString("lastBotId_${it.entryId}", bot.id).apply() }
+        syncLiveModelProjectionForBot(bot)
         if (bot.sessionId.isNotBlank()) {
             openBotSession(bot)
         } else {
-            actionMessage = "该 BOT 尚未分配会话，请稍后刷新"
+            refreshBotMode(autoOpenFirstBot = false)
+            actionMessage = "正在同步「${bot.name}」会话…"
             actionUndo = null
         }
     }
@@ -3918,7 +4079,13 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
                 } ?: false
                 if (gen == switchGeneration) {
                     switchingSessionId = null
-                    if (ok) refreshPermission()
+                    if (ok) {
+                        refreshPermission()
+                        withContext(Dispatchers.Main) {
+                            val latest = botModeState?.bots?.firstOrNull { it.id == bot.id } ?: bot
+                            syncLiveModelProjectionForBot(latest)
+                        }
+                    }
                 }
             } catch (e: kotlinx.coroutines.CancellationException) {
                 throw e
@@ -3947,6 +4114,7 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
                     if (savedBot != null) {
                         activeBotId = savedBot.id
                         activeLive?.let { prefs.edit().putString("lastBotId_${it.entryId}", savedBot.id).apply() }
+                        syncLiveModelProjectionForBot(savedBot)
                         if (savedBot.sessionId.isNotBlank() && activeLive?.sessionId != savedBot.sessionId) {
                             openBotSession(savedBot)
                         }
@@ -4002,7 +4170,18 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
         val room = activeRoom()
         if (room != null) {
             val trimmedRoom = rawText.trim()
-            if (trimmedRoom.isEmpty()) return false
+            val hadAttachments = stagedAttachments.isNotEmpty()
+            if (trimmedRoom.isEmpty()) {
+                if (hadAttachments) {
+                    actionMessage = "群聊暂不支持发送图片或文件附件，请输入文字消息"
+                    actionUndo = null
+                }
+                return false
+            }
+            if (hadAttachments) {
+                actionMessage = "群聊暂不支持发送附件，已仅发送文字消息"
+                actionUndo = null
+            }
             clearPendingAttachments()
             viewModelScope.launch(Dispatchers.IO) {
                 client.sendRoom(room.id, trimmedRoom).onSuccess { res ->
@@ -4028,12 +4207,41 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
 
         if (trimmed.startsWith("/")) {
             val decision = SlashDispatch.classify(trimmed, live.commandNames(), live.skillNames())
-            if (decision.route == SlashRoute.LOCAL_UI && !decision.hasArgs) {
+            if (decision.route == SlashRoute.LOCAL_UI) {
                 when (decision.name) {
-                    "file" -> { onPickFile(); return true }
-                    "model" -> { onOpenModel(); return true }
-                    "permission" -> { onOpenPermission(); return true }
-                    "feedback" -> { onOpenFeedback(); return true }
+                    "file" -> if (!decision.hasArgs) { onPickFile(); return true }
+                    "model" -> {
+                        if (!decision.hasArgs) {
+                            onOpenModel()
+                            return true
+                        }
+                        val arg = decision.line.removePrefix("/model").trim()
+                        val options = BotModeModelSync.toModelOptions(botModelCatalog, modelCatalog.value ?: live.modelCatalog.value).orEmpty()
+                        when (val parsed = BotModeModelSync.parseModelSlashArg(arg, options)) {
+                            BotModeModelSync.ParsedModelSlashArg.FollowDefault -> {
+                                selectBotModel("", "", null, followDefault = true)
+                                return true
+                            }
+                            is BotModeModelSync.ParsedModelSlashArg.Exact -> {
+                                selectBotModel(parsed.provider, parsed.model, parsed.effort, followDefault = false)
+                                return true
+                            }
+                            null -> {
+                                onOpenModel()
+                                return true
+                            }
+                        }
+                    }
+                    "permission" -> {
+                        if (!decision.hasArgs) {
+                            onOpenPermission()
+                            return true
+                        }
+                        val arg = decision.line.removePrefix("/permission").trim()
+                        setBotApprovalPolicy(arg)
+                        return true
+                    }
+                    "feedback" -> if (!decision.hasArgs) { onOpenFeedback(); return true }
                 }
             }
             if (decision.route == SlashRoute.LOCAL_UI || decision.route == SlashRoute.COMMAND) {
@@ -4056,6 +4264,10 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
                 actionUndo = null
             }
             return false
+        }
+        if (files.isNotEmpty()) {
+            actionMessage = "BOT 对话当前仅支持文本与图片附件，已忽略普通文件附件"
+            actionUndo = null
         }
         clearPendingAttachments()
         viewModelScope.launch(Dispatchers.IO) {
@@ -4080,6 +4292,30 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
             }
         }
         return true
+    }
+
+    /** 精准停止指定 BOT 的运行（供侧边栏长按任意 BOT 停止使用，不误停其它活跃 BOT）。 */
+    fun stopBot(botId: String) {
+        val client = botClient() ?: return
+        val live = activeLive
+        val isCurrentActive = activeRoom() == null && activeBot()?.id == botId
+        viewModelScope.launch(Dispatchers.IO) {
+            client.stopBot(botId).onSuccess { res ->
+                withContext(Dispatchers.Main) {
+                    applyBotModeSnapshot(res.state)
+                    actionMessage = "已请求停止 BOT"
+                    actionUndo = null
+                }
+            }.onFailure { err ->
+                withContext(Dispatchers.Main) {
+                    actionMessage = "停止 BOT 失败：${err.message ?: "未知错误"}"
+                    actionUndo = null
+                }
+            }
+            if (isCurrentActive && live != null) {
+                runCatching { live.cancel() }
+            }
+        }
     }
 
     fun cancelBotRun() {
@@ -4950,13 +5186,28 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
         live.downloadDeliverableBytes(path)
     }
 
-    fun saveBotRoutine(botId: String, name: String, cron: String, prompt: String) {
+    fun saveBotRoutine(
+        botId: String,
+        name: String,
+        cron: String,
+        prompt: String,
+        routineId: String? = null,
+        tz: String = java.util.TimeZone.getDefault().id,
+    ) {
         val client = botClient() ?: return
         viewModelScope.launch(Dispatchers.IO) {
-            client.routineSave(botId, name, cron, prompt, enabled = true).onSuccess { res ->
+            client.routineSave(
+                botId = botId,
+                name = name,
+                cron = cron,
+                prompt = prompt,
+                enabled = true,
+                routineId = routineId,
+                tz = tz,
+            ).onSuccess { res ->
                 withContext(Dispatchers.Main) {
                     applyBotModeSnapshot(res.state)
-                    actionMessage = "已保存定时任务"
+                    actionMessage = if (routineId.isNullOrBlank()) "已创建定时任务" else "已更新定时任务"
                     actionUndo = null
                 }
             }.onFailure { err ->

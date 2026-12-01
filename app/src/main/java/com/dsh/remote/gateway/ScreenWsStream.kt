@@ -88,9 +88,15 @@ class ScreenWsStream(
             }
             override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
                 onState(false)
+                if (!closed.get() && code != 1000) {
+                    onError("ws closing ($code): $reason")
+                }
             }
             override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
                 onState(false)
+                if (!closed.get() && code != 1000) {
+                    onError("ws closed ($code): $reason")
+                }
             }
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
                 onState(false)

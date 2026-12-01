@@ -487,23 +487,30 @@ internal fun BotVirtualScreenSidebar(
         //    WS 流由 ViewModel 持有并在 Effect 取消时关闭；这里只负责收帧。
         if (openScreenWs != null) {
             var wsFrames = 0
+            var wsConnectFailed = false
             val started = openScreenWs.invoke(
                 targetBot.id,
                 { f -> wsFrames++; frameHandler(f) },
                 { _ -> },
             ) { _ ->
-                // WS 断开/解码连续失败：1.2 秒后整条通道重建，否则画面永久停在最后一帧
-                streamDiag = "WS 断开，重连中"
-                scope.launch {
-                    delay(1200)
-                    streamNonce++
+                if (wsFrames > 0) {
+                    // 已收到过帧后中途断开：1.2 秒后重建整条通道，否则画面停在最后一帧
+                    streamDiag = "WS 断开，重连中"
+                    scope.launch {
+                        delay(1200)
+                        streamNonce++
+                    }
+                } else {
+                    // 首帧前即握手失败/异常关闭（例如对端旧版中继不支持 /gw/*）：
+                    // 立即结束 6 秒看门狗并降级 HTTP 流/轮询，避免 streamNonce++ 取消协程陷入死循环黑屏
+                    wsConnectFailed = true
                 }
             }
             if (started) {
                 streamDiag = "WebSocket 增量流"
                 // 首帧看门狗：TCP 连上但 6 秒不出帧（例如中继不支持 upgrade）时回退 HTTP，不死等黑屏
                 var waitedMs = 0
-                while (isActive && wsFrames == 0 && waitedMs < 6000) {
+                while (isActive && wsFrames == 0 && !wsConnectFailed && waitedMs < 6000) {
                     delay(200)
                     waitedMs += 200
                 }

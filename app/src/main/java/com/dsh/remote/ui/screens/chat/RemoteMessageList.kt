@@ -87,6 +87,7 @@ import com.dsh.remote.gateway.DshDeliverables
 import com.dsh.remote.gateway.LiveSession
 import com.dsh.remote.gateway.MessageAttachment
 import com.dsh.remote.gateway.VaultClient
+import com.dsh.remote.ui.md.InjectedContext
 import com.dsh.remote.ui.md.MarkdownBody
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
@@ -474,13 +475,9 @@ private fun RemoteMessageListContent(
     val windowedItems = remember(items, rawWindowStart) {
         if (rawWindowStart == 0) items else items.subList(rawWindowStart, items.size)
     }
-    val expandedGroups = remember(live, activeSessionId, collapseTiming, transcriptView) { mutableStateMapOf<String, Boolean>() }
-    // 手动展开流程时也要恢复该轮的中间 Assistant 回复；按 turn 投影，兼容一轮多个过程组。
-    var expandedReplyTurns by remember(live, activeSessionId, collapseTiming, transcriptView) {
-        mutableStateOf<Set<Int>>(emptySet())
-    }
-    val flowEntries = remember(windowedItems, running, transcriptView, foldedReplies, collapseTiming, expandedReplyTurns) {
-        DshChatModel.buildFlowEntries(windowedItems, running, transcriptView, foldedReplies, collapseTiming, expandedReplyTurns)
+    val expandedGroups = remember(live, activeSessionId, collapseTiming, foldedReplies, transcriptView) { mutableStateMapOf<String, Boolean>() }
+    val flowEntries = remember(windowedItems, running, transcriptView, foldedReplies, collapseTiming) {
+        DshChatModel.buildFlowEntries(windowedItems, running, transcriptView, foldedReplies, collapseTiming)
     }
     val displayEntries = remember(flowEntries) { flowEntries.asReversed() }
 
@@ -637,7 +634,21 @@ private fun RemoteMessageListContent(
         }
     }
 
-    if (flowEntries.isEmpty() && !running && shownCards.isEmpty() && shownApprovals.isEmpty()) {
+    val activeBotHelps = remember(isBotMode, activeBot, botScreenHelps) {
+        if (isBotMode && activeBot != null) {
+            botScreenHelps.filter { it.botId == activeBot.id && it.roomId.isBlank() }
+        } else {
+            emptyList()
+        }
+    }
+    val hasActiveBotOverlay = isBotMode && activeBot != null && (
+        activeBotHelps.isNotEmpty() ||
+            singleChatBotApprovals.isNotEmpty() ||
+            singleChatBotQuestions.isNotEmpty() ||
+            activeBot.running ||
+            activeBot.lastError.isNotBlank()
+        )
+    if (flowEntries.isEmpty() && !running && shownCards.isEmpty() && shownApprovals.isEmpty() && !hasActiveBotOverlay) {
         if (isBotMode) {
             BotEmptyHero(
                 bot = activeBot,
@@ -728,7 +739,32 @@ private fun RemoteMessageListContent(
         }
 
         if (isBotMode && activeBot != null) {
-            val activeBotHelps = botScreenHelps.filter { it.botId == activeBot.id && it.roomId.isBlank() }
+            if (activeBot.lastError.isNotBlank()) {
+                item(key = "bot-last-error-${activeBot.id}") {
+                    Surface(
+                        shape = RoundedCornerShape(14.dp),
+                        color = if (light) Color(0xFFFEF2F2) else Color(0xFF7F1D1D).copy(alpha = 0.28f),
+                        border = BorderStroke(1.dp, Color(0xFFEF4444).copy(alpha = 0.45f)),
+                        modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp),
+                    ) {
+                        Column(modifier = Modifier.padding(12.dp)) {
+                            Text(
+                                text = "${activeBot.name} 最近运行出错",
+                                color = Color(0xFFEF4444),
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                            Spacer(Modifier.height(4.dp))
+                            Text(
+                                text = activeBot.lastError,
+                                color = TextWhite,
+                                fontSize = 12.sp,
+                                lineHeight = 17.sp,
+                            )
+                        }
+                    }
+                }
+            }
 
             itemsIndexed(activeBotHelps, key = { _, h -> "bot-help-${h.id}" }) { _, help ->
                 BotScreenHelpSessionCard(
@@ -841,20 +877,9 @@ private fun RemoteMessageListContent(
                         group = entry,
                         expanded = curExpanded,
                         onToggle = {
-                            val nextExpanded = !curExpanded
-                            expandedGroups[entry.key] = nextExpanded
-                            expandedReplyTurns = when {
-                                entry.turn <= 0 -> expandedReplyTurns
-                                nextExpanded -> expandedReplyTurns + entry.turn
-                                else -> {
-                                    val anotherOpenGroup = flowEntries.any { candidate ->
-                                        candidate is DshChatModel.FlowEntry.ProcessGroup &&
-                                            candidate.turn == entry.turn && candidate.key != entry.key &&
-                                            expandedGroups[candidate.key] == true
-                                    }
-                                    if (anotherOpenGroup) expandedReplyTurns else expandedReplyTurns - entry.turn
-                                }
-                            }
+                            // 「仅最终回答」下这一行已经是整轮合并后的流程：点开只铺开这条记录的
+                            // 全部步骤，不把隐去的中间回复再放回来，否则又会摊回多条。
+                            expandedGroups[entry.key] = !curExpanded
                         },
                         expandedTools = expandedTools,
                         light = light,
@@ -1252,7 +1277,7 @@ private fun AssistantReplyView(
     val vaultCards = remember(text, streaming) {
         if (streaming) emptyList() else VaultClient.markersIn(text)
     }
-    val bodyText = remember(text) { VaultClient.stripMarkers(text) }
+    val bodyText = remember(text) { InjectedContext.strip(VaultClient.stripMarkers(text)) }
     Column(
         Modifier
             .fillMaxWidth()
@@ -1306,6 +1331,7 @@ private fun UserBubble(
     attachments: List<MessageAttachment> = emptyList(),
     loadAttachmentBytes: suspend (MessageAttachment) -> ByteArray? = { null },
 ) {
+    val visibleText = remember(text) { InjectedContext.strip(text) }
     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
         Surface(
             color = if (light) BubbleBlue else MaterialTheme.colorScheme.primaryContainer,
@@ -1313,13 +1339,13 @@ private fun UserBubble(
             modifier = Modifier.widthIn(max = 310.dp),
         ) {
             Column(Modifier.padding(horizontal = 14.dp, vertical = 10.dp)) {
-                if (text.isNotBlank()) {
+                if (visibleText.isNotBlank()) {
                     val bodySp = DshTheme.textFontSizeSp
                     val letterSp = DshTheme.letterSpacingSp
                     val lineMult = DshTheme.lineHeightMultiplier
                     SelectionContainer {
                         Text(
-                            text,
+                            visibleText,
                             color = if (light) Color(0xFF1F2329) else Color(0xFFECEEF4),
                             fontFamily = DshTheme.fontFamily,
                             fontSize = bodySp.sp,
@@ -1329,14 +1355,14 @@ private fun UserBubble(
                     }
                 }
                 if (attachments.isNotEmpty()) {
-                    if (text.isNotBlank()) Spacer(Modifier.height(8.dp))
+                    if (visibleText.isNotBlank()) Spacer(Modifier.height(8.dp))
                     UserAttachmentPanel(
                         attachments = attachments,
                         light = light,
                         loadAttachmentBytes = loadAttachmentBytes,
                     )
                 } else if (images > 0 || files > 0) {
-                    if (text.isNotBlank()) Spacer(Modifier.height(4.dp))
+                    if (visibleText.isNotBlank()) Spacer(Modifier.height(4.dp))
                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         if (images > 0) {
                             Row(verticalAlignment = Alignment.CenterVertically) {
@@ -1961,7 +1987,7 @@ private fun BotRoomTranscriptView(
                                 modifier = Modifier.widthIn(max = 310.dp),
                             ) {
                                 Text(
-                                    text = msg.text,
+                                    text = InjectedContext.strip(msg.text),
                                     color = TextWhite,
                                     fontSize = 14.sp,
                                     lineHeight = 20.sp,
@@ -2028,7 +2054,7 @@ private fun BotRoomTranscriptView(
                             Spacer(Modifier.height(5.dp))
                             // 正文与名字左缘对齐（30dp 头像 + 8dp 间距），像群聊里的一条条 BOT 发言
                             val vaultCards = remember(msg.text) { VaultClient.markersIn(msg.text) }
-                            val bodyText = remember(msg.text) { VaultClient.stripMarkers(msg.text) }
+                            val bodyText = remember(msg.text) { InjectedContext.strip(VaultClient.stripMarkers(msg.text)) }
                             Box(Modifier.padding(start = 38.dp)) {
                                 Column {
                                     if (bodyText.isNotBlank()) {
@@ -2276,6 +2302,14 @@ private fun BotApprovalSessionCard(
                     ) {
                         Text("本会话允许", color = TextWhite, fontSize = 12.5.sp, modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp))
                     }
+                    Surface(
+                        shape = RoundedCornerShape(10.dp),
+                        color = ChipBg,
+                        border = BorderStroke(1.dp, BorderLight.copy(alpha = 0.6f)),
+                        modifier = Modifier.clip(RoundedCornerShape(10.dp)).clickable { onDecide("always") },
+                    ) {
+                        Text("始终允许", color = TextWhite, fontSize = 12.5.sp, modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp))
+                    }
                 }
                 Surface(
                     shape = RoundedCornerShape(10.dp),
@@ -2296,7 +2330,8 @@ private fun BotQuestionSessionCard(
     light: Boolean,
     onSubmit: (kotlinx.serialization.json.JsonObject) -> Unit,
 ) {
-    val selected = remember(question.id) { mutableStateMapOf<String, String>() }
+    val selected = remember(question.id) { mutableStateMapOf<String, List<String>>() }
+    val customInputs = remember(question.id) { mutableStateMapOf<String, String>() }
     Surface(
         shape = RoundedCornerShape(16.dp),
         color = if (light) Color(0xFFF5F3FF) else Color(0xFF8B5CF6).copy(alpha = 0.12f),
@@ -2315,10 +2350,16 @@ private fun BotQuestionSessionCard(
                     if (item.header.isNotBlank()) {
                         Text(item.header, color = LinkBlue, fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold)
                     }
-                    Text(item.question, color = TextWhite, fontSize = 13.sp, lineHeight = 18.sp)
+                    Text(
+                        text = if (item.multiSelect) "${item.question}（可多选）" else item.question,
+                        color = TextWhite,
+                        fontSize = 13.sp,
+                        lineHeight = 18.sp,
+                    )
                     if (item.options.isNotEmpty()) {
+                        val curSel = selected[item.id].orEmpty()
                         item.options.forEach { opt ->
-                            val isSel = selected[item.id] == opt.label
+                            val isSel = opt.label in curSel
                             Surface(
                                 shape = RoundedCornerShape(10.dp),
                                 color = if (isSel) LinkBlue.copy(alpha = 0.18f) else ChipBg,
@@ -2326,7 +2367,13 @@ private fun BotQuestionSessionCard(
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .clip(RoundedCornerShape(10.dp))
-                                    .clickable { selected[item.id] = opt.label },
+                                    .clickable {
+                                        selected[item.id] = if (item.multiSelect) {
+                                            if (isSel) curSel - opt.label else curSel + opt.label
+                                        } else {
+                                            listOf(opt.label)
+                                        }
+                                    },
                             ) {
                                 Column(modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp)) {
                                     Text(opt.label, color = if (isSel) LinkBlue else TextWhite, fontSize = 12.5.sp, fontWeight = FontWeight.Medium)
@@ -2336,15 +2383,20 @@ private fun BotQuestionSessionCard(
                                 }
                             }
                         }
-                    } else {
-                        OutlinedTextField(
-                            value = selected[item.id].orEmpty(),
-                            onValueChange = { selected[item.id] = it },
-                            singleLine = true,
-                            placeholder = { Text("输入你的回答…", color = TextGray, fontSize = 12.sp) },
-                            modifier = Modifier.fillMaxWidth(),
-                        )
                     }
+                    OutlinedTextField(
+                        value = customInputs[item.id].orEmpty(),
+                        onValueChange = { customInputs[item.id] = it },
+                        singleLine = true,
+                        placeholder = {
+                            Text(
+                                if (item.options.isEmpty()) "输入你的回答…" else "补充自定义说明（可选）…",
+                                color = TextGray,
+                                fontSize = 12.sp,
+                            )
+                        },
+                        modifier = Modifier.fillMaxWidth(),
+                    )
                 }
             }
             Surface(
@@ -2354,10 +2406,12 @@ private fun BotQuestionSessionCard(
                     .align(Alignment.End)
                     .clip(RoundedCornerShape(10.dp))
                     .clickable {
-                        val obj = kotlinx.serialization.json.buildJsonObject {
-                            selected.forEach { (k, v) -> put(k, kotlinx.serialization.json.JsonPrimitive(v)) }
-                        }
-                        onSubmit(obj)
+                        val payload = com.dsh.remote.gateway.BotModeModelSync.buildQuestionAnswersPayload(
+                            items = question.questions,
+                            selectedByItemId = selected,
+                            customByItemId = customInputs,
+                        )
+                        onSubmit(payload)
                     },
             ) {
                 Text("提交回答", color = Color.White, fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp))

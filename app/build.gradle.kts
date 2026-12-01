@@ -8,7 +8,7 @@ plugins {
 }
 
 // 版本号单一来源：改这里即可，defaultConfig 与 dist 产物命名同时生效
-val appVersionName = "0.1.11"
+val appVersionName = "0.1.15"
 
 // release 签名：优先读项目根目录 keystore.properties（不入库），缺失时回退 debug 签名。
 // keystore.properties 示例：
@@ -31,7 +31,7 @@ android {
         applicationId = "com.dsh.remote"
         minSdk = 26
         targetSdk = 34
-        versionCode = 11
+        versionCode = 15
         versionName = appVersionName
     }
 
@@ -84,6 +84,9 @@ android {
     }
     buildFeatures {
         compose = true
+    }
+    testOptions {
+        unitTests.isIncludeAndroidResources = true
     }
     packaging {
         resources {
@@ -150,7 +153,10 @@ dependencies {
 
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.jetbrains.kotlinx:kotlinx-coroutines-test:1.8.1")
+    testImplementation("androidx.compose.ui:ui-test-junit4")
+    testImplementation("org.robolectric:robolectric:4.12.2")
     androidTestImplementation("androidx.test.ext:junit:1.2.1")
 
     debugImplementation("androidx.compose.ui:ui-tooling")
+    debugImplementation("androidx.compose.ui:ui-test-manifest")
 }

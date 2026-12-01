@@ -301,9 +301,9 @@ fun GatewayApp(vm: GatewayViewModel = viewModel()) {
         // MutableState，而旧闭包仍写旧 state、输入框却读新 state —— 表现就是「文字输不进去 /
         // 每敲一个字符就被清空」。草稿的会话隔离改由下面的 LaunchedEffect 在切会话时清空完成。
         var input by remember(live) { mutableStateOf("") }
-        // 切会话（或重连换了 live）时清空草稿与待发送附件：
+        // 切会话 / 切模式 / 切 BOT / 切群聊（或重连换了 live）时清空草稿与待发送附件：
         // 它们是会话级的临时暂存，绝不能把上一个会话没发出去的文字/照片带到新会话，更不能误发。
-        LaunchedEffect(live, sessionId) {
+        LaunchedEffect(live, sessionId, vm.selectedMode, vm.activeBotId, vm.activeRoomId) {
             input = ""
             vm.clearPendingAttachments()
         }
@@ -545,12 +545,18 @@ fun GatewayApp(vm: GatewayViewModel = viewModel()) {
                             rawText = text,
                             onPickFile = launchFiles,
                             onOpenModel = {
-                                vm.loadModelCatalog()
-                                showModelPicker = true
+                                if (vm.activeRoom() != null) {
+                                    vm.showNotice("群聊内各 BOT 分别使用自己的模型，请切到对应 BOT 修改")
+                                } else {
+                                    vm.refreshBotModels(force = false)
+                                    vm.loadModelCatalog()
+                                    showModelPicker = true
+                                }
                             },
                             onOpenPermission = {
-                                vm.loadModelCatalog()
-                                showPermissionPicker = true
+                                if (vm.activeRoom() == null) {
+                                    showPermissionPicker = true
+                                }
                             },
                             onOpenFeedback = { showFeedbackDialog = true },
                         )
@@ -583,7 +589,10 @@ fun GatewayApp(vm: GatewayViewModel = viewModel()) {
                 override fun onRemoveAttachment(id: String) { vm.removePendingAttachment(id) }
                 override fun onRetryAttachment(id: String) { vm.retryPendingAttachment(id) }
                 override fun onOpenAttachmentExternal(id: String) { vm.openPendingAttachmentExternally(id) }
-                override fun onSelectPermission(preset: String) { vm.setPermission(preset) }
+                override fun onSelectPermission(preset: String) {
+                    if (vm.selectedMode == ChatMode.BOT) vm.setBotApprovalPolicy(preset)
+                    else vm.setPermission(preset)
+                }
                 override fun onExecuteSlashCommand(line: String) { vm.executeSlashCommand(line) }
                 override fun onSlashMenuOpen() { vm.refreshSlashCatalog() }
                 override fun onOpenFeedback() { showFeedbackDialog = true }
@@ -591,10 +600,21 @@ fun GatewayApp(vm: GatewayViewModel = viewModel()) {
                     if (vm.selectedMode == ChatMode.BOT) vm.cancelBotRun() else vm.cancelRun()
                 }
                 override fun onModelClick() {
+                    if (vm.selectedMode == ChatMode.BOT) {
+                        if (vm.activeRoom() != null) {
+                            vm.showNotice("群聊内各 BOT 分别使用自己的模型，请切到对应 BOT 修改")
+                            return
+                        }
+                        vm.refreshBotModels(force = false)
+                    }
                     vm.loadModelCatalog()
                     showModelPicker = true
                 }
                 override fun onPermissionClick() {
+                    if (vm.selectedMode == ChatMode.BOT && vm.activeRoom() != null) {
+                        vm.showNotice("群聊审批策略由各 BOT 单独控制")
+                        return
+                    }
                     vm.loadModelCatalog()
                     showPermissionPicker = true
                 }
@@ -625,7 +645,7 @@ fun GatewayApp(vm: GatewayViewModel = viewModel()) {
                     vm.deleteBot(botId)
                 }
                 override fun onStopBot(botId: String) {
-                    vm.cancelBotRun()
+                    vm.stopBot(botId)
                 }
                 override fun onRefreshBotMode() {
                     vm.refreshBotMode()
@@ -784,8 +804,38 @@ fun GatewayApp(vm: GatewayViewModel = viewModel()) {
                 ?: "",
             toolActive = runningCommands.isNotEmpty(),
         )
-        val activeContextWindow = remember(currentModel, modelCatalog) {
-            currentModel?.let { cm ->
+        val botModelOptions = remember(vm.botModelCatalog, modelCatalog) {
+            com.dsh.remote.gateway.BotModeModelSync.toModelOptions(vm.botModelCatalog, modelCatalog)
+        }
+        val botDefaultModel = remember(vm.botModelCatalog, modelCatalog, defaultModel) {
+            com.dsh.remote.gateway.BotModeModelSync.resolveDefaultModel(vm.botModelCatalog, modelCatalog, defaultModel)
+        }
+        val effectiveBotModel = remember(activeBot, vm.botModelCatalog, modelCatalog, defaultModel) {
+            com.dsh.remote.gateway.BotModeModelSync.resolveEffectiveModel(
+                bot = activeBot,
+                botCatalog = vm.botModelCatalog,
+                liveCatalog = modelCatalog,
+                liveDefault = defaultModel,
+            )
+        }
+        val displayedModelSelection = if (selectedMode == ChatMode.BOT && activeRoom == null) {
+            effectiveBotModel.selection
+        } else {
+            currentModel
+        }
+        val displayedModelName = when {
+            selectedMode == ChatMode.BOT && activeRoom != null -> "按成员模型"
+            selectedMode == ChatMode.BOT -> effectiveBotModel.displayLabel
+            else -> currentModel?.modelName ?: "选择模型"
+        }
+        val displayedPermissionLabel = when {
+            selectedMode == ChatMode.BOT && activeBot != null ->
+                com.dsh.remote.gateway.BotModeModelSync.approvalPolicyLabel(activeBot.approvalPolicy)
+            selectedMode == ChatMode.BOT -> "群聊规则"
+            else -> permissionLabelFor(permission)
+        }
+        val activeContextWindow = remember(displayedModelSelection, modelCatalog) {
+            displayedModelSelection?.let { cm ->
                 modelCatalog?.firstOrNull { it.provider == cm.provider && it.modelId == cm.model }?.contextWindow
             }
         }
@@ -813,8 +863,8 @@ fun GatewayApp(vm: GatewayViewModel = viewModel()) {
             usageStats = null,
             activeContextWindow = activeContextWindow,
             rightSidebarTab = vm.rightSidebarTab,
-            currentModelName = currentModel?.modelName ?: "选择模型",
-            permissionLabel = permissionLabelFor(permission),
+            currentModelName = displayedModelName,
+            permissionLabel = displayedPermissionLabel,
             currentSessionId = sessionId,
             switchingSessionId = vm.switchingSessionId,
             isRunning = running || (selectedMode == ChatMode.BOT && (activeBot?.running == true || activeRoom?.running == true)),
@@ -1134,66 +1184,132 @@ fun GatewayApp(vm: GatewayViewModel = viewModel()) {
                 onDownloadPresentedFile = { file -> vm.downloadPresentedDeliverable(file) },
             )
         }
-        // 权限选择器：优先使用服务端 permissionPresets/catalog
+        // 权限选择器：BOT 模式走 BOT 审批策略，普通模式走服务端 permissionPresets/catalog
         if (showPermissionPicker) {
-            val presets = LiveSession.localizePermissionOptions(permissionCatalog)
-            AlertDialog(
-                onDismissRequest = { showPermissionPicker = false },
-                containerColor = SurfaceWhite,
-                titleContentColor = TextWhite,
-                textContentColor = TextWhite,
-                title = { Text("会话权限", color = TextWhite) },
-                text = {
-                    LazyColumn(modifier = Modifier.fillMaxWidth()) {
-                        items(presets.size) { idx ->
-                            val opt = presets[idx]
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .clickable {
-                                        vm.setPermission(opt.value)
-                                        showPermissionPicker = false
+            if (selectedMode == ChatMode.BOT && activeBot != null) {
+                val curPolicy = com.dsh.remote.gateway.BotModeModelSync.normalizeApprovalPolicy(activeBot.approvalPolicy)
+                val botPolicies = listOf("ask", "always", "never")
+                AlertDialog(
+                    onDismissRequest = { showPermissionPicker = false },
+                    containerColor = SurfaceWhite,
+                    titleContentColor = TextWhite,
+                    textContentColor = TextWhite,
+                    title = { Text("BOT 审批策略 · ${activeBot.name}", color = TextWhite) },
+                    text = {
+                        LazyColumn(modifier = Modifier.fillMaxWidth()) {
+                            items(botPolicies.size) { idx ->
+                                val policy = botPolicies[idx]
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clickable {
+                                            vm.setBotApprovalPolicy(policy)
+                                            showPermissionPicker = false
+                                        }
+                                        .padding(vertical = 10.dp),
+                                ) {
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            com.dsh.remote.gateway.BotModeModelSync.approvalPolicyLabel(policy),
+                                            color = TextWhite,
+                                            fontSize = 16.sp,
+                                        )
+                                        Text(
+                                            com.dsh.remote.gateway.BotModeModelSync.approvalPolicyDescription(policy),
+                                            color = TextGray,
+                                            fontSize = 13.sp,
+                                        )
                                     }
-                                    .padding(vertical = 10.dp)
-                            ) {
-                                Column(modifier = Modifier.weight(1f)) {
-                                    Text(opt.name.ifBlank { opt.value }, color = TextWhite, fontSize = 16.sp)
-                                    if (opt.description.isNotBlank()) {
-                                        Text(opt.description, color = TextGray, fontSize = 13.sp)
+                                    if (curPolicy == policy) {
+                                        Icon(Icons.Filled.Check, contentDescription = "当前", tint = LinkBlue)
                                     }
-                                }
-                                if (permission == opt.value) {
-                                    Icon(Icons.Filled.Check, contentDescription = "当前", tint = LinkBlue)
                                 }
                             }
                         }
-                    }
-                },
-                confirmButton = {
-                    TextButton(onClick = { showPermissionPicker = false }) {
-                        Text("关闭", color = LinkBlue)
-                    }
-                },
-            )
+                    },
+                    confirmButton = {
+                        TextButton(onClick = { showPermissionPicker = false }) {
+                            Text("关闭", color = LinkBlue)
+                        }
+                    },
+                )
+            } else {
+                val presets = LiveSession.localizePermissionOptions(permissionCatalog)
+                AlertDialog(
+                    onDismissRequest = { showPermissionPicker = false },
+                    containerColor = SurfaceWhite,
+                    titleContentColor = TextWhite,
+                    textContentColor = TextWhite,
+                    title = { Text("会话权限", color = TextWhite) },
+                    text = {
+                        LazyColumn(modifier = Modifier.fillMaxWidth()) {
+                            items(presets.size) { idx ->
+                                val opt = presets[idx]
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clickable {
+                                            vm.setPermission(opt.value)
+                                            showPermissionPicker = false
+                                        }
+                                        .padding(vertical = 10.dp)
+                                ) {
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(opt.name.ifBlank { opt.value }, color = TextWhite, fontSize = 16.sp)
+                                        if (opt.description.isNotBlank()) {
+                                            Text(opt.description, color = TextGray, fontSize = 13.sp)
+                                        }
+                                    }
+                                    if (permission == opt.value) {
+                                        Icon(Icons.Filled.Check, contentDescription = "当前", tint = LinkBlue)
+                                    }
+                                }
+                            }
+                        }
+                    },
+                    confirmButton = {
+                        TextButton(onClick = { showPermissionPicker = false }) {
+                            Text("关闭", color = LinkBlue)
+                        }
+                    },
+                )
+            }
         }
-        // 模型与推理配置弹窗（思考程度 / 投递方式 / 权限 全部对接 DSH 服务器）
+        // 模型与推理配置弹窗：BOT 模式严格绑定 dsh-bot 的 bot.model / bot.approvalPolicy，普通模式走 DSH session RPC
         if (showModelPicker) {
+            val botModePicker = selectedMode == ChatMode.BOT && activeRoom == null
             ModelSelectorSheet(
-                modelCatalog = modelCatalog,
-                currentModel = currentModel,
-                defaultModel = defaultModel,
+                modelCatalog = if (botModePicker) botModelOptions else modelCatalog,
+                currentModel = if (botModePicker) effectiveBotModel.selection else currentModel,
+                defaultModel = if (botModePicker) botDefaultModel else defaultModel,
                 favouriteIds = vm.favouriteModelIds,
                 promptMode = vm.promptMode,
                 permission = permission,
                 permissionCatalog = permissionCatalog,
-                permissionLabel = permissionLabelFor(permission),
-                onSelectModel = { p, m, effort -> vm.selectModel(p, m, effort) },
+                permissionLabel = displayedPermissionLabel,
+                onSelectModel = { p, m, effort ->
+                    if (botModePicker) vm.selectBotModel(p, m, effort, followDefault = false)
+                    else vm.selectModel(p, m, effort)
+                },
                 onToggleFavourite = { p, m -> vm.toggleFavouriteModel(p, m) },
                 onSetPromptMode = { mode -> vm.setPromptMode(mode) },
                 onSetPermission = { preset -> vm.setPermission(preset) },
-                onRefreshCatalog = { vm.loadModelCatalog() },
+                onRefreshCatalog = {
+                    if (botModePicker) vm.refreshBotModels(force = true)
+                    vm.loadModelCatalog()
+                },
                 onDismiss = { showModelPicker = false },
+                isBotMode = botModePicker,
+                isFollowingDefault = if (botModePicker) effectiveBotModel.isFollowingDefault else false,
+                onSelectFollowDefault = if (botModePicker) {
+                    { vm.selectBotModel("", "", null, followDefault = true) }
+                } else null,
+                botApprovalPolicy = if (botModePicker) activeBot?.approvalPolicy else null,
+                onSetBotApprovalPolicy = if (botModePicker) {
+                    { policy -> vm.setBotApprovalPolicy(policy) }
+                } else null,
             )
         }
         return

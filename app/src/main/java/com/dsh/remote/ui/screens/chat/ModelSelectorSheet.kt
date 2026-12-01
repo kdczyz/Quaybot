@@ -60,6 +60,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.dsh.remote.gateway.BotModeModelSync
 import com.dsh.remote.gateway.LiveSession
 
 private val SheetBg: Color get() = BgBlack
@@ -96,6 +97,11 @@ internal fun ModelSelectorSheet(
     onSetPermission: (String) -> Unit,
     onRefreshCatalog: () -> Unit,
     onDismiss: () -> Unit,
+    isBotMode: Boolean = false,
+    isFollowingDefault: Boolean = false,
+    onSelectFollowDefault: (() -> Unit)? = null,
+    botApprovalPolicy: String? = null,
+    onSetBotApprovalPolicy: ((String) -> Unit)? = null,
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     var pane by remember { mutableStateOf(ModelSheetPane.MAIN) }
@@ -106,6 +112,11 @@ internal fun ModelSelectorSheet(
         currentModel?.let { cur ->
             catalog.firstOrNull { it.provider == cur.provider && it.modelId == cur.model }
         }
+    }
+    val effectivePermissionLabel = if (isBotMode) {
+        BotModeModelSync.approvalPolicyLabel(botApprovalPolicy)
+    } else {
+        permissionLabel
     }
 
     ModalBottomSheet(
@@ -132,7 +143,10 @@ internal fun ModelSelectorSheet(
                 defaultModel = defaultModel,
                 favouriteIds = favouriteIds,
                 promptMode = promptMode,
-                permissionLabel = permissionLabel,
+                permissionLabel = effectivePermissionLabel,
+                isBotMode = isBotMode,
+                isFollowingDefault = isFollowingDefault,
+                onSelectFollowDefault = onSelectFollowDefault,
                 onOpenAllModels = { pane = ModelSheetPane.ALL_MODELS },
                 onSelectModel = onSelectModel,
                 onOpenDeliveryPane = { pane = ModelSheetPane.DELIVERY },
@@ -143,6 +157,8 @@ internal fun ModelSelectorSheet(
                 catalog = catalog,
                 loading = modelCatalog == null,
                 currentModel = currentModel,
+                isBotMode = isBotMode,
+                isFollowingDefault = isFollowingDefault,
                 favouriteIds = favouriteIds,
                 searchQuery = searchQuery,
                 onSearchChange = { searchQuery = it },
@@ -154,16 +170,27 @@ internal fun ModelSelectorSheet(
                 },
                 onToggleFavourite = onToggleFavourite,
             )
-            ModelSheetPane.PERMISSIONS -> ServerPermissionsPane(
-                currentPermission = permission,
-                options = permissionCatalog,
-                onSelectPermission = { preset ->
-                    onSetPermission(preset)
-                    pane = ModelSheetPane.MAIN
-                },
-                onBack = { pane = ModelSheetPane.MAIN },
-                onRefresh = onRefreshCatalog,
-            )
+            ModelSheetPane.PERMISSIONS -> if (isBotMode && onSetBotApprovalPolicy != null) {
+                BotApprovalPolicyPane(
+                    currentPolicy = BotModeModelSync.normalizeApprovalPolicy(botApprovalPolicy),
+                    onSelectPolicy = { policy ->
+                        onSetBotApprovalPolicy(policy)
+                        pane = ModelSheetPane.MAIN
+                    },
+                    onBack = { pane = ModelSheetPane.MAIN },
+                )
+            } else {
+                ServerPermissionsPane(
+                    currentPermission = permission,
+                    options = permissionCatalog,
+                    onSelectPermission = { preset ->
+                        onSetPermission(preset)
+                        pane = ModelSheetPane.MAIN
+                    },
+                    onBack = { pane = ModelSheetPane.MAIN },
+                    onRefresh = onRefreshCatalog,
+                )
+            }
             ModelSheetPane.DELIVERY -> ServerDeliveryPane(
                 currentMode = promptMode,
                 onSelectMode = { mode ->
@@ -186,6 +213,9 @@ private fun ModelMainPane(
     favouriteIds: Set<String>,
     promptMode: String,
     permissionLabel: String,
+    isBotMode: Boolean,
+    isFollowingDefault: Boolean,
+    onSelectFollowDefault: (() -> Unit)?,
     onOpenAllModels: () -> Unit,
     onSelectModel: (String, String, String?) -> Unit,
     onOpenDeliveryPane: () -> Unit,
@@ -200,13 +230,19 @@ private fun ModelMainPane(
             .padding(horizontal = 16.dp, vertical = 6.dp),
     ) {
         Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
-            Text("模型", fontSize = 17.sp, fontWeight = FontWeight.SemiBold, color = InkPrimary)
+            Text(if (isBotMode) "BOT 模型" else "模型", fontSize = 17.sp, fontWeight = FontWeight.SemiBold, color = InkPrimary)
         }
         Spacer(Modifier.height(14.dp))
 
         // 1. 当前模型卡片（点击进入所有模型）
         val title = currentModel?.modelName ?: currentOption?.modelName ?: if (loading) "正在加载模型…" else "选择模型"
-        val subtitle = currentModel?.let { "${it.provider}/${it.model}" } ?: "点击选择服务端可用模型"
+        val subtitle = when {
+            isBotMode && currentModel != null ->
+                (if (isFollowingDefault) "跟随 DSH 默认 · " else "单独指定 · ") + "${currentModel.provider}/${currentModel.model}"
+            isBotMode -> if (isFollowingDefault) "跟随 DSH 默认模型" else "点击为当前 BOT 指定模型"
+            currentModel != null -> "${currentModel.provider}/${currentModel.model}"
+            else -> "点击选择服务端可用模型"
+        }
         Surface(
             shape = RoundedCornerShape(16.dp),
             color = CardBg,
@@ -325,16 +361,20 @@ private fun ModelMainPane(
             )
             QuickTile(
                 icon = Icons.Filled.SwapHoriz,
-                title = "投递方式",
-                subtitle = if (promptMode == "steer") "插话发送" else "排队发送",
-                active = promptMode == "steer",
-                enabled = true,
+                title = if (isBotMode) "派发模式" else "投递方式",
+                subtitle = when {
+                    isBotMode -> "队列串行"
+                    promptMode == "steer" -> "插话发送"
+                    else -> "排队发送"
+                },
+                active = !isBotMode && promptMode == "steer",
+                enabled = !isBotMode,
                 onClick = onOpenDeliveryPane,
                 modifier = Modifier.weight(1f),
             )
             QuickTile(
                 icon = Icons.Filled.Shield,
-                title = "权限",
+                title = if (isBotMode) "审批策略" else "权限",
                 subtitle = permissionLabel,
                 active = true,
                 enabled = true,
@@ -358,17 +398,30 @@ private fun ModelMainPane(
 
         val favOptions = catalog.filter { "${it.provider}/${it.modelId}" in favouriteIds }
         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            defaultModel?.let { def ->
-                val isSelected = currentModel?.provider == def.provider && currentModel.model == def.model
+            if (isBotMode && onSelectFollowDefault != null) {
+                val defSubtitle = defaultModel?.let { "当前默认：${it.modelName} (${it.provider}/${it.model})" }
+                    ?: "随 DSH 全局默认模型自动更新"
                 ModelQuickCard(
-                    title = "服务器默认",
-                    subtitle = "${def.modelName} (${def.provider}/${def.model})",
-                    selected = isSelected,
-                    onClick = { onSelectModel(def.provider, def.model, def.reasoningEffort) },
+                    title = "跟随 DSH 默认",
+                    subtitle = defSubtitle,
+                    selected = isFollowingDefault,
+                    onClick = onSelectFollowDefault,
                 )
+            } else {
+                defaultModel?.let { def ->
+                    val isSelected = currentModel?.provider == def.provider && currentModel.model == def.model
+                    ModelQuickCard(
+                        title = "服务器默认",
+                        subtitle = "${def.modelName} (${def.provider}/${def.model})",
+                        selected = isSelected,
+                        onClick = { onSelectModel(def.provider, def.model, def.reasoningEffort) },
+                    )
+                }
             }
             favOptions.forEach { opt ->
-                val isSelected = currentModel?.provider == opt.provider && currentModel.model == opt.modelId
+                val isSelected = (!isBotMode || !isFollowingDefault) &&
+                    currentModel?.provider == opt.provider &&
+                    currentModel.model == opt.modelId
                 ModelQuickCard(
                     title = opt.modelName,
                     subtitle = "${opt.providerName} · ${opt.modelId}",
@@ -462,6 +515,84 @@ private fun ServerDeliveryPane(
                         if (selected) {
                             Spacer(Modifier.width(8.dp))
                             Icon(Icons.Filled.Check, contentDescription = "已选中", tint = AccentBlue, modifier = Modifier.size(20.dp))
+                        }
+                    }
+                }
+            }
+        }
+        Spacer(Modifier.height(18.dp))
+    }
+}
+
+@Composable
+private fun BotApprovalPolicyPane(
+    currentPolicy: String,
+    onSelectPolicy: (String) -> Unit,
+    onBack: () -> Unit,
+) {
+    val policies = listOf("ask", "always", "never")
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .navigationBarsPadding()
+            .padding(horizontal = 16.dp, vertical = 6.dp),
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+            IconButton(onClick = onBack) {
+                Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "返回", tint = InkPrimary)
+            }
+            Column(Modifier.weight(1f)) {
+                Text("BOT 工具审批策略", fontSize = 17.sp, fontWeight = FontWeight.SemiBold, color = InkPrimary)
+                Text("同步持久化至 dsh-bot 当前 BOT 配置", fontSize = 11.5.sp, color = InkSecondary)
+            }
+        }
+        Spacer(Modifier.height(12.dp))
+        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            policies.forEach { policy ->
+                val selected = currentPolicy == policy
+                val isAlways = policy == "always"
+                Surface(
+                    shape = RoundedCornerShape(14.dp),
+                    color = CardBg,
+                    border = BorderStroke(1.dp, if (selected) AccentBlue.copy(alpha = 0.55f) else CardBorder),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(14.dp))
+                        .clickable { onSelectPolicy(policy) },
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+                    ) {
+                        Column(Modifier.weight(1f)) {
+                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                Text(
+                                    text = BotModeModelSync.approvalPolicyLabel(policy),
+                                    fontSize = 15.sp,
+                                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                                    color = if (isAlways) Color(0xFFD97706) else InkPrimary,
+                                )
+                                Text(
+                                    text = policy,
+                                    fontSize = 11.sp,
+                                    color = InkSecondary,
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(4.dp))
+                                        .background(TrackBg)
+                                        .padding(horizontal = 5.dp, vertical = 1.dp),
+                                )
+                            }
+                            Spacer(Modifier.height(3.dp))
+                            Text(
+                                text = BotModeModelSync.approvalPolicyDescription(policy),
+                                fontSize = 12.sp,
+                                lineHeight = 17.sp,
+                                color = InkSecondary,
+                            )
+                        }
+                        if (selected) {
+                            Spacer(Modifier.width(8.dp))
+                            Icon(Icons.Filled.Check, contentDescription = "当前策略", tint = AccentBlue, modifier = Modifier.size(20.dp))
                         }
                     }
                 }
@@ -675,6 +806,8 @@ private fun AllModelsPane(
     catalog: List<LiveSession.ModelOption>,
     loading: Boolean,
     currentModel: LiveSession.ModelSelection?,
+    isBotMode: Boolean,
+    isFollowingDefault: Boolean,
     favouriteIds: Set<String>,
     searchQuery: String,
     onSearchChange: (String) -> Unit,
@@ -788,7 +921,9 @@ private fun AllModelsPane(
                             )
                         }
                         items(models, key = { "${it.provider}/${it.modelId}" }) { model ->
-                            val selected = currentModel?.provider == model.provider && currentModel.model == model.modelId
+                            val selected = (!isBotMode || !isFollowingDefault) &&
+                                currentModel?.provider == model.provider &&
+                                currentModel.model == model.modelId
                             val isFav = "${model.provider}/${model.modelId}" in favouriteIds
                             Surface(
                                 shape = RoundedCornerShape(14.dp),

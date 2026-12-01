@@ -1,6 +1,14 @@
 package com.dsh.remote.ui.screens.chat
 
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.Download
+import androidx.compose.material.icons.filled.UploadFile
+import com.dsh.remote.gateway.BotModeModelSync
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
@@ -132,6 +140,7 @@ internal fun BotSettingsScreen(
     BackHandler(enabled = page != BotSettingsPage.HOME) { page = BotSettingsPage.HOME }
     LaunchedEffect(Unit) {
         vm.refreshBotMode()
+        vm.refreshBotModels()
         vm.refreshBotSystemConfig()
     }
 
@@ -748,13 +757,13 @@ private fun BotOverviewSettings(
                 BotInfoRow("角色", activeBot.role.ifBlank { "未设置" })
                 BotInfoRow("模型", activeBot.model.displayLabel)
                 BotInfoRow("思考强度", activeBot.model.reasoningEffort.ifBlank { "模型默认" })
-                BotInfoRow("审批策略", when (activeBot.approvalPolicy) {
-                    "auto" -> "自动批准"
-                    "deny" -> "全部拒绝"
-                    else -> "每次询问"
-                })
+                BotInfoRow("审批策略", BotModeModelSync.approvalPolicyLabel(activeBot.approvalPolicy))
                 BotInfoRow("工作目录", activeBot.dir.ifBlank { "由 dsh-bot 分配" })
                 BotInfoRow("会话", activeBot.sessionId.ifBlank { "等待分配" })
+                if (activeBot.lastError.isNotBlank()) {
+                    Spacer(Modifier.height(6.dp))
+                    BotErrorNote("最近错误：${activeBot.lastError}")
+                }
                 if (activeBot.instructions.isNotBlank()) {
                     Spacer(Modifier.height(8.dp))
                     Text("人格与指令", color = TextGray, fontSize = 11.sp, letterSpacing = 0.4.sp)
@@ -851,10 +860,22 @@ private fun BotScreenSettings(vm: GatewayViewModel, bot: BotModeModels.BotInfo?)
 
 // ─────────────────────────────── 定时任务 ───────────────────────────────
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun BotRoutineSettings(vm: GatewayViewModel, bot: BotModeModels.BotInfo?) {
     val routines = vm.botModeState?.routines.orEmpty().filter { it.botId == bot?.id }
     var confirmDelete by remember { mutableStateOf<BotModeModels.BotRoutine?>(null) }
+    var editingRoutine by remember { mutableStateOf<BotModeModels.BotRoutine?>(null) }
+    var showRoutineDialog by remember { mutableStateOf(false) }
+    var confirmDeleteFile by remember { mutableStateOf<String?>(null) }
+    val uploadScreenFileLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument(),
+    ) { uri ->
+        val bid = bot?.id
+        if (uri != null && !bid.isNullOrBlank()) {
+            vm.uploadUriToBotScreen(bid, uri)
+        }
+    }
     LaunchedEffect(bot?.id) {
         if (bot != null) {
             vm.refreshBotScreenFiles(bot.id)
@@ -870,50 +891,241 @@ private fun BotRoutineSettings(vm: GatewayViewModel, bot: BotModeModels.BotInfo?
     ) {
         Spacer(Modifier.height(4.dp))
         BotSettingsCard(title = "定时任务") {
-            if (bot == null) Text("请先选择一个 BOT。", color = TextGray)
-            else if (routines.isEmpty()) Text("当前 BOT 没有定时任务。新建与编辑在右侧虚拟屏面板的「任务」页。", color = TextGray, fontSize = 12.sp, lineHeight = 17.sp)
-            routines.forEach { routine ->
-                Column(modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp)) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Column(Modifier.weight(1f)) {
-                            Text(routine.name, color = TextWhite, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
-                            Text(routine.cron, color = LinkBlue, fontSize = 11.sp)
-                        }
-                        Switch(
-                            checked = routine.enabled,
-                            onCheckedChange = { vm.toggleBotRoutine(routine.id, it) },
-                            colors = SwitchDefaults.colors(checkedTrackColor = LinkBlue),
-                        )
-                    }
-                    Text(routine.prompt, color = TextGray, fontSize = 12.sp, lineHeight = 17.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
-                    if (routine.nextAt.isNotBlank()) Text("下次：${routine.nextAt}", color = TextGray, fontSize = 11.sp)
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.padding(top = 6.dp)) {
-                        BotSmallButton("立即运行") { vm.runBotRoutine(routine.id) }
-                        BotSmallButton("删除", danger = true) { confirmDelete = routine }
+            if (bot == null) {
+                Text("请先选择一个 BOT。", color = TextGray)
+            } else {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Text(
+                        text = "时区：${java.util.TimeZone.getDefault().id}",
+                        color = TextGray,
+                        fontSize = 11.5.sp,
+                    )
+                    OutlinedButton(onClick = {
+                        editingRoutine = null
+                        showRoutineDialog = true
+                    }) {
+                        Icon(Icons.Filled.Add, null, modifier = Modifier.size(15.dp), tint = LinkBlue)
+                        Spacer(Modifier.width(4.dp))
+                        Text("新建任务", color = LinkBlue, fontSize = 12.sp)
                     }
                 }
-                HorizontalDivider(color = BorderLight)
+                Spacer(Modifier.height(6.dp))
+                if (routines.isEmpty()) {
+                    Text(
+                        "当前 BOT 还没有定时任务。点击上方「新建任务」即可设置每日、工作日或固定间隔自动执行。",
+                        color = TextGray,
+                        fontSize = 12.sp,
+                        lineHeight = 17.sp,
+                    )
+                }
+                routines.forEach { routine ->
+                    Column(modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp)) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Column(Modifier.weight(1f)) {
+                                Text(routine.name, color = TextWhite, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+                                Text(routine.cron, color = LinkBlue, fontSize = 11.sp)
+                            }
+                            Switch(
+                                checked = routine.enabled,
+                                onCheckedChange = { vm.toggleBotRoutine(routine.id, it) },
+                                colors = SwitchDefaults.colors(checkedTrackColor = LinkBlue),
+                            )
+                        }
+                        Text(routine.prompt, color = TextGray, fontSize = 12.sp, lineHeight = 17.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                        if (routine.nextAt.isNotBlank()) Text("下次：${routine.nextAt}", color = TextGray, fontSize = 11.sp)
+                        if (routine.lastStatus.isNotBlank()) Text("上次状态：${routine.lastStatus}", color = TextGray, fontSize = 11.sp)
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.padding(top = 6.dp)) {
+                            BotSmallButton("立即运行") { vm.runBotRoutine(routine.id) }
+                            BotSmallButton("编辑") {
+                                editingRoutine = routine
+                                showRoutineDialog = true
+                            }
+                            BotSmallButton("删除", danger = true) { confirmDelete = routine }
+                        }
+                    }
+                    HorizontalDivider(color = BorderLight)
+                }
             }
         }
-        BotSettingsCard(title = "屏幕文件与产物") {
-            BotInfoRow("屏幕文件", "${vm.botScreenFiles.size} 个")
-            BotInfoRow("交付产物", "${vm.botArtifacts.size} 个")
-            Spacer(Modifier.height(8.dp))
-            Text(
-                "上传、下载、预览与删除仍在右侧虚拟屏面板操作；这里只显示当前 BOT 的数量，避免设置页重复一套文件管理器。",
-                color = TextGray,
-                fontSize = 12.sp,
-                lineHeight = 18.sp,
-            )
-            Spacer(Modifier.height(8.dp))
-            OutlinedButton(onClick = {
-                if (bot != null) {
-                    vm.refreshBotScreenFiles(bot.id)
-                    vm.refreshBotArtifacts(bot.id)
+        BotSettingsCard(title = "虚拟屏文件") {
+            if (bot == null) {
+                Text("请先选择一个 BOT。", color = TextGray)
+            } else {
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    OutlinedButton(onClick = { uploadScreenFileLauncher.launch(arrayOf("*/*")) }) {
+                        Icon(Icons.Filled.UploadFile, null, modifier = Modifier.size(15.dp), tint = LinkBlue)
+                        Spacer(Modifier.width(4.dp))
+                        Text("上传到虚拟屏", color = LinkBlue, fontSize = 12.sp)
+                    }
+                    OutlinedButton(onClick = {
+                        vm.refreshBotScreenFiles(bot.id)
+                        vm.refreshBotArtifacts(bot.id)
+                    }) {
+                        Text("刷新", color = LinkBlue, fontSize = 12.sp)
+                    }
                 }
-            }) { Text("刷新数量", color = LinkBlue) }
+                Spacer(Modifier.height(8.dp))
+                BotInfoRow("屏幕文件", "${vm.botScreenFiles.size} 个")
+                BotInfoRow("交付产物", "${vm.botArtifacts.size} 个（可在右侧虚拟屏面板「产物」查看与打包）")
+                if (vm.botScreenFiles.isEmpty()) {
+                    Spacer(Modifier.height(6.dp))
+                    Text("虚拟屏共享目录暂无文件。", color = TextGray, fontSize = 12.sp)
+                } else {
+                    Spacer(Modifier.height(6.dp))
+                    HorizontalDivider(color = BorderLight.copy(alpha = 0.6f))
+                    vm.botScreenFiles.forEachIndexed { idx, file ->
+                        if (idx > 0) HorizontalDivider(color = BorderLight.copy(alpha = 0.45f))
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp),
+                        ) {
+                            Column(Modifier.weight(1f)) {
+                                Text(
+                                    file.name,
+                                    color = TextWhite,
+                                    fontSize = 13.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                Text(
+                                    com.dsh.remote.download.DownloadFormat.formatBytes(file.size),
+                                    color = TextGray,
+                                    fontSize = 11.sp,
+                                )
+                            }
+                            IconButton(onClick = { vm.downloadAndShareBotScreenFile(bot.id, file.name) }) {
+                                Icon(Icons.Filled.Download, contentDescription = "下载", tint = LinkBlue, modifier = Modifier.size(18.dp))
+                            }
+                            IconButton(onClick = { confirmDeleteFile = file.name }) {
+                                Icon(Icons.Filled.DeleteOutline, contentDescription = "删除", tint = StatusDanger, modifier = Modifier.size(18.dp))
+                            }
+                        }
+                    }
+                }
+            }
         }
         Spacer(Modifier.height(PageBottomInset))
+    }
+    if (showRoutineDialog && bot != null) {
+        var rName by remember(editingRoutine?.id) { mutableStateOf(editingRoutine?.name.orEmpty()) }
+        var rCron by remember(editingRoutine?.id) { mutableStateOf(editingRoutine?.cron?.ifBlank { "daily 09:00" } ?: "daily 09:00") }
+        var rPrompt by remember(editingRoutine?.id) { mutableStateOf(editingRoutine?.prompt.orEmpty()) }
+        val presets = listOf(
+            "每天 09:00" to "daily 09:00",
+            "工作日 09:00" to "weekdays 09:00",
+            "每 30 分钟" to "every 30m",
+            "每小时" to "every 1h",
+        )
+        val canSave = rName.trim().isNotEmpty() && rCron.trim().isNotEmpty() && rPrompt.trim().isNotEmpty()
+        AlertDialog(
+            onDismissRequest = { showRoutineDialog = false },
+            containerColor = SurfaceWhite,
+            title = {
+                Text(
+                    if (editingRoutine == null) "新建定时任务 · ${bot.name}" else "编辑定时任务",
+                    color = TextWhite,
+                    fontSize = 16.sp,
+                    fontWeight = FontWeight.SemiBold,
+                )
+            },
+            text = {
+                Column(
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.fillMaxWidth().verticalScroll(rememberScrollState()),
+                ) {
+                    BotSettingsField("任务名称 *", rName, "例如：每日站会汇总") { rName = it }
+                    Text("快捷频率", color = TextGray, fontSize = 11.5.sp)
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        presets.forEach { (label, expr) ->
+                            val active = rCron.trim() == expr
+                            Surface(
+                                shape = RoundedCornerShape(999.dp),
+                                color = if (active) LinkBlue.copy(alpha = 0.16f) else ChipBg,
+                                border = BorderStroke(1.dp, if (active) LinkBlue else BorderLight.copy(alpha = 0.6f)),
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(999.dp))
+                                    .clickable { rCron = expr },
+                            ) {
+                                Text(
+                                    label,
+                                    color = if (active) LinkBlue else TextWhite,
+                                    fontSize = 11.5.sp,
+                                    modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp),
+                                )
+                            }
+                        }
+                    }
+                    BotSettingsField("调度规则 (cron / 简写) *", rCron, "daily 09:00 或 0 9 * * 1-5") { rCron = it }
+                    OutlinedTextField(
+                        value = rPrompt,
+                        onValueChange = { rPrompt = it },
+                        label = { Text("执行指令 (Prompt) *") },
+                        placeholder = { Text("到点后让 BOT 执行什么任务…") },
+                        minLines = 3,
+                        maxLines = 6,
+                        modifier = Modifier.fillMaxWidth(),
+                        colors = OutlinedTextFieldDefaults.colors(
+                            focusedTextColor = TextWhite,
+                            unfocusedTextColor = TextWhite,
+                            focusedBorderColor = LinkBlue,
+                            unfocusedBorderColor = BorderLight,
+                            focusedLabelColor = LinkBlue,
+                            unfocusedLabelColor = TextGray,
+                        ),
+                    )
+                    Text(
+                        "将自动使用设备时区（${java.util.TimeZone.getDefault().id}），任务在后台隔离会话运行并把结果回传到私聊。",
+                        color = TextGray,
+                        fontSize = 11.sp,
+                        lineHeight = 16.sp,
+                    )
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    enabled = canSave,
+                    onClick = {
+                        vm.saveBotRoutine(
+                            botId = bot.id,
+                            name = rName.trim(),
+                            cron = rCron.trim(),
+                            prompt = rPrompt.trim(),
+                            routineId = editingRoutine?.id,
+                        )
+                        showRoutineDialog = false
+                    },
+                ) { Text("保存", color = if (canSave) LinkBlue else TextGray, fontWeight = FontWeight.SemiBold) }
+            },
+            dismissButton = {
+                TextButton(onClick = { showRoutineDialog = false }) { Text("取消", color = TextGray) }
+            },
+        )
+    }
+    confirmDeleteFile?.let { fileName ->
+        AlertDialog(
+            onDismissRequest = { confirmDeleteFile = null },
+            containerColor = SurfaceWhite,
+            title = { Text("删除虚拟屏文件？", color = TextWhite) },
+            text = { Text("将从虚拟屏目录删除「$fileName」。", color = TextGray) },
+            confirmButton = {
+                TextButton(onClick = {
+                    if (bot != null) vm.deleteBotScreenFile(bot.id, fileName)
+                    confirmDeleteFile = null
+                }) { Text("删除", color = StatusDanger) }
+            },
+            dismissButton = { TextButton(onClick = { confirmDeleteFile = null }) { Text("取消", color = TextGray) } },
+        )
     }
     confirmDelete?.let { routine ->
         AlertDialog(

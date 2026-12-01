@@ -382,7 +382,6 @@ object DshChatModel {
         transcriptView: String = "detailed",
         foldedReplies: String = "all",
         collapseTiming: String = "completion",
-        expandedTurns: Set<Int> = emptySet(),
     ): List<FlowEntry> {
         val out = ArrayList<FlowEntry>(items.size)
         val pending = mutableListOf<GroupMember>()
@@ -507,6 +506,8 @@ object DshChatModel {
         // 若设为「仅最终回答」（且非完全展开）：已结束轮次只保留最后一个 AssistantRow
         // （中间过程性回复折叠掉）。**过程组不删除**——它由 collapsesToSummary 在渲染时收成
         // 一行摘要，这样「收起会话流程」才是「收起来」而不是「整段消失」。
+        // 中间回复隐去后，同一轮被它们隔开的过程组会首尾相接，这里再把它们并成**一条**记录，
+        // 否则整轮几十次工具调用仍会摊成一屏「修改了文件 · N 次工具调用」。
         if (foldedReplies == "final" && TranscriptViewMode.normalize(transcriptView) != TranscriptViewMode.VERBOSE) {
             val latestTurn = latestFlowTurn(out)
             val lastAssistantIdxByTurn = HashMap<Int, Int>()
@@ -515,7 +516,7 @@ object DshChatModel {
                     lastAssistantIdxByTurn[entry.item.turn] = idx
                 }
             }
-            return out.filterIndexed { idx, entry ->
+            val kept = out.filterIndexed { idx, entry ->
                 when (entry) {
                     is FlowEntry.AssistantRow -> {
                         val t = entry.item.turn
@@ -523,14 +524,79 @@ object DshChatModel {
                         // 因而全部回复仍保留；下一轮进入后才应用“仅最终回答”。
                         val latestTurnStillExpanded = t == latestTurn &&
                             (sessionRunning || collapseTiming == "next-input")
-                        if (latestTurnStillExpanded || t in expandedTurns) true
-                        else t <= 0 || lastAssistantIdxByTurn[t] == idx
+                        latestTurnStillExpanded || t <= 0 || lastAssistantIdxByTurn[t] == idx
                     }
                     // User / ProcessGroup / Retry / Compaction / Notice 一律保留；
                     // 已结束的过程组在渲染层按 collapseTiming 收成一行摘要。
                     else -> true
                 }
             }
+            return mergeTurnProcessGroups(kept, transcriptView)
+        }
+        return out
+    }
+
+    /**
+     * 「仅最终回答」下把同一轮里相邻的过程组并回一条（纯函数，便于单测）。
+     *
+     * 中间回复被隐去后，同一轮的若干过程组首尾相接；不合并的话，一轮几十次工具调用会摊成
+     * 十几行「修改了文件 · N 次工具调用」，收起后仍是一屏步骤。合并只发生在**相邻**组之间：
+     * 跨轮、以及中间夹着压缩 / 重试 / 通知的组仍按时间顺序保留，不被抹平。
+     *
+     * - 成员按时间顺序拼接，展开一次看全；
+     * - 摘要行标题与计数按合并后的成员重新汇总（`· N 次工具调用` 是整轮总数）；
+     * - 沿用首组 key，让手动展开态在展开 / 收起之间保持稳定。
+     */
+    fun mergeTurnProcessGroups(
+        entries: List<FlowEntry>,
+        transcriptView: String = TranscriptViewMode.DETAILED,
+    ): List<FlowEntry> {
+        if (entries.size < 2) return entries
+        val view = TranscriptViewMode.normalize(transcriptView)
+        val out = ArrayList<FlowEntry>(entries.size)
+        var i = 0
+        while (i < entries.size) {
+            val head = entries[i]
+            if (head !is FlowEntry.ProcessGroup || head.turn <= 0) {
+                out += head
+                i++
+                continue
+            }
+            var last = i
+            while (last + 1 < entries.size) {
+                val next = entries[last + 1]
+                if (next is FlowEntry.ProcessGroup && next.turn == head.turn) last++ else break
+            }
+            if (last == i) {
+                out += head
+                i++
+                continue
+            }
+            var size = head.members.size
+            for (k in i + 1..last) size += (entries[k] as FlowEntry.ProcessGroup).members.size
+            val members = ArrayList<GroupMember>(size)
+            var closed = true
+            for (k in i..last) {
+                val group = entries[k] as FlowEntry.ProcessGroup
+                members += group.members
+                closed = closed && group.closed
+            }
+            val (title, rawDetail, lead) = summarizeGroup(members, closed)
+            val detail = when (view) {
+                TranscriptViewMode.COMPACT -> ""
+                TranscriptViewMode.STANDARD -> if (lead == ActivityKind.THINKING) "" else rawDetail
+                else -> rawDetail
+            }
+            out += FlowEntry.ProcessGroup(
+                key = head.key,
+                turn = head.turn,
+                members = members,
+                closed = closed,
+                title = title,
+                detail = detail,
+                leadActivity = lead,
+            )
+            i = last + 1
         }
         return out
     }

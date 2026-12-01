@@ -105,7 +105,7 @@ internal fun ReplicaMessageList(
                                 .padding(horizontal = 16.dp, vertical = 12.dp)
                         ) {
                             SelectionContainer {
-                                Text(msg.text, color = TextWhite, fontSize = 16.sp, lineHeight = 24.sp)
+                                Text(com.dsh.remote.ui.md.InjectedContext.strip(msg.text), color = TextWhite, fontSize = 16.sp, lineHeight = 24.sp)
                             }
                         }
                         // 互动角标：气泡右下角边缘外侧半重叠的迷你圆形白色徽章，内放点赞 emoji
@@ -151,7 +151,7 @@ internal fun ReplicaMessageList(
                                     color = TextWhite, fontSize = 16.sp, lineHeight = 24.sp
                                 )
                             } else {
-                                Text(msg.text, color = TextWhite, fontSize = 16.sp, lineHeight = 24.sp)
+                                Text(com.dsh.remote.ui.md.InjectedContext.strip(msg.text), color = TextWhite, fontSize = 16.sp, lineHeight = 24.sp)
                             }
                         }
                     }

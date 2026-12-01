@@ -10,12 +10,14 @@ import androidx.compose.foundation.border
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.clip
 import androidx.compose.foundation.horizontalScroll
-import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.ClickableText
 import androidx.compose.foundation.text.selection.DisableSelection
 import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.LocalContentColor
+import androidx.compose.material3.LocalTextStyle
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -23,10 +25,7 @@ import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.text.AnnotatedString
-import androidx.compose.ui.text.LinkAnnotation
-import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontFamily
@@ -131,7 +130,8 @@ object MdBlocks {
     private val RE_SUMMARY_INLINE = Regex("<summary[^>]*>(.*?)</summary>", RegexOption.IGNORE_CASE)
 
     fun parse(md: String, streaming: Boolean = false): List<Block> {
-        val lines = md.split('\n')
+        // 注入上下文不属于对话内容：先剥离，围栏代码块内原样保留。
+        val lines = InjectedContext.strip(md).split('\n')
         val out = mutableListOf<Block>()
         var i = 0
         while (i < lines.size) {
@@ -346,6 +346,9 @@ val LocalDshFontFamily = compositionLocalOf<FontFamily> { FontFamily.SansSerif }
 val LocalDshLetterSpacingSp = compositionLocalOf { 0f }
 val LocalDshLineHeightMult = compositionLocalOf { 1.62f }
 
+/** 自定义回复链接使用普通字符串注解，由 ClickableText 直接命中，不创建额外覆盖层。 */
+const val MARKDOWN_LINK_TAG = "dsh_reply_link"
+
 /** 行内 Markdown → AnnotatedString。 */
 fun inlineMarkdown(
     src: String,
@@ -453,19 +456,18 @@ fun inlineMarkdown(
                     val clickable = onLinkClick != null
                     val web = url.startsWith("http://") || url.startsWith("https://")
                     if (clickable) {
-                        pushLink(
-                            androidx.compose.ui.text.LinkAnnotation.Clickable(
-                                tag = url,
-                                linkInteractionListener = { onLinkClick?.invoke(url) },
-                            )
-                        )
-                    } else if (web) {
-                        pushLink(androidx.compose.ui.text.LinkAnnotation.Url(url))
+                        val start = length
+                        pushStyle(SpanStyle(color = linkColor, textDecoration = TextDecoration.Underline))
+                        append(label)
+                        pop()
+                        addStringAnnotation(MARKDOWN_LINK_TAG, url, start, length)
+                    } else {
+                        if (web) pushLink(androidx.compose.ui.text.LinkAnnotation.Url(url))
+                        pushStyle(SpanStyle(color = linkColor, textDecoration = TextDecoration.Underline))
+                        append(label)
+                        pop()
+                        if (web) pop()
                     }
-                    pushStyle(SpanStyle(color = linkColor, textDecoration = TextDecoration.Underline))
-                    append(label)
-                    pop()
-                    if (clickable || web) pop()
                     i = rp + 1; continue
                 }
             }
@@ -475,40 +477,21 @@ fun inlineMarkdown(
     flush()
 }
 
-/** 按实际触摸到的字符位置分派链接，给 Compose 内置链接覆盖层加一道手机端兜底。 */
-fun dispatchMarkdownLinkAt(text: AnnotatedString, offset: Int): Boolean {
+/** ClickableText 把实际命中的字符下标传到这里，再分派给文件或外部浏览器流程。 */
+fun dispatchMarkdownLinkAt(
+    text: AnnotatedString,
+    offset: Int,
+    onLinkClick: (String) -> Unit,
+): Boolean {
     if (offset < 0 || offset > text.length) return false
-    val link = text.getLinkAnnotations(offset, offset)
-        .firstOrNull()?.item as? LinkAnnotation.Clickable ?: return false
-    val listener = link.linkInteractionListener ?: return false
-    listener.onClick(link)
+    val target = text.getStringAnnotations(MARKDOWN_LINK_TAG, offset, offset)
+        .firstOrNull()?.item ?: return false
+    onLinkClick(target)
     return true
 }
 
-private class MarkdownLinkTap(
-    val modifier: Modifier,
-    val onTextLayout: (TextLayoutResult) -> Unit,
-)
-
-@Composable
-private fun rememberMarkdownLinkTap(
-    text: AnnotatedString,
-    enabled: Boolean,
-): MarkdownLinkTap {
-    var layout by remember(text) { mutableStateOf<TextLayoutResult?>(null) }
-    val active = enabled && text.hasLinkAnnotations(0, text.length)
-    val modifier = if (active) {
-        Modifier.pointerInput(text) {
-            detectTapGestures { position ->
-                val result = layout ?: return@detectTapGestures
-                dispatchMarkdownLinkAt(text, result.getOffsetForPosition(position))
-            }
-        }
-    } else Modifier
-    return MarkdownLinkTap(modifier) { layout = it }
-}
-
-/** 链接所在 Text 退出选择手势竞争，并按字符坐标兜底处理真实点击。 */
+/** 真正的可点击文字控件：没有 LinkAnnotation 覆盖层，也不会吞掉点击后毫无反馈。 */
+@Suppress("DEPRECATION")
 @Composable
 private fun MarkdownInlineText(
     text: AnnotatedString,
@@ -524,12 +507,33 @@ private fun MarkdownInlineText(
     maxLines: Int = Int.MAX_VALUE,
     overflow: androidx.compose.ui.text.style.TextOverflow = androidx.compose.ui.text.style.TextOverflow.Clip,
 ) {
-    val hasCustomLinks = onLinkClick != null && text.hasLinkAnnotations(0, text.length)
-    val tap = rememberMarkdownLinkTap(text, hasCustomLinks)
-    val content = @Composable {
+    val hasCustomLinks = onLinkClick != null &&
+        text.getStringAnnotations(MARKDOWN_LINK_TAG, 0, text.length).isNotEmpty()
+    if (hasCustomLinks) {
+        val resolvedColor = if (color != Color.Unspecified) color else LocalContentColor.current
+        val style = LocalTextStyle.current.copy(
+            color = resolvedColor,
+            fontSize = fontSize,
+            fontFamily = fontFamily,
+            fontWeight = fontWeight,
+            letterSpacing = letterSpacing,
+            lineHeight = lineHeight,
+            textAlign = textAlign ?: androidx.compose.ui.text.style.TextAlign.Unspecified,
+        )
+        DisableSelection {
+            ClickableText(
+                text = text,
+                modifier = modifier,
+                style = style,
+                maxLines = maxLines,
+                overflow = overflow,
+                onClick = { offset -> dispatchMarkdownLinkAt(text, offset, onLinkClick) },
+            )
+        }
+    } else {
         Text(
             text = text,
-            modifier = modifier.then(tap.modifier),
+            modifier = modifier,
             color = color,
             fontSize = fontSize,
             fontFamily = fontFamily,
@@ -539,10 +543,8 @@ private fun MarkdownInlineText(
             textAlign = textAlign,
             maxLines = maxLines,
             overflow = overflow,
-            onTextLayout = tap.onTextLayout,
         )
     }
-    if (hasCustomLinks) DisableSelection { content() } else content()
 }
 
 @Composable

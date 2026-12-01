@@ -258,6 +258,7 @@ object BotModeModels {
         val name: String,
         val vision: Boolean? = null,
         val reasoningEfforts: List<BotReasoningEffort> = emptyList(),
+        val defaultEffort: String = "",
     )
 
     data class BotModelGroup(
@@ -320,6 +321,8 @@ object BotModeModels {
         val mode: String = "auto",
         val leadBotId: String = "",
         val purpose: String = "",
+        val notes: String = "",
+        val workDir: String = "",
         val color: String = "#d97706",
     )
 

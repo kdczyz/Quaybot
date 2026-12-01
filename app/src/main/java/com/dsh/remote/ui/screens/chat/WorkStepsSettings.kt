@@ -99,7 +99,7 @@ internal fun WorkStepsSettings(
                 )
                 ChoicePair(
                     title = "收起后保留的回复",
-                    subtitle = "只控制回答文本，不改变工具流程的收起规则",
+                    subtitle = "只保留最终回答；本轮全部工具记录合并收成一条，点开看全部步骤",
                     firstId = "all",
                     firstTitle = "全部回复",
                     secondId = "final",

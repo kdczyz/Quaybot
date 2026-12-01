@@ -1,30 +1,26 @@
 package com.dsh.remote.ui.md
 
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.text.LinkAnnotation
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
-/** 回复正文链接：文件路径必须像网页链接一样可点击，并进入 App 的文件处理流程。 */
+/** 回复正文链接：直接使用可点击文字控件，不再依赖 LinkAnnotation 覆盖层。 */
 class MarkdownLinkTest {
 
     @Test
-    fun `host file link with spaces is clickable and preserves decoded target`() {
-        var opened: String? = null
+    fun `host file link with spaces is clickable without link overlay`() {
         val rendered = inlineMarkdown(
             src = "[下载 APK](</home/ubuntu/dist/QuayBot settings.apk>)",
             codeBg = Color.DarkGray,
             linkColor = Color.Blue,
-            onLinkClick = { opened = it },
+            onLinkClick = {},
         )
 
-        val links = rendered.getLinkAnnotations(0, rendered.length)
+        val links = rendered.getStringAnnotations(MARKDOWN_LINK_TAG, 0, rendered.length)
         assertEquals(1, links.size)
-        val link = links.single().item
-        assertTrue(link is LinkAnnotation.Clickable)
-        link.linkInteractionListener?.onClick(link)
-        assertEquals("/home/ubuntu/dist/QuayBot settings.apk", opened)
+        assertEquals("/home/ubuntu/dist/QuayBot settings.apk", links.single().item)
+        assertTrue("自定义链接不能再生成会抢触摸事件的覆盖层", rendered.getLinkAnnotations(0, rendered.length).isEmpty())
     }
 
     @Test
@@ -36,10 +32,9 @@ class MarkdownLinkTest {
             linkColor = Color.Blue,
             onLinkClick = { opened = it },
         )
+        val range = rendered.getStringAnnotations(MARKDOWN_LINK_TAG, 0, rendered.length).single()
 
-        rendered.getLinkAnnotations(0, rendered.length).single().item.let { link ->
-            link.linkInteractionListener?.onClick(link)
-        }
+        assertTrue(dispatchMarkdownLinkAt(rendered, range.start + 1) { opened = it })
         assertEquals("/home/ubuntu/dist/QuayBot(1).apk", opened)
     }
 
@@ -52,11 +47,26 @@ class MarkdownLinkTest {
             linkColor = Color.Blue,
             onLinkClick = { opened = it },
         )
-        val linkRange = rendered.getLinkAnnotations(0, rendered.length).single()
+        val linkRange = rendered.getStringAnnotations(MARKDOWN_LINK_TAG, 0, rendered.length).single()
 
-        val handled = dispatchMarkdownLinkAt(rendered, linkRange.start + 1)
+        val handled = dispatchMarkdownLinkAt(rendered, linkRange.start + 1) { opened = it }
 
         assertTrue(handled)
         assertEquals("dist/QuayBot full.apk", opened)
+    }
+
+    @Test
+    fun `web link tap returns absolute url for external browser`() {
+        var opened: String? = null
+        val rendered = inlineMarkdown(
+            src = "[项目主页](https://example.com/docs?a=1)",
+            codeBg = Color.DarkGray,
+            linkColor = Color.Blue,
+            onLinkClick = { opened = it },
+        )
+        val range = rendered.getStringAnnotations(MARKDOWN_LINK_TAG, 0, rendered.length).single()
+
+        assertTrue(dispatchMarkdownLinkAt(rendered, range.start) { opened = it })
+        assertEquals("https://example.com/docs?a=1", opened)
     }
 }

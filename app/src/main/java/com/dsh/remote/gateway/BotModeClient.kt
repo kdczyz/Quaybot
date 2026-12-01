@@ -388,6 +388,51 @@ class BotModeClient(private val rpc: DshRpc) {
         return command("bot.save", payload)
     }
 
+    /**
+     * 轻量切换单个 BOT 的模型绑定并持久化到 `dsh-bot`（走标准 `bot.save` 契约，兼容新旧网关）：
+     * - `followDefault = true` 时显式提交三空串 `{ provider: "", model: "", reasoningEffort: "" }`，跟随 DSH 默认；
+     * - 指定模型时显式提交 `provider / model / reasoningEffort`（切模型未传 effort 时显式传 `""` 避免继承旧模型的 effort）。
+     */
+    suspend fun saveBotModel(
+        bot: BotModeModels.BotInfo,
+        provider: String,
+        model: String,
+        reasoningEffort: String? = null,
+        followDefault: Boolean = false,
+    ): Result<BotModeModels.BotCommandResult> {
+        val effProvider = if (followDefault) "" else provider.trim()
+        val effModel = if (followDefault) "" else model.trim()
+        val effReasoning = if (followDefault) "" else reasoningEffort?.trim().orEmpty()
+        val payload = buildJsonObject {
+            put("botId", bot.id)
+            put("draft", buildJsonObject {
+                put("name", bot.name.trim().ifBlank { bot.id })
+                put("model", buildJsonObject {
+                    put("provider", effProvider)
+                    put("model", effModel)
+                    put("reasoningEffort", effReasoning)
+                })
+            })
+        }
+        return command("bot.save", payload)
+    }
+
+    /** 切换单个 BOT 的工具审批策略（`ask` / `always` / `never`）并持久化到 `dsh-bot`。 */
+    suspend fun saveBotApprovalPolicy(
+        bot: BotModeModels.BotInfo,
+        approvalPolicy: String,
+    ): Result<BotModeModels.BotCommandResult> {
+        val normalized = BotModeModelSync.normalizeApprovalPolicy(approvalPolicy)
+        val payload = buildJsonObject {
+            put("botId", bot.id)
+            put("draft", buildJsonObject {
+                put("name", bot.name.trim().ifBlank { bot.id })
+                put("approvalPolicy", normalized)
+            })
+        }
+        return command("bot.save", payload)
+    }
+
     suspend fun deleteBot(botId: String): Result<BotModeModels.BotCommandResult> =
         command("bot.delete", buildJsonObject { put("botId", botId) })
 
@@ -434,6 +479,8 @@ class BotModeClient(private val rpc: DshRpc) {
             put("mode", draft.mode.ifBlank { "auto" })
             put("leadBotId", draft.leadBotId.trim())
             put("purpose", draft.purpose.trim())
+            if (draft.notes.isNotBlank()) put("notes", draft.notes.trim())
+            if (draft.workDir.isNotBlank()) put("workDir", draft.workDir.trim())
             put("color", draft.color.ifBlank { "#d97706" })
         })
     })
@@ -965,10 +1012,15 @@ class BotModeClient(private val rpc: DshRpc) {
         cron: String,
         prompt: String,
         enabled: Boolean = true,
+        routineId: String? = null,
+        tz: String = java.util.TimeZone.getDefault().id,
     ): Result<BotModeModels.BotCommandResult> = command("routine.save", buildJsonObject {
+        if (!routineId.isNullOrBlank()) put("routineId", routineId.trim())
         put("botId", botId)
         put("name", name)
         put("cron", cron)
+        put("schedule", cron)
+        if (tz.isNotBlank()) put("tz", tz)
         put("prompt", prompt)
         put("enabled", enabled)
     })
@@ -1587,6 +1639,7 @@ class BotModeClient(private val rpc: DshRpc) {
                     name = m.str("name") ?: mid,
                     vision = m["vision"]?.jsonPrimitive?.booleanOrNull,
                     reasoningEfforts = efforts,
+                    defaultEffort = rObj?.str("defaultEffort").orEmpty(),
                 )
             }
             BotModeModels.BotModelGroup(
