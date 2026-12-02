@@ -371,15 +371,21 @@ fun inlineMarkdown(
             if (end > i + 1) {
                 flush()
                 val code = text.substring(i + 1, end)
+                // 路径形的行内代码引用（如 `dist/app.apk`、`.fix-backups/20261202-x/`）
+                // 与蓝色链接走同一条打开/下载链路；普通代码（SHA、符号名）保持惰性。
+                val linkable = onLinkClick != null && isClickableReplyToken(code)
                 pushStyle(
                     SpanStyle(
                         fontFamily = FontFamily.Monospace,
                         background = codeBg,
                         fontSize = inlineCodeSizeSp.sp,
-                        color = codeTextColor,
+                        color = if (linkable) linkColor else codeTextColor,
+                        textDecoration = if (linkable) TextDecoration.Underline else null,
                     )
                 )
+                val codeStart = length
                 append(" $code ")
+                if (linkable) addStringAnnotation(MARKDOWN_LINK_TAG, code, codeStart, length)
                 pop()
                 i = end + 1; continue
             }
@@ -484,10 +490,57 @@ fun dispatchMarkdownLinkAt(
     onLinkClick: (String) -> Unit,
 ): Boolean {
     if (offset < 0 || offset > text.length) return false
-    val target = text.getStringAnnotations(MARKDOWN_LINK_TAG, offset, offset)
-        .firstOrNull()?.item ?: return false
-    onLinkClick(target)
+    val exact = text.getStringAnnotations(MARKDOWN_LINK_TAG, offset, offset)
+        .firstOrNull()
+    if (exact != null) {
+        onLinkClick(exact.item)
+        return true
+    }
+    // 真机兜底：手指落点常差 1-2 个字符（点击在链接边缘/紧邻标点上）。
+    // 同一行内最近的链接注解按字符距离接管，超过 2 字符仍视为未点中链接。
+    val nearest = text.getStringAnnotations(MARKDOWN_LINK_TAG, 0, text.length)
+        .filter { lineIndexOf(text, it.start) == lineIndexOf(text, offset) }
+        .minByOrNull { annotationDistance(it, offset) }
+        ?.takeIf { annotationDistance(it, offset) <= 2 }
+        ?: return false
+    onLinkClick(nearest.item)
     return true
+}
+
+/** 注解区间到命中点的字符距离（区间外为边界差，区间内为 0）。 */
+private fun annotationDistance(annotation: androidx.compose.ui.text.AnnotatedString.Range<String>, offset: Int): Int =
+    when {
+        offset < annotation.start -> annotation.start - offset
+        offset > annotation.end -> offset - annotation.end
+        else -> 0
+    }
+
+/** 文本下标所在行号（以 '\n' 计），用于把容错限制在链接所在行内。 */
+private fun lineIndexOf(text: AnnotatedString, index: Int): Int {
+    var line = 0
+    for (i in 0 until index.coerceAtMost(text.length)) {
+        if (text[i] == '\n') line += 1
+    }
+    return line
+}
+
+/**
+ * 行内代码引用是否按「可打开目标」处理：与回复链接同一套判定 ——
+ * 外部链接（http/https/mailto/tel），或形如宿主机路径的 token
+ * （含 `/`，或以 `.扩展名` 结尾且不含空白）。纯代码（SHA、`:app:task`、符号名）不算。
+ */
+internal fun isClickableReplyToken(value: String): Boolean {
+    val v = value.trim()
+    if (v.isEmpty() || v.contains(' ') || v.contains('\n')) return false
+    val external = v.startsWith("http://", ignoreCase = true) ||
+        v.startsWith("https://", ignoreCase = true) ||
+        v.startsWith("mailto:", ignoreCase = true) ||
+        v.startsWith("tel:", ignoreCase = true)
+    if (external) return true
+    if (v.length >= 2 && v[0].isLetter() && v[1] == ':') return false // Windows 盘符交给上层路径逻辑，此处仅拦 scheme 形
+    if (v.contains('/')) return true
+    if (v.startsWith("dsh-resource://file/") || v.startsWith("file://")) return true
+    return v.matches(Regex(".*\\.[A-Za-z0-9]{1,8}"))
 }
 
 /** 真正的可点击文字控件：没有 LinkAnnotation 覆盖层，也不会吞掉点击后毫无反馈。 */

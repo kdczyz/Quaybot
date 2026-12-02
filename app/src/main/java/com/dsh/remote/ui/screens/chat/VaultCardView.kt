@@ -236,3 +236,108 @@ private tailrec fun Context.findActivity(): Activity? = when (this) {
     is ContextWrapper -> baseContext.findActivity()
     else -> null
 }
+
+/**
+ * 设置页「改密码」入口：钉住已有记录的自助补卡（App 先向网关要一张一次性卡片，
+ * 重存即覆盖这条记录的密码）。与聊天卡片同一条端到端加密通路，密码不经过
+ * 日志与对话；独立窗口 + FLAG_SECURE，截图与最近任务缩略图都拿不到。
+ */
+@Composable
+internal fun VaultRelockDialog(
+    rpc: DshRpc?,
+    origin: String,
+    originKind: String,
+    usernamePrefill: String,
+    onMint: suspend (username: String) -> Result<VaultClient.Card>,
+    onStored: (stored: VaultClient.Stored, username: String) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val view = LocalView.current
+    DisposableEffect(Unit) {
+        val activity = view.context.findActivity()
+        val window = activity?.window
+        window?.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        onDispose { window?.clearFlags(WindowManager.LayoutParams.FLAG_SECURE) }
+    }
+
+    var username by remember { mutableStateOf(usernamePrefill) }
+    var password by remember { mutableStateOf("") }
+    var busy by remember { mutableStateOf(false) }
+    var error by remember { mutableStateOf<String?>(null) }
+    val scope = rememberCoroutineScope()
+
+    Dialog(onDismissRequest = { if (!busy) onDismiss() }) {
+        Surface(shape = RoundedCornerShape(18.dp), tonalElevation = 3.dp) {
+            Column(Modifier.padding(18.dp)) {
+                Text("修改密码", fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
+                Spacer(Modifier.height(2.dp))
+                Text(origin.ifBlank { "来源未知" }, fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Spacer(Modifier.height(12.dp))
+                OutlinedTextField(
+                    value = username,
+                    onValueChange = { username = it },
+                    label = { Text("账号") },
+                    singleLine = true,
+                    enabled = !busy,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                Spacer(Modifier.height(8.dp))
+                OutlinedTextField(
+                    value = password,
+                    onValueChange = { password = it },
+                    label = { Text("新密码") },
+                    singleLine = true,
+                    enabled = !busy,
+                    visualTransformation = PasswordVisualTransformation(),
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                Spacer(Modifier.height(6.dp))
+                Text(
+                    "密码在手机本地加密后才提交，App、网关和对话里都拿不到明文。",
+                    fontSize = 11.sp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                error?.let {
+                    Spacer(Modifier.height(6.dp))
+                    Text(it, fontSize = 12.sp, color = MaterialTheme.colorScheme.error)
+                }
+                Spacer(Modifier.height(14.dp))
+                Row(horizontalArrangement = Arrangement.End, modifier = Modifier.fillMaxWidth()) {
+                    TextButton(onClick = { if (!busy) onDismiss() }, enabled = !busy) { Text("取消") }
+                    Spacer(Modifier.width(6.dp))
+                    Button(
+                        enabled = !busy && password.isNotEmpty() && rpc != null && username.isNotBlank(),
+                        onClick = {
+                            busy = true
+                            error = null
+                            val chars = password.toCharArray()
+                            scope.launch {
+                                val card = onMint(username.trim()).getOrElse { failure ->
+                                    error = failure.message ?: "生成存卡失败"
+                                    busy = false
+                                    return@launch
+                                }
+                                VaultClient.storeSecret(rpc!!, card, username.trim(), chars)
+                                    .onSuccess {
+                                        password = ""
+                                        onStored(it, username.trim())
+                                    }
+                                    .onFailure {
+                                        error = it.message ?: "存入失败"
+                                        busy = false
+                                    }
+                            }
+                        },
+                    ) {
+                        if (busy) {
+                            CircularProgressIndicator(Modifier.width(14.dp).height(14.dp), strokeWidth = 2.dp)
+                        } else {
+                            Text("加密存入")
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

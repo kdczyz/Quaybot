@@ -11,10 +11,14 @@ import androidx.compose.ui.unit.dp
 internal val ChatTopFadeHeightDp: Dp = 78.dp
 
 /**
- * 最早一条消息的物理顶部留白：顶栏与形象预留之外，再留 24dp 阅读间距。
+ * 最早一条消息的物理顶部留白：顶栏与（BOT 模式的）形象预留之外，再留 24dp 阅读间距。
  * 顶部雾化带高 [ChatTopFadeHeightDp]（78dp），最早消息必须能完整落在雾化带下方才不被遮挡。
+ *
+ * 标准模式（HARNESS）顶部形象模块已移除：只保留顶栏 88dp + 24dp 阅读间距；
+ * BOT 模式仍额外预留居中的 bot 形象模块高度 [BotAvatarModuleReservedHeight]。
  */
-internal val ChatContentTopPadding: Dp = 88.dp + BotAvatarModuleReservedHeight + 24.dp
+internal fun chatContentTopPadding(isBotMode: Boolean): Dp =
+    88.dp + (if (isBotMode) BotAvatarModuleReservedHeight else 0.dp) + 24.dp
 
 /**
  * LazyColumn(reverseLayout = true) 只反转条目顺序，不反转 PaddingValues 的物理边缘。

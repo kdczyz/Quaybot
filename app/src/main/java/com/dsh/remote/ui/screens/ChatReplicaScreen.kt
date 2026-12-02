@@ -79,7 +79,7 @@ import kotlin.math.roundToInt
 import com.dsh.remote.ui.screens.chat.BgBlack
 import com.dsh.remote.ui.screens.chat.BorderLight
 import com.dsh.remote.ui.screens.chat.BotAvatarModule
-import com.dsh.remote.ui.screens.chat.ChatContentTopPadding
+import com.dsh.remote.ui.screens.chat.chatContentTopPadding
 import com.dsh.remote.ui.screens.chat.ChatTopFadeHeightDp
 import com.dsh.remote.ui.screens.chat.chatBottomContentPaddingPx
 import com.dsh.remote.ui.screens.chat.activityText
@@ -203,10 +203,10 @@ fun ChatReplicaScreen(
         ReplicaMessageList(
             messages = messages,
             listState = listState,
-            // 顶部预留出 bot 形象卡的位置（真实链路由 RemoteMessageList 的 contentPadding 预留）
+            // 顶部预留出 bot 形象卡的位置：BOT 模式多留一段形象高度，标准模式形象已移除只留顶栏
             modifier = Modifier
                 .fillMaxSize()
-                .padding(top = ChatContentTopPadding)
+                .padding(top = chatContentTopPadding(state.selectedMode == ChatMode.BOT))
         )
     }
 ) {
@@ -850,10 +850,20 @@ fun ChatReplicaScreen(
             }
         }
 
+        // 标准模式（HARNESS）不再显示顶部 bot 形象模块；BOT 模式保持原样。
+        val isBotMode = state.selectedMode == ChatMode.BOT
+
         // 悬浮顶栏：独立覆盖层，头像/胶囊的点击是 tap，不会被根容器的横向拖动手势吞掉；
         // statusBarsPadding 给系统状态栏留出空间（MainActivity 是 edge-to-edge）
+        // 标准模式连接状态胶囊收进顶栏中间（正在连接 / 成功 / 异常可点重连）：
+        // 形象模块移除后，连接/重试通知仍要可见可点；BOT 模式继续由形象下方气泡承载，顶栏保持空。
         ReplicaTopBar(
-            isBotMode = state.selectedMode == ChatMode.BOT,
+            isBotMode = isBotMode,
+            connectionBannerText = if (!isBotMode) state.connectionBannerText else null,
+            connectionBannerBusy = !isBotMode && state.connectionBannerBusy,
+            connectionBannerSuccess = !isBotMode && state.connectionBannerSuccess,
+            connectionBannerError = !isBotMode && state.connectionBannerError,
+            onBannerClick = { actions.onBannerClick() },
             modifier = Modifier
                 .graphicsLayer {
                     val total = offsetAnim.value + dragOffsetPx
@@ -881,10 +891,9 @@ fun ChatReplicaScreen(
             }
         )
 
-        // 顶部居中的 bot 形象模块：
-        // - 普通模式（HARNESS）：始终显示并编辑普通模式专属独立形象（dsh_bot_avatar）
-        // - BOT 模式：每个 BOT 独立显示自己的形象（含单聊与群聊当前发言 BOT），与普通模式完全隔离
-        val isBotMode = state.selectedMode == ChatMode.BOT
+        // 顶部居中的 bot 形象模块：只在 BOT 模式渲染（2026-12-02 按需求移除标准模式显示）：
+        // - 标准模式（HARNESS）：形象与其下方气泡一律不渲染，连接状态改由顶栏中间胶囊承载
+        // - BOT 模式：每个 BOT 独立显示自己的形象（含单聊与群聊当前发言 BOT），与标准模式完全隔离
         val allKnownBots = state.botModeState?.bots.orEmpty()
         val visibleBots = state.botModeState?.visibleBots.orEmpty()
         val activeRemoteBot = if (isBotMode && state.activeRoomId == null) {
@@ -921,35 +930,37 @@ fun ChatReplicaScreen(
         }
         // 群聊的「正在干嘛」不来自本地 DSH 轨迹，而是房间自己跑起来的状态
         val roomSignals = activeRemoteRoom?.avatarSignals()
-        BotAvatarModule(
-            signals = roomSignals ?: state.botAvatarSignals,
-            activityText = roomActivityText ?: botActivityText,
-            prefsState = botAvatarPrefs,
-            isBotMode = isBotMode,
-            connectionText = state.connectionBannerText,
-            connectionBusy = state.connectionBannerBusy,
-            connectionError = state.connectionBannerError,
-            onRetry = { actions.onBannerClick() },
-            overridePrefs = remoteOverridePrefs,
-            remoteBotId = topTargetBotId,
-            remoteBotName = topTargetBotName,
-            remoteSyncing = state.botAvatarSyncing,
-            remoteCatalog = state.botAvatarCatalog,
-            onSaveRemotePrefs = topTargetBotId?.let { bid ->
-                { nextPrefs -> actions.onSaveBotAvatar(bid, nextPrefs.toAvatarConfig()) }
-            },
-            onRandomizeRemote = topTargetBotId?.let { bid ->
-                { actions.onRandomizeBotAvatar(bid) }
-            },
-            modifier = Modifier
-                .graphicsLayer {
-                    val total = offsetAnim.value + dragOffsetPx
-                    translationX = total
-                }
-                .align(Alignment.TopCenter)
-                .statusBarsPadding()
-                .padding(top = 8.dp),
-        )
+        if (isBotMode) {
+            BotAvatarModule(
+                signals = roomSignals ?: state.botAvatarSignals,
+                activityText = roomActivityText ?: botActivityText,
+                prefsState = botAvatarPrefs,
+                isBotMode = isBotMode,
+                connectionText = state.connectionBannerText,
+                connectionBusy = state.connectionBannerBusy,
+                connectionError = state.connectionBannerError,
+                onRetry = { actions.onBannerClick() },
+                overridePrefs = remoteOverridePrefs,
+                remoteBotId = topTargetBotId,
+                remoteBotName = topTargetBotName,
+                remoteSyncing = state.botAvatarSyncing,
+                remoteCatalog = state.botAvatarCatalog,
+                onSaveRemotePrefs = topTargetBotId?.let { bid ->
+                    { nextPrefs -> actions.onSaveBotAvatar(bid, nextPrefs.toAvatarConfig()) }
+                },
+                onRandomizeRemote = topTargetBotId?.let { bid ->
+                    { actions.onRandomizeBotAvatar(bid) }
+                },
+                modifier = Modifier
+                    .graphicsLayer {
+                        val total = offsetAnim.value + dragOffsetPx
+                        translationX = total
+                    }
+                    .align(Alignment.TopCenter)
+                    .statusBarsPadding()
+                    .padding(top = 8.dp),
+            )
+        }
     }
 }
 

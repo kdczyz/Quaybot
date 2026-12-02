@@ -509,14 +509,15 @@ class ChatTranscript(private val showSynthetic: Boolean = false) {
         cachedCwd: String = "",
         cachedHasMore: Boolean = false,
     ): Int = synchronized(stateLock) {
-        if (items.isEmpty()) return@synchronized 0
-        seedItems = items
+        val clean = filterPersistableItems(items)
+        if (clean.isEmpty()) return@synchronized 0
+        seedItems = clean
         seedCursor = maxOf(seedCursor, cachedCursor)
         cursor = maxOf(cursor, cachedCursor)
         if (cachedCwd.isNotBlank() && headerCwd.isBlank()) headerCwd = cachedCwd
         if (cachedHasMore) hasMoreHistory = true
         invalidate()
-        items.size
+        clean.size
     }
 
     fun dropSeed() = synchronized(stateLock) {
@@ -667,15 +668,19 @@ class ChatTranscript(private val showSynthetic: Boolean = false) {
     }
 
     private fun mergeById(seed: List<ChatItem>, live: List<ChatItem>): List<ChatItem> {
-        if (live.isEmpty()) return seed
+        val cleanSeed = filterPersistableItems(seed)
+        if (live.isEmpty()) return cleanSeed
         val liveByKey = HashMap<String, ChatItem>(live.size)
         val liveBySeqKind = HashMap<Pair<Int, Kind>, ChatItem>(live.size)
+        val liveByUserRpcId = HashMap<String, ChatItem>()
         for (it in live) {
             if (it.key.isNotEmpty()) liveByKey[it.key] = it
             if (it.seq >= 0) liveBySeqKind[it.seq to it.kind] = it
+            if (it.kind == Kind.User && it.rpcId.isNotBlank()) liveByUserRpcId[it.rpcId] = it
         }
         val consumedLiveKeys = HashSet<String>()
         val consumedLiveSeqKinds = HashSet<Pair<Int, Kind>>()
+        val consumedLiveUserRpcIds = HashSet<String>()
         val buckets = java.util.TreeMap<Int, MutableList<ChatItem>>()
 
         fun addToBucket(seqKey: Int, item: ChatItem) {
@@ -691,16 +696,20 @@ class ChatTranscript(private val showSynthetic: Boolean = false) {
             }
         }
 
-        for (s in seed) {
+        for (s in cleanSeed) {
             val matchByKey = if (s.key.isNotEmpty()) liveByKey[s.key] else null
             val matchBySeqKind = if (s.seq >= 0) liveBySeqKind[s.seq to s.kind] else null
-            val replacement = matchByKey ?: matchBySeqKind
+            val matchByUserRpcId = if (s.kind == Kind.User && s.rpcId.isNotBlank()) liveByUserRpcId[s.rpcId] else null
+            val replacement = matchByKey ?: matchBySeqKind ?: matchByUserRpcId
             if (replacement != null) {
                 val merged = mergeItemState(s, replacement).copy(seq = s.seq)
                 addToBucket(s.seq, merged)
                 if (replacement.key.isNotEmpty()) consumedLiveKeys.add(replacement.key)
                 if (s.key.isNotEmpty()) consumedLiveKeys.add(s.key)
                 if (replacement.seq >= 0) consumedLiveSeqKinds.add(replacement.seq to replacement.kind)
+                if (replacement.kind == Kind.User && replacement.rpcId.isNotBlank()) {
+                    consumedLiveUserRpcIds.add(replacement.rpcId)
+                }
             } else {
                 addToBucket(s.seq, s)
             }
@@ -708,14 +717,17 @@ class ChatTranscript(private val showSynthetic: Boolean = false) {
         for (l in live) {
             if (l.key.isNotEmpty() && l.key in consumedLiveKeys) continue
             if (l.seq >= 0 && (l.seq to l.kind) in consumedLiveSeqKinds) continue
+            if (l.kind == Kind.User && l.rpcId.isNotBlank() && l.rpcId in consumedLiveUserRpcIds) continue
             addToBucket(l.seq, l)
             if (l.key.isNotEmpty()) consumedLiveKeys.add(l.key)
         }
         val out = mutableListOf<ChatItem>()
         val seenKeys = HashSet<String>()
+        val seenUserRpcIds = HashSet<String>()
         for (list in buckets.values) {
             for (it in list) {
                 if (it.seq >= 0 && it.key.isNotEmpty() && !seenKeys.add(it.key)) continue
+                if (it.kind == Kind.User && it.rpcId.isNotBlank() && !seenUserRpcIds.add(it.rpcId)) continue
                 out.add(it)
             }
         }
@@ -1330,6 +1342,23 @@ class ChatTranscript(private val showSynthetic: Boolean = false) {
         this?.get(key)?.let { runCatching { it.jsonPrimitive.content.toIntOrNull() }.getOrNull() }
 
     companion object {
+        /**
+         * 判断一条 ChatItem 是否为可持久化/可作为缓存底座的真实服务端 durable 行。
+         *
+         * 排除本地乐观发送项、发送失败提示以及无真实服务端序号的临时行（`seq < 0` 或旧版本乐观项使用的
+         * `seq == Int.MAX_VALUE`、`key` 以 `opt-` 开头），防止假气泡落盘后无法与真实 `user/message` 归并、
+         * 永久钉死在列表底部。
+         */
+        fun isDurablePersistableItem(item: ChatItem): Boolean =
+            !item.optimistic &&
+                !item.sendFailed &&
+                item.seq in 0 until Int.MAX_VALUE &&
+                !item.key.startsWith("opt-")
+
+        /** 过滤出可进入内存快照/磁盘缓存/缓存底座的真实服务端 durable 行。 */
+        fun filterPersistableItems(items: List<ChatItem>): List<ChatItem> =
+            items.filter(::isDurablePersistableItem)
+
         /**
          * 剥离模型推理块前导的 `<signature>...</signature>`（对齐 DSH `reasoning-text.ts`）。
          * 流式阶段若 `<signature>` 尚未闭合，返回空串以免把签名原样闪到 UI 上。

@@ -110,4 +110,55 @@ class OptimisticDuplicateTest {
             ),
         )
     }
+
+    @Test
+    fun `optimistic chat items use non-durable seq and are excluded from cache persistence`() {
+        val pendingUser = LiveSession.buildOptimisticChatItem(
+            localKey = "opt-1",
+            text = "发一张截图",
+            images = 1,
+            files = 0,
+            attachments = listOf(MessageAttachment(isImage = true, name = "a.png", bytes = 1024)),
+            requestId = "req-1",
+            failed = null,
+        )
+        val failedNotice = LiveSession.buildOptimisticChatItem(
+            localKey = "opt-fail-1",
+            text = "发一张截图",
+            images = 1,
+            files = 0,
+            attachments = emptyList(),
+            requestId = "req-1",
+            failed = "timeout",
+        )
+        val durableUser = ChatTranscript.ChatItem(
+            kind = ChatTranscript.Kind.User,
+            seq = 42,
+            key = "u:req-1",
+            text = "发一张截图",
+            images = 1,
+            rpcId = "req-1",
+        )
+        val legacyPoisonedFromDisk = ChatTranscript.ChatItem(
+            kind = ChatTranscript.Kind.User,
+            seq = Int.MAX_VALUE,
+            key = "opt-legacy-dead",
+            text = "发一张截图",
+            images = 1,
+            optimistic = false,
+            rpcId = "req-1",
+        )
+
+        assertTrue(pendingUser.seq < 0)
+        assertTrue(failedNotice.seq < 0)
+        assertFalse(ChatTranscript.isDurablePersistableItem(pendingUser))
+        assertFalse(ChatTranscript.isDurablePersistableItem(failedNotice))
+        assertFalse(ChatTranscript.isDurablePersistableItem(legacyPoisonedFromDisk))
+        assertTrue(ChatTranscript.isDurablePersistableItem(durableUser))
+
+        val persisted = ChatTranscript.filterPersistableItems(
+            listOf(durableUser, pendingUser, failedNotice, legacyPoisonedFromDisk),
+        )
+        assertTrue(persisted == listOf(durableUser))
+    }
 }

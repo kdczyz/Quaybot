@@ -255,6 +255,108 @@ class SessionCacheMergeTest {
     }
 
     @Test
+    fun `poisoned optimistic item in cache never pins a dead duplicate at the bottom`() {
+        val t = ChatTranscript()
+        // 复现现场：旧版 saveCache 把 mergedItems() 里 seq=Int.MAX_VALUE、key="opt-..." 的乐观气泡写进缓存，
+        // 磁盘反序列化后 optimistic=false；重开会话后真实 user/message（seq=10, key="u:req-1"）无法与它归并，
+        // 导致该假气泡永远钉在最底部，后续所有新消息都被压在它上方，只有流式草稿临时出现在它下方。
+        t.seedFromCache(
+            listOf(
+                ChatItem(
+                    kind = Kind.User,
+                    seq = 10,
+                    key = "u:req-1",
+                    text = "查看当前 agent 回复内容",
+                    images = 1,
+                    rpcId = "req-1",
+                ),
+                item(11, "m1.0", "收到，正在排查"),
+                ChatItem(
+                    kind = Kind.User,
+                    seq = Int.MAX_VALUE,
+                    key = "opt-dead-uuid",
+                    text = "查看当前 agent 回复内容",
+                    images = 1,
+                    optimistic = false, // 模拟磁盘缓存反序列化后丢失 optimistic 标记
+                    rpcId = "req-1",
+                ),
+                ChatItem(
+                    kind = Kind.Notice,
+                    seq = Int.MAX_VALUE,
+                    key = "opt-fail-uuid",
+                    text = "⚠ 发送失败：timeout",
+                    optimistic = false,
+                ),
+            ),
+            cachedCursor = 11,
+        )
+
+        // 增量同步进来真实消息与后续新一轮消息
+        t.applySnapshot(
+            events = listOf(
+                event(10, "user/message", buildJsonObject {
+                    put("source", buildJsonObject { put("kind", "user"); put("rpcId", "req-1") })
+                    put("blocks", kotlinx.serialization.json.buildJsonArray {
+                        add(buildJsonObject { put("type", "text"); put("text", "查看当前 agent 回复内容") })
+                    })
+                }),
+                event(12, "user/message", buildJsonObject {
+                    put("source", buildJsonObject { put("kind", "user"); put("rpcId", "req-2") })
+                    put("blocks", kotlinx.serialization.json.buildJsonArray {
+                        add(buildJsonObject { put("type", "text"); put("text", "下一条新消息") })
+                    })
+                }),
+            ),
+            newCursor = 12,
+            hasMore = false,
+            cwd = "/w",
+            isResync = true,
+        )
+
+        val items = t.items()
+        assertFalse(
+            "缓存中残余的 opt- 死消息不应出现在渲染列表",
+            items.any { it.key.startsWith("opt-") || it.seq == Int.MAX_VALUE },
+        )
+        val req1Users = items.filter { it.kind == Kind.User && it.text == "查看当前 agent 回复内容" }
+        assertEquals("同一条用户消息只能显示一次", 1, req1Users.size)
+        assertEquals("最新消息应位于列表最末尾，而不是被死消息压在上方", "下一条新消息", items.last().text)
+    }
+
+    @Test
+    fun `mergeById deduplicates legacy cached user row with live row sharing rpcId`() {
+        val t = ChatTranscript()
+        t.seedFromCache(
+            listOf(
+                ChatItem(
+                    kind = Kind.User,
+                    seq = 10,
+                    key = "u10",
+                    text = "继续",
+                    rpcId = "req-legacy",
+                ),
+            ),
+            cachedCursor = 10,
+        )
+        t.applySnapshot(
+            events = listOf(
+                event(12, "user/message", buildJsonObject {
+                    put("source", buildJsonObject { put("kind", "user"); put("rpcId", "req-legacy") })
+                    put("blocks", kotlinx.serialization.json.buildJsonArray {
+                        add(buildJsonObject { put("type", "text"); put("text", "继续") })
+                    })
+                }),
+            ),
+            newCursor = 12,
+            hasMore = false,
+            cwd = "/w",
+            isResync = true,
+        )
+        val users = t.items().filter { it.kind == Kind.User }
+        assertEquals("相同 rpcId 的缓存行与实时行应归并为一条", 1, users.size)
+    }
+
+    @Test
     fun `dsh auto resolve snippet covers desktop client and shell profiles`() {
         val script = com.dsh.remote.ssh.SshSession.buildDshResolveSnippet("DSHAPP")
         assertTrue(

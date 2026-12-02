@@ -118,10 +118,12 @@ class ChatScrollBottomTest {
 
     @Test
     fun topContentStartsBelowTheWholeTopVeil() {
-        assertEquals(200.dp, ChatContentTopPadding)
+        // BOT 模式保留顶部形象预留（88 + 88 + 24 = 200dp）；标准模式形象已移除（88 + 24 = 112dp）。
+        assertEquals(200.dp, chatContentTopPadding(isBotMode = true))
+        assertEquals(112.dp, chatContentTopPadding(isBotMode = false))
         // 顶部雾化带压缩到原高度的一半（156dp → 78dp）后，最早消息仍必须完整落在雾化带下方。
         assertEquals(78.dp, ChatTopFadeHeightDp)
-        assertTrue(ChatContentTopPadding > ChatTopFadeHeightDp)
+        assertTrue(chatContentTopPadding(isBotMode = false) > ChatTopFadeHeightDp)
     }
 
     @Test

@@ -1,54 +1,59 @@
-# 密码箱页 · 补齐功能并与 dsh-bot 密码库对齐
+# 密码箱页 · 二级菜单重构（站点 → 账号 → 调用记录）
 
-预览：`docs/bot-vault-redesign-preview.html`（浅色 / 深色同屏 + 填入确认弹窗）
-静态图：`docs/assets-bot-vault-redesign.png`
-实现：`BotSettingsScreen.VaultSettings` · `BotModeClient.vaultStatus/vaultFill` · `GatewayViewModel.fillVaultEntry`
+预览：`docs/bot-vault-redesign-preview.html`（上一版单层卡片布局的历史记录）
+实现：`BotSettingsScreen.VaultSettings`（重写）· `VaultSiteAvatar.kt`（新增）·
+`BotModeClient.vaultUpdateUsername/fetchVaultAudit/mintVaultCard/vaultFill(entryId)` ·
+`GatewayViewModel.vaultAudit/updateVaultUsername/mintVaultEditCard`
 
-## 参考的页面
-沿用 BOT 设置页（上一版重构）的设计语言：40dp 圆形顶栏按钮、18dp 描边卡片、3dp 蓝色竖条小标题、
-语义色图标底片、hairline 分隔与深浅色令牌。密码箱用紫色作为分类色。
+## 2026-12-02 这版改了什么
 
-## 之前只有「列出 + 删除」，现在补齐
+页面从「统计卡 + 搜索 + 筛选 + 一堆平铺记录卡」改成两级菜单：
 
-| 能力 | 状态 | 说明 |
+- **第一层 · 站点卡片**：只保留站点头像 + 站点链接，右侧「N 个账号 · 最近填入时间」。
+  同一来源的多条账号折成一张站点卡；没有来源的旧记录归入「旧记录：来源未知」一组。
+  移除的冗余卡：`所有 BOT 共用` 统计卡、搜索框、全部/网页/App 筛选条、
+  `与 dsh-bot 密码库对齐` 能力说明卡。
+- **第二层 · 该站点全部账号**（点站点卡进入）：页头是面包屑「‹ 站点列表」+ 头像 +
+  完整链接 + 账号数与累计填入；下面每条账号一行（用户名、填入次数、最近时间）。
+- **行内展开**：点账号行展开——
+  - 调用记录时间线（真实数据，见下）；
+  - 动作 chips：填入当前 BOT / 编辑账号 / 改密码 / 复制账号 / 删除（FlowRow 可换行）；
+  - 边界提示（未选 BOT / 旧记录缺来源 / 虚拟屏未启动）保留。
+- 返回路径：页内「站点列表」面包屑或系统返回键（先收起展开 → 再回站点层 → 再退设置页）。
+
+## 新增能力与通路
+
+| 能力 | 通路 | 说明 |
 | --- | --- | --- |
-| 记录列表 | 已有 → 重做 | 类型标签、来源、账号、保存/最近使用、填入次数 |
-| 统计 | 新增 | 记录数 / 网页 / App 窗口 / 累计填入次数 + 最近一次填入时间 |
-| 搜索 | 新增 | 来源与账号关键词，忽略大小写 |
-| 筛选 | 新增 | 全部 / 网页 / App 窗口，带数量 |
-| 复制账号 | 新增 | 只复制账号；永不复制密码（接口也没有密码） |
-| 手动填入 | 新增 | `POST /botmode/api/vault/fill`，把库里的密码直接打进目标 BOT 虚拟屏 |
-| 来源核对 | 新增 | 填入前先 `GET /vault/status`，来源已不在库则中止并刷新列表 |
-| 填入确认 | 新增 | 明确目标 BOT + 精确来源 + 「填入后按回车」开关，默认不提交 |
-| 回执 | 新增 | 成功给绿色「已填入「cs」的虚拟屏（指纹 …）」；失败按错误码给中文原因 |
-| 删除 | 已有 → 重做 | 二次确认并说明「所有 BOT 立即失效、密码无法找回」 |
-| 边界提示 | 新增 | 未选 BOT / 旧记录缺来源 / 虚拟屏未启动，各自给出下一步 |
-| 能力说明 | 新增 | 存 / 用 / 查 / 删 四条通路与插件工具逐条对照 |
+| 站点头像 | `VaultSiteAvatar` | web 来源先取 Google 公共 favicon（2s 超时、按 host 记忆），失败回落「首字母 + 域名哈希色」底片；App 窗口直接首字母 |
+| 编辑账号 | `POST /botmode/api/vault/update` → vault `/update` | 只改 `username` 明文元数据（/list 本来就回明文账号），密码不参与、不解密、不重封装 |
+| 调用记录 | `GET /botmode/api/vault/audit?entryId=` → vault `/audit` | 读 vault 进程内已有的 `audit[]`（此前一直没有接口）；每条只回 ts/action/actor/botId/error，页面显示最近 8 条 |
+| 多账号同源 | vault `/entry` `mode:'new'`；`/fill` 带 `entryId` | 同一站点可存多条账号；手动填入按 entryId 精确指定，bot 工具不带 entryId 时仍取最近使用的那条（行为不变） |
+| 改密码 | `POST /botmode/api/vault/card`（App 补卡）→ 原存卡通路 | 卡片带 `targetEntryId` 钉住这条记录，重存即覆盖它的密码；复用聊天卡片同一条端到端加密（RSA-OAEP 包 AES-GCM），独立窗口 + FLAG_SECURE |
 
-## 与插件密码库的对照
+## 审计是真实数据（不伪造）
 
-插件侧（`dsh-quay-bot`）只暴露三件事给 BOT：`vault_card_create`、`vault_fill`、`vault_status`；
-网关对 App 暴露 `/botmode/api/vault/{card,entry,status,fill,list,revoke}`，**没有任何读密码的路由**。
+vault 进程本来就在 `~/.vault/state.json` 里记 `audit[]`（`card_create/entry_create/entry_update/
+username_update/fill/fill_failed/fill_decrypt_failed/entry_delete`，上限 2000 条），只是此前
+没有任何接口暴露它。这一版加了过滤查询：按 entryId 匹配，`card_create` 这类只有 originHash
+的早期行也按来源归入。显示为「存入 / 填入 / 填入失败 / 修改账号 …」中文事件名 + actor
+（App 手动 / BOT bot_xxx）+ 本地时间；空态文案明确「填入一次后这里会出现时间线」。
 
-| 插件能力 | App 对应 | 本页表现 |
-| --- | --- | --- |
-| `vault_card_create`（BOT 发卡片） | 卡片 marker → `GET /vault/card` | 说明「存」由 BOT 发起，App 只取卡，密码不经过对话 |
-| `vault_fill`（BOT 填入） | `POST /vault/fill` | 「填入当前 BOT」按钮即同一路由（actor=app） |
-| `vault_status`（查存在性） | `GET /vault/status?origin=` | 每次填入前自动核对 |
-| `GET /vault/list` | 列表 | 统计 + 搜索 + 筛选 |
-| `POST /vault/delete` | `POST /vault/revoke` | 删除 + 二次确认 |
-| 审计（vault 进程内 `audit[]`） | 无接口 | 不伪造「使用记录」；页面只说明审计不记内容 |
+## 版本
 
-已知未做（诚实说明）：网关没有审计查询接口，所以 `useCount/lastUsedAt` 仍来自条目本身而不是审计流；
-`status` 需要精确 origin（含路径），路径变化时只能重新存卡。
-
-## 错误码 → 中文提示
-`no_entry` 库里没有该来源 · `inject_rejected` 虚拟屏拒绝（未聚焦密码框 / 被接管）·
-`botscreen_unreachable` 虚拟屏没启动 · `decrypt_failed` 条目损坏 ·
-`vault_unreachable` vault 服务没跑；空提示一律回落到网关原文。
+- APK：`dist/QuayBot-0.1.16-debug.apk`（versionCode 16）
+- 网关侧：`dsh- bot` 源码已更新（`modules/api/index.js`、`modules/bot-core/security/vault-client.js`、
+  `modules/bot-core/security/vault/server.mjs`、`docs/vault.md`），并已同步部署到
+  `~/.dsh/profiles/web/node_modules/dsh-quay-bot/`；`vault.service` 单元路径修正为
+  `modules/bot-core/security/vault/server.mjs` 并已重启（实测 `/audit` `/update` 直连 socket 通过）。
+- 注意：dsh 主进程在重启前仍加载旧的网关路由模块 —— App 里的「调用记录 / 编辑账号 / 改密码」
+  要等 **dsh 重启（或插件重载）后** 才会返回数据；旧路由（列表/填入/删除）不受影响。
+  App 对路由缺失有降级提示，不会崩。
 
 ## 验证
-- `./gradlew :app:compileDebugKotlin` / `:app:testDebugUnitTest` / `:app:assembleDebug` 通过
-- 产物 `dist/QuayBot-0.1.8-debug.apk`
-- 版式按 360dp 真机宽度复核（抽屉 295dp），条目卡单行信息均做了省略处理
-- 未做真机联调：当前没有连接的设备，vault 服务与网关的实跑验证需要装包后在 BOT 模式里点一次「填入」
+
+- `./gradlew :app:compileDebugKotlin` / `:app:testDebugUnitTest`（358 通过，含新增
+  `vault audit update mint-card and fill-with-entryId` 回归）/ `:app:assembleDebug` 通过
+- vault 直连 socket 实测：`/health` 正常；`/audit?entryId=` 返回真实轨迹；
+  `/update` 改名 → list 变更 → 还原，审计新增两条 `username_update`
+- 未做真机联调：填入与 FLAG_SECURE 弹窗需装包后在 BOT 模式里走一遍

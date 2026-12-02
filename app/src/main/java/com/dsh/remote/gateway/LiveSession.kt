@@ -476,20 +476,15 @@ class LiveSession(
             ) {
                 return@mapNotNull null
             }
-            if (o.failed != null) {
-                ChatTranscript.ChatItem(
-                    kind = ChatTranscript.Kind.Notice, seq = Int.MAX_VALUE,
-                    key = o.localKey, text = "⚠ 发送失败：${o.failed}（可重新输入）",
-                    optimistic = true, localKey = o.localKey, sendFailed = true,
-                )
-            } else {
-                ChatTranscript.ChatItem(
-                    kind = ChatTranscript.Kind.User, seq = Int.MAX_VALUE,
-                    key = o.localKey, text = o.text, images = o.images, files = o.files,
-                    attachments = o.attachments,
-                    optimistic = true, localKey = o.localKey, rpcId = o.requestId,
-                )
-            }
+            buildOptimisticChatItem(
+                localKey = o.localKey,
+                text = o.text,
+                images = o.images,
+                files = o.files,
+                attachments = o.attachments,
+                requestId = o.requestId,
+                failed = o.failed,
+            )
         }
         out.addAll(extra)
         return out
@@ -560,9 +555,9 @@ class LiveSession(
         var changed = false
         for (e in events) {
             if (e.type != "user/message") continue
-            val src = e.data["source"] as? JsonObject ?: continue
-            if (src.str("kind") != "user") continue
-            val rpcId = src.str("rpcId").orEmpty()
+            val src = e.data["source"] as? JsonObject
+            if ((src?.str("kind") ?: "user") != "user") continue
+            val rpcId = src?.str("rpcId").orEmpty()
             // 与增量路径共用同一套配对：rpcId 精确；缺失时仅唯一内容候选可兜底。
             if (confirmOptimistic(mdTextOf(e.data), mdImageCountOf(e.data), mdFileCountOf(e.data), rpcId, e.time)) {
                 changed = true
@@ -719,7 +714,10 @@ class LiveSession(
             kotlinx.coroutines.delay(if (step == 0) 6_000L else 8_000L)
             val o = optimistic.firstOrNull { it.localKey == localKey } ?: return
             if (o.failed != null || o.orphaned) return
-            if (isPromptConfirmed(requestId)) return
+            if (isPromptConfirmed(requestId) || isContentDelivered(o)) {
+                if (optimistic.remove(o)) emitItemsChanged(force = true)
+                return
+            }
             if (projectedInboxItems.any { it.requestId == requestId }) {
                 o.seenInQueue = true
                 continue
@@ -732,7 +730,11 @@ class LiveSession(
             }
         }
         val o = optimistic.firstOrNull { it.localKey == localKey } ?: return
-        if (o.failed != null || o.orphaned || isPromptConfirmed(requestId)) return
+        if (o.failed != null || o.orphaned) return
+        if (isPromptConfirmed(requestId) || isContentDelivered(o)) {
+            if (optimistic.remove(o)) emitItemsChanged(force = true)
+            return
+        }
         if (projectedInboxItems.any { it.requestId == requestId }) {
             o.seenInQueue = true
             return
@@ -5463,12 +5465,14 @@ class LiveSession(
     fun saveCache() {
         val sid = sessionId
         if (sid.isBlank()) return
-        val items = mergedItems()
+        val items = transcript.items()
         val cards = _cardsFlow.value.filterNot { it.callId.startsWith("waterfall:") }
         val todos = _todosFlow.value
         if (items.isEmpty() && cards.isEmpty()) return
-        // 只持久化 durable 行（seq>=0）；流式草稿（seq<0）下次会从 snapshot 重建
-        val durable = items.filter { it.seq >= 0 }
+        // 只持久化真正的 durable 行（排除流式草稿 seq<0 与本地乐观/失败项）：
+        // 不能把 mergedItems() 里的乐观气泡写入 runtimeSnapshots 或磁盘缓存，
+        // 否则重开会话时 key="opt-..." 与真实 user/message("u:<rpcId>") 无法归并，会永久残留为底部死消息。
+        val durable = ChatTranscript.filterPersistableItems(items)
         if (durable.isEmpty() && cards.isEmpty()) return
         val cur = transcript.cursor
         val cwd = transcript.headerCwd.ifBlank { sessionCwd }
@@ -5829,7 +5833,7 @@ class LiveSession(
                 }
                 // follow 回灌真实用户消息 → 移除对应的乐观项与本地队列占位（避免同一句显示两遍）
                 if (e.type == "user/message" &&
-                    (e.data["source"] as? JsonObject)?.str("kind") == "user"
+                    ((e.data["source"] as? JsonObject)?.str("kind") ?: "user") == "user"
                 ) {
                     val mText = mdTextOf(e.data)
                     val mImgs = mdImageCountOf(e.data)
@@ -5979,6 +5983,46 @@ class LiveSession(
     }
 
     companion object {
+        /**
+         * 构造本地乐观发送行（用户气泡或失败提示）。
+         *
+         * 必须使用 `seq = -1`（与流式草稿一致，表示尚未分配服务端序号）：
+         * 旧实现写死 `seq = Int.MAX_VALUE`，导致 `saveCache()` 的 `seq >= 0` 过滤将其误当 durable 行落盘，
+         * 重开会话后在 `mergeById` 的 `TreeMap` 中永远排在所有真实消息末尾，变成压在最新消息下的死气泡。
+         */
+        internal fun buildOptimisticChatItem(
+            localKey: String,
+            text: String,
+            images: Int,
+            files: Int,
+            attachments: List<MessageAttachment>,
+            requestId: String,
+            failed: String?,
+        ): ChatTranscript.ChatItem = if (failed != null) {
+            ChatTranscript.ChatItem(
+                kind = ChatTranscript.Kind.Notice,
+                seq = -1,
+                key = localKey,
+                text = "⚠ 发送失败：$failed（可重新输入）",
+                optimistic = true,
+                localKey = localKey,
+                sendFailed = true,
+            )
+        } else {
+            ChatTranscript.ChatItem(
+                kind = ChatTranscript.Kind.User,
+                seq = -1,
+                key = localKey,
+                text = text,
+                images = images,
+                files = files,
+                attachments = attachments,
+                optimistic = true,
+                localKey = localKey,
+                rpcId = requestId,
+            )
+        }
+
         /**
          * 渲染兜底去重：当真实 user 行（来自 follow snapshot/增量）已携带某 requestId 时，
          * 抑制同 requestId 的乐观气泡，避免网关卡顿重连时同一条消息显示成两条。

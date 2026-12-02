@@ -171,9 +171,10 @@ class SessionCache(private val context: Context) {
         cards: List<DshCards.Card> = emptyList(),
         todos: List<DshCards.Todo> = emptyList(),
     ) {
-        if (!isEnabled || sessionId.isBlank() || (items.isEmpty() && cards.isEmpty())) return
+        val persistable = ChatTranscript.filterPersistableItems(items)
+        if (!isEnabled || sessionId.isBlank() || (persistable.isEmpty() && cards.isEmpty())) return
         val now = System.currentTimeMillis()
-        val allSorted = items.sortedBy { it.seq }
+        val allSorted = persistable.sortedBy { it.seq }
         // 单会话行数上限：保留最近窗口，裁剪掉的最旧行用 hasMore 标记，避免整份缓存无限膨胀。
         val trimmed = allSorted.size > MAX_ITEMS_PER_SESSION
         val sorted = if (trimmed) allSorted.takeLast(MAX_ITEMS_PER_SESSION) else allSorted
@@ -271,7 +272,8 @@ class SessionCache(private val context: Context) {
                 todos = emptyList()
             }
             if (itemsEl == null) return null
-            val items = itemsEl.mapNotNull { el -> decodeItem(el.jsonObject) }
+            // 清洗旧版本可能误落盘的乐观气泡 / seq=Int.MAX_VALUE 死消息，避免老缓存升级后继续污染列表底部。
+            val items = ChatTranscript.filterPersistableItems(itemsEl.mapNotNull { el -> decodeItem(el.jsonObject) })
             if (items.isEmpty() && cards.isEmpty()) return null
             Entry(
                 items = items.sortedBy { it.seq },

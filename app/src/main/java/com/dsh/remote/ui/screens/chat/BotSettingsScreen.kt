@@ -10,6 +10,7 @@ import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.UploadFile
 import com.dsh.remote.gateway.BotModeModelSync
 import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
@@ -44,6 +45,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowLeft
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Close
@@ -51,7 +53,6 @@ import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.Computer
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.Refresh
-import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Schedule
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.Tune
@@ -85,16 +86,14 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.text.AnnotatedString
-import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextStyle
-import androidx.compose.ui.text.buildAnnotatedString
-import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -1143,53 +1142,88 @@ private fun BotRoutineSettings(vm: GatewayViewModel, bot: BotModeModels.BotInfo?
 
 // ─────────────────────────────── 密码箱 ───────────────────────────────
 
+/**
+ * 二级菜单结构：
+ * 第一层 = 站点卡片（站点头像 + 站点链接），点击进入第二层；
+ * 第二层 = 该站点存的全部账号，点一条账号行展开「调用记录 + 编辑账号 / 改密码 / 填入 / 删除」。
+ * 旧版的统计卡、搜索框、筛选条与能力说明卡全部移除。
+ */
+private data class VaultSiteGroup(
+    val key: String,
+    val title: String,
+    val origin: String,
+    val originKind: String,
+    val originAvailable: Boolean,
+    val entries: List<BotModeModels.VaultEntrySummary>,
+)
+
+private fun buildVaultSiteGroups(entries: List<BotModeModels.VaultEntrySummary>): List<VaultSiteGroup> {
+    val known = entries
+        .filter { it.originAvailable && it.origin.isNotBlank() }
+        .groupBy { it.origin.trim() }
+    val legacy = entries.filterNot { it.originAvailable && it.origin.isNotBlank() }
+    val groups = known.map { (origin, items) ->
+        VaultSiteGroup(
+            key = origin,
+            title = vaultSiteHost(origin).ifBlank { origin },
+            origin = origin,
+            originKind = items.firstOrNull()?.originKind ?: "web",
+            originAvailable = true,
+            entries = items.sortedWith(
+                compareByDescending<BotModeModels.VaultEntrySummary> { it.lastUsedAt.ifBlank { it.createdAt } }
+                    .thenByDescending { it.createdAt },
+            ),
+        )
+    }.toMutableList()
+    if (legacy.isNotEmpty()) {
+        groups += VaultSiteGroup(
+            key = "::legacy",
+            title = "旧记录：来源未知",
+            origin = "",
+            originKind = "web",
+            originAvailable = false,
+            entries = legacy.sortedByDescending { it.createdAt },
+        )
+    }
+    return groups.sortedByDescending { group ->
+        group.entries.maxOf { it.lastUsedAt.ifBlank { it.createdAt } }
+    }
+}
+
 @Composable
 private fun VaultSettings(vm: GatewayViewModel) {
     val bot = vm.activeBot()
     LaunchedEffect(Unit) { vm.refreshVaultEntries() }
-    var query by remember { mutableStateOf("") }
-    var filter by remember { mutableStateOf(VaultFilter.ALL) }
+    val clipboard = LocalClipboardManager.current
+
+    // 二级菜单状态：selectedSiteKey = 空 → 站点层；非空 → 该站点账号层；
+    // expandedEntryId = 行内展开的账号（调用记录 + 编辑）。
+    var selectedSiteKey by remember { mutableStateOf<String?>(null) }
+    var expandedEntryId by remember { mutableStateOf<String?>(null) }
     var pendingDelete by remember { mutableStateOf<BotModeModels.VaultEntrySummary?>(null) }
     var pendingFill by remember { mutableStateOf<BotModeModels.VaultEntrySummary?>(null) }
-    val clipboard = LocalClipboardManager.current
+    var editingEntry by remember { mutableStateOf<BotModeModels.VaultEntrySummary?>(null) }
+    var relockingEntry by remember { mutableStateOf<BotModeModels.VaultEntrySummary?>(null) }
+
     val entries = vm.vaultEntries
-    val visible = remember(entries, query, filter) {
-        val q = query.trim().lowercase()
-        entries
-            .filter { entry ->
-                val kindOk = when (filter) {
-                    VaultFilter.ALL -> true
-                    VaultFilter.WEB -> entry.originKind != "app"
-                    VaultFilter.APP -> entry.originKind == "app"
-                }
-                kindOk && (q.isEmpty() || entry.origin.lowercase().contains(q) || entry.username.lowercase().contains(q))
-            }
-            .sortedByDescending { it.createdAt }
+    val groups = remember(entries) { buildVaultSiteGroups(entries) }
+    val selected = selectedSiteKey?.let { key -> groups.firstOrNull { it.key == key } }
+
+    BackHandler(enabled = selectedSiteKey != null) {
+        if (expandedEntryId != null) expandedEntryId = null else selectedSiteKey = null
     }
-    val lastUsed = entries.mapNotNull { it.lastUsedAt.takeIf(String::isNotBlank) }.maxOrNull()
 
     Column(
         modifier = Modifier
             .fillMaxSize()
             .verticalScroll(rememberScrollState())
             .padding(horizontal = 14.dp),
-        verticalArrangement = Arrangement.spacedBy(14.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         Spacer(Modifier.height(4.dp))
-        VaultSummaryCard(entries = entries, lastUsedAt = lastUsed)
-
         vm.vaultFillNotice?.let { notice ->
             VaultNotice(text = notice, ok = vm.vaultFillNoticeOk, onDismiss = vm::clearVaultFillNotice)
         }
-
-        VaultSearchRow(query = query, onQueryChange = { query = it })
-        VaultFilterRow(
-            filter = filter,
-            total = entries.size,
-            webCount = entries.count { it.originKind != "app" },
-            appCount = entries.count { it.originKind == "app" },
-            onPick = { filter = it },
-        )
 
         when {
             vm.vaultEntriesLoading && entries.isEmpty() -> VaultLoadingCard()
@@ -1201,35 +1235,67 @@ private fun VaultSettings(vm: GatewayViewModel) {
                 title = "密码箱还没有记录",
                 body = "让任意 BOT 在任务里发一张密码卡片，你在卡片里只填账号和密码；存好后就会出现在这里，所有 BOT 共用。",
             )
-            visible.isEmpty() -> VaultEmptyCard(
-                title = "没有匹配的记录",
-                body = "换个关键词，或把筛选切回「全部」。",
-            )
-            else -> visible.forEach { entry ->
-                VaultEntryCard(
-                    entry = entry,
-                    bot = bot,
-                    screenRunning = bot?.let { vm.botModeState?.screens?.get(it.id)?.isRunning } == true,
-                    screenKnown = bot != null && vm.botModeState?.screens?.containsKey(bot.id) == true,
-                    filling = vm.vaultFillingEntryId == entry.entryId,
-                    fillBusy = vm.vaultFillingEntryId != null,
-                    onCopy = {
-                        if (entry.username.isNotBlank()) {
-                            clipboard.setText(AnnotatedString(entry.username))
-                            vm.showToast("账号已复制")
-                        }
-                    },
-                    onFill = { pendingFill = entry },
-                    onDelete = { pendingDelete = entry },
+            selected == null -> {
+                Text(
+                    text = "${groups.size} 个站点 · ${entries.size} 条账号",
+                    color = TextGray,
+                    fontSize = 10.5.sp,
+                    modifier = Modifier.padding(start = 6.dp),
                 )
+                groups.forEach { group ->
+                    VaultSiteCard(
+                        group = group,
+                        onClick = {
+                            selectedSiteKey = group.key
+                            expandedEntryId = null
+                        },
+                    )
+                }
+            }
+            else -> {
+                VaultSiteHeader(
+                    group = selected,
+                    onBack = {
+                        selectedSiteKey = null
+                        expandedEntryId = null
+                    },
+                )
+                selected.entries.forEach { entry ->
+                    VaultAccountRow(
+                        entry = entry,
+                        bot = bot,
+                        screenRunning = bot?.let { vm.botModeState?.screens?.get(it.id)?.isRunning } == true,
+                        screenKnown = bot != null && vm.botModeState?.screens?.containsKey(bot.id) == true,
+                        filling = vm.vaultFillingEntryId == entry.entryId,
+                        fillBusy = vm.vaultFillingEntryId != null,
+                        expanded = expandedEntryId == entry.entryId,
+                        audit = vm.vaultAudit[entry.entryId],
+                        auditLoading = vm.vaultAuditLoading.contains(entry.entryId),
+                        auditError = vm.vaultAuditError[entry.entryId],
+                        onToggle = {
+                            val opening = expandedEntryId != entry.entryId
+                            expandedEntryId = if (opening) entry.entryId else null
+                            if (opening) vm.loadVaultAudit(entry.entryId)
+                        },
+                        onRefreshAudit = { vm.loadVaultAudit(entry.entryId, force = true) },
+                        onEdit = { editingEntry = entry },
+                        onRelock = { relockingEntry = entry },
+                        onFill = { pendingFill = entry },
+                        onDelete = { pendingDelete = entry },
+                        onCopy = {
+                            if (entry.username.isNotBlank()) {
+                                clipboard.setText(AnnotatedString(entry.username))
+                                vm.showToast("账号已复制")
+                            }
+                        },
+                    )
+                }
             }
         }
 
         if (!vm.vaultEntriesLoading && entries.isNotEmpty() && vm.vaultEntriesError != null) {
             BotErrorNote(vm.vaultEntriesError.orEmpty())
         }
-
-        VaultCapabilityCard()
         Spacer(Modifier.height(PageBottomInset))
     }
 
@@ -1274,86 +1340,528 @@ private fun VaultSettings(vm: GatewayViewModel) {
             dismissButton = { TextButton(onClick = { pendingDelete = null }) { Text("取消", color = TextGray) } },
         )
     }
+    editingEntry?.let { entry ->
+        VaultEditUsernameDialog(
+            entry = entry,
+            onSave = { value ->
+                vm.updateVaultUsername(entry.entryId, value) { error ->
+                    if (error == null) editingEntry = null
+                }
+            },
+            onDismiss = { editingEntry = null },
+        )
+    }
+    relockingEntry?.let { entry ->
+        VaultRelockDialog(
+            rpc = vm.vaultRpc(),
+            origin = entry.origin,
+            originKind = entry.originKind,
+            usernamePrefill = entry.username,
+            onMint = { username -> vm.mintVaultEditCard(entry, username) },
+            onStored = { _stored, username ->
+                vm.onVaultSecretStored(entry.entryId, username)
+                relockingEntry = null
+            },
+            onDismiss = { relockingEntry = null },
+        )
+    }
 }
 
-private enum class VaultFilter(val label: String) {
-    ALL("全部"),
-    WEB("网页"),
-    APP("App 窗口"),
-}
+// ── 第一层：站点卡片 —— 只保留站点头像和站点链接，其余信息全部收进第二层 ──
 
 @Composable
-private fun VaultSummaryCard(
-    entries: List<BotModeModels.VaultEntrySummary>,
-    lastUsedAt: String?,
-) {
+private fun VaultSiteCard(group: VaultSiteGroup, onClick: () -> Unit) {
+    val latest = group.entries.maxOf { it.lastUsedAt }
     Surface(
         color = SurfaceWhite,
         shape = RoundedCornerShape(18.dp),
         border = BorderStroke(1.dp, BorderLight.copy(alpha = 0.85f)),
         modifier = Modifier.fillMaxWidth(),
     ) {
-        Column(modifier = Modifier.padding(15.dp)) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Box(
-                    modifier = Modifier
-                        .size(44.dp)
-                        .clip(RoundedCornerShape(14.dp))
-                        .background(AccentViolet.copy(alpha = if (DshTheme.isLight) 0.10f else 0.18f)),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Icon(Icons.Rounded.Lock, contentDescription = null, tint = AccentViolet, modifier = Modifier.size(21.dp))
-                }
-                Spacer(Modifier.width(12.dp))
-                Column(Modifier.weight(1f)) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Text("所有 BOT 共用", color = TextWhite, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
-                        Spacer(Modifier.width(6.dp))
-                        Box(
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(999.dp))
-                                .background(AccentViolet.copy(alpha = 0.12f))
-                                .padding(horizontal = 7.dp, vertical = 2.dp),
-                        ) {
-                            Text("无明文", color = AccentViolet, fontSize = 9.5.sp, fontWeight = FontWeight.SemiBold)
-                        }
-                    }
-                    Spacer(Modifier.height(3.dp))
-                    Text(
-                        "密码只在 vault 进程内解密，BOT 与 App 都拿不到明文。",
-                        color = TextGray,
-                        fontSize = 11.sp,
-                        lineHeight = 15.sp,
-                    )
-                }
-            }
-            Spacer(Modifier.height(13.dp))
-            HorizontalDivider(color = BorderLight.copy(alpha = 0.6f))
-            Spacer(Modifier.height(11.dp))
-            Row {
-                VaultStat(value = entries.size.toString(), label = "记录")
-                VaultStat(value = entries.count { it.originKind != "app" }.toString(), label = "网页")
-                VaultStat(value = entries.count { it.originKind == "app" }.toString(), label = "App 窗口")
-                VaultStat(value = entries.sumOf { it.useCount }.toString(), label = "填入次数")
-            }
-            if (lastUsedAt != null) {
-                Spacer(Modifier.height(8.dp))
+        Row(
+            modifier = Modifier
+                .clickable(onClick = onClick)
+                .padding(horizontal = 13.dp, vertical = 12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            VaultSiteAvatar(
+                origin = group.origin.ifBlank { group.title },
+                originKind = group.originKind,
+                modifier = Modifier.size(44.dp),
+            )
+            Spacer(Modifier.width(12.dp))
+            Column(Modifier.weight(1f)) {
                 Text(
-                    "最近一次填入：${lastUsedAt.vaultStamp()}",
+                    text = group.title,
+                    color = TextWhite,
+                    fontSize = 14.5.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Spacer(Modifier.height(2.dp))
+                Text(
+                    text = group.origin.ifBlank { "缺少来源，重新存卡即可补齐" },
                     color = TextGray,
                     fontSize = 10.5.sp,
+                    lineHeight = 14.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
                 )
+            }
+            Spacer(Modifier.width(10.dp))
+            Column(horizontalAlignment = Alignment.End) {
+                Text(
+                    text = if (group.entries.size == 1) "1 个账号" else "${group.entries.size} 个账号",
+                    color = LinkBlue,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.SemiBold,
+                )
+                Text(
+                    text = if (latest.isNotBlank()) "最近 ${latest.vaultStamp()}" else "从未填入",
+                    color = TextGray.copy(alpha = 0.85f),
+                    fontSize = 10.sp,
+                )
+            }
+            Spacer(Modifier.width(4.dp))
+            Icon(
+                Icons.AutoMirrored.Rounded.KeyboardArrowRight,
+                contentDescription = "查看该站点的账号",
+                tint = TextGray.copy(alpha = 0.6f),
+                modifier = Modifier.size(18.dp),
+            )
+        }
+    }
+}
+
+// ── 第二层页头：面包屑返回 + 站点头像与完整链接 + 账号摘要 ──
+
+@Composable
+private fun VaultSiteHeader(group: VaultSiteGroup, onBack: () -> Unit) {
+    Surface(
+        color = SurfaceWhite,
+        shape = RoundedCornerShape(18.dp),
+        border = BorderStroke(1.dp, BorderLight.copy(alpha = 0.85f)),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Column(Modifier.padding(start = 13.dp, end = 13.dp, top = 8.dp, bottom = 13.dp)) {
+            Row(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(10.dp))
+                    .clickable(onClick = onBack)
+                    .padding(horizontal = 4.dp, vertical = 3.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Icon(
+                    Icons.AutoMirrored.Rounded.KeyboardArrowLeft,
+                    contentDescription = "返回站点列表",
+                    tint = LinkBlue,
+                    modifier = Modifier.size(16.dp),
+                )
+                Spacer(Modifier.width(2.dp))
+                Text("站点列表", color = LinkBlue, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+            }
+            Spacer(Modifier.height(10.dp))
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                VaultSiteAvatar(
+                    origin = group.origin.ifBlank { group.title },
+                    originKind = group.originKind,
+                    modifier = Modifier.size(46.dp),
+                )
+                Spacer(Modifier.width(12.dp))
+                Column(Modifier.weight(1f)) {
+                    Text(
+                        text = group.title,
+                        color = TextWhite,
+                        fontSize = 15.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    if (group.origin.isNotBlank()) {
+                        Spacer(Modifier.height(2.dp))
+                        Text(
+                            text = group.origin,
+                            color = TextGray,
+                            fontSize = 10.5.sp,
+                            lineHeight = 14.sp,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
+            }
+            Spacer(Modifier.height(10.dp))
+            Text(
+                text = "${group.entries.size} 个账号 · 累计填入 ${group.entries.sumOf { it.useCount }} 次",
+                color = TextGray,
+                fontSize = 11.sp,
+            )
+        }
+    }
+}
+
+// ── 第二层：一条账号。整行点击展开 —— 调用记录、编辑账号、改密码、填入、删除都收在这里 ──
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun VaultAccountRow(
+    entry: BotModeModels.VaultEntrySummary,
+    bot: BotModeModels.BotInfo?,
+    screenRunning: Boolean,
+    screenKnown: Boolean,
+    filling: Boolean,
+    fillBusy: Boolean,
+    expanded: Boolean,
+    audit: List<BotModeModels.VaultAuditRecord>?,
+    auditLoading: Boolean,
+    auditError: String?,
+    onToggle: () -> Unit,
+    onRefreshAudit: () -> Unit,
+    onEdit: () -> Unit,
+    onRelock: () -> Unit,
+    onFill: () -> Unit,
+    onDelete: () -> Unit,
+    onCopy: () -> Unit,
+) {
+    val canFill = bot != null && entry.originAvailable && !fillBusy
+    val canRelock = entry.originAvailable
+    Surface(
+        color = SurfaceWhite,
+        shape = RoundedCornerShape(18.dp),
+        border = BorderStroke(1.dp, BorderLight.copy(alpha = 0.85f)),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Column {
+            Row(
+                modifier = Modifier
+                    .clickable(onClick = onToggle)
+                    .padding(horizontal = 13.dp, vertical = 12.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                VaultSiteAvatar(
+                    origin = entry.origin.ifBlank { "•" },
+                    originKind = entry.originKind,
+                    modifier = Modifier.size(36.dp),
+                    corner = 10.dp,
+                )
+                Spacer(Modifier.width(11.dp))
+                Column(Modifier.weight(1f)) {
+                    Text(
+                        text = entry.username.ifBlank { "未记录账号" },
+                        color = TextWhite,
+                        fontSize = 13.5.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Spacer(Modifier.height(2.dp))
+                    Text(
+                        text = buildString {
+                            if (entry.useCount > 0) append("填入 ${entry.useCount} 次") else append("从未填入")
+                            if (entry.lastUsedAt.isNotBlank()) append(" · 最近 ${entry.lastUsedAt.vaultStamp()}")
+                        },
+                        color = TextGray,
+                        fontSize = 10.5.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                Icon(
+                    Icons.AutoMirrored.Rounded.KeyboardArrowRight,
+                    contentDescription = if (expanded) "收起" else "展开调用记录与编辑",
+                    tint = if (expanded) LinkBlue else TextGray.copy(alpha = 0.6f),
+                    modifier = Modifier
+                        .size(18.dp)
+                        .rotate(if (expanded) 90f else 0f),
+                )
+            }
+            AnimatedVisibility(visible = expanded) {
+                Column(Modifier.padding(start = 13.dp, end = 13.dp, bottom = 13.dp)) {
+                    HorizontalDivider(color = BorderLight.copy(alpha = 0.6f))
+                    Spacer(Modifier.height(10.dp))
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(
+                            "调用记录",
+                            color = TextWhite,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier.weight(1f),
+                        )
+                        Text(
+                            "刷新",
+                            color = LinkBlue,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(8.dp))
+                                .clickable(onClick = onRefreshAudit)
+                                .padding(horizontal = 6.dp, vertical = 3.dp),
+                        )
+                    }
+                    Spacer(Modifier.height(7.dp))
+                    when {
+                        auditLoading -> Row(verticalAlignment = Alignment.CenterVertically) {
+                            CircularProgressIndicator(modifier = Modifier.size(13.dp), strokeWidth = 2.dp, color = LinkBlue)
+                            Spacer(Modifier.width(8.dp))
+                            Text("正在读取调用记录…", color = TextGray, fontSize = 11.sp)
+                        }
+                        auditError != null -> Text(
+                            auditError,
+                            color = StatusDanger,
+                            fontSize = 11.sp,
+                            lineHeight = 15.sp,
+                        )
+                        audit.isNullOrEmpty() -> Text(
+                            "还没有调用记录。填入一次后，这里会出现这条密码的存入与使用时间线。",
+                            color = TextGray,
+                            fontSize = 11.sp,
+                            lineHeight = 15.sp,
+                        )
+                        else -> Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            audit.take(8).forEach { record -> VaultAuditRow(record) }
+                            if (audit.size > 8) {
+                                Text(
+                                    "仅显示最近 8 条（共 ${audit.size} 条）",
+                                    color = TextGray.copy(alpha = 0.8f),
+                                    fontSize = 10.sp,
+                                )
+                            }
+                        }
+                    }
+                    Spacer(Modifier.height(11.dp))
+                    HorizontalDivider(color = BorderLight.copy(alpha = 0.6f))
+                    Spacer(Modifier.height(10.dp))
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(7.dp),
+                        verticalArrangement = Arrangement.spacedBy(7.dp),
+                    ) {
+                        VaultActionChip(
+                            text = when {
+                                filling -> "填入中…"
+                                bot == null -> "填入当前 BOT"
+                                else -> "填入 ${bot.name}"
+                            },
+                            enabled = canFill,
+                            primary = true,
+                            leading = {
+                                if (filling) {
+                                    CircularProgressIndicator(modifier = Modifier.size(13.dp), strokeWidth = 2.dp, color = LinkBlue)
+                                } else {
+                                    Icon(Icons.Rounded.Computer, contentDescription = null, tint = LinkBlue, modifier = Modifier.size(14.dp))
+                                }
+                            },
+                            onClick = onFill,
+                        )
+                        VaultActionChip(
+                            text = "编辑账号",
+                            enabled = true,
+                            leading = { Icon(Icons.Filled.Edit, contentDescription = null, tint = LinkBlue, modifier = Modifier.size(14.dp)) },
+                            onClick = onEdit,
+                        )
+                        if (canRelock) {
+                            VaultActionChip(
+                                text = "改密码",
+                                enabled = true,
+                                leading = { Icon(Icons.Rounded.Lock, contentDescription = null, tint = LinkBlue, modifier = Modifier.size(14.dp)) },
+                                onClick = onRelock,
+                            )
+                        }
+                        if (entry.username.isNotBlank()) {
+                            VaultActionChip(
+                                text = "复制账号",
+                                enabled = true,
+                                leading = { Icon(Icons.Rounded.ContentCopy, contentDescription = null, tint = TextGray, modifier = Modifier.size(14.dp)) },
+                                onClick = onCopy,
+                            )
+                        }
+                        VaultActionChip(
+                            text = "删除",
+                            enabled = true,
+                            danger = true,
+                            leading = { Icon(Icons.Filled.DeleteOutline, contentDescription = null, tint = StatusDanger, modifier = Modifier.size(14.dp)) },
+                            onClick = onDelete,
+                        )
+                    }
+                    val hint = when {
+                        bot == null -> "先在 BOT 模式选一个 BOT，才能把密码填进它的虚拟屏。"
+                        !entry.originAvailable -> "旧记录缺少来源，让 BOT 重新发一次卡片即可补齐。"
+                        screenKnown && !screenRunning -> "该 BOT 的虚拟屏未启动，填入前请先启动虚拟屏。"
+                        else -> null
+                    }
+                    if (hint != null) {
+                        Spacer(Modifier.height(8.dp))
+                        Text(hint, color = TextGray, fontSize = 10.5.sp, lineHeight = 15.sp)
+                    }
+                }
             }
         }
     }
 }
 
+/** 调用轨迹里的一行：事件名 + 执行者 + 时间。审计只有事件名，永远没有密码内容。 */
 @Composable
-private fun RowScope.VaultStat(value: String, label: String) {
-    Column(modifier = Modifier.weight(1f)) {
-        Text(value, color = TextWhite, fontSize = 17.sp, fontWeight = FontWeight.Bold, letterSpacing = (-0.2).sp)
-        Text(label, color = TextGray, fontSize = 10.sp, maxLines = 1)
+private fun VaultAuditRow(record: BotModeModels.VaultAuditRecord) {
+    val fail = record.action.endsWith("_failed")
+    val tint = when {
+        fail -> StatusDanger
+        record.action == "fill" -> StatusGreen
+        record.action == "username_update" || record.action == "entry_update" -> AccentAmber
+        else -> AccentViolet
     }
+    Row(verticalAlignment = Alignment.Top) {
+        Box(
+            modifier = Modifier
+                .padding(top = 4.dp)
+                .size(6.dp)
+                .clip(CircleShape)
+                .background(tint),
+        )
+        Spacer(Modifier.width(8.dp))
+        Column(Modifier.weight(1f)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    text = vaultAuditLabel(record.action),
+                    color = tint,
+                    fontSize = 11.5.sp,
+                    fontWeight = FontWeight.SemiBold,
+                )
+                val who = vaultAuditActor(record)
+                if (who.isNotBlank()) {
+                    Spacer(Modifier.width(6.dp))
+                    Text(
+                        text = who,
+                        color = TextGray,
+                        fontSize = 10.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+            if (record.error.isNotBlank()) {
+                Text(
+                    "失败原因：${record.error}",
+                    color = StatusDanger.copy(alpha = 0.85f),
+                    fontSize = 10.sp,
+                    lineHeight = 13.sp,
+                )
+            }
+            Text(record.ts.vaultStamp(), color = TextGray.copy(alpha = 0.8f), fontSize = 10.sp)
+        }
+    }
+}
+
+private fun vaultAuditLabel(action: String): String = when (action) {
+    "card_create" -> "生成存卡"
+    "entry_create" -> "存入"
+    "entry_update" -> "重新存入"
+    "username_update" -> "修改账号"
+    "fill" -> "填入"
+    "fill_failed" -> "填入失败"
+    "fill_decrypt_failed" -> "解密失败"
+    "entry_delete" -> "删除"
+    else -> action
+}
+
+private fun vaultAuditActor(record: BotModeModels.VaultAuditRecord): String = when {
+    record.botId.isNotBlank() -> "BOT ${record.botId.take(14)}"
+    record.actor == "app" -> "App 手动"
+    else -> ""
+}
+
+@Composable
+private fun VaultActionChip(
+    text: String,
+    enabled: Boolean,
+    primary: Boolean = false,
+    danger: Boolean = false,
+    leading: (@Composable () -> Unit)? = null,
+    onClick: () -> Unit,
+) {
+    Row(
+        modifier = Modifier
+            .clip(RoundedCornerShape(10.dp))
+            .background(
+                when {
+                    !enabled -> ChipBg
+                    danger -> StatusDanger.copy(alpha = if (DshTheme.isLight) 0.10f else 0.16f)
+                    else -> LinkBlue.copy(alpha = if (DshTheme.isLight) 0.10f else 0.16f)
+                }
+            )
+            .clickable(enabled = enabled, onClick = onClick)
+            .padding(horizontal = 11.dp, vertical = 7.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        if (leading != null) {
+            leading()
+            Spacer(Modifier.width(5.dp))
+        }
+        Text(
+            text = text,
+            color = when {
+                !enabled -> TextGray
+                danger -> StatusDanger
+                else -> LinkBlue
+            },
+            fontSize = 11.5.sp,
+            fontWeight = FontWeight.SemiBold,
+        )
+    }
+}
+
+@Composable
+private fun VaultEditUsernameDialog(
+    entry: BotModeModels.VaultEntrySummary,
+    onSave: (String) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    var value by remember { mutableStateOf(entry.username) }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = SurfaceWhite,
+        title = { Text("修改账号", color = TextWhite) },
+        text = {
+            Column {
+                Text(
+                    entry.origin.ifBlank { "来源未知" },
+                    color = TextGray,
+                    fontSize = 11.5.sp,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Spacer(Modifier.height(10.dp))
+                OutlinedTextField(
+                    value = value,
+                    onValueChange = { value = it },
+                    label = { Text("账号") },
+                    singleLine = true,
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedTextColor = TextWhite,
+                        unfocusedTextColor = TextWhite,
+                        focusedBorderColor = LinkBlue,
+                        unfocusedBorderColor = BorderLight,
+                        focusedLabelColor = LinkBlue,
+                        unfocusedLabelColor = TextGray,
+                    ),
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                Spacer(Modifier.height(8.dp))
+                Text(
+                    "只改账号本身；密码保持不变，也不会显示。",
+                    color = TextGray,
+                    fontSize = 11.sp,
+                    lineHeight = 15.sp,
+                )
+            }
+        },
+        confirmButton = {
+            TextButton(
+                enabled = value.isNotBlank() && value.trim() != entry.username,
+                onClick = { onSave(value.trim()) },
+            ) { Text("保存", color = LinkBlue) }
+        },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("取消", color = TextGray) } },
+    )
 }
 
 @Composable
@@ -1374,235 +1882,6 @@ private fun VaultNotice(text: String, ok: Boolean, onDismiss: () -> Unit) {
             Text(text, color = tint, fontSize = 11.5.sp, lineHeight = 16.sp, modifier = Modifier.weight(1f))
             IconButton(onClick = onDismiss, modifier = Modifier.size(30.dp)) {
                 Icon(Icons.Rounded.Close, contentDescription = "关闭", tint = tint, modifier = Modifier.size(15.dp))
-            }
-        }
-    }
-}
-
-@Composable
-private fun VaultSearchRow(query: String, onQueryChange: (String) -> Unit) {
-    Surface(
-        color = SurfaceWhite,
-        shape = RoundedCornerShape(14.dp),
-        border = BorderStroke(1.dp, BorderLight.copy(alpha = 0.85f)),
-        modifier = Modifier.fillMaxWidth(),
-    ) {
-        Row(
-            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Icon(Icons.Rounded.Search, contentDescription = null, tint = TextGray, modifier = Modifier.size(16.dp))
-            Spacer(Modifier.width(8.dp))
-            Box(Modifier.weight(1f)) {
-                if (query.isEmpty()) {
-                    Text("搜索来源或账号", color = TextGray, fontSize = 12.5.sp, maxLines = 1)
-                }
-                BasicTextField(
-                    value = query,
-                    onValueChange = onQueryChange,
-                    singleLine = true,
-                    cursorBrush = SolidColor(LinkBlue),
-                    textStyle = TextStyle(color = TextWhite, fontSize = 13.sp),
-                    modifier = Modifier.fillMaxWidth(),
-                )
-            }
-            if (query.isNotEmpty()) {
-                Icon(
-                    Icons.Rounded.Close,
-                    contentDescription = "清空搜索",
-                    tint = TextGray,
-                    modifier = Modifier
-                        .size(16.dp)
-                        .clip(CircleShape)
-                        .clickable { onQueryChange("") },
-                )
-            }
-        }
-    }
-}
-
-@Composable
-private fun VaultFilterRow(
-    filter: VaultFilter,
-    total: Int,
-    webCount: Int,
-    appCount: Int,
-    onPick: (VaultFilter) -> Unit,
-) {
-    Row(horizontalArrangement = Arrangement.spacedBy(7.dp)) {
-        listOf(
-            VaultFilter.ALL to total,
-            VaultFilter.WEB to webCount,
-            VaultFilter.APP to appCount,
-        ).forEach { (item, count) ->
-            val active = item == filter
-            Row(
-                modifier = Modifier
-                    .clip(RoundedCornerShape(999.dp))
-                    .background(if (active) LinkBlue else ChipBg)
-                    .clickable { onPick(item) }
-                    .padding(horizontal = 11.dp, vertical = 6.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Text(
-                    item.label,
-                    color = if (active) Color.White else TextGray,
-                    fontSize = 11.5.sp,
-                    fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal,
-                )
-                Spacer(Modifier.width(5.dp))
-                Text(
-                    count.toString(),
-                    color = if (active) Color.White.copy(alpha = 0.8f) else TextGray.copy(alpha = 0.8f),
-                    fontSize = 10.5.sp,
-                )
-            }
-        }
-    }
-}
-
-@Composable
-private fun VaultEntryCard(
-    entry: BotModeModels.VaultEntrySummary,
-    bot: BotModeModels.BotInfo?,
-    screenRunning: Boolean,
-    screenKnown: Boolean,
-    filling: Boolean,
-    fillBusy: Boolean,
-    onCopy: () -> Unit,
-    onFill: () -> Unit,
-    onDelete: () -> Unit,
-) {
-    val isApp = entry.originKind == "app"
-    val kindTint = if (isApp) AccentAmber else AccentTeal
-    val canFill = bot != null && entry.originAvailable && !fillBusy
-    Surface(
-        color = SurfaceWhite,
-        shape = RoundedCornerShape(18.dp),
-        border = BorderStroke(1.dp, BorderLight.copy(alpha = 0.85f)),
-        modifier = Modifier.fillMaxWidth(),
-    ) {
-        Column(modifier = Modifier.padding(14.dp)) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Box(
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(999.dp))
-                        .background(kindTint.copy(alpha = if (DshTheme.isLight) 0.10f else 0.18f))
-                        .padding(horizontal = 8.dp, vertical = 2.5.dp),
-                ) {
-                    Text(
-                        if (isApp) "App 窗口" else "网页",
-                        color = kindTint,
-                        fontSize = 9.5.sp,
-                        fontWeight = FontWeight.SemiBold,
-                    )
-                }
-                Spacer(Modifier.width(7.dp))
-                Text(
-                    if (entry.useCount > 0) "已填入 ${entry.useCount} 次" else "从未填入",
-                    color = TextGray,
-                    fontSize = 10.5.sp,
-                )
-                Spacer(Modifier.weight(1f))
-                Text(entry.createdAt.vaultStamp(), color = TextGray.copy(alpha = 0.85f), fontSize = 10.sp)
-            }
-            Spacer(Modifier.height(8.dp))
-            Text(
-                text = if (entry.originAvailable && entry.origin.isNotBlank()) entry.origin else "旧记录：来源未知",
-                color = if (entry.originAvailable) TextWhite else TextGray,
-                fontSize = 14.sp,
-                fontWeight = FontWeight.SemiBold,
-                lineHeight = 20.sp,
-                maxLines = 2,
-                overflow = TextOverflow.Ellipsis,
-            )
-            Spacer(Modifier.height(9.dp))
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Column(Modifier.weight(1f)) {
-                    Text("账号", color = TextGray, fontSize = 10.sp)
-                    Text(entry.username.ifBlank { "未记录" }, color = TextWhite, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                }
-                if (entry.username.isNotBlank()) {
-                    Row(
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(10.dp))
-                            .background(ChipBg)
-                            .clickable(onClick = onCopy)
-                            .padding(horizontal = 9.dp, vertical = 6.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Icon(Icons.Rounded.ContentCopy, contentDescription = null, tint = TextGray, modifier = Modifier.size(13.dp))
-                        Spacer(Modifier.width(5.dp))
-                        Text("复制", color = TextGray, fontSize = 11.sp)
-                    }
-                }
-            }
-            Spacer(Modifier.height(8.dp))
-            Text(
-                text = buildString {
-                    append("保存 ").append(entry.createdAt.vaultStamp())
-                    if (entry.lastUsedAt.isNotBlank()) append("  ·  最近 ").append(entry.lastUsedAt.vaultStamp())
-                },
-                color = TextGray,
-                fontSize = 10.5.sp,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
-            Spacer(Modifier.height(11.dp))
-            HorizontalDivider(color = BorderLight.copy(alpha = 0.6f))
-            Spacer(Modifier.height(10.dp))
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Row(
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(11.dp))
-                        .background(if (canFill) LinkBlue.copy(alpha = 0.10f) else ChipBg)
-                        .clickable(enabled = canFill, onClick = onFill)
-                        .padding(horizontal = 12.dp, vertical = 8.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    if (filling) {
-                        CircularProgressIndicator(modifier = Modifier.size(14.dp), strokeWidth = 2.dp, color = LinkBlue)
-                    } else {
-                        Icon(
-                            Icons.Rounded.Computer,
-                            contentDescription = null,
-                            tint = if (canFill) LinkBlue else TextGray,
-                            modifier = Modifier.size(15.dp),
-                        )
-                    }
-                    Spacer(Modifier.width(6.dp))
-                    Text(
-                        text = when {
-                            filling -> "填入中…"
-                            bot == null -> "填入当前 BOT"
-                            else -> "填入 ${bot.name}"
-                        },
-                        color = if (canFill) LinkBlue else TextGray,
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.SemiBold,
-                    )
-                }
-                Spacer(Modifier.weight(1f))
-                Text(
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(10.dp))
-                        .clickable(onClick = onDelete)
-                        .padding(horizontal = 10.dp, vertical = 7.dp),
-                    text = "删除",
-                    color = StatusDanger,
-                    fontSize = 11.5.sp,
-                    fontWeight = FontWeight.Medium,
-                )
-            }
-            val hint = when {
-                bot == null -> "先在 BOT 模式选一个 BOT，才能把密码填进它的虚拟屏。"
-                !entry.originAvailable -> "旧记录缺少来源，让 BOT 重新发一次卡片即可补齐。"
-                screenKnown && !screenRunning -> "该 BOT 的虚拟屏未启动，填入前请先启动虚拟屏。"
-                else -> null
-            }
-            if (hint != null) {
-                Spacer(Modifier.height(7.dp))
-                Text(hint, color = TextGray, fontSize = 10.5.sp, lineHeight = 15.sp)
             }
         }
     }
@@ -1656,50 +1935,6 @@ private fun VaultEmptyCard(title: String, body: String) {
                 textAlign = TextAlign.Center,
             )
         }
-    }
-}
-
-/** 与插件密码库能力对齐的说明卡（工具名保留，便于对照 dsh-bot 文档）。 */
-@Composable
-private fun VaultCapabilityCard() {
-    BotSettingsSection("与 dsh-bot 密码库对齐") {
-        VaultCapabilityRow("存", "vault_card_create", "BOT 发一次性卡片，App 直接取卡；密码不经过对话与模型。")
-        BotRowDivider()
-        VaultCapabilityRow("用", "vault_fill", "由 BOT 自己填入，或在本页手动填入当前 BOT 的虚拟屏。")
-        BotRowDivider()
-        VaultCapabilityRow("查", "vault_status", "填入前先核对来源仍在库，避免盲填失败。")
-        BotRowDivider()
-        VaultCapabilityRow("删", "vault_revoke", "删除后所有 BOT 立即失效；审计只记事件名，不记内容。")
-    }
-}
-
-@Composable
-private fun VaultCapabilityRow(badge: String, term: String, text: String) {
-    Row(
-        modifier = Modifier.padding(horizontal = 13.dp, vertical = 11.dp),
-        verticalAlignment = Alignment.Top,
-    ) {
-        Box(
-            modifier = Modifier
-                .size(22.dp)
-                .clip(RoundedCornerShape(7.dp))
-                .background(LinkBlue.copy(alpha = if (DshTheme.isLight) 0.10f else 0.18f)),
-            contentAlignment = Alignment.Center,
-        ) {
-            Text(badge, color = LinkBlue, fontSize = 11.sp, fontWeight = FontWeight.Bold)
-        }
-        Spacer(Modifier.width(10.dp))
-        Text(
-            text = buildAnnotatedString {
-                withStyle(SpanStyle(fontWeight = FontWeight.SemiBold, color = TextWhite)) { append(term) }
-                append("  ")
-                append(text)
-            },
-            color = TextGray,
-            fontSize = 11.5.sp,
-            lineHeight = 17.sp,
-            modifier = Modifier.weight(1f),
-        )
     }
 }
 
