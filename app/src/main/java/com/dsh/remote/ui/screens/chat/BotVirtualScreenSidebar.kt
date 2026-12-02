@@ -2552,31 +2552,35 @@ private fun VmProvisioningAndMirrorsSection(
             .padding(horizontal = 9.dp, vertical = 8.dp),
     ) {
         if (showProv && prov != null) {
-            val pct = prov.percent?.coerceIn(0.0, 100.0)
-            val title = prov.message.ifBlank {
-                when (prov.phase) {
-                    "probing", "probing_mirrors" -> "正在测速选择最快镜像源…"
-                    "downloading" -> "正在下载虚拟屏镜像"
-                    "verifying" -> "正在校验镜像 SHA-256…"
-                    "extracting" -> "正在解压虚拟屏组件…"
-                    "importing" -> "正在导入独立 WSL2 实例…"
-                    "installing_wsl" -> "正在自动启用/更新 WSL2…"
-                    "booting" -> "正在启动虚拟屏网关…"
-                    "reboot_required" -> "WSL2 已启用，请重启 Windows 生效"
-                    "error" -> prov.error.ifBlank { "虚拟屏初始化失败" }
-                    else -> "正在准备虚拟屏底座…"
+            val isError = prov.phase == "error"
+            val pct = if (isError) null else prov.percent?.coerceIn(0.0, 100.0)
+            val title = if (isError) {
+                prov.error.ifBlank { prov.message.ifBlank { "虚拟屏初始化失败" } }
+            } else {
+                prov.message.ifBlank {
+                    when (prov.phase) {
+                        "probing", "probing_mirrors" -> "正在测速选择最快镜像源…"
+                        "downloading" -> "正在下载虚拟屏镜像"
+                        "verifying" -> "正在校验镜像 SHA-256…"
+                        "extracting" -> "正在解压虚拟屏组件…"
+                        "importing" -> "正在导入独立 WSL2 实例…"
+                        "installing_wsl" -> "正在自动启用/更新 WSL2…"
+                        "booting" -> "正在启动虚拟屏网关…"
+                        "reboot_required" -> "WSL2 已启用，请重启 Windows 生效"
+                        else -> "正在准备虚拟屏底座…"
+                    }
                 }
             }
             Row(
-                verticalAlignment = Alignment.CenterVertically,
+                verticalAlignment = if (isError) Alignment.Top else Alignment.CenterVertically,
                 modifier = Modifier.fillMaxWidth(),
             ) {
                 Text(
                     text = title,
-                    color = if (prov.phase == "error") Color(0xFFDC2626) else TextWhite,
+                    color = if (isError) Color(0xFFDC2626) else TextWhite,
                     fontSize = 11.sp,
                     fontWeight = FontWeight.SemiBold,
-                    maxLines = 2,
+                    maxLines = if (isError) 5 else 2,
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f),
                 )
