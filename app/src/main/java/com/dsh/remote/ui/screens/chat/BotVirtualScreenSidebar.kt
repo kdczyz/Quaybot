@@ -73,6 +73,7 @@ import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -112,6 +113,7 @@ import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.TextRange
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
@@ -378,6 +380,11 @@ internal fun BotVirtualScreenSidebar(
     // 虚拟屏帧率上限（60 / 30 / 15）：同为网关全局设置，切换后推流侧即时生效
     screenFrameRate: Int = 30,
     onSetScreenFrameRate: (Int) -> Unit = {},
+    // Windows WSL2 / macOS MicroVM 镜像测速与一键启用状态
+    mirrorProbing: Boolean = false,
+    vmSetupBusy: Boolean = false,
+    onProbeMirrors: () -> Unit = {},
+    onSetupVm: () -> Unit = {},
 ) {
     val sidebarMoving = LocalSidebarMoving.current
     val scope = rememberCoroutineScope()
@@ -442,6 +449,16 @@ internal fun BotVirtualScreenSidebar(
     // 否则 LaunchedEffect 会直接 return，画面永久停在「正在获取画面…」。
     val isRunning = if (screen != null) screen.isRunning else (bot?.running == true)
     val isFrozen = screen?.isFrozen == true
+    val provisioningActive = screenGateway.vmProvisioning?.isActive == true
+
+    // Windows WSL2 / macOS MicroVM 首次拉取镜像或启动网关期间自动高频刷新，实时显示下载百分比进度
+    LaunchedEffect(screenGateway.starting, provisioningActive, vmSetupBusy) {
+        if (!screenGateway.starting && !provisioningActive && !vmSetupBusy) return@LaunchedEffect
+        while (isActive) {
+            delay(1_000L)
+            onRefreshBotMode()
+        }
+    }
 
     LaunchedEffect(autoOpenFullscreen, bot?.id) {
         if (autoOpenFullscreen && bot != null) {
@@ -484,13 +501,28 @@ internal fun BotVirtualScreenSidebar(
         }
 
         // ① 最高优先：WebSocket 双向流（画面下行 + 输入上行同一连接，最跟手）。
-        //    WS 流由 ViewModel 持有并在 Effect 取消时关闭；这里只负责收帧。
+        //    并发预拉一帧缓存预览图作为占位：WS 握手期间 ~150ms 即出画面，消除建连黑屏感。
         if (openScreenWs != null) {
             var wsFrames = 0
             var wsConnectFailed = false
+            val previewWarmJob = scope.launch {
+                if (previewBitmap != null) return@launch
+                fetchPreview(targetBot.id, true).onSuccess { frame ->
+                    if (wsFrames > 0 || previewBitmap != null) return@onSuccess
+                    val opts = BitmapFactory.Options().apply { inPreferredConfig = Bitmap.Config.RGB_565 }
+                    val bmp = withContext(Dispatchers.Default) {
+                        BitmapFactory.decodeByteArray(frame.bytes, 0, frame.bytes.size, opts)?.asImageBitmap()
+                    }
+                    if (bmp != null && wsFrames == 0 && previewBitmap == null) {
+                        screenWidth = frame.width.coerceAtLeast(1)
+                        screenHeight = frame.height.coerceAtLeast(1)
+                        previewBitmap = bmp
+                    }
+                }
+            }
             val started = openScreenWs.invoke(
                 targetBot.id,
-                { f -> wsFrames++; frameHandler(f) },
+                { f -> wsFrames++; previewWarmJob.cancel(); frameHandler(f) },
                 { _ -> },
             ) { _ ->
                 if (wsFrames > 0) {
@@ -508,18 +540,21 @@ internal fun BotVirtualScreenSidebar(
             }
             if (started) {
                 streamDiag = "WebSocket 增量流"
-                // 首帧看门狗：TCP 连上但 6 秒不出帧（例如中继不支持 upgrade）时回退 HTTP，不死等黑屏
+                // 首帧看门狗：TCP 连上但 4 秒不出帧时快速回退 HTTP，不死等黑屏
                 var waitedMs = 0
-                while (isActive && wsFrames == 0 && !wsConnectFailed && waitedMs < 6000) {
-                    delay(200)
-                    waitedMs += 200
+                while (isActive && wsFrames == 0 && !wsConnectFailed && waitedMs < 4000) {
+                    delay(150)
+                    waitedMs += 150
                 }
+                previewWarmJob.cancel()
                 if (wsFrames > 0) {
                     awaitCancellation()
                     return@LaunchedEffect
                 }
                 streamDiag = "WS 无帧，回退 HTTP"
                 onCloseScreenWs()
+            } else {
+                previewWarmJob.cancel()
             }
         }
 
@@ -719,13 +754,17 @@ internal fun BotVirtualScreenSidebar(
             }
         } else {
             val statusDotColor = when {
+                provisioningActive || screenGateway.starting -> Color(0xFF3B82F6)
                 !isRunning -> TextGray
                 isFrozen -> Color(0xFF60A5FA)
                 screenState == "HUMAN_TAKEOVER" -> Color(0xFFF59E0B)
                 screenState == "NEED_HUMAN" -> Color(0xFFF59E0B)
                 else -> Color(0xFF22C55E)
             }
+            val provPct = screenGateway.vmProvisioning?.percent
             val statusLabel = when {
+                provisioningActive && provPct != null -> "准备中 ${"%.0f".format(provPct.coerceIn(0.0, 100.0))}%"
+                provisioningActive || screenGateway.starting -> "启动底座中…"
                 !isRunning -> "未启动"
                 isFrozen -> "已冻结"
                 screenState == "HUMAN_TAKEOVER" -> "人工接管中"
@@ -786,6 +825,23 @@ internal fun BotVirtualScreenSidebar(
                                     fontSize = 10.5.sp,
                                     maxLines = 1,
                                 )
+                                if (screenGateway.backendBadge.isNotBlank()) {
+                                    Spacer(Modifier.width(5.dp))
+                                    Box(
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(4.dp))
+                                            .background(Color(0xFF3B82F6).copy(alpha = 0.12f))
+                                            .padding(horizontal = 4.dp, vertical = 1.dp),
+                                    ) {
+                                        Text(
+                                            text = screenGateway.backendBadge,
+                                            color = Color(0xFF2563EB),
+                                            fontSize = 9.sp,
+                                            fontWeight = FontWeight.Medium,
+                                            maxLines = 1,
+                                        )
+                                    }
+                                }
                             }
                         }
                         IconButton(
@@ -853,15 +909,19 @@ internal fun BotVirtualScreenSidebar(
                             .padding(horizontal = 10.dp, vertical = 8.dp),
                     ) {
                         SidebarActionPill(
-                            label = "全屏",
-                            icon = Icons.Filled.Fullscreen,
+                            label = if (!isRunning && screenGateway.isManagedVm && !screenGateway.available) "启动" else "全屏",
+                            icon = if (!isRunning && screenGateway.isManagedVm && !screenGateway.available) Icons.Filled.PlayArrow else Icons.Filled.Fullscreen,
                             primary = true,
-                            enabled = !actionBusy,
+                            enabled = !actionBusy && !vmSetupBusy,
                             onClick = {
                                 if (!isRunning) {
                                     onStartScreen(bot.id)
+                                    if (!screenGateway.isManagedVm || screenGateway.available) {
+                                        fullscreenOpen = true
+                                    }
+                                } else {
+                                    fullscreenOpen = true
                                 }
-                                fullscreenOpen = true
                             },
                             modifier = Modifier.weight(1f),
                         )
@@ -900,6 +960,14 @@ internal fun BotVirtualScreenSidebar(
                             modifier = Modifier.weight(1f),
                         )
                     }
+
+                    VmProvisioningAndMirrorsSection(
+                        screenGateway = screenGateway,
+                        mirrorProbing = mirrorProbing,
+                        vmSetupBusy = vmSetupBusy,
+                        onProbeMirrors = onProbeMirrors,
+                        onSetupVm = onSetupVm,
+                    )
                 }
             }
         }
@@ -2430,4 +2498,244 @@ private tailrec fun Context.findActivity(): Activity? = when (this) {
     is Activity -> this
     is ContextWrapper -> baseContext.findActivity()
     else -> null
+}
+
+private fun formatVmBytes(bytes: Long): String {
+    if (bytes <= 0L) return "0 MB"
+    return if (bytes >= 1024L * 1024L * 1024L) {
+        "%.2f GB".format(bytes / (1024.0 * 1024.0 * 1024.0))
+    } else {
+        "%.1f MB".format(bytes / (1024.0 * 1024.0))
+    }
+}
+
+private fun formatVmSpeed(bps: Long): String {
+    if (bps <= 0L) return ""
+    return when {
+        bps >= 1024L * 1024L -> "%.1f MB/s".format(bps / (1024.0 * 1024.0))
+        bps >= 1024L -> "${bps / 1024L} KB/s"
+        else -> "$bps B/s"
+    }
+}
+
+private fun formatVmEta(etaSec: Int?): String {
+    val s = etaSec ?: return ""
+    if (s < 0) return ""
+    return if (s < 60) "剩余 ${s.coerceAtLeast(1)}s" else "剩余 ${s / 60}m ${s % 60}s"
+}
+
+/**
+ * Windows WSL2 / macOS MicroVM 虚拟屏底座状态、实时镜像下载百分比进度与镜像源延迟测速面板。
+ */
+@Composable
+private fun VmProvisioningAndMirrorsSection(
+    screenGateway: BotModeModels.BotScreenGatewayInfo,
+    mirrorProbing: Boolean,
+    vmSetupBusy: Boolean,
+    onProbeMirrors: () -> Unit,
+    onSetupVm: () -> Unit,
+) {
+    val prov = screenGateway.vmProvisioning
+    val mirrors = screenGateway.effectiveMirrors
+    val showProv = prov != null && (prov.isActive || prov.phase == "reboot_required" || (prov.phase == "error" && prov.error.isNotBlank()))
+    val shouldShow = showProv || screenGateway.canOneClickSetup || mirrors.isNotEmpty() || screenGateway.isManagedVm
+    if (!shouldShow) return
+
+    Column(
+        verticalArrangement = Arrangement.spacedBy(6.dp),
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(start = 10.dp, end = 10.dp, bottom = 10.dp)
+            .clip(RoundedCornerShape(10.dp))
+            .background(Color(0xFFF3F4F6))
+            .border(1.dp, BorderLight.copy(alpha = 0.7f), RoundedCornerShape(10.dp))
+            .padding(horizontal = 9.dp, vertical = 8.dp),
+    ) {
+        if (showProv && prov != null) {
+            val pct = prov.percent?.coerceIn(0.0, 100.0)
+            val title = prov.message.ifBlank {
+                when (prov.phase) {
+                    "probing", "probing_mirrors" -> "正在测速选择最快镜像源…"
+                    "downloading" -> "正在下载虚拟屏镜像"
+                    "verifying" -> "正在校验镜像 SHA-256…"
+                    "extracting" -> "正在解压虚拟屏组件…"
+                    "importing" -> "正在导入独立 WSL2 实例…"
+                    "installing_wsl" -> "正在自动启用/更新 WSL2…"
+                    "booting" -> "正在启动虚拟屏网关…"
+                    "reboot_required" -> "WSL2 已启用，请重启 Windows 生效"
+                    "error" -> prov.error.ifBlank { "虚拟屏初始化失败" }
+                    else -> "正在准备虚拟屏底座…"
+                }
+            }
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Text(
+                    text = title,
+                    color = if (prov.phase == "error") Color(0xFFDC2626) else TextWhite,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                )
+                if (pct != null) {
+                    Spacer(Modifier.width(6.dp))
+                    Text(
+                        text = "${"%.1f".format(pct)}%",
+                        color = Color(0xFF2563EB),
+                        fontSize = 11.5.sp,
+                        fontWeight = FontWeight.Bold,
+                        fontFamily = FontFamily.Monospace,
+                    )
+                }
+            }
+            if (pct != null) {
+                LinearProgressIndicator(
+                    progress = { (pct / 100.0).toFloat() },
+                    color = Color(0xFF2563EB),
+                    trackColor = Color(0xFFDBEAFE),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(6.dp)
+                        .clip(RoundedCornerShape(3.dp)),
+                )
+            } else if (prov.isActive) {
+                LinearProgressIndicator(
+                    color = Color(0xFF2563EB),
+                    trackColor = Color(0xFFDBEAFE),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(5.dp)
+                        .clip(RoundedCornerShape(3.dp)),
+                )
+            }
+            val metaParts = buildList {
+                if (prov.downloadedBytes > 0L) {
+                    val bytesStr = if (prov.totalBytes > 0L) {
+                        "${formatVmBytes(prov.downloadedBytes)} / ${formatVmBytes(prov.totalBytes)}"
+                    } else {
+                        formatVmBytes(prov.downloadedBytes)
+                    }
+                    add(bytesStr)
+                }
+                formatVmSpeed(prov.speedBps).takeIf { it.isNotBlank() }?.let(::add)
+                formatVmEta(prov.etaSec).takeIf { it.isNotBlank() }?.let(::add)
+            }
+            if (metaParts.isNotEmpty()) {
+                Text(
+                    text = metaParts.joinToString(" · "),
+                    color = TextGray,
+                    fontSize = 10.sp,
+                    fontFamily = FontFamily.Monospace,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            if (prov.mirrorName.isNotBlank()) {
+                val latStr = prov.mirrorLatencyMs?.let { " (${it}ms)" }.orEmpty()
+                Text(
+                    text = "当前镜像源：${prov.mirrorName}$latStr",
+                    color = TextGray,
+                    fontSize = 10.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
+
+        // 操作栏：Windows 一键自动启用 WSL2 + 镜像源测速
+        Row(
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Text(
+                text = when {
+                    screenGateway.isWindowsWsl2 -> "Windows WSL2 底座"
+                    screenGateway.backend == "macos-vz-microvm" -> "macOS MicroVM 底座"
+                    else -> "镜像源延迟测速"
+                },
+                color = TextGray,
+                fontSize = 10.5.sp,
+                fontWeight = FontWeight.Medium,
+                modifier = Modifier.weight(1f),
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            if (screenGateway.canOneClickSetup) {
+                Box(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(6.dp))
+                        .background(if (vmSetupBusy) Color(0xFF93C5FD) else Color(0xFF2563EB))
+                        .clickable(enabled = !vmSetupBusy) { onSetupVm() }
+                        .padding(horizontal = 8.dp, vertical = 4.dp),
+                ) {
+                    Text(
+                        text = if (vmSetupBusy) "启用中…" else "一键启用 WSL2",
+                        color = Color.White,
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                }
+            }
+            Box(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(6.dp))
+                    .background(Color.White)
+                    .border(1.dp, BorderLight, RoundedCornerShape(6.dp))
+                    .clickable(enabled = !mirrorProbing) { onProbeMirrors() }
+                    .padding(horizontal = 8.dp, vertical = 4.dp),
+            ) {
+                Text(
+                    text = if (mirrorProbing) "测速中…" else "镜像测速",
+                    color = TextWhite,
+                    fontSize = 10.sp,
+                    fontWeight = FontWeight.Medium,
+                )
+            }
+        }
+
+        if (mirrors.isNotEmpty()) {
+            Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                mirrors.forEachIndexed { idx, m ->
+                    val ok = m.reachable && m.latencyMs != null
+                    val lat = m.latencyMs
+                    val latColor = when {
+                        !ok || lat == null -> Color(0xFFEF4444)
+                        lat < 300 -> Color(0xFF16A34A)
+                        lat < 900 -> Color(0xFFD97706)
+                        else -> Color(0xFFDC2626)
+                    }
+                    val isCurrent = prov?.mirrorName?.isNotBlank() == true && prov.mirrorName == m.name
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(5.dp))
+                            .background(if (isCurrent) Color(0xFF3B82F6).copy(alpha = 0.12f) else Color.Transparent)
+                            .padding(horizontal = 4.dp, vertical = 2.dp),
+                    ) {
+                        Text(
+                            text = "${if (idx == 0 && ok) "★ " else ""}${m.name}",
+                            color = TextWhite,
+                            fontSize = 10.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f),
+                        )
+                        Spacer(Modifier.width(6.dp))
+                        Text(
+                            text = if (ok && lat != null) "${lat}ms" else "超时",
+                            color = latColor,
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            fontFamily = FontFamily.Monospace,
+                        )
+                    }
+                }
+            }
+        }
+    }
 }

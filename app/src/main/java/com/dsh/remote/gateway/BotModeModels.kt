@@ -134,13 +134,71 @@ object BotModeModels {
         val needsHuman: Boolean get() = state == "NEED_HUMAN" || state == "HUMAN_TAKEOVER"
     }
 
+    data class VmMirrorProbe(
+        val id: String = "",
+        val name: String = "",
+        val region: String = "global",
+        val baseUrl: String = "",
+        val reachable: Boolean = false,
+        val latencyMs: Int? = null,
+        val selected: Boolean = false,
+    )
+
+    data class VmProvisioningState(
+        val phase: String = "idle",
+        val artifact: String = "",
+        val mirrorName: String = "",
+        val mirrorRegion: String = "",
+        val mirrorLatencyMs: Int? = null,
+        val downloadedBytes: Long = 0L,
+        val totalBytes: Long = 0L,
+        val percent: Double? = null,
+        val speedBps: Long = 0L,
+        val etaSec: Int? = null,
+        val message: String = "",
+        val error: String = "",
+        val mirrors: List<VmMirrorProbe> = emptyList(),
+    ) {
+        val isActive: Boolean
+            get() = phase in setOf(
+                "probing",
+                "probing_mirrors",
+                "downloading",
+                "verifying",
+                "extracting",
+                "importing",
+                "installing_wsl",
+                "signing",
+                "booting",
+            )
+    }
+
     data class BotScreenGatewayInfo(
         val available: Boolean = false,
         val gatewayUrl: String = "",
         val autoStartable: Boolean = false,
         val starting: Boolean = false,
         val error: String = "",
-    )
+        val backend: String = "",
+        val platformStatus: String = "",
+        val fixHint: String = "",
+        val canOneClickSetup: Boolean = false,
+        val vmProvisioning: VmProvisioningState? = null,
+        val mirrors: List<VmMirrorProbe> = emptyList(),
+    ) {
+        val isManagedVm: Boolean
+            get() = backend == "win-wsl2-microvm" || backend == "macos-vz-microvm"
+        val isWindowsWsl2: Boolean
+            get() = backend == "win-wsl2-microvm"
+        val backendBadge: String
+            get() = when (backend) {
+                "win-wsl2-microvm" -> "Win WSL2"
+                "macos-vz-microvm" -> "macOS VM"
+                else -> ""
+            }
+        val effectiveMirrors: List<VmMirrorProbe>
+            get() = vmProvisioning?.mirrors?.takeIf { it.isNotEmpty() } ?: mirrors
+    }
 
     data class BotRoutine(
         val id: String,
@@ -350,6 +408,15 @@ object BotModeModels {
         val entryId: String = "",
         val fingerprint: String = "",
         val scope: String = "all_bots",
+    )
+
+    /** vault `audit`：一条记录的调用轨迹。只有事件名、时间与不透明 id，永远没有内容。 */
+    data class VaultAuditRecord(
+        val ts: String = "",
+        val action: String = "",
+        val actor: String = "",
+        val botId: String = "",
+        val error: String = "",
     )
 
     data class BotModeSnapshot(

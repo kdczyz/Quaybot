@@ -61,7 +61,7 @@ import com.dsh.remote.ui.screens.chat.BgBlack
 import com.dsh.remote.ui.screens.chat.BorderLight
 import com.dsh.remote.ui.screens.chat.BotAvatarPrefs
 import com.dsh.remote.ui.screens.chat.effectiveAvatarPrefs
-import com.dsh.remote.ui.screens.chat.ChatContentTopPadding
+import com.dsh.remote.ui.screens.chat.chatContentTopPadding
 import com.dsh.remote.ui.screens.chat.BotAvatarSignals
 import com.dsh.remote.ui.screens.chat.BotSettingsScreen
 import com.dsh.remote.ui.screens.chat.BotVirtualScreenSidebar
@@ -1068,6 +1068,10 @@ fun GatewayApp(vm: GatewayViewModel = viewModel()) {
                         onSetScreenQuality = { vm.applyScreenQuality(it) },
                         screenFrameRate = vm.screenFrameRate,
                         onSetScreenFrameRate = { vm.applyScreenFrameRate(it) },
+                        mirrorProbing = vm.botScreenMirrorProbing,
+                        vmSetupBusy = vm.botScreenVmSetupBusy,
+                        onProbeMirrors = { vm.probeBotScreenMirrors() },
+                        onSetupVm = { vm.setupBotScreenVm() },
                     )
                 } else {
                     ReplicaRightSidebar(
@@ -1126,7 +1130,7 @@ fun GatewayApp(vm: GatewayViewModel = viewModel()) {
                 live = live,
                 listState = listState,
                 modifier = Modifier.fillMaxSize(),
-                contentPadding = PaddingValues(top = ChatContentTopPadding, bottom = bottomPadding),
+                contentPadding = PaddingValues(top = chatContentTopPadding(selectedMode == ChatMode.BOT), bottom = bottomPadding),
                 light = com.dsh.remote.ui.screens.chat.DshTheme.isLight,
                 cards = cards,
                 todos = todos,

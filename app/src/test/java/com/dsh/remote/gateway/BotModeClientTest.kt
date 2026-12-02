@@ -886,4 +886,153 @@ class BotModeClientTest {
             BotModeClient.parseContentDispositionFilename("attachment; filename=\"bundle.zip\""),
         )
     }
+
+    @Test
+    fun `fetchState parses Windows WSL2 screenGateway provisioning progress and mirror latency list`() = runBlocking {
+        val commands = mutableListOf<String>()
+        val (server, rpc) = startFakeGateway { method, path, _, _, body ->
+            if (method == "GET" && path == "/botmode/api/state") {
+                val reply = """
+                    {
+                      "ok": true,
+                      "state": {
+                        "version": 1,
+                        "bots": [],
+                        "screenGateway": {
+                          "available": false,
+                          "gatewayUrl": "http://127.0.0.1:6200",
+                          "autoStartable": true,
+                          "starting": true,
+                          "backend": "win-wsl2-microvm",
+                          "platformStatus": "needs_import",
+                          "canOneClickSetup": true,
+                          "vmProvisioning": {
+                            "phase": "downloading",
+                            "artifact": "botscreen-wsl-linux-amd64.tar.gz",
+                            "mirrorName": "cn-ghproxy",
+                            "mirrorRegion": "cn",
+                            "mirrorLatencyMs": 128,
+                            "downloadedBytes": 52428800,
+                            "totalBytes": 104857600,
+                            "percent": 50.0,
+                            "speedBps": 10485760,
+                            "etaSec": 5,
+                            "message": "正在下载 Windows 虚拟屏镜像…"
+                          },
+                          "mirrors": [
+                            {"id": "cn-ghproxy", "name": "cn-ghproxy", "region": "cn", "reachable": true, "latencyMs": 128, "selected": true},
+                            {"id": "global-github", "name": "global-github", "region": "global", "reachable": true, "latencyMs": 420, "selected": false}
+                          ]
+                        }
+                      }
+                    }
+                """.trimIndent()
+                Triple(200, mapOf("Content-Type" to "application/json"), reply.toByteArray())
+            } else {
+                val req = Json.parseToJsonElement(body.toString(Charsets.UTF_8)).jsonObject
+                commands.add(req["type"]?.jsonPrimitive?.content.orEmpty())
+                val reply = """{"ok":true,"state":{"version":1,"bots":[]},"result":{"ok":true,"message":"WSL2 已自动就绪"}}"""
+                Triple(200, mapOf("Content-Type" to "application/json"), reply.toByteArray())
+            }
+        }
+        server.use {
+            val client = BotModeClient(rpc)
+            val state = client.fetchState().getOrThrow()
+            val sg = state.screenGateway
+            assertTrue(sg.isWindowsWsl2)
+            assertTrue(sg.isManagedVm)
+            assertEquals("Win WSL2", sg.backendBadge)
+            assertTrue(sg.canOneClickSetup)
+            val prov = requireNotNull(sg.vmProvisioning)
+            assertTrue(prov.isActive)
+            assertEquals("downloading", prov.phase)
+            assertEquals(50.0, prov.percent!!, 0.01)
+            assertEquals(128, prov.mirrorLatencyMs)
+            assertEquals(5, prov.etaSec)
+            assertEquals(2, sg.effectiveMirrors.size)
+            assertEquals("cn-ghproxy", sg.effectiveMirrors[0].name)
+            assertEquals(128, sg.effectiveMirrors[0].latencyMs)
+
+            assertTrue(client.probeScreenMirrors().isSuccess)
+            assertTrue(client.setupScreenVm().isSuccess)
+            assertEquals(listOf("screen.mirrors.probe", "screen.vm.setup"), commands)
+        }
+    }
+
+    @Test
+    fun `vault audit update mint-card and fill-with-entryId talk to the two-level vault api`() = runBlocking {
+        val requests = mutableListOf<Triple<String, String, String>>() // method, path+query, body
+        val (server, rpc) = startFakeGateway { method, path, query, _headers, body ->
+            val target = "$path?$query"
+            requests.add(Triple(method, target, body.toString(Charsets.UTF_8)))
+            when {
+                path == "/botmode/api/vault/audit" -> {
+                    val reply = """
+                        {"ok":true,"entryId":"ve_e1","records":[
+                          {"ts":"2026-12-01T02:50:00.000Z","action":"entry_create","actor":"","botId":"","error":""},
+                          {"ts":"2026-12-01T03:04:00.000Z","action":"fill","actor":"app","botId":"bot_1","error":""},
+                          {"ts":"2026-12-01T03:05:00.000Z","action":"fill_failed","actor":"bot","botId":"bot_1","error":"inject_rejected"},
+                          {"ts":"2026-12-01T04:00:00.000Z","action":"username_update","actor":"app","botId":"","error":""}
+                        ]}
+                    """.trimIndent()
+                    Triple(200, mapOf("Content-Type" to "application/json"), reply.toByteArray())
+                }
+                path == "/botmode/api/vault/update" -> {
+                    val req = Json.parseToJsonElement(body.toString(Charsets.UTF_8)).jsonObject
+                    assertEquals("ve_e1", req["entryId"]?.jsonPrimitive?.content)
+                    assertEquals("new@mail.com", req["username"]?.jsonPrimitive?.content)
+                    val reply = """{"ok":true,"entryId":"ve_e1","username":"new@mail.com","fingerprint":"abcd1234","scope":"all_bots"}"""
+                    Triple(200, mapOf("Content-Type" to "application/json"), reply.toByteArray())
+                }
+                path == "/botmode/api/vault/card" && method == "POST" -> {
+                    val req = Json.parseToJsonElement(body.toString(Charsets.UTF_8)).jsonObject
+                    assertEquals("https://accounts.google.com/v3/signin", req["origin"]?.jsonPrimitive?.content)
+                    assertEquals("ve_e1", req["targetEntryId"]?.jsonPrimitive?.content)
+                    val reply = """
+                        {"ok":true,"cardId":"vc_abc","origin":"https://accounts.google.com/v3/signin",
+                         "originKind":"web","title":"https://accounts.google.com/v3/signin",
+                         "usernamePrefill":"old@mail.com","publicKey":"-----BEGIN PUBLIC KEY-----\nMII\n-----END PUBLIC KEY-----",
+                         "expiresAt":1730000000000,"targetEntryId":"ve_e1"}
+                    """.trimIndent()
+                    Triple(200, mapOf("Content-Type" to "application/json"), reply.toByteArray())
+                }
+                path == "/botmode/api/vault/fill" -> {
+                    val req = Json.parseToJsonElement(body.toString(Charsets.UTF_8)).jsonObject
+                    assertEquals("ve_e2", req["entryId"]?.jsonPrimitive?.content)
+                    val reply = """{"ok":true,"entryId":"ve_e2","fingerprint":"feed0123","scope":"all_bots"}"""
+                    Triple(200, mapOf("Content-Type" to "application/json"), reply.toByteArray())
+                }
+                else -> Triple(404, emptyMap(), """{"ok":false,"error":"not found"}""".toByteArray())
+            }
+        }
+        server.use {
+            val client = BotModeClient(rpc)
+
+            val audit = client.fetchVaultAudit("ve_e1").getOrThrow()
+            assertEquals(4, audit.size)
+            assertEquals("entry_create", audit[0].action)
+            assertEquals("fill", audit[1].action)
+            assertEquals("bot_1", audit[1].botId)
+            assertEquals("inject_rejected", audit[2].error)
+            assertEquals("username_update", audit[3].action)
+            assertTrue(requests[0].second.contains("entryId=ve_e1"))
+
+            client.updateVaultUsername("ve_e1", " new@mail.com ").getOrThrow()
+
+            val card = client.mintVaultCard(
+                origin = "https://accounts.google.com/v3/signin",
+                originKind = "web",
+                usernamePrefill = "old@mail.com",
+                targetEntryId = "ve_e1",
+            ).getOrThrow()
+            assertEquals("vc_abc", card.cardId)
+            assertEquals("https://accounts.google.com/v3/signin", card.origin)
+            assertEquals("-----BEGIN PUBLIC KEY-----\nMII\n-----END PUBLIC KEY-----", card.publicKeyPem)
+
+            val outcome = client.vaultFill("https://example.com/login", "bot_1", pressEnter = false, entryId = "ve_e2").getOrThrow()
+            assertEquals("ve_e2", outcome.entryId)
+            assertEquals("feed0123", outcome.fingerprint)
+            assertTrue(requests.last().second.startsWith("/botmode/api/vault/fill"))
+        }
+    }
 }

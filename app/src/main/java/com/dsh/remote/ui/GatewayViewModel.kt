@@ -27,7 +27,9 @@ import com.dsh.remote.gateway.BotModeModelSync
 import com.dsh.remote.gateway.BotModeModels
 import com.dsh.remote.gateway.ConnectionKind
 import com.dsh.remote.gateway.ConnectionTester
+import com.dsh.remote.gateway.VaultClient
 import com.dsh.remote.gateway.detectConnectionKind
+import com.dsh.remote.net.DshRpc
 import com.dsh.remote.gateway.DshAccountSnapshot
 import com.dsh.remote.gateway.DshDeliverables
 import com.dsh.remote.gateway.DshSettingsSnapshot
@@ -3345,6 +3347,9 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
         vaultEntriesLoading = false
         vaultEntriesError = null
         vaultRevokingId = null
+        vaultAudit = emptyMap()
+        vaultAuditLoading = emptySet()
+        vaultAuditError = emptyMap()
         botAvatarSyncing = false
         botArtifacts = emptyList()
         botArtifactsLoading = false
@@ -4374,6 +4379,60 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
     fun releaseBotScreen(botId: String) = runScreenCommand(botId) { it.screenRelease(botId) }
     fun brakeBotScreen(botId: String) = runScreenCommand(botId) { it.screenBrake(botId) }
 
+    var botScreenMirrorProbing by mutableStateOf(false)
+        private set
+    var botScreenVmSetupBusy by mutableStateOf(false)
+        private set
+
+    fun probeBotScreenMirrors() {
+        val client = botClient() ?: return
+        if (botScreenMirrorProbing) return
+        botScreenMirrorProbing = true
+        botScreenError = null
+        viewModelScope.launch(Dispatchers.IO) {
+            client.probeScreenMirrors().onSuccess { res ->
+                withContext(Dispatchers.Main) {
+                    applyBotModeSnapshot(res.state)
+                    botScreenMirrorProbing = false
+                }
+            }.onFailure { err ->
+                withContext(Dispatchers.Main) {
+                    botScreenMirrorProbing = false
+                    botScreenError = err.message ?: "镜像源测速失败"
+                    actionMessage = botScreenError
+                    actionUndo = null
+                }
+            }
+        }
+    }
+
+    fun setupBotScreenVm() {
+        val client = botClient() ?: return
+        if (botScreenVmSetupBusy) return
+        botScreenVmSetupBusy = true
+        botScreenError = null
+        viewModelScope.launch(Dispatchers.IO) {
+            client.setupScreenVm().onSuccess { res ->
+                val msg = (res.result?.get("message") as? kotlinx.serialization.json.JsonPrimitive)?.content
+                withContext(Dispatchers.Main) {
+                    applyBotModeSnapshot(res.state)
+                    botScreenVmSetupBusy = false
+                    if (!msg.isNullOrBlank()) {
+                        actionMessage = msg
+                        actionUndo = null
+                    }
+                }
+            }.onFailure { err ->
+                withContext(Dispatchers.Main) {
+                    botScreenVmSetupBusy = false
+                    botScreenError = err.message ?: "自动启用 Windows WSL2 失败"
+                    actionMessage = botScreenError
+                    actionUndo = null
+                }
+            }
+        }
+    }
+
     /** 虚拟屏画质档位（high / balanced / low）：网关全局设置，dsh 端设置面板与本 App 共用同一份值。 */
     var screenQuality by mutableStateOf(BotModeClient.DEFAULT_SCREEN_QUALITY)
         private set
@@ -4544,6 +4603,90 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    /** 每条记录的调用轨迹缓存：entryId → records（新→旧）。 */
+    var vaultAudit by mutableStateOf<Map<String, List<BotModeModels.VaultAuditRecord>>>(emptyMap())
+        private set
+    var vaultAuditLoading by mutableStateOf<Set<String>>(emptySet())
+        private set
+    var vaultAuditError by mutableStateOf<Map<String, String>>(emptyMap())
+        private set
+
+    /** 拉一条记录的调用轨迹；已缓存时不重复拉，force 用于填入/改号后的刷新。 */
+    fun loadVaultAudit(entryId: String, force: Boolean = false) {
+        val client = botClient() ?: return
+        if (!force && vaultAudit.containsKey(entryId)) return
+        if (vaultAuditLoading.contains(entryId)) return
+        vaultAuditLoading = vaultAuditLoading + entryId
+        vaultAuditError = vaultAuditError - entryId
+        viewModelScope.launch(Dispatchers.IO) {
+            client.fetchVaultAudit(entryId).onSuccess { records ->
+                withContext(Dispatchers.Main) {
+                    vaultAudit = vaultAudit + (entryId to records)
+                    vaultAuditLoading = vaultAuditLoading - entryId
+                }
+            }.onFailure { err ->
+                withContext(Dispatchers.Main) {
+                    vaultAuditLoading = vaultAuditLoading - entryId
+                    vaultAuditError = vaultAuditError + (entryId to (err.message ?: "读取调用记录失败"))
+                }
+            }
+        }
+    }
+
+    /** 修改账号（用户名是明文展示元数据；这条通路碰不到密码）。 */
+    fun updateVaultUsername(entryId: String, username: String, onDone: (String?) -> Unit) {
+        val client = botClient()
+        val clean = username.trim()
+        if (client == null) { onDone("未连接网关"); return }
+        if (clean.isEmpty()) { onDone("账号不能为空"); return }
+        viewModelScope.launch(Dispatchers.IO) {
+            client.updateVaultUsername(entryId, clean).onSuccess {
+                withContext(Dispatchers.Main) {
+                    vaultEntries = vaultEntries.map {
+                        if (it.entryId == entryId) {
+                            it.copy(username = clean, updatedAt = java.time.Instant.now().toString())
+                        } else it
+                    }
+                    vaultFillNoticeOk = true
+                    vaultFillNotice = "账号已更新"
+                    loadVaultAudit(entryId, force = true)
+                    onDone(null)
+                }
+            }.onFailure { err ->
+                withContext(Dispatchers.Main) { onDone(err.message ?: "修改账号失败") }
+            }
+        }
+    }
+
+    /** 密码卡片加密提交用的 RPC 通道（与聊天里的存卡卡片同一条）。 */
+    fun vaultRpc(): DshRpc? = activeLive?.rpc
+
+    /** App 自助补卡：卡片钉住这条记录，重新存入即覆盖这条的密码。 */
+    suspend fun mintVaultEditCard(
+        entry: BotModeModels.VaultEntrySummary,
+        usernamePrefill: String,
+    ): Result<VaultClient.Card> {
+        val client = botClient() ?: return Result.failure(IllegalStateException("未连接网关"))
+        return client.mintVaultCard(
+            origin = entry.origin,
+            originKind = entry.originKind,
+            usernamePrefill = usernamePrefill,
+            targetEntryId = entry.entryId,
+        )
+    }
+
+    /** 重新存入成功后：刷新列表与这条记录的调用轨迹。 */
+    fun onVaultSecretStored(entryId: String, username: String) {
+        vaultFillNoticeOk = true
+        vaultFillNotice = "密码已更新"
+        vaultEntries = vaultEntries.map {
+            if (it.entryId == entryId) {
+                it.copy(username = username.ifBlank { it.username }, updatedAt = java.time.Instant.now().toString())
+            } else it
+        }
+        loadVaultAudit(entryId, force = true)
+    }
+
     /** 正在手动填入的条目（按钮转圈）与上一次填入结果。 */
     var vaultFillingEntryId by mutableStateOf<String?>(null)
         private set
@@ -4582,7 +4725,7 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
                 if (!presence.present) {
                     throw IllegalStateException("库里已没有这个来源的记录，列表已刷新")
                 }
-                val outcome = client.vaultFill(origin, botId, pressEnter).getOrThrow()
+                val outcome = client.vaultFill(origin, botId, pressEnter, entryId = entryId).getOrThrow()
                 withContext(Dispatchers.Main) {
                     vaultFillingEntryId = null
                     vaultFillNoticeOk = true
@@ -4593,6 +4736,7 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
                             it.copy(useCount = it.useCount + 1, lastUsedAt = java.time.Instant.now().toString())
                         } else it
                     }
+                    loadVaultAudit(entryId, force = true)
                 }
             } catch (err: Exception) {
                 withContext(Dispatchers.Main) {

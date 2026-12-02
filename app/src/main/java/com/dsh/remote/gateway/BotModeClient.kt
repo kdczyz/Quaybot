@@ -501,7 +501,21 @@ class BotModeClient(private val rpc: DshRpc) {
         })
 
     suspend fun screenStart(botId: String): Result<BotModeModels.BotCommandResult> =
-        command("screen.start", buildJsonObject { put("botId", botId) }, timeoutMs = 45_000)
+        command("screen.start", buildJsonObject { put("botId", botId) }, timeoutMs = 180_000)
+
+    suspend fun probeScreenMirrors(timeoutMs: Int = 3500): Result<BotModeModels.BotCommandResult> =
+        command(
+            type = "screen.mirrors.probe",
+            payload = buildJsonObject { put("timeoutMs", timeoutMs) },
+            timeoutMs = 15_000,
+        )
+
+    suspend fun setupScreenVm(): Result<BotModeModels.BotCommandResult> =
+        command(
+            type = "screen.vm.setup",
+            payload = JsonObject(emptyMap()),
+            timeoutMs = 180_000,
+        )
 
     suspend fun screenStop(botId: String): Result<BotModeModels.BotCommandResult> =
         command("screen.stop", buildJsonObject { put("botId", botId) })
@@ -562,7 +576,7 @@ class BotModeClient(private val rpc: DshRpc) {
         botId: String,
         fmt: String = "webp",
         bin: Boolean = true,
-        readTimeoutMs: Long = 20_000,
+        readTimeoutMs: Long = 8_000,
     ): Response? {
         val qBot = URLEncoder.encode(botId, "UTF-8")
         val qBin = if (bin) "1" else "0"
@@ -1222,6 +1236,89 @@ class BotModeClient(private val rpc: DshRpc) {
         }
     }
 
+    /** 修改这条记录的账号（用户名是明文展示元数据；密码不经过这里）。 */
+    suspend fun updateVaultUsername(entryId: String, username: String): Result<Unit> = runCatching {
+        val res = rpc.httpCall(
+            method = "POST",
+            path = "/botmode/api/vault/update",
+            accept = "application/json",
+            body = buildJsonObject {
+                put("entryId", entryId)
+                put("username", username.trim())
+            }.toString().toByteArray(Charsets.UTF_8),
+            timeoutMs = 8_000,
+        )
+        val text = res.bodyString()
+        if (!res.isSuccessful) {
+            throw IllegalStateException(extractApiError(text) ?: "修改账号失败 (HTTP ${res.code})")
+        }
+    }
+
+    /** 这条记录的调用轨迹（存入 / 填入 / 失败 / 改号 …）。网关较旧时回落为空并报错。 */
+    suspend fun fetchVaultAudit(entryId: String): Result<List<BotModeModels.VaultAuditRecord>> = runCatching {
+        val encoded = URLEncoder.encode(entryId, "UTF-8")
+        val res = rpc.httpCall(
+            method = "GET",
+            path = "/botmode/api/vault/audit?entryId=$encoded",
+            accept = "application/json",
+            timeoutMs = 8_000,
+        )
+        val text = res.bodyString()
+        if (!res.isSuccessful) {
+            throw IllegalStateException(extractApiError(text) ?: "读取调用记录失败 (HTTP ${res.code})")
+        }
+        val root = json.parseToJsonElement(text).jsonObject
+        (root["records"] as? JsonArray)?.mapNotNull { item ->
+            val obj = item as? JsonObject ?: return@mapNotNull null
+            BotModeModels.VaultAuditRecord(
+                ts = obj.str("ts").orEmpty(),
+                action = obj.str("action").orEmpty(),
+                actor = obj.str("actor").orEmpty(),
+                botId = obj.str("botId").orEmpty(),
+                error = obj.str("error").orEmpty(),
+            )
+        }.orEmpty()
+    }
+
+    /**
+     * App 自助补卡：为一条已有记录（或同源新账号）生成一次性存卡。
+     * 返回与聊天卡片相同结构的公开信息（只有公钥），密码仍在 App 端加密。
+     */
+    suspend fun mintVaultCard(
+        origin: String,
+        originKind: String,
+        usernamePrefill: String,
+        targetEntryId: String,
+    ): Result<VaultClient.Card> = runCatching {
+        val res = rpc.httpCall(
+            method = "POST",
+            path = "/botmode/api/vault/card",
+            accept = "application/json",
+            body = buildJsonObject {
+                put("origin", origin)
+                put("originKind", originKind.ifBlank { "web" })
+                put("title", origin)
+                put("usernamePrefill", usernamePrefill)
+                if (targetEntryId.isNotBlank()) put("targetEntryId", targetEntryId)
+            }.toString().toByteArray(Charsets.UTF_8),
+            timeoutMs = 20_000,
+        )
+        val text = res.bodyString()
+        if (!res.isSuccessful) {
+            throw IllegalStateException(extractApiError(text) ?: "生成存卡失败 (HTTP ${res.code})")
+        }
+        val root = json.parseToJsonElement(text).jsonObject
+        VaultClient.Card(
+            cardId = root.str("cardId").orEmpty(),
+            origin = root.str("origin").orEmpty().ifBlank { origin },
+            originKind = root.str("originKind").orEmpty().ifBlank { originKind.ifBlank { "web" } },
+            title = root.str("title").orEmpty().ifBlank { origin },
+            usernamePrefill = root.str("usernamePrefill").orEmpty().ifBlank { usernamePrefill },
+            publicKeyPem = root.str("publicKey").orEmpty(),
+            expiresAt = root.str("expiresAt")?.toLongOrNull() ?: 0L,
+        ).also { require(it.cardId.isNotBlank() && it.publicKeyPem.isNotBlank()) { "卡片信息不完整" } }
+    }
+
     /** vault `status`：核对来源是否仍在库里（与插件 `vault_status` 工具同一条通路）。 */
     suspend fun vaultStatus(origin: String): Result<BotModeModels.VaultPresence> = runCatching {
         val encoded = URLEncoder.encode(origin, "UTF-8")
@@ -1259,6 +1356,7 @@ class BotModeClient(private val rpc: DshRpc) {
         origin: String,
         botId: String,
         pressEnter: Boolean = false,
+        entryId: String = "",
     ): Result<BotModeModels.VaultFillOutcome> = runCatching {
         val res = rpc.httpCall(
             method = "POST",
@@ -1268,6 +1366,7 @@ class BotModeClient(private val rpc: DshRpc) {
                 put("origin", origin)
                 put("botId", botId)
                 put("pressEnter", pressEnter)
+                if (entryId.isNotBlank()) put("entryId", entryId)
             }.toString().toByteArray(Charsets.UTF_8),
             timeoutMs = 35_000,
         )
@@ -1371,12 +1470,53 @@ class BotModeClient(private val rpc: DshRpc) {
             )
         }
         val sgObj = obj["screenGateway"] as? JsonObject
+        val parseMirrorList: (JsonArray?) -> List<BotModeModels.VmMirrorProbe> = { arr ->
+            arr.orEmpty().mapNotNull { el ->
+                val m = el as? JsonObject ?: return@mapNotNull null
+                val name = m.str("name").orEmpty()
+                val id = m.str("id").orEmpty().ifBlank { name }
+                if (name.isBlank() && id.isBlank()) return@mapNotNull null
+                BotModeModels.VmMirrorProbe(
+                    id = id,
+                    name = name.ifBlank { id },
+                    region = m.str("region").orEmpty().ifBlank { "global" },
+                    baseUrl = m.str("baseUrl").orEmpty(),
+                    reachable = m["reachable"]?.jsonPrimitive?.booleanOrNull == true,
+                    latencyMs = m["latencyMs"]?.jsonPrimitive?.intOrNull,
+                    selected = m["selected"]?.jsonPrimitive?.booleanOrNull == true,
+                )
+            }
+        }
+        val provObj = sgObj?.get("vmProvisioning") as? JsonObject
+        val vmProvisioning = provObj?.let { p ->
+            BotModeModels.VmProvisioningState(
+                phase = p.str("phase").orEmpty().ifBlank { "idle" },
+                artifact = p.str("artifact").orEmpty(),
+                mirrorName = p.str("mirrorName").orEmpty(),
+                mirrorRegion = p.str("mirrorRegion").orEmpty(),
+                mirrorLatencyMs = p["mirrorLatencyMs"]?.jsonPrimitive?.intOrNull,
+                downloadedBytes = p["downloadedBytes"]?.jsonPrimitive?.longOrNull ?: 0L,
+                totalBytes = p["totalBytes"]?.jsonPrimitive?.longOrNull ?: 0L,
+                percent = p["percent"]?.jsonPrimitive?.doubleOrNull,
+                speedBps = p["speedBps"]?.jsonPrimitive?.longOrNull ?: 0L,
+                etaSec = p["etaSec"]?.jsonPrimitive?.intOrNull,
+                message = p.str("message").orEmpty(),
+                error = p.str("error").orEmpty(),
+                mirrors = parseMirrorList(p["mirrors"] as? JsonArray),
+            )
+        }
         val screenGateway = BotModeModels.BotScreenGatewayInfo(
             available = sgObj?.get("available")?.jsonPrimitive?.booleanOrNull == true,
             gatewayUrl = sgObj?.str("gatewayUrl").orEmpty(),
             autoStartable = sgObj?.get("autoStartable")?.jsonPrimitive?.booleanOrNull == true,
             starting = sgObj?.get("starting")?.jsonPrimitive?.booleanOrNull == true,
             error = sgObj?.str("error").orEmpty(),
+            backend = sgObj?.str("backend").orEmpty(),
+            platformStatus = sgObj?.str("platformStatus").orEmpty(),
+            fixHint = sgObj?.str("fixHint").orEmpty(),
+            canOneClickSetup = sgObj?.get("canOneClickSetup")?.jsonPrimitive?.booleanOrNull == true,
+            vmProvisioning = vmProvisioning,
+            mirrors = parseMirrorList(sgObj?.get("mirrors") as? JsonArray),
         )
         val routines = (obj["routines"] as? JsonArray).orEmpty().mapNotNull { el ->
             val r = el as? JsonObject ?: return@mapNotNull null
