@@ -491,6 +491,41 @@ object BotModeModels {
         val bot: BotInfo? = null,
     )
 
+    /** 一个 BOT 的会话槽位：primary 主会话 + 若干 child 子会话。 */
+    data class ChatSlot(
+        val id: String = "",
+        val kind: String = "primary",
+        val title: String = "",
+        val sessionId: String = "",
+        val createdAt: String = "",
+        val updatedAt: String = "",
+        val archived: Boolean = false,
+    ) {
+        val isPrimary: Boolean get() = kind == "primary" || id == "primary"
+    }
+
+    /** 一条归档 / 删除记录（来自 /botmode/api/chats 的 archives）。 */
+    data class ChatArchive(
+        val kind: String = "archive",
+        val botId: String = "",
+        val chatId: String = "",
+        val sessionId: String = "",
+        val title: String = "",
+        val archivedAt: String = "",
+        val deletedAt: String = "",
+        val stamp: String = "",
+        val count: Int = 0,
+    ) {
+        val isDelete: Boolean get() = kind == "delete"
+    }
+
+    /** GET /botmode/api/chats 的响应。 */
+    data class BotChatsInfo(
+        val botId: String = "",
+        val chats: List<ChatSlot> = emptyList(),
+        val archives: List<ChatArchive> = emptyList(),
+    )
+
     /** BOT 模式插件一键安装的阶段（BOT 页「网关未启用 BOT 模式」卡片内展示）。 */
     enum class BotPluginInstallPhase {
         /** 尚未发起安装。 */

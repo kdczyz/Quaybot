@@ -117,6 +117,8 @@ import com.dsh.remote.gateway.DshSettingsSnapshot.TabSection
 import com.dsh.remote.gateway.DshSettingsSnapshot.UiPreferences
 import com.dsh.remote.gateway.LiveSession
 import com.dsh.remote.download.DownloadPreferences
+import com.dsh.remote.island.IslandPrefs
+import com.dsh.remote.island.IslandPrefsStore
 import com.dsh.remote.notify.NotificationPreferences
 import com.dsh.remote.ui.MainActivity
 import kotlinx.coroutines.Dispatchers
@@ -282,6 +284,8 @@ internal fun SettingsScreen(
     onUpdateNotificationPrefs: ((NotificationPreferences) -> NotificationPreferences) -> Unit = {},
     onSendTestNotification: () -> Unit = {},
     onOpenSystemNotificationSettings: () -> Unit = {},
+    /** 流体云偏好变更回调：通知发布器立即按新偏好刷新/撤销岛。 */
+    onIslandPrefsChanged: () -> Unit = {},
     /** 产物下载偏好：下载目录、进度/完成通知、图片相册偏好。 */
     downloadPrefs: DownloadPreferences = DownloadPreferences(),
     onUpdateDownloadPrefs: ((DownloadPreferences) -> DownloadPreferences) -> Unit = {},
@@ -290,6 +294,13 @@ internal fun SettingsScreen(
     onOpenDownloadDirectory: () -> Unit = {},
 ) {
     val context = LocalContext.current
+    // 流体云偏好：本地读写，IslandSource 每次快照重新读取，改动即时生效
+    var islandPrefs by remember { mutableStateOf(IslandPrefsStore.load(context)) }
+    fun updateIsland(transform: (IslandPrefs) -> IslandPrefs) {
+        islandPrefs = transform(islandPrefs)
+        IslandPrefsStore.save(context, islandPrefs)
+        onIslandPrefsChanged()
+    }
     var currentPage by remember { mutableStateOf(SettingsPage.HOME) }
     var searchQuery by remember { mutableStateOf("") }
     var pluginSearch by remember { mutableStateOf("") }
@@ -2751,6 +2762,56 @@ internal fun SettingsScreen(
                         }
                     }
 
+                    item(key = "sub-notif-island") {
+                        SettingsGroupHeader("流体云 / 灵动岛（ColorOS）")
+                        Spacer(Modifier.height(6.dp))
+                        SettingsCard {
+                            SettingSwitchRow(
+                                title = "显示运行状态胶囊",
+                                subtitle = "状态栏胶囊显示运行中会话个数或当前动作；展开查看审批、提问与今日工作统计",
+                                checked = islandPrefs.enabled,
+                                onCheckedChange = { checked -> updateIsland { it.copy(enabled = checked) } },
+                            )
+                            if (islandPrefs.enabled) {
+                                HorizontalDivider(Modifier.padding(vertical = 10.dp), color = BorderLight.copy(alpha = 0.6f))
+                                SettingSwitchRow(
+                                    title = "退出 App 后常驻上岛",
+                                    subtitle = "开启后无会话运行时退到后台也显示今日概览胶囊（关闭则空闲即收起）",
+                                    checked = islandPrefs.alwaysOn,
+                                    onCheckedChange = { checked -> updateIsland { it.copy(alwaysOn = checked) } },
+                                )
+                                HorizontalDivider(Modifier.padding(vertical = 10.dp), color = BorderLight.copy(alpha = 0.6f))
+                                SettingSwitchRow(
+                                    title = "展开显示今日概览",
+                                    subtitle = "无待审批或提问时，面板显示今日工作时长与消耗的 token",
+                                    checked = islandPrefs.showDailyStats,
+                                    onCheckedChange = { checked -> updateIsland { it.copy(showDailyStats = checked) } },
+                                )
+                                HorizontalDivider(Modifier.padding(vertical = 10.dp), color = BorderLight.copy(alpha = 0.6f))
+                                SettingSwitchRow(
+                                    title = "仅在有待办时显示",
+                                    subtitle = "开启后只上审批与提问，平时（含今日概览）不显示——与「退出后常驻」互斥，以本项为准",
+                                    checked = islandPrefs.approvalOnly,
+                                    onCheckedChange = { checked -> updateIsland { it.copy(approvalOnly = checked) } },
+                                )
+                                HorizontalDivider(Modifier.padding(vertical = 10.dp), color = BorderLight.copy(alpha = 0.6f))
+                                SettingSwitchRow(
+                                    title = "显示思考摘要",
+                                    subtitle = "默认关闭：单会话思考时胶囊只显示「思考中」，不展示思考内容",
+                                    checked = islandPrefs.showThinking,
+                                    onCheckedChange = { checked -> updateIsland { it.copy(showThinking = checked) } },
+                                )
+                                HorizontalDivider(Modifier.padding(vertical = 10.dp), color = BorderLight.copy(alpha = 0.6f))
+                                SettingSwitchRow(
+                                    title = "前台同会话也显示",
+                                    subtitle = "关闭时你正在查看的会话不在状态栏重复显示轨迹（审批与提问不受影响）",
+                                    checked = islandPrefs.inForeground,
+                                    onCheckedChange = { checked -> updateIsland { it.copy(inForeground = checked) } },
+                                )
+                            }
+                        }
+                    }
+
                     item(key = "sub-notif-behavior") {
                         SettingsGroupHeader("提醒与保活")
                         Spacer(Modifier.height(6.dp))
@@ -3646,7 +3707,7 @@ private object AvatarImageCache {
 }
 
 @Composable
-private fun AccountAvatar(
+internal fun AccountAvatar(
     avatarUrl: String?,
     displayName: String,
     signedIn: Boolean,

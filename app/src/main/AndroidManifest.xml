@@ -6,6 +6,8 @@
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_REMOTE_MESSAGING" />
+    <!-- Android 16 原生 Live Updates / ColorOS 16 流体云上岛（运行时按需授予） -->
+    <uses-permission android:name="android.permission.POST_PROMOTED_NOTIFICATIONS" />
     <!-- 扫码添加主机：相机为可选能力，无相机时可改用相册导入图片识别 -->
     <uses-permission android:name="android.permission.CAMERA" />
     <!-- 已下载 APK 点「打开」时，允许调起系统软件包安装器并走 Android 8+ 的按来源授权。 -->
@@ -41,6 +43,15 @@
 
         <service
             android:name=".notify.DshKeepAliveService"
+            android:exported="false"
+            android:foregroundServiceType="remoteMessaging" />
+        <!-- 流体云动作回调：仅本应用 PendingIntent 触发，不对外导出 -->
+        <receiver
+            android:name=".island.IslandActionBroadcastReceiver"
+            android:exported="false" />
+        <!-- 流体云岛通知宿主：START_STICKY 前台服务，进程被杀后自恢复岛 -->
+        <service
+            android:name=".island.IslandHostService"
             android:exported="false"
             android:foregroundServiceType="remoteMessaging" />
         <provider

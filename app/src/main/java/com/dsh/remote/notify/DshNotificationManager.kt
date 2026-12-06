@@ -89,6 +89,8 @@ object DshNotificationManager {
     const val CHANNEL_KEEP_ALIVE = "dsh_keep_alive"
     /** 产物下载进度与完成通知（低打扰，进度条常驻到落盘结束）。 */
     const val CHANNEL_DOWNLOAD = "dsh_download_progress"
+    /** 流体云/灵动岛状态（常驻单例，必须可显示级别，否则部分 ROM 不提升为实况）。 */
+    const val CHANNEL_ISLAND = "dsh_island"
 
     const val EXTRA_SESSION_ID = "dsh_notify_session_id"
     const val EXTRA_ENTRY_ID = "dsh_notify_entry_id"
@@ -186,7 +188,17 @@ object DshNotificationManager {
                 enableVibration(false)
                 setSound(null, null)
             }
-            nm.createNotificationChannels(listOf(interaction, alert, completed, gateway, keepAlive, download))
+            val island = NotificationChannel(
+                CHANNEL_ISLAND,
+                "流体云运行状态",
+                NotificationManager.IMPORTANCE_DEFAULT,
+            ).apply {
+                description = "会话运行状态：多任务计数、当前动作、待审批提问与今日工作统计（静默常驻）"
+                setShowBadge(false)
+                enableVibration(false)
+                setSound(null, null)
+            }
+            nm.createNotificationChannels(listOf(interaction, alert, completed, gateway, keepAlive, download, island))
         }
         channelsReady.set(true)
     }

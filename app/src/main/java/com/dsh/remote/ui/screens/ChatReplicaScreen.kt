@@ -552,6 +552,8 @@ fun ChatReplicaScreen(
                 onRandomizeBotAvatar = { botId -> actions.onRandomizeBotAvatar(botId) },
                 onDeleteBot = { actions.onDeleteBot(it) },
                 onStopBot = { actions.onStopBot(it) },
+                onArchiveBotChat = { actions.onArchiveBotChat(it) },
+                onDeleteBotChat = { actions.onDeleteBotChat(it) },
                 onRefreshBotMode = { actions.onRefreshBotMode() },
                 onInstallBotPlugin = { actions.onInstallBotPlugin() },
                 onSelectRoom = { roomId ->
@@ -581,6 +583,9 @@ fun ChatReplicaScreen(
                 accounts = state.accounts,
                 selectedAccount = state.selectedAccount,
                 hostBotAvatarPrefs = state.hostBotAvatarPrefs,
+                accountAvatarUrl = state.accountAvatarUrl,
+                accountDisplayName = state.accountDisplayName,
+                accountSignedIn = state.accountSignedIn,
                 onAccountSelect = { actions.onAccountSelect(it) },
                 onAccountEdit = { actions.onAccountEdit(it) },
                 onAccountShowQr = { actions.onAccountShowQr(it) },

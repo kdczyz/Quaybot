@@ -3,6 +3,7 @@ package com.dsh.remote.ui.qr
 import com.dsh.remote.gateway.ConnectionKind
 import com.dsh.remote.gateway.buildSshHost
 import com.dsh.remote.gateway.normalizeGatewayUrlAndToken
+import com.dsh.remote.gateway.parseConnectLink
 import com.dsh.remote.gateway.parseSshHostParts
 
 /**
@@ -27,6 +28,13 @@ data class QrPayload(
      * 这种链接只能在浏览器里由加密 shim 使用，不能当作网关启动 token 兑换。
      */
     val encrypted: Boolean = false,
+    /**
+     * 自托管 connect 链接携带的连接密码（`/__dsh/connect?password=`）。
+     * 非空时 App 应弹密码输入框（以此预填），用密码而非 token 兑换会话。
+     */
+    val connectPassword: String = "",
+    /** 是否为自托管 connect 链接。 */
+    val isConnect: Boolean = false,
 ) {
     /** 完整启动链接：网关 = URL + token，SSH = 连接串本身。 */
     val launchLink: String
@@ -93,6 +101,16 @@ fun linkOf(url: String, token: String): String {
 }
 
 private fun parseGateway(raw: String): QrPayload? {
+    // 自托管 connect 链接优先：https://TUNNEL/__dsh/connect?password=XXX
+    parseConnectLink(raw)?.let { (rootUrl, password) ->
+        return QrPayload(
+            kind = ConnectionKind.GATEWAY,
+            gatewayUrl = rootUrl,
+            token = "",
+            connectPassword = password,
+            isConnect = true,
+        )
+    }
     // 先做结构校验：`https://` 后面必须有非空 authority（host[:port]），否则视为非法
     val body = raw.substringAfter("://")
     val authority = body.substringBefore('/').substringBefore('?').substringBefore('#').trim()
@@ -124,6 +142,34 @@ private fun sshPayload(hostPart: String): QrPayload? {
     val sshHost = buildSshHost(user, host, port)
     if (sshHost.isBlank()) return null
     return QrPayload(kind = ConnectionKind.SSH, sshHost = sshHost)
+}
+
+/** 扫码重连错误类别（UI 侧据此给出中文提示）。 */
+enum class ReconnectScanError { INVALID, SSH, ENCRYPTED }
+
+/**
+ * 扫码重连回填的凭证。**刻意不含设备名**：编辑页拿到它只更新 URL / Token / 连接密码，
+ * 设备名保留用户当前正在编辑的值（结构层面杜绝扫码覆盖设备名）。
+ */
+data class ReconnectPrefill(
+    val gatewayUrl: String,
+    val launchToken: String,
+    val connectPassword: String,
+)
+
+/**
+ * 把扫码文本映射为「重连回填」。成功返回 (回填, null)，失败返回 (null, 错误类别)。
+ * 纯 Kotlin，便于 JVM 单测；SSH / 端到端加密链接一律拒绝用于网关重连。
+ */
+fun parseReconnectScan(text: String): Pair<ReconnectPrefill?, ReconnectScanError?> {
+    val payload = QrPayload.parse(text) ?: return null to ReconnectScanError.INVALID
+    if (payload.kind == ConnectionKind.SSH) return null to ReconnectScanError.SSH
+    if (payload.encrypted) return null to ReconnectScanError.ENCRYPTED
+    return ReconnectPrefill(
+        gatewayUrl = payload.gatewayUrl.trim(),
+        launchToken = payload.token.trim(),
+        connectPassword = payload.connectPassword.trim(),
+    ) to null
 }
 
 private fun fragmentKeyOf(raw: String): String =

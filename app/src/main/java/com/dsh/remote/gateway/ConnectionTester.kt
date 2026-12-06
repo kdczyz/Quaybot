@@ -129,12 +129,19 @@ class ConnectionTester {
         if (httpLeg == GatewayHttpClient.HttpLegResult.UNREACHABLE)
             return@withContext TestReport(legs, false).also { _lastReport.value = it }
 
-        val exchanged = (effectiveToken.isNotBlank() && http.exchangeTokenForCookie(cleanUrl, effectiveToken, authority)) ||
-            httpLeg == GatewayHttpClient.HttpLegResult.OK_WITH_COOKIE ||
-            (cookieJar.hasCookieFor(authority) && http.checkHealth(cleanUrl, authority))
-        legs += Leg.Step("launch token → cookie", exchanged,
+        val exchanged = when {
+            entry.connectPassword.isNotBlank() ->
+                http.exchangePasswordForCookie(cleanUrl, entry.connectPassword, authority) ||
+                    (cookieJar.hasCookieFor(authority) && http.checkHealth(cleanUrl, authority))
+            else ->
+                (effectiveToken.isNotBlank() && http.exchangeTokenForCookie(cleanUrl, effectiveToken, authority)) ||
+                    httpLeg == GatewayHttpClient.HttpLegResult.OK_WITH_COOKIE ||
+                    (cookieJar.hasCookieFor(authority) && http.checkHealth(cleanUrl, authority))
+        }
+        legs += Leg.Step("凭证 → cookie", exchanged,
             when {
                 exchanged -> "已持有或成功兑换 dsh-auth cookie"
+                entry.connectPassword.isNotBlank() -> "连接密码错误或网关暂不可用"
                 effectiveToken.isBlank() -> "未提供 token（输入启动 token 或完整启动 URL）"
                 else -> "token 被拒（过期 = 网关重启过，重新获取启动 URL）"
             })

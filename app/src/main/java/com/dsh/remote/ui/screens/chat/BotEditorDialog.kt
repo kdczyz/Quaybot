@@ -23,10 +23,12 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Archive
 import androidx.compose.material.icons.filled.Casino
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.DeleteForever
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Face
 import androidx.compose.material.icons.filled.Stop
@@ -562,9 +564,13 @@ internal fun BotActionCardDialog(
     onRandomizeAvatar: () -> Unit = {},
     onStop: () -> Unit,
     onCopySessionId: () -> Unit,
+    onArchiveChat: () -> Unit = {},
+    onDeleteChat: () -> Unit = {},
     onDelete: () -> Unit,
 ) {
     var confirmingDelete by remember { mutableStateOf(false) }
+    // 聊天内容的归档/删除 confirmation，独立于「删除 BOT」。
+    var chatAction by remember { mutableStateOf<String?>(null) } // "archive" | "delete"
 
     Dialog(onDismissRequest = onDismiss) {
         Surface(
@@ -621,22 +627,64 @@ internal fun BotActionCardDialog(
                 HorizontalDivider(color = BorderLight.copy(alpha = 0.5f))
                 Spacer(Modifier.height(6.dp))
 
-                if (confirmingDelete) {
-                    Text(
-                        text = "确认删除 BOT「${bot.name}」？其目录与虚拟屏幕将被清理。",
-                        fontSize = 13.sp,
-                        color = Color(0xFFEF4444),
-                        modifier = Modifier.padding(vertical = 8.dp),
-                    )
-                    Row(
-                        horizontalArrangement = Arrangement.End,
-                        modifier = Modifier.fillMaxWidth(),
-                    ) {
-                        TextButton(onClick = { confirmingDelete = false }) {
-                            Text("取消", color = TextGray)
+                if (chatAction != null || confirmingDelete) {
+                    when {
+                        chatAction == "archive" -> {
+                            Text(
+                                text = "归档「${bot.name}」的聊天内容？历史会保存到宿主的归档记录，可随时追溯；BOT 的记忆与技能保留。",
+                                fontSize = 13.sp,
+                                color = TextWhite,
+                                modifier = Modifier.padding(vertical = 8.dp),
+                            )
+                            Row(
+                                horizontalArrangement = Arrangement.End,
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                TextButton(onClick = { chatAction = null }) {
+                                    Text("取消", color = TextGray)
+                                }
+                                TextButton(onClick = onArchiveChat) {
+                                    Text("确认归档", color = LinkBlue, fontWeight = FontWeight.SemiBold)
+                                }
+                            }
                         }
-                        TextButton(onClick = onDelete) {
-                            Text("确认删除", color = Color(0xFFEF4444), fontWeight = FontWeight.SemiBold)
+                        chatAction == "delete" -> {
+                            Text(
+                                text = "永久删除「${bot.name}」的聊天内容？此操作不可恢复；BOT 的记忆与技能保留。",
+                                fontSize = 13.sp,
+                                color = Color(0xFFEF4444),
+                                modifier = Modifier.padding(vertical = 8.dp),
+                            )
+                            Row(
+                                horizontalArrangement = Arrangement.End,
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                TextButton(onClick = { chatAction = null }) {
+                                    Text("取消", color = TextGray)
+                                }
+                                TextButton(onClick = onDeleteChat) {
+                                    Text("确认删除", color = Color(0xFFEF4444), fontWeight = FontWeight.SemiBold)
+                                }
+                            }
+                        }
+                        else -> {
+                            Text(
+                                text = "确认删除 BOT「${bot.name}」？其目录与虚拟屏幕将被清理。",
+                                fontSize = 13.sp,
+                                color = Color(0xFFEF4444),
+                                modifier = Modifier.padding(vertical = 8.dp),
+                            )
+                            Row(
+                                horizontalArrangement = Arrangement.End,
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                TextButton(onClick = { confirmingDelete = false }) {
+                                    Text("取消", color = TextGray)
+                                }
+                                TextButton(onClick = onDelete) {
+                                    Text("确认删除", color = Color(0xFFEF4444), fontWeight = FontWeight.SemiBold)
+                                }
+                            }
                         }
                     }
                 } else {
@@ -670,6 +718,17 @@ internal fun BotActionCardDialog(
                             onClick = onCopySessionId,
                         )
                     }
+                    ActionCardItem(
+                        icon = Icons.Filled.Archive,
+                        label = "归档聊天内容（保留记忆）",
+                        onClick = { chatAction = "archive" },
+                    )
+                    ActionCardItem(
+                        icon = Icons.Filled.DeleteForever,
+                        label = "删除聊天内容（保留记忆）",
+                        tint = Color(0xFFF59E0B),
+                        onClick = { chatAction = "delete" },
+                    )
                     ActionCardItem(
                         icon = Icons.Filled.Delete,
                         label = "删除 BOT",

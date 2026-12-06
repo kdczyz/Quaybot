@@ -1,5 +1,6 @@
 package com.dsh.remote.gateway
 
+import com.dsh.remote.island.ActivityTrace
 import com.dsh.remote.net.AccountCallbackRelay
 import com.dsh.remote.net.DshMux
 import com.dsh.remote.net.DshRpc
@@ -546,6 +547,22 @@ class LiveSession(
     }
 
     /**
+     * BOT 模式专用：HTTP dispatch（bot.dispatch）不经过 [prompt] 的乐观层，
+     * 消息要等异步 follow 回灌才显示；归档/删除后 live 还挂在旧 session 时会更慢。
+     * 发送前先插一条本地 User 气泡，立即可见；follow 回灌真实 user/message 时
+     * 由 [confirmOptimistic] 按内容配对自动撤下，不会重复。
+     *
+     * @return 回滚句柄：dispatch 失败时调用，撤下乐观气泡。
+     */
+    fun showBotOptimistic(text: String, images: Int = 0, files: Int = 0): () -> Unit {
+        val localKey = "opt-bot-${UUID.randomUUID()}"
+        val o = Optimistic(localKey, text, images, files)
+        optimistic.add(o)
+        emitItemsChanged(force = true)
+        return { optimistic.remove(o); emitItemsChanged(force = true) }
+    }
+
+    /**
      * snapshot 首帧回灌（重连/resync/切会话）时，按真实 user 行的 rpcId 批量清理乐观项。
      * 卡顿场景下 follow 断开后 user 事件随 snapshot 一次性重放，走不到增量分支的
      * confirmOptimistic，若不清理，乐观气泡会与真实行叠加成“连发两条”。
@@ -862,6 +879,25 @@ class LiveSession(
     private val _turnStartTimeFlow = MutableStateFlow<Long?>(null)
     val turnStartTimeFlow: StateFlow<Long?> = _turnStartTimeFlow
 
+    // ── 流体云/灵动岛：当前会话最新一步动作 + 各会话运行起点 ──────────────────
+    private val _activityFlow = MutableStateFlow<ActivityTrace?>(null)
+    val activityFlow: StateFlow<ActivityTrace?> = _activityFlow
+
+    /** 每个会话本轮运行的起点（wall clock），多会话计时锚点。 */
+    private val runningSinceBySession = java.util.concurrent.ConcurrentHashMap<String, Long>()
+
+    fun runningSinceSnapshot(): Map<String, Long> = runningSinceBySession.toMap()
+
+    /** 由 IslandSource 上报：会话 running 翻转时维护运行起点锚点。 */
+    fun noteRunningForIsland(sid: String, running: Boolean) {
+        val now = System.currentTimeMillis()
+        if (running) {
+            runningSinceBySession.putIfAbsent(sid, now)
+        } else {
+            runningSinceBySession.remove(sid)
+        }
+    }
+
     /** 实时工具越权审批请求（来自 `$events` waterfall `approval/request`）。 */
     data class PendingApproval(
         val eventId: String,
@@ -906,6 +942,37 @@ class LiveSession(
      * 收到 ask_user_question / propose_action 的 tool/call：
      * 立即构建卡片并入流（投影不含阻塞版调用，这是唯一来源）。
      */
+    // ── 流体云：从工具事件更新当前会话最新动作 ──────────────────────────────
+    private fun updateIslandActivity(e: ChatTranscript.Event) {
+        val sid = sessionId.ifBlank { return }
+        when (e.type) {
+            "tool/call" -> {
+                val name = e.data.str("name") ?: return
+                val kind = com.dsh.remote.ui.screens.chat.DshChatModel.classifyActivity(name)
+                val detail = com.dsh.remote.island.IslandText.detailOf(kind, e.data.str("arguments"), name)
+                _activityFlow.value = ActivityTrace(
+                    sid = sid, kind = kind,
+                    label = com.dsh.remote.island.IslandText.capsuleLabel(kind),
+                    detail = detail, updatedAt = System.currentTimeMillis(),
+                )
+            }
+            "turn/start" -> {
+                runningSinceBySession.putIfAbsent(sid, System.currentTimeMillis())
+                _activityFlow.value = ActivityTrace(
+                    sid = sid, kind = com.dsh.remote.ui.screens.chat.DshChatModel.ActivityKind.THINKING,
+                    label = com.dsh.remote.island.IslandText.capsuleLabel(
+                        com.dsh.remote.ui.screens.chat.DshChatModel.ActivityKind.THINKING
+                    ),
+                    detail = "", updatedAt = System.currentTimeMillis(),
+                )
+            }
+            "turn/end" -> {
+                runningSinceBySession.remove(sid)
+                _activityFlow.value = null
+            }
+        }
+    }
+
     private fun onCardToolCall(e: ChatTranscript.Event) {
         val callId = e.data.str("callId") ?: e.data.str("id") ?: return
         val name = e.data.str("name") ?: return
@@ -1498,6 +1565,8 @@ class LiveSession(
             val turns = values.obj("sessionStats").int("turns") ?: if (outTokens > 0L || (!blank && asOfSeq > 4)) 1 else 0
             val updatedAt = it0.long("updatedAt") ?: 0L
             val wasRunning = sid in previousRunningSessionIds
+            // 流体云：会话列表刷新时同步运行锚点
+            noteRunningForIsland(sid, running)
             if (running) {
                 previousRunningSessionIds.add(sid)
                 unreadCompletedSessionIds.remove(sid)
@@ -1613,6 +1682,8 @@ class LiveSession(
                                 val sid = args?.getOrNull(0)?.let { runCatching { it.jsonPrimitive.content }.getOrNull() }
                                 val isRun = args?.getOrNull(1)?.let { runCatching { it.jsonPrimitive.content == "true" }.getOrNull() }
                                 if (sid != null && isRun != null) {
+                                    // 流体云：任一会话 running 翻转都维护锚点（含后台会话）
+                                    noteRunningForIsland(sid, isRun)
                                     if (isRun) {
                                         previousRunningSessionIds.add(sid)
                                         unreadCompletedSessionIds.remove(sid)
@@ -5738,6 +5809,10 @@ class LiveSession(
                     data = ev["data"] as? JsonObject ?: JsonObject(emptyMap()),
                 )
                 transcript.applyEvent(e)
+                // 流体云：维护当前会话最新动作与运行锚点（仅关心工具/回合事件）
+                if (e.type == "tool/call" || e.type == "turn/start" || e.type == "turn/end") {
+                    updateIslandActivity(e)
+                }
                 // 运行命令列表只受工具/回合事件影响；普通文本与思考 delta 不扫描历史。
                 if (e.type == "tool/call" || e.type == "tool/result" ||
                     e.type == "turn/start" || e.type == "turn/end"

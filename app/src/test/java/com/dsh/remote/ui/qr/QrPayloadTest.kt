@@ -158,4 +158,70 @@ class QrPayloadTest {
         assertFalse(payload!!.encrypted)
     }
 
+    @Test
+    fun `connect link is detected with password and clean root url`() {
+        val payload = requirePayload("https://abc-def-ghi.trycloudflare.com/__dsh/connect?password=s3cret%20pass")
+        assertEquals(ConnectionKind.GATEWAY, payload.kind)
+        assertTrue(payload.isConnect)
+        assertEquals("https://abc-def-ghi.trycloudflare.com", payload.gatewayUrl)
+        assertEquals("s3cret pass", payload.connectPassword)
+        assertEquals("", payload.token)
+        assertFalse(payload.encrypted)
+    }
+
+    @Test
+    fun `connect link without password still detected`() {
+        val payload = requirePayload("https://TUNNEL.example.com/__dsh/connect")
+        assertTrue(payload.isConnect)
+        assertEquals("https://TUNNEL.example.com", payload.gatewayUrl)
+        assertEquals("", payload.connectPassword)
+    }
+
+    @Test
+    fun `normal gateway link is not connect`() {
+        val payload = requirePayload("https://gw.example.com/?token=abc")
+        assertFalse(payload.isConnect)
+        assertEquals("", payload.connectPassword)
+    }
+
+    // --- 扫码重连：只回填凭证，结构上不含设备名 ---
+
+    @Test
+    fun `reconnect scan of token link updates url and token only`() {
+        val (prefill, error) = parseReconnectScan("https://gw.example.com:8443/?token=newtok")
+        assertNull(error)
+        assertNotNull(prefill)
+        assertEquals("https://gw.example.com:8443", prefill!!.gatewayUrl)
+        assertEquals("newtok", prefill.launchToken)
+        assertEquals("", prefill.connectPassword)
+        // 回填结构里没有任何 name 字段 —— 设备名不可能被扫码覆盖
+        assertFalse(ReconnectPrefill::class.java.declaredFields.any { it.name.contains("name", ignoreCase = true) })
+    }
+
+    @Test
+    fun `reconnect scan of connect link carries password`() {
+        val (prefill, error) = parseReconnectScan("https://tunnel.example.com/__dsh/connect?password=p%40ss")
+        assertNull(error)
+        assertNotNull(prefill)
+        assertEquals("https://tunnel.example.com", prefill!!.gatewayUrl)
+        assertEquals("p@ss", prefill.connectPassword)
+        assertEquals("", prefill.launchToken)
+    }
+
+    @Test
+    fun `reconnect scan rejects ssh encrypted and garbage`() {
+        assertEquals(ReconnectScanError.SSH, parseReconnectScan("ubuntu@10.0.0.5:2222").second)
+        assertEquals(ReconnectScanError.ENCRYPTED, parseReconnectScan("https://gw.example.com/#k=abc").second)
+        assertEquals(ReconnectScanError.INVALID, parseReconnectScan("hello world").second)
+        assertEquals(ReconnectScanError.INVALID, parseReconnectScan("").second)
+    }
+
+    @Test
+    fun `reconnect scan tolerates whitespace and keeps other query`() {
+        val (prefill, error) = parseReconnectScan("\n http://10.0.0.8/dsh/?foo=1&token=t9 \n")
+        assertNull(error)
+        assertEquals("http://10.0.0.8/dsh?foo=1", prefill!!.gatewayUrl)
+        assertEquals("t9", prefill.launchToken)
+    }
+
 }

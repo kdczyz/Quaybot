@@ -38,6 +38,10 @@ import com.dsh.remote.gateway.GatewayRegistry
 import com.dsh.remote.gateway.LiveSession
 import com.dsh.remote.gateway.gatewayAuthority
 import com.dsh.remote.gateway.normalizeGatewayUrlAndToken
+import com.dsh.remote.island.DailyUsageTracker
+import com.dsh.remote.island.IslandActionReceiver
+import com.dsh.remote.island.IslandPublisher
+import com.dsh.remote.island.IslandSource
 import com.dsh.remote.net.GatewayHttpClient
 import com.dsh.remote.net.MemoryCookieJar
 import com.dsh.remote.notify.DshKeepAliveService
@@ -103,10 +107,20 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
     private var sessionTrackJob: Job? = null
     @Volatile private var pendingNotificationSessionId: String? = null
 
+    // ── 流体云/灵动岛 ──────────────────────────────────────────────
+    private var islandPublisher: IslandPublisher? = null
+    private var islandCollectJob: Job? = null
+
     init {
         DshNotificationManager.ensureChannels(app)
         // 上次进程被杀时可能留下常驻的下载进度通知，启动时清理
         DshNotificationManager.clearStaleDownloads(app)
+        // 恢复今日统计（含进程被杀时未结算的运行区间）
+        runCatching { DailyUsageTracker.onAppStart(app, System.currentTimeMillis()) }
+        // 岛动作回调注入：live 提供者 / 打开会话 / 划掉冷却
+        IslandActionReceiver.liveProvider = { activeLive }
+        IslandActionReceiver.openSession = { sid -> if (sid.isNotBlank()) openHistorical(sid) }
+        IslandActionReceiver.onDismiss = { islandPublisher?.onDismissed() }
     }
 
     fun refreshNotificationPermission() {
@@ -175,6 +189,75 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
                 }
             }
         }
+    }
+
+    /** 流体云：随 activeLive 建立岛发布器，订阅运行/审批/卡片/动作变化决定何时刷新。 */
+    private fun bindIsland(live: LiveSession, hostName: String) {
+        islandPublisher?.stop()
+        islandCollectJob?.cancel()
+        val app = getApplication<Application>()
+        val source = IslandSource(app, viewModelScope, live)
+        source.activeSid = live.sessionId
+        source.appForeground = DshNotificationManager.isAppInForeground
+        source.deviceName = hostName
+        val publisher = IslandPublisher(app, viewModelScope, source)
+        islandPublisher = publisher
+
+        // 运行 / 审批 / 卡片 / token / 当前会话 id 变化 → 决定穿透或合并刷新
+        islandCollectJob = viewModelScope.launch(Dispatchers.IO) {
+            launch {
+                var first = true
+                live.runningFlow.collect {
+                    if (first) { first = false; return@collect }
+                    publisher.flushNow()
+                }
+            }
+            launch {
+                live.approvalsFlow.collect { publisher.flushNow() }
+            }
+            launch {
+                live.cardsFlow.collect { publisher.flushNow() }
+            }
+            launch {
+                // 任务计划（todos 投影）变化 → 更新展开态计划进度
+                live.todosFlow.collect { publisher.scheduleMerge() }
+            }
+            launch {
+                live.activityFlow.collect { publisher.scheduleMerge() }
+            }
+            launch {
+                live.sessionIdFlow.collect { sid ->
+                    source.activeSid = sid
+                    publisher.scheduleMerge()
+                }
+            }
+            launch {
+                // sessionsFlow 变化：多任务计数 / today
+                var first = true
+                live.sessionsFlow.collect {
+                    if (first) { first = false; return@collect }
+                    publisher.scheduleMerge()
+                }
+            }
+            launch {
+                // 连接状态变化 → 静止态胶囊/面板的"在线/离线"实时更新。
+                // status 以 "ready" 开头表示网关就绪（在线），其余（connecting/重连/离线/超时）为离线。
+                live.status.collect { status ->
+                    val online = status.startsWith("ready", ignoreCase = true)
+                    publisher.setDevice(_lastEntry?.name.orEmpty(), online)
+                }
+            }
+        }
+        // 初始在线状态以当前 status 为准，而非恒定 true
+        publisher.setDevice(
+            hostName,
+            live.status.value.startsWith("ready", ignoreCase = true),
+        )
+        publisher.start()
+    }
+
+    fun refreshIslandNow() {
+        islandPublisher?.flushNow()
     }
 
     fun updateLanBridgeEnabled(enabled: Boolean) {
@@ -324,7 +407,12 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
         return entry
     }
 
-    fun addGateway(name: String, url: String, launchToken: String): GatewayEntry {
+    fun addGateway(
+        name: String,
+        url: String,
+        launchToken: String,
+        connectPassword: String = "",
+    ): GatewayEntry {
         val (cleanUrl, cleanToken) = normalizeGatewayUrlAndToken(url, launchToken)
         val entry = GatewayEntry(
             id = UUID.randomUUID().toString(),
@@ -332,6 +420,7 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
             name = name.trim().ifBlank { cleanUrl },
             url = cleanUrl,
             launchToken = cleanToken,
+            connectPassword = connectPassword,
         )
         upsert(entry)
         if (activeLive == null) connectAndChat(entry, freshSession = startupSessionMode == "new")
@@ -488,14 +577,22 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
                         if (cookieJar.hasCookieFor(authority) && http.checkHealth(cleanUrl, authority)) {
                             authed = true
                         }
-                        // 2) 若尚无 cookie 或旧 cookie 校验未通过，使用保存的 launchToken 兑换新 cookie
-                        if (!authed && effectiveToken.isNotBlank()) {
+                        // 2a) 自托管模式：用连接密码换会话（服务端用实时 launch token，网关重启无感）
+                        if (!authed && currentEntry.connectPassword.isNotBlank()) {
+                            cookieJar.clear()
+                            authed = http.exchangePasswordForCookie(cleanUrl, currentEntry.connectPassword, authority)
+                            if (!authed) {
+                                actionMessage = "连接密码错误或网关暂不可用"
+                            }
+                        }
+                        // 2b) 若尚无 cookie 或旧 cookie 校验未通过，使用保存的 launchToken 兑换新 cookie
+                        if (!authed && currentEntry.connectPassword.isBlank() && effectiveToken.isNotBlank()) {
                             cookieJar.clear()
                             authed = http.exchangeTokenForCookie(cleanUrl, effectiveToken, authority)
                         }
                         if (!authed) {
                             showErrorBanner("连接失败，点击重试")
-                            actionMessage = "凭证兑换失败（过期请更新启动 token）"
+                            if (actionMessage.isNullOrBlank()) actionMessage = "凭证兑换失败（过期请更新启动 token 或连接密码）"
                             return@launch
                         }
                         val exportedCookies = cookieJar.exportJson()
@@ -587,8 +684,15 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
                                 if (cookieJar.hasCookieFor(auth) && http.checkHealth(u, auth)) {
                                     return@refreshLink true
                                 }
-                                if (tok.isNotBlank()) {
-                                    cookieJar.clear()
+                                cookieJar.clear()
+                                // 自托管模式：用连接密码重连（网关重启后 launch token 变化无感）
+                                if (latest.connectPassword.isNotBlank()) {
+                                    if (http.exchangePasswordForCookie(u, latest.connectPassword, auth)) {
+                                        val exported = cookieJar.exportJson()
+                                        if (exported.isNotBlank()) update(latest.copy(url = u, authCookieJson = exported))
+                                        return@refreshLink true
+                                    }
+                                } else if (tok.isNotBlank()) {
                                     if (http.exchangeTokenForCookie(u, tok, auth)) {
                                         val exported = cookieJar.exportJson()
                                         val isSecretToken = tok.startsWith("secret_")
@@ -600,7 +704,7 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
                                         return@refreshLink true
                                     }
                                 }
-                                connectingStatus = "会话凭证已失效，请重新获取 token"
+                                connectingStatus = if (latest.connectPassword.isNotBlank()) "连接密码已失效，请重新输入" else "会话凭证已失效，请重新获取 token"
                                 false
                             }
                         }
@@ -624,6 +728,7 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
                 }
                 activeLive = live
                 bindLiveNotifications(live, entry.name)
+                bindIsland(live, entry.name)
                 prefs.edit().putString("lastEntryId", entry.id).apply()
                 _lastEntry = entry
                 showPicker = false
@@ -907,6 +1012,10 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
         notificationCollectJob = null
         sessionTrackJob?.cancel()
         sessionTrackJob = null
+        islandCollectJob?.cancel()
+        islandCollectJob = null
+        islandPublisher?.stop()
+        islandPublisher = null
         DshNotificationManager.activeSessionId = ""
         DshKeepAliveService.stop(getApplication())
         prev?.close()
@@ -986,6 +1095,7 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
     fun onAppResumed() {
         val app = getApplication<Application>()
         DshNotificationManager.isAppInForeground = true
+        islandPublisher?.setForeground(true, activeLive?.sessionId.orEmpty())
         refreshNotificationPermission()
         DshKeepAliveService.stop(app)
         val live = activeLive ?: return
@@ -1005,6 +1115,11 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
     fun onAppBackgrounded() {
         val app = getApplication<Application>()
         DshNotificationManager.isAppInForeground = false
+        islandPublisher?.setForeground(false, activeLive?.sessionId.orEmpty())
+        islandPublisher?.setDevice(
+            _lastEntry?.name.orEmpty(),
+            online = activeLive?.status?.value?.startsWith("ready", ignoreCase = true) == true,
+        )
         val live = activeLive ?: return
         val runningCount = live.sessionsFlow.value.count { it.running }
             .coerceAtLeast(if (live.runningFlow.value) 1 else 0)
@@ -2403,6 +2518,10 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
         stopSettingsSync()
         notificationCollectJob?.cancel()
         sessionTrackJob?.cancel()
+        islandCollectJob?.cancel()
+        // 退出 App：保留岛（前台服务常驻），仅停止内存收集
+        islandPublisher?.detach()
+        islandPublisher = null
         DshKeepAliveService.stop(getApplication())
         super.onCleared()
     }
@@ -3457,9 +3576,16 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
                         botModeError = if (snap.supported) null else snap.error
                         val roomStillExists = activeRoomId != null && snap.rooms.any { it.id == activeRoomId }
                         if (!roomStillExists) {
+                            val roomJustClosed = activeRoomId != null
                             if (activeRoomId != null) activeRoomId = null
-                            if (activeBotId == null || snap.visibleBots.none { it.id == activeBotId }) {
-                                val savedBotId = activeLive?.let { prefs.getString("lastBotId_${it.entryId}", null) }
+                            val savedBotId = activeLive?.let { prefs.getString("lastBotId_${it.entryId}", null) }
+                            // 归档/删除后该 BOT 仍在列表里，但 sessionId 被清空后由 Host 惰性换新。
+                            // 只要当前 BOT 的 sessionId 与 live 流绑定的不一致，就重新挂到新会话，
+                            // 否则用户发的消息会写进新 Session、而 UI 还盯着旧流 → 只有等输出才显示。
+                            val active = snap.visibleBots.firstOrNull { it.id == activeBotId }
+                            if (active != null && active.sessionId.isNotBlank() && activeLive?.sessionId != active.sessionId) {
+                                openBotSession(active)
+                            } else if (activeBotId == null || snap.visibleBots.none { it.id == activeBotId } || roomJustClosed) {
                                 val chosen = snap.visibleBots.firstOrNull { it.id == savedBotId }
                                     ?: snap.visibleBots.firstOrNull()
                                 if (chosen != null) {
@@ -4069,7 +4195,7 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    private fun openBotSession(bot: BotModeModels.BotInfo) {
+    private fun openBotSession(bot: BotModeModels.BotInfo, clearOptimistic: Boolean = true) {
         val live = activeLive ?: return
         val sid = bot.sessionId
         if (sid.isBlank()) return
@@ -4078,7 +4204,7 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch(Dispatchers.IO) {
             try {
                 val ok = withTimeoutOrNull(45_000) {
-                    live.openSession(sid, onLocalReady = {
+                    live.openSession(sid, clearOptimistic = clearOptimistic, onLocalReady = {
                         if (gen == switchGeneration) switchingSessionId = null
                     })
                 } ?: false
@@ -4161,6 +4287,63 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
                 }
             }
         }
+    }
+
+    /** 归档指定 BOT 的聊天内容：History 存到宿主 archives/，BOT 记忆与技能保留。 */
+    fun archiveBotChat(botId: String, chatId: String = "primary") {
+        val client = botClient() ?: return
+        viewModelScope.launch(Dispatchers.IO) {
+            client.archiveChat(botId, chatId).onSuccess { res ->
+                withContext(Dispatchers.Main) {
+                    applyBotModeSnapshot(res.state)
+                    actionMessage = "聊天内容已归档（记忆保留）"
+                    actionUndo = null
+                    if (activeBotId == botId) reopenActiveBotSession(res.state)
+                }
+            }.onFailure { err ->
+                withContext(Dispatchers.Main) {
+                    actionMessage = "归档失败：${err.message ?: "未知错误"}"
+                    actionUndo = null
+                }
+            }
+        }
+    }
+
+    /** 删除指定 BOT 的聊天内容：不可恢复，但 BOT 记忆与技能保留。 */
+    fun deleteBotChat(botId: String, chatId: String = "primary") {
+        val client = botClient() ?: return
+        viewModelScope.launch(Dispatchers.IO) {
+            client.deleteChat(botId, chatId).onSuccess { res ->
+                withContext(Dispatchers.Main) {
+                    applyBotModeSnapshot(res.state)
+                    actionMessage = "聊天内容已删除（记忆保留）"
+                    actionUndo = null
+                    if (activeBotId == botId) reopenActiveBotSession(res.state)
+                }
+            }.onFailure { err ->
+                withContext(Dispatchers.Main) {
+                    actionMessage = "删除聊天内容失败：${err.message ?: "未知错误"}"
+                    actionUndo = null
+                }
+            }
+        }
+    }
+
+    /**
+     * 清空聊天后该 BOT 的 sessionId 被置空，下一次发言会换一个全新空 Session。
+     * 先取消当前 live 会话避免旧流残留，再从最新快照重开（若已有新 sessionId）。
+     */
+    private fun reopenActiveBotSession(snap: BotModeModels.BotModeSnapshot) {
+        val live = activeLive
+        val fresh = snap.bots.firstOrNull { it.id == activeBotId } ?: return
+        if (fresh.sessionId.isBlank()) {
+            // 会话尚未创建：取消旧流，等下一次发言时由 Host 惰性创建。
+            if (live != null) {
+                viewModelScope.launch(Dispatchers.IO) { runCatching { live.cancel() } }
+            }
+            return
+        }
+        openBotSession(fresh)
     }
 
     fun sendBotMessage(
@@ -4275,6 +4458,10 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
             actionUndo = null
         }
         clearPendingAttachments()
+        // BOT 模式走 HTTP dispatch（不经过 LiveSession.prompt 的乐观层），消息气泡要靠
+        // follow 回灌才出现；归档/删除后的新会话因 live 暂未挂对，回灌更慢。
+        // 这里先插一条乐观 User 气泡，发送瞬间可见；失败回滚、成功由 follow 自动清除。
+        val rollbackOptimistic = live.showBotOptimistic(trimmed, images.size, files.size)
         viewModelScope.launch(Dispatchers.IO) {
             try {
                 if (bot.sessionId.isNotBlank() && live.sessionId != bot.sessionId) {
@@ -4289,8 +4476,38 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
                 withContext(Dispatchers.Main) {
                     applyBotModeSnapshot(res.state)
                 }
+                // 归档/删除后 bot.sessionId 为空：本次 dispatch 让 Host 惰性创建了新 Session，
+                // 但 dispatch 是 fire-and-forget（result 不含 sessionId），且新 Session 由异步
+                // 队列创建，返回瞬间 state 里可能仍是空。短重试拉 state，把 live 流挂到新
+                // Session，用户消息与回复才能实时回灌，而不是等输出完成才显示。
+                if (bot.sessionId.isBlank()) {
+                    var attached = false
+                    for (attempt in 0 until 12) {
+                        if (!isActive) break
+                        val fresh = client.fetchState().getOrNull()
+                        val newBot = fresh?.bots?.firstOrNull { it.id == bot.id }
+                        if (newBot != null && newBot.sessionId.isNotBlank()) {
+                            withContext(Dispatchers.Main) {
+                                applyBotModeSnapshot(fresh)
+                                // 新会话首帧 snapshot 会回灌这条 user/message；保留乐观气泡，
+                                // 让 follow 按内容配对清除，避免切换瞬间气泡闪掉。
+                                if (activeBotId == bot.id) openBotSession(newBot, clearOptimistic = false)
+                            }
+                            attached = true
+                            break
+                        }
+                        kotlinx.coroutines.delay(250)
+                    }
+                    if (!attached) {
+                        withContext(Dispatchers.Main) {
+                            actionMessage = "正在为 ${bot.name} 创建新会话，请稍候"
+                            actionUndo = null
+                        }
+                    }
+                }
             } catch (e: Exception) {
                 withContext(Dispatchers.Main) {
+                    rollbackOptimistic()
                     actionMessage = "发送给 ${bot.name} 失败：${e.message ?: "未知错误"}"
                     actionUndo = null
                 }

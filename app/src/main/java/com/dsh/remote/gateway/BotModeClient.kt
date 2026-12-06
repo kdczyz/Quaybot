@@ -468,6 +468,94 @@ class BotModeClient(private val rpc: DshRpc) {
     suspend fun stopBot(botId: String): Result<BotModeModels.BotCommandResult> =
         command("bot.stop", buildJsonObject { put("botId", botId) })
 
+    // ---- 会话内容归档 / 删除（记忆保留） ----------------------------------
+    // 对接 dsh-quay-bot 的 chat.* 命令，聊天记录与 Bot 记忆完全分离。
+
+    /** 列出某 BOT 的会话槽位与归档记录。旧版插件返回 404 时回落到空列表。 */
+    suspend fun fetchChats(botId: String): Result<BotModeModels.BotChatsInfo> = runCatching {
+        val qBot = java.net.URLEncoder.encode(botId, "UTF-8")
+        val res = rpc.httpCall(
+            method = "GET",
+            path = "/botmode/api/chats?botId=$qBot",
+            accept = "application/json",
+            timeoutMs = 15_000,
+        )
+        val text = res.bodyString()
+        if (res.code == 404) {
+            return@runCatching BotModeModels.BotChatsInfo(botId = botId)
+        }
+        if (!res.isSuccessful) {
+            throw IllegalStateException(extractApiError(text) ?: "读取会话列表失败 (${res.code})")
+        }
+        val root = json.parseToJsonElement(text).jsonObject
+        if (root["ok"]?.jsonPrimitive?.booleanOrNull != true) {
+            throw IllegalStateException(root.str("error") ?: "会话接口返回异常")
+        }
+        val chats = (root["chats"] as? kotlinx.serialization.json.JsonArray).orEmpty()
+            .mapNotNull { it as? JsonObject }.map(::parseChatSlot)
+        val archives = (root["archives"] as? kotlinx.serialization.json.JsonArray).orEmpty()
+            .mapNotNull { it as? JsonObject }.map(::parseChatArchive)
+        BotModeModels.BotChatsInfo(
+            botId = root.str("botId") ?: botId,
+            chats = chats,
+            archives = archives,
+        )
+    }
+
+    private fun parseChatSlot(o: JsonObject) = BotModeModels.ChatSlot(
+        id = o.str("id") ?: "",
+        kind = o.str("kind") ?: "primary",
+        title = o.str("title") ?: "",
+        sessionId = o.str("sessionId") ?: "",
+        createdAt = o.str("createdAt") ?: "",
+        updatedAt = o.str("updatedAt") ?: "",
+        archived = o.boolAny("archived") == true,
+    )
+
+    private fun parseChatArchive(o: JsonObject) = BotModeModels.ChatArchive(
+        kind = o.str("kind") ?: "archive",
+        botId = o.str("botId") ?: "",
+        chatId = o.str("chatId") ?: "",
+        sessionId = o.str("sessionId") ?: "",
+        title = o.str("title") ?: "",
+        archivedAt = o.str("archivedAt") ?: "",
+        deletedAt = o.str("deletedAt") ?: "",
+        stamp = o.str("stamp") ?: "",
+        count = o.intAny("count") ?: 0,
+    )
+
+    /** 归档某会话的聊天内容（History 保存在宿主 archives/，记忆保留）。 */
+    suspend fun archiveChat(botId: String, chatId: String = "primary"): Result<BotModeModels.BotCommandResult> =
+        command("chat.archive", buildJsonObject {
+            put("botId", botId)
+            put("chatId", chatId)
+        })
+
+    /** 删除某会话的聊天内容（记忆保留）。 */
+    suspend fun deleteChat(botId: String, chatId: String = "primary"): Result<BotModeModels.BotCommandResult> =
+        command("chat.delete", buildJsonObject {
+            put("botId", botId)
+            put("chatId", chatId)
+        })
+
+    /** 新建该 BOT 的子会话。 */
+    suspend fun createChat(botId: String, title: String = ""): Result<BotModeModels.BotCommandResult> =
+        command("chat.create", buildJsonObject {
+            put("botId", botId)
+            put("title", title)
+        })
+
+    /** 删除一条归档 / 删除记录。 */
+    suspend fun deleteChatArchive(
+        botId: String,
+        chatId: String,
+        stamp: String,
+    ): Result<BotModeModels.BotCommandResult> = command("chat.archive.delete", buildJsonObject {
+        put("botId", botId)
+        put("chatId", chatId)
+        put("stamp", stamp)
+    })
+
     suspend fun saveRoom(
         roomId: String? = null,
         draft: BotModeModels.BotRoomDraft,

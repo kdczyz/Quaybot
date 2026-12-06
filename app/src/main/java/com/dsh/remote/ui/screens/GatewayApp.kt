@@ -56,6 +56,7 @@ import com.dsh.remote.gateway.normalizeGatewayUrlAndToken
 import com.dsh.remote.gateway.parseSshHostParts
 import com.dsh.remote.ui.GatewayViewModel
 import com.dsh.remote.ui.qr.QrPayload
+import com.dsh.remote.ui.qr.ReconnectScanError
 import com.dsh.remote.ui.qr.QrScannerDialog
 import com.dsh.remote.ui.screens.chat.BgBlack
 import com.dsh.remote.ui.screens.chat.BorderLight
@@ -210,6 +211,14 @@ fun GatewayApp(vm: GatewayViewModel = viewModel()) {
                         "无法识别该二维码内容，请确认是网关链接或 SSH 串",
                         android.widget.Toast.LENGTH_SHORT,
                     ).show()
+                } else if (payload.isConnect) {
+                    // 自托管 connect 链接：带入地址与预填密码，打开表单让用户输入/确认密码
+                    addPrefill = AddDevicePrefill(
+                        kind = payload.kind,
+                        gatewayUrl = payload.gatewayUrl,
+                        connectPassword = payload.connectPassword,
+                        needsPasswordEntry = true,
+                    )
                 } else if (payload.kind == ConnectionKind.GATEWAY && payload.encrypted) {
                     android.widget.Toast.makeText(
                         scanContext,
@@ -647,6 +656,12 @@ fun GatewayApp(vm: GatewayViewModel = viewModel()) {
                 override fun onStopBot(botId: String) {
                     vm.stopBot(botId)
                 }
+                override fun onArchiveBotChat(botId: String) {
+                    vm.archiveBotChat(botId)
+                }
+                override fun onDeleteBotChat(botId: String) {
+                    vm.deleteBotChat(botId)
+                }
                 override fun onRefreshBotMode() {
                     vm.refreshBotMode()
                     vm.refreshBotModels(force = true)
@@ -903,6 +918,9 @@ fun GatewayApp(vm: GatewayViewModel = viewModel()) {
             botAvatarCatalog = vm.botAvatarCatalog,
             botAvatarSyncing = vm.botAvatarSyncing,
             hostBotAvatarPrefs = hostBotAvatarPrefs,
+            accountAvatarUrl = vm.dshAccount?.avatarUrl,
+            accountDisplayName = vm.dshAccount?.displayName.orEmpty(),
+            accountSignedIn = vm.dshAccount?.signedIn == true,
         )
         // 消息区与轨迹侧栏分别按需订阅 live.itemsFlow 与 live.usageFlow：流式吐字期间不再牵动顶栏/左栏/输入栏重组
         ChatReplicaScreen(
@@ -1669,6 +1687,9 @@ private data class AddDevicePrefill(
     val sshHost: String = "",
     val gatewayUrl: String = "",
     val gatewayToken: String = "",
+    val connectPassword: String = "",
+    /** 扫码得到的是自托管 connect 链接，需要弹出密码输入框让用户确认/修改密码 */
+    val needsPasswordEntry: Boolean = false,
 )
 
 /**
@@ -1715,6 +1736,8 @@ private fun AddDeviceDialog(
     // Gateway 表单状态
     var gatewayUrl by remember(prefill) { mutableStateOf(prefill?.gatewayUrl.orEmpty()) }
     var gatewayToken by remember(prefill) { mutableStateOf(prefill?.gatewayToken.orEmpty()) }
+    var connectPassword by remember(prefill) { mutableStateOf(prefill?.connectPassword.orEmpty()) }
+    var showConnectPassword by remember { mutableStateOf(false) }
     var showGatewayQr by remember { mutableStateOf(false) }
     var showGatewayScan by remember { mutableStateOf(false) }
     var gatewayScanMsg by remember { mutableStateOf("") }
@@ -1739,7 +1762,8 @@ private fun AddDeviceDialog(
 
     val canSubmit = when (mode) {
         ConnectionKind.SSH -> composedSshHost.isNotBlank() && (sshHost.isNotBlank() || sshUser.contains('@'))
-        ConnectionKind.GATEWAY -> parsedGatewayUrl.isNotBlank()
+        // 有连接密码时不需要 token；否则仍需 URL（token 可空但会在连接时报凭证缺失）
+        ConnectionKind.GATEWAY -> parsedGatewayUrl.isNotBlank() && (connectPassword.isNotBlank() || parsedGatewayToken.isNotBlank() || gatewayUrl.contains("token=", ignoreCase = true))
     }
 
     StyledDeviceDialogCard(
@@ -2143,6 +2167,33 @@ private fun AddDeviceDialog(
 
             Spacer(Modifier.height(10.dp))
 
+            // 自托管连接密码：与启动 Token 二选一。填了密码就走 /__dsh/connect，
+            // 网关重启后 launch token 变化由服务端自动续期，这里无需更新。
+            OutlinedTextField(
+                value = connectPassword,
+                onValueChange = { connectPassword = it },
+                label = { Text("连接密码（自托管，与 Token 二选一）") },
+                placeholder = { Text("扫码自动填入；或输入插件里设置的连接密码") },
+                singleLine = true,
+                shape = fieldShape,
+                colors = inputColors,
+                visualTransformation = if (showConnectPassword) VisualTransformation.None else PasswordVisualTransformation(),
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+                trailingIcon = {
+                    IconButton(onClick = { showConnectPassword = !showConnectPassword }) {
+                        Icon(
+                            if (showConnectPassword) Icons.Filled.VisibilityOff else Icons.Filled.Visibility,
+                            contentDescription = if (showConnectPassword) "隐藏密码" else "显示密码",
+                            tint = TextGray,
+                            modifier = Modifier.size(18.dp),
+                        )
+                    }
+                },
+                modifier = Modifier.fillMaxWidth(),
+            )
+
+            Spacer(Modifier.height(10.dp))
+
             Surface(
                 shape = RoundedCornerShape(12.dp),
                 color = if (urlHasEmbeddedToken) Color(0xFF10B981).copy(alpha = 0.12f) else ChipBg,
@@ -2250,6 +2301,16 @@ private fun AddDeviceDialog(
                         when {
                             payload == null ->
                                 gatewayScanMsg = "无法识别该二维码内容，请确认是网关链接或 SSH 串"
+                            payload.isConnect -> {
+                                gatewayUrl = payload.gatewayUrl
+                                connectPassword = payload.connectPassword
+                                gatewayToken = ""
+                                gatewayScanMsg = if (payload.connectPassword.isNotBlank()) {
+                                    "已识别自托管链接并填入连接密码，确认无误后点「添加并连接」"
+                                } else {
+                                    "已识别自托管链接，请在下方输入连接密码后连接"
+                                }
+                            }
                             payload.kind == ConnectionKind.GATEWAY && payload.encrypted -> {
                                 gatewayUrl = payload.gatewayUrl
                                 gatewayToken = ""
@@ -2305,7 +2366,7 @@ private fun AddDeviceDialog(
                             adopt = adopt,
                         )
                     } else {
-                        vm.addGateway(name, gatewayUrl, gatewayToken)
+                        vm.addGateway(name, gatewayUrl, gatewayToken, connectPassword)
                     }
                     onDismiss()
                     if (!alreadyConnecting && vm.activeLive != null && vm.activeLive?.entryId != entry.id) {
@@ -2538,9 +2599,34 @@ private fun EditGatewayDialog(vm: GatewayViewModel, entry: GatewayEntry, onDismi
     var name by remember { mutableStateOf(entry.name) }
     var url by remember { mutableStateOf(entry.url) }
     var token by remember { mutableStateOf(entry.launchToken) }
+    var connectPassword by remember { mutableStateOf(entry.connectPassword) }
+    var showConnectPassword by remember { mutableStateOf(false) }
     var allowInsecureTls by remember { mutableStateOf(entry.allowInsecureTls) }
+    // 扫码重连：只回填连接凭证，绝不覆盖用户正在编辑或原有的设备名。
+    var showScanReconnect by remember { mutableStateOf(false) }
+    var scanMessage by remember { mutableStateOf("") }
     val inputColors = themedInputColors()
     val fieldShape = RoundedCornerShape(14.dp)
+
+    /** 扫码结果 → 编辑表单回填；只更新凭证与地址，绝不触碰设备名。 */
+    fun applyReconnectScan(text: String): String {
+        val (prefill, error) = com.dsh.remote.ui.qr.parseReconnectScan(text)
+        if (prefill == null) {
+            return when (error) {
+                ReconnectScanError.SSH -> "二维码是 SSH 连接串，网关设备请扫网关启动链接（?token=）或自托管连接链接"
+                ReconnectScanError.ENCRYPTED -> "这是端到端加密链接（#k=），只能在浏览器打开；App 重连请扫插件「安卓 App」二维码（?token=）"
+                else -> "无法识别该二维码内容，请确认是网关链接或 SSH 串"
+            }
+        }
+        url = prefill.gatewayUrl
+        token = prefill.launchToken
+        connectPassword = prefill.connectPassword
+        return when {
+            prefill.connectPassword.isNotBlank() -> "已识别自托管连接链接，连接密码已更新；设备名保持不变"
+            prefill.launchToken.isNotBlank() -> "已识别启动链接，Token 已更新；设备名保持不变"
+            else -> "已识别网关地址，请补充 Token 或连接密码；设备名保持不变"
+        }
+    }
 
     StyledDeviceDialogCard(
         title = "编辑 Gateway 设备",
@@ -2577,6 +2663,69 @@ private fun EditGatewayDialog(vm: GatewayViewModel, entry: GatewayEntry, onDismi
             colors = inputColors,
             modifier = Modifier.fillMaxWidth(),
         )
+        Spacer(Modifier.height(10.dp))
+        OutlinedTextField(
+            value = connectPassword,
+            onValueChange = { connectPassword = it },
+            label = { Text("连接密码（自托管，与 Token 二选一）") },
+            placeholder = { Text("扫码自动填入；留空则保持已存凭证") },
+            singleLine = true,
+            shape = fieldShape,
+            colors = inputColors,
+            visualTransformation = if (showConnectPassword) VisualTransformation.None else PasswordVisualTransformation(),
+            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+            trailingIcon = {
+                IconButton(onClick = { showConnectPassword = !showConnectPassword }) {
+                    Icon(
+                        if (showConnectPassword) Icons.Filled.VisibilityOff else Icons.Filled.Visibility,
+                        contentDescription = if (showConnectPassword) "隐藏密码" else "显示密码",
+                        tint = TextGray,
+                        modifier = Modifier.size(18.dp),
+                    )
+                }
+            },
+            modifier = Modifier.fillMaxWidth(),
+        )
+        Spacer(Modifier.height(10.dp))
+        // 扫码重连：扫插件「安卓 App」?token= 链接或 /__dsh/connect 链接，
+        // 只更新 URL / Token / 连接密码，保留下方正在编辑的设备名。
+        OutlinedButton(
+            onClick = { showScanReconnect = true },
+            shape = RoundedCornerShape(12.dp),
+            border = BorderStroke(1.dp, BorderLight),
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(42.dp),
+        ) {
+            Icon(
+                Icons.Filled.QrCodeScanner,
+                contentDescription = null,
+                tint = LinkBlue,
+                modifier = Modifier.size(17.dp),
+            )
+            Spacer(Modifier.width(6.dp))
+            Text("扫码重连", color = TextGray, fontSize = 12.5.sp, fontWeight = FontWeight.Medium)
+        }
+        if (scanMessage.isNotBlank()) {
+            Spacer(Modifier.height(6.dp))
+            Text(
+                text = scanMessage,
+                fontSize = 11.5.sp,
+                lineHeight = 16.sp,
+                color = if (scanMessage.startsWith("无法识别") || scanMessage.startsWith("这是端到端") || scanMessage.startsWith("二维码是 SSH"))
+                    Color(0xFFF59E0B)
+                else Color(0xFF10B981),
+            )
+        }
+        if (showScanReconnect) {
+            QrScannerDialog(
+                onResult = { text ->
+                    showScanReconnect = false
+                    scanMessage = applyReconnectScan(text)
+                },
+                onDismiss = { showScanReconnect = false },
+            )
+        }
         Row(
             verticalAlignment = Alignment.CenterVertically,
             modifier = Modifier.fillMaxWidth().padding(top = 12.dp),
@@ -2607,6 +2756,7 @@ private fun EditGatewayDialog(vm: GatewayViewModel, entry: GatewayEntry, onDismi
                             name = name.trim().ifBlank { url.trim() },
                             url = url.trim(),
                             launchToken = token.trim(),
+                            connectPassword = connectPassword.trim(),
                             allowInsecureTls = allowInsecureTls,
                         )
                     )
@@ -2865,6 +3015,7 @@ private fun EmbeddedSidebarSettings(
         onUpdateNotificationPrefs = { transform -> vm.updateNotificationPrefs(transform) },
         onSendTestNotification = { vm.sendTestNotification() },
         onOpenSystemNotificationSettings = { vm.openSystemNotificationSettings() },
+        onIslandPrefsChanged = { vm.refreshIslandNow() },
         downloadPrefs = vm.downloadPrefs,
         onUpdateDownloadPrefs = { transform -> vm.updateDownloadPrefs(transform) },
         onPickDownloadDirectory = { pickDownloadTreeLauncher.launch(null) },

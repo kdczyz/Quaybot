@@ -63,6 +63,11 @@ data class GatewayEntry(
     val url: String = "",
     /** 网关进程启动 token（随加密注册表持久化，供切换网关或重启 App 后复连/重兑） */
     val launchToken: String = "",
+    /**
+     * 自托管连接密码：非空时表示用 `/__dsh/connect?password=` 换取会话，
+     * 而不是用 launch token。网关重启后 token 变化由服务端自动续期，App 只持有这个密码。
+     */
+    val connectPassword: String = "",
     /** 已兑换成功的 dsh-auth-* 会话 Cookie 序列化快照（30 天有效期，随加密注册表持久化） */
     val authCookieJson: String = "",
     /**
@@ -180,6 +185,37 @@ fun parseSshHostParts(sshHost: String): Triple<String, String, String> {
         else -> hostPort to ""
     }
     return Triple(user, host, port)
+}
+
+private val PASSWORD_PARAM_REGEX = Regex("""(?:[?&]|^)password=([^&#\s]+)""")
+
+/**
+ * 解析自托管 connect 链接：`https://TUNNEL/__dsh/connect?password=XXX`
+ * 返回 Pair(根 URL, 密码)。根 URL 去掉 `__dsh/connect` 路径与所有查询参数，
+ * 因为后续业务 API（remote.mux、botmode 下的接口）都挂在同一 authority 的根路径下。
+ *
+ * 非 connect 链接返回 null，交给常规 [normalizeGatewayUrlAndToken] 处理。
+ */
+fun parseConnectLink(raw: String): Pair<String, String>? {
+    val trimmed = raw.trim()
+    if (!trimmed.contains("/__dsh/connect")) return null
+    var scheme = "https"
+    var authority = ""
+    runCatching {
+        val uri = java.net.URI(trimmed)
+        uri.scheme?.let { scheme = it.lowercase() }
+        authority = uri.authority ?: ""
+    }.onFailure { return null }
+    if (authority.isBlank()) {
+        // 兜底：手工截取 authority
+        val body = trimmed.substringAfter("://")
+        authority = body.substringBefore('/').substringBefore('?').substringBefore('#')
+    }
+    if (authority.isBlank()) return null
+    val rawPassword = PASSWORD_PARAM_REGEX.find(trimmed)?.groupValues?.getOrNull(1)?.trim().orEmpty()
+    val password = runCatching { java.net.URLDecoder.decode(rawPassword, "UTF-8") }.getOrDefault(rawPassword)
+    val rootUrl = "$scheme://$authority"
+    return rootUrl to password
 }
 
 /** 客户端网关注册表。 */

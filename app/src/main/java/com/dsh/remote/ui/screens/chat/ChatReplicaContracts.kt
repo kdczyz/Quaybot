@@ -199,6 +199,10 @@ data class ChatReplicaUiState(
     val botAvatarSyncing: Boolean = false,
     /** 侧栏主机胶囊左侧头像：该机默认 BOT 形象；无默认 BOT 时为黑色 neko 白眼兜底。 */
     val hostBotAvatarPrefs: BotAvatarPrefs? = null,
+    /** 已登录的 DeepSeek 账号头像：登录后用该账号头像（avatarUrl）替换主机胶囊左侧的 BOT 形象。 */
+    val accountAvatarUrl: String? = null,
+    val accountDisplayName: String = "",
+    val accountSignedIn: Boolean = false,
 )
 
 // ---- UI 动作：各叶子组件的回调收拢到这里 ----
@@ -234,6 +238,8 @@ interface ChatReplicaActions {
     fun onRandomizeBotAvatar(botId: String) {}
     fun onDeleteBot(botId: String) {}
     fun onStopBot(botId: String) {}
+    fun onArchiveBotChat(botId: String) {}
+    fun onDeleteBotChat(botId: String) {}
     fun onRefreshBotMode() {}
     fun onInstallBotPlugin() {}
     fun onSelectRoom(roomId: String) {}

@@ -1,7 +1,9 @@
 package com.dsh.remote.net
 
+import okhttp3.MediaType.Companion.toMediaTypeOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
 import java.util.concurrent.TimeUnit
 
@@ -103,6 +105,43 @@ class GatewayHttpClient(
             }
         }.getOrElse {
             android.util.Log.e("DshHttp", "exchange exception", it)
+            false
+        }
+    }
+
+    /**
+     * 自托管连接：用连接密码调用 `/__dsh/connect?password=…` 换取 dsh-auth-relay cookie。
+     * 服务端收到密码后会用当前实时 launch token 换会话，网关重启导致 token 变化时 App 无感。
+     *
+     * @param baseUrl 网关根 URL（不含 __dsh/connect 路径）
+     * @param password 用户在 App 里输入 / 二维码预填的连接密码
+     * @param authority Cookie 绑定的 authority（host[:port]）
+     */
+    fun exchangePasswordForCookie(baseUrl: String, password: String, authority: String): Boolean {
+        if (password.isBlank()) return false
+        val base = baseUrl.trimEnd('/')
+        // 用 POST 让密码不进 URL；服务端同时兼容 GET ?password=
+        val escaped = password
+            .replace("\\", "\\\\").replace("\"", "\\\"")
+            .replace("\n", "\\n").replace("\r", "\\r").replace("\t", "\\t")
+        val body = """{"password":"$escaped"}""".toRequestBody("application/json".toMediaTypeOrNull())
+        return runCatching {
+            val request = Request.Builder()
+                .url("$base/__dsh/connect")
+                .post(body)
+                .also { if (!hostHeader.isNullOrBlank()) it.header("Host", hostHeader) }
+                .build()
+            client.newCall(request).execute().use { resp: Response ->
+                android.util.Log.i("DshHttp", "connect: code=${resp.code} setCookie=${resp.headers.values("Set-Cookie").size}")
+                if (resp.code != 200 && resp.code != 303 && !resp.isSuccessful) return@use false
+                val minted = resp.headers.values("Set-Cookie").filter { it.startsWith("dsh-auth-") }
+                if (minted.isEmpty()) return@use cookieJar.hasCookieFor(authority)
+                val parsed = minted.mapNotNull { raw -> okhttp3.Cookie.parse(resp.request.url, raw) }
+                cookieJar.putFor(authority, parsed)
+                true
+            }
+        }.getOrElse {
+            android.util.Log.e("DshHttp", "connect exception", it)
             false
         }
     }
