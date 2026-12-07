@@ -203,6 +203,8 @@ data class ChatReplicaUiState(
     val accountAvatarUrl: String? = null,
     val accountDisplayName: String = "",
     val accountSignedIn: Boolean = false,
+    /** 全局非阻塞操作加载提示（如「正在新建会话…」「正在创建 BOT…」「正在终止会话…」）。 */
+    val pendingActionLabel: String? = null,
 )
 
 // ---- UI 动作：各叶子组件的回调收拢到这里 ----
@@ -282,7 +284,7 @@ interface ChatReplicaActions {
     fun onBannerClick() {}
     fun onRightSidebarTabSelect(tab: String) {}
     fun onSelectAgentPreset(presetId: String) {}
-    fun onNewSessionInWorkspace(cwd: String) {}
+    fun onNewSessionInWorkspace(cwd: String, workspaceId: String = "") {}
     fun onBrowseHostDirectory(path: String? = null) {}
     fun onCreateHostDirectory(parentPath: String, name: String) {}
     fun onCreateWorkspace(path: String) {}

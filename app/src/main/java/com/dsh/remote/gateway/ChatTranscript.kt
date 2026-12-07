@@ -430,6 +430,8 @@ class ChatTranscript(private val showSynthetic: Boolean = false) {
                 d.apply(ch)
                 d.nextIndex = maxOf(d.nextIndex, idx + 1)
             }
+            // 重入会话/快照回放：已收到的内容一次性可见，不重播吐字动画。
+            d.displayChars = Int.MAX_VALUE
             drafts[activeAttemptId] = d
         }
         invalidate()
@@ -471,7 +473,9 @@ class ChatTranscript(private val showSynthetic: Boolean = false) {
 
     /** assistant-stream 生命期事件（仅影响 drafts，保留 durableCache 与 mergedDurableCache）。 */
     fun applyStreamStarted(attemptId: String, turn: Int, step: Int) = synchronized(stateLock) {
-        drafts[attemptId] = Draft(attemptId, turn, step)
+        val d = Draft(attemptId, turn, step)
+        d.displayChars = 0 // 流式开始：从 0 开始匀速吐，接收端继续全量累积
+        drafts[attemptId] = d
         invalidateDrafts()
     }
 
@@ -479,7 +483,7 @@ class ChatTranscript(private val showSynthetic: Boolean = false) {
         val draft = drafts.getOrPut(attemptId) {
             val lastTurn = log.descendingMap().values.firstOrNull { it.type == "turn/start" }?.data?.let { jint(it, "turn") } ?: 0
             val lastStep = log.descendingMap().values.firstOrNull { it.type == "step/start" }?.data?.let { jint(it, "step") } ?: 0
-            Draft(attemptId, lastTurn, lastStep)
+            Draft(attemptId, lastTurn, lastStep).also { it.displayChars = 0 }
         }
         if (index < draft.nextIndex) return@synchronized false
         draft.apply(chunk)
@@ -501,6 +505,48 @@ class ChatTranscript(private val showSynthetic: Boolean = false) {
     fun applyStatus(running: Boolean) = synchronized(stateLock) {
         runningOverride = running
         invalidateDrafts()
+    }
+
+    // ---- 显示节拍控制（流式匀速吐字） ----
+
+    /** 活跃草稿的 attemptId（同一时刻一般只有一个流在跑）。 */
+    fun activeDraftId(): String? = synchronized(stateLock) { drafts.keys.lastOrNull() }
+
+    /** 接收端已累积的文本总字符数（不含 reasoning / tool）。 */
+    fun receivedTextChars(attemptId: String): Int = synchronized(stateLock) {
+        val d = drafts[attemptId] ?: return@synchronized 0
+        d.blocks.values.filter { it.type == "text" }.sumOf { it.text.length }
+    }
+
+    /** 当前对 UI 可见的文本字符数。 */
+    fun displayedTextChars(attemptId: String): Int = synchronized(stateLock) {
+        val d = drafts[attemptId] ?: return@synchronized 0
+        if (d.displayChars == Int.MAX_VALUE) receivedTextChars(attemptId)
+        else minOf(d.displayChars, receivedTextChars(attemptId))
+    }
+
+    /**
+     * 显示推进：把 [attemptId] 的显示上限增加 [chars]，但不超过已接收的字符数。
+     * @return 本次推进后 UI 文本是否变化（用于决定是否发一帧 UI 刷新）。
+     */
+    fun advanceDisplay(attemptId: String, chars: Int): Boolean = synchronized(stateLock) {
+        val d = drafts[attemptId] ?: return@synchronized false
+        if (d.displayChars == Int.MAX_VALUE) return@synchronized false
+        val received = d.blocks.values.filter { it.type == "text" }.sumOf { it.text.length }
+        val next = minOf(d.displayChars + maxOf(0, chars), received)
+        if (next == d.displayChars) return@synchronized false
+        d.displayChars = next
+        invalidateDrafts()
+        true
+    }
+
+    /** 落定：一次性放开全部文本，保证 UI 与最终结果一致。 */
+    fun settleDisplay(attemptId: String) = synchronized(stateLock) {
+        val d = drafts[attemptId] ?: return@synchronized
+        if (d.displayChars != Int.MAX_VALUE) {
+            d.displayChars = Int.MAX_VALUE
+            invalidateDrafts()
+        }
     }
 
     fun seedFromCache(
@@ -1245,6 +1291,13 @@ class ChatTranscript(private val showSynthetic: Boolean = false) {
         val blocks = java.util.TreeMap<Int, DraftBlock>()
         var nextIndex = 0
         var streaming = true
+        /**
+         * 显示端已吐出的文本字符数。接收端 apply() 立刻累积完整文本（一帧不丢），
+         * 但 items() 只暴露前 [displayChars] 个字符；渲染泵按显示队列的节拍推进它，
+         * 于是「到达不均」被映射到「显示匀速」。Int.MAX_VALUE = 不限（非流式/已落定）。
+         */
+        var displayChars: Int = Int.MAX_VALUE
+            set(value) { field = maxOf(0, value) }
 
         fun apply(chunk: StreamChunk) {
             when (chunk.type) {
@@ -1278,7 +1331,14 @@ class ChatTranscript(private val showSynthetic: Boolean = false) {
             val toolBlocks = mutableListOf<DraftBlock>()
             for (b in blocks.values) {
                 when (b.type) {
-                    "text" -> text.append(b.text)
+                    "text" -> {
+                        // 只在「流式 + 设置了显示上限」时限流；reasoning / tool-call 不在这里。
+                        if (streaming && displayChars != Int.MAX_VALUE) {
+                            text.append(b.text, 0, minOf(displayChars, b.text.length))
+                        } else {
+                            text.append(b.text)
+                        }
+                    }
                     "reasoning" -> reasoning.append(b.text)
                     "tool-call" -> if (b.toolName.isNotBlank()) toolBlocks.add(b)
                 }

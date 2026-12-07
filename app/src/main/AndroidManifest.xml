@@ -41,6 +41,17 @@
             </intent-filter>
         </activity>
 
+        <!-- 供 Robolectric createComposeRule() 承载纯 Compose 内容（真机不会误入：无导出、仅测试进程解析 LAUNCHER）。 -->
+        <activity
+            android:name="androidx.activity.ComponentActivity"
+            android:exported="false"
+            tools:replace="android:exported">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+
         <service
             android:name=".notify.DshKeepAliveService"
             android:exported="false"

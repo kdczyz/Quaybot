@@ -425,7 +425,10 @@ object DshChatModel {
                 Kind.User -> {
                     flush(closed = true)
                     pendingTurn = item.turn
-                    out += FlowEntry.UserRow(item)
+                    val hasAtt = item.images > 0 || item.files > 0 || item.attachments.isNotEmpty()
+                    if (item.optimistic || !com.dsh.remote.ui.md.InjectedContext.isHiddenSystemUserMessage(item.text, hasAttachments = hasAtt)) {
+                        out += FlowEntry.UserRow(item)
+                    }
                 }
                 Kind.Assistant -> {
                     flush(closed = true)

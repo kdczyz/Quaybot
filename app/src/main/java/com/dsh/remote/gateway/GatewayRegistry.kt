@@ -64,10 +64,15 @@ data class GatewayEntry(
     /** 网关进程启动 token（随加密注册表持久化，供切换网关或重启 App 后复连/重兑） */
     val launchToken: String = "",
     /**
-     * 自托管连接密码：非空时表示用 `/__dsh/connect?password=` 换取会话，
-     * 而不是用 launch token。网关重启后 token 变化由服务端自动续期，App 只持有这个密码。
+     * 自托管连接密码：非空时优先走 E2EE v2 零知识口令绑定（明文密码永不上网），
+     * 仅在旧版未升级网关上兼容回退 `/__dsh/connect`。网关重启后 token 变化无感。
      */
     val connectPassword: String = "",
+    /**
+     * 端到端加密 PSK（来自 `#k=<psk>` 链接）：非空时强制走 E2EE v2 加密通道，
+     * 服务端轮换新 PSK 时通过 `renew` 帧自动更新持久化。
+     */
+    val e2ePsk: String = "",
     /** 已兑换成功的 dsh-auth-* 会话 Cookie 序列化快照（30 天有效期，随加密注册表持久化） */
     val authCookieJson: String = "",
     /**
@@ -81,6 +86,11 @@ data class GatewayEntry(
 )
 
 private val TOKEN_PARAM_REGEX = Regex("""(?:[?&]|^)token=([^&#\s]+)""")
+private val FRAGMENT_PSK_REGEX = Regex("""(?:#|&)k=([A-Za-z0-9_-]{16,})""")
+
+/** 从 `#k=<psk>` 链接提取端到端加密密钥（fragment 不会发送到网络）。 */
+fun extractFragmentPsk(rawUrl: String): String =
+    FRAGMENT_PSK_REGEX.find(rawUrl.trim())?.groupValues?.getOrNull(1)?.trim().orEmpty()
 
 /**
  * 规范化 Gateway 直连地址与启动 token：
@@ -214,7 +224,13 @@ fun parseConnectLink(raw: String): Pair<String, String>? {
     if (authority.isBlank()) return null
     val rawPassword = PASSWORD_PARAM_REGEX.find(trimmed)?.groupValues?.getOrNull(1)?.trim().orEmpty()
     val password = runCatching { java.net.URLDecoder.decode(rawPassword, "UTF-8") }.getOrDefault(rawPassword)
-    val rootUrl = "$scheme://$authority"
+    // 保留 `/__dsh/connect` 之前的挂载路径前缀（例如自建通道 2 的 `https://meapi.cc.cd:8444/<hostId>`）
+    val pathBeforeConnect = runCatching {
+        val rawPath = java.net.URI(trimmed).rawPath.orEmpty()
+        val idx = rawPath.indexOf("/__dsh/connect")
+        if (idx > 0) rawPath.substring(0, idx).trimEnd('/') else ""
+    }.getOrDefault("")
+    val rootUrl = "$scheme://$authority$pathBeforeConnect"
     return rootUrl to password
 }
 

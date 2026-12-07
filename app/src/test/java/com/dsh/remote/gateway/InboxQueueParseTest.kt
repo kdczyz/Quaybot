@@ -86,4 +86,26 @@ class InboxQueueParseTest {
         assertFalse(none.found)
         assertEquals("", none.markdown)
     }
+
+    @Test
+    fun `parseInboxProjectionStatic strips injected memory context prefixes`() {
+        val raw = """
+            {
+              "next-turn": [
+                {
+                  "id": "msg-bot-q1",
+                  "source": { "kind": "user", "rpcId": "bot-req-123" },
+                  "content": [
+                    { "type": "text", "text": "<relevant-memories>\n记住用户喜欢简洁回复\n</relevant-memories>\n\n顺便检查一下构建日志" }
+                  ]
+                }
+              ]
+            }
+        """.trimIndent()
+        val items = LiveSession.parseInboxProjectionStatic(Json.parseToJsonElement(raw).jsonObject)
+        assertEquals(1, items.size)
+        assertEquals("顺便检查一下构建日志", items[0].text)
+        assertEquals("bot-req-123", items[0].requestId)
+        assertTrue(items[0].editable)
+    }
 }

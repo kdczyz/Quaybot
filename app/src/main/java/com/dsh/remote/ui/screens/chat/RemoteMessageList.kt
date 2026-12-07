@@ -36,6 +36,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AttachFile
 import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.Hub
 import androidx.compose.material.icons.filled.Image
@@ -89,6 +90,7 @@ import com.dsh.remote.gateway.MessageAttachment
 import com.dsh.remote.gateway.VaultClient
 import com.dsh.remote.ui.md.InjectedContext
 import com.dsh.remote.ui.md.MarkdownBody
+import com.dsh.remote.ui.md.StreamingMarkdownBody
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -160,6 +162,14 @@ internal fun RemoteMessageList(
     onOpenDownloaded: (String) -> Unit = {},
     /** 交付文件下载入口（由 ViewModel 驱动，带进度与通知）。 */
     onDownloadPresentedFile: ((DshDeliverables.PresentedFile) -> Unit)? = null,
+    /** 关闭底部「发送失败」红条（localKey）。 */
+    onDismissFailedNotice: (String) -> Unit = {},
+    /** 点击底部「发送失败」红条的「填入重发」（localKey）。 */
+    onRetryFailedNotice: (String) -> Unit = {},
+    /** 检查某 BOT 的 lastError 是否已被用户关闭或覆盖。 */
+    isBotLastErrorDismissed: (botId: String, errorText: String) -> Boolean = { _, _ -> false },
+    /** 关闭底部 BOT 最近错误卡片。 */
+    onDismissBotLastError: (botId: String, errorText: String) -> Unit = { _, _ -> },
 ) {
     val uiPrefs = DshTheme.prefs
     val textSp = DshTheme.textFontSizeSp
@@ -251,6 +261,10 @@ internal fun RemoteMessageList(
                 downloadTasks = downloadTasks,
                 onOpenDownloaded = onOpenDownloaded,
                 onDownloadPresentedFile = onDownloadPresentedFile,
+                onDismissFailedNotice = onDismissFailedNotice,
+                onRetryFailedNotice = onRetryFailedNotice,
+                isBotLastErrorDismissed = isBotLastErrorDismissed,
+                onDismissBotLastError = onDismissBotLastError,
             )
         }
     }
@@ -318,6 +332,14 @@ private fun RemoteMessageListContent(
     onOpenDownloaded: (String) -> Unit = {},
     /** 交付文件下载入口（由 ViewModel 驱动，带进度与通知）。 */
     onDownloadPresentedFile: ((DshDeliverables.PresentedFile) -> Unit)? = null,
+    /** 关闭底部「发送失败」红条（localKey）。 */
+    onDismissFailedNotice: (String) -> Unit = {},
+    /** 点击底部「发送失败」红条的「填入重发」（localKey）。 */
+    onRetryFailedNotice: (String) -> Unit = {},
+    /** 检查某 BOT 的 lastError 是否已被用户关闭或覆盖。 */
+    isBotLastErrorDismissed: (botId: String, errorText: String) -> Boolean = { _, _ -> false },
+    /** 关闭底部 BOT 最近错误卡片。 */
+    onDismissBotLastError: (botId: String, errorText: String) -> Unit = { _, _ -> },
 ) {
     // 倒置列表里索引 0 的消息继续长高会把上方内容顶动。上翻读历史 / 拖动侧栏时，
     // 不 collectAsState 读取每一帧，而是在协程里只保留最新快照；恢复跟随时一次接上。
@@ -457,7 +479,9 @@ private fun RemoteMessageListContent(
         } else emptyList()
     }
     val shownCards = remember(cards, singleChatBotQuestions) {
-        BotModeCardDedup.dedupCards(cards, singleChatBotQuestions)
+        // 会话栏最底部只展示当前待处理（未结算）的交互卡片，绝不把历史已处理卡片积压在最新消息底部
+        val actionable = com.dsh.remote.gateway.filterBottomActionableCards(cards)
+        BotModeCardDedup.dedupCards(actionable, singleChatBotQuestions)
     }
     val shownApprovals = remember(approvals, singleChatBotApprovals) {
         BotModeCardDedup.dedupApprovals(approvals, singleChatBotApprovals)
@@ -739,7 +763,11 @@ private fun RemoteMessageListContent(
         }
 
         if (isBotMode && activeBot != null) {
-            if (activeBot.lastError.isNotBlank()) {
+            val showBotError = activeBot.lastError.isNotBlank() &&
+                !activeBot.running &&
+                !running &&
+                !isBotLastErrorDismissed(activeBot.id, activeBot.lastError)
+            if (showBotError) {
                 item(key = "bot-last-error-${activeBot.id}") {
                     Surface(
                         shape = RoundedCornerShape(14.dp),
@@ -748,12 +776,28 @@ private fun RemoteMessageListContent(
                         modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp),
                     ) {
                         Column(modifier = Modifier.padding(12.dp)) {
-                            Text(
-                                text = "${activeBot.name} 最近运行出错",
-                                color = Color(0xFFEF4444),
-                                fontSize = 13.sp,
-                                fontWeight = FontWeight.SemiBold,
-                            )
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Text(
+                                    text = "${activeBot.name} 最近运行出错",
+                                    color = Color(0xFFEF4444),
+                                    fontSize = 13.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    modifier = Modifier.weight(1f),
+                                )
+                                Icon(
+                                    imageVector = Icons.Filled.Close,
+                                    contentDescription = "关闭错误提示",
+                                    tint = Color(0xFFEF4444).copy(alpha = 0.8f),
+                                    modifier = Modifier
+                                        .size(20.dp)
+                                        .clip(CircleShape)
+                                        .clickable { onDismissBotLastError(activeBot.id, activeBot.lastError) }
+                                        .padding(2.dp),
+                                )
+                            }
                             Spacer(Modifier.height(4.dp))
                             Text(
                                 text = activeBot.lastError,
@@ -906,7 +950,16 @@ private fun RemoteMessageListContent(
                     Spacer(Modifier.height(4.dp))
                 }
                 is DshChatModel.FlowEntry.NoticeRow -> {
-                    DshNoticeRow(entry.item, light)
+                    DshNoticeRow(
+                        item = entry.item,
+                        light = light,
+                        onDismissFailed = if (entry.item.sendFailed && entry.item.localKey.isNotBlank()) {
+                            { onDismissFailedNotice(entry.item.localKey) }
+                        } else null,
+                        onRetryFailed = if (entry.item.sendFailed && entry.item.localKey.isNotBlank()) {
+                            { onRetryFailedNotice(entry.item.localKey) }
+                        } else null,
+                    )
                     Spacer(Modifier.height(8.dp))
                 }
             }
@@ -1278,17 +1331,28 @@ private fun AssistantReplyView(
         if (streaming) emptyList() else VaultClient.markersIn(text)
     }
     val bodyText = remember(text) { InjectedContext.strip(VaultClient.stripMarkers(text)) }
+    // 1%~3% 微对比色阶分层：回复区靠底色差与周边区分，不画生硬边框；暗底用白叠加，浅底用墨叠加。
+    val replyLayer = if (light) Color(0xFF0F172A).copy(alpha = 0.02f) else Color.White.copy(alpha = 0.025f)
     Column(
         Modifier
             .fillMaxWidth()
-            .padding(horizontal = 2.dp, vertical = 2.dp),
+            .clip(RoundedCornerShape(10.dp))
+            .background(replyLayer)
+            .padding(horizontal = 10.dp, vertical = 6.dp),
     ) {
         if (bodyText.isNotBlank()) {
-            if (streaming) {
-                StreamingPlainText(bodyText)
-            } else {
-                SelectionContainer {
-                    MarkdownBlock(bodyText, streaming = false, onLinkClick = onLinkClick)
+            // 流式与落定都走同一个 Markdown 组件：边收边渲染标题/列表/代码块/表格，
+            // 回答结束时不再从纯文本「跳变」成排版。整段包在 SelectionContainer 内，
+            // 流式期间同样可以选中复制。
+            SelectionContainer {
+                Column(Modifier.fillMaxWidth()) {
+                    if (streaming) {
+                        val split = remember(bodyText) { streamingStablePrefix(bodyText) }
+                        StreamingMarkdownBody(bodyText, split, onLinkClick = onLinkClick)
+                        Text("▍", color = MaterialTheme.colorScheme.primary, fontSize = 15.sp)
+                    } else {
+                        MarkdownBlock(bodyText, streaming = false, onLinkClick = onLinkClick)
+                    }
                 }
             }
         }
@@ -1340,18 +1404,17 @@ private fun UserBubble(
         ) {
             Column(Modifier.padding(horizontal = 14.dp, vertical = 10.dp)) {
                 if (visibleText.isNotBlank()) {
-                    val bodySp = DshTheme.textFontSizeSp
-                    val letterSp = DshTheme.letterSpacingSp
-                    val lineMult = DshTheme.lineHeightMultiplier
+                    // 用户发送的内容也走同一个 Markdown 组件：与回复一致地渲染标题/列表/代码块/链接，
+                    // 并让链接色在气泡底色上保持可读（浅色气泡用深蓝，深色气泡用亮蓝）。
+                    val userTextColor = if (light) Color(0xFF1F2329) else Color(0xFFECEEF4)
                     SelectionContainer {
-                        Text(
-                            visibleText,
-                            color = if (light) Color(0xFF1F2329) else Color(0xFFECEEF4),
-                            fontFamily = DshTheme.fontFamily,
-                            fontSize = bodySp.sp,
-                            letterSpacing = letterSp.sp,
-                            lineHeight = (bodySp * lineMult).sp,
-                        )
+                        CompositionLocalProvider(LocalContentColor provides userTextColor) {
+                            MarkdownBody(
+                                md = visibleText,
+                                onLinkClick = null,
+                                modifier = Modifier.padding(vertical = 1.dp),
+                            )
+                        }
                     }
                 }
                 if (attachments.isNotEmpty()) {
@@ -1671,7 +1734,12 @@ private fun DshCompactionRow(item: ChatTranscript.ChatItem, light: Boolean) {
 }
 
 @Composable
-private fun DshNoticeRow(item: ChatTranscript.ChatItem, light: Boolean) {
+private fun DshNoticeRow(
+    item: ChatTranscript.ChatItem,
+    light: Boolean,
+    onDismissFailed: (() -> Unit)? = null,
+    onRetryFailed: (() -> Unit)? = null,
+) {
     val isErr = item.text.contains("失败") || item.text.contains("错误") || item.sendFailed
     val stateColor = traceStateColor(isError = isErr, isRunning = false)
     val glyph = if (isErr) AgentTraceGlyph.ERROR_EXCEPTION else AgentTraceGlyph.CONTEXT_INJECTION
@@ -1692,40 +1760,45 @@ private fun DshNoticeRow(item: ChatTranscript.ChatItem, light: Boolean) {
         ) {
             AgentSvgBadge(glyph = glyph, overrideColor = stateColor, boxSize = 22.dp, iconSize = 12.dp, cornerRadius = 6.dp)
             Spacer(Modifier.width(8.dp))
-            Text(item.text, fontSize = 13.sp, lineHeight = 19.sp, color = textColor)
-        }
-    }
-}
-
-/**
- * 流式中的 assistant 文本：**不做任何 Markdown 解析**。
- * DSH 每字一帧 × Markdown 全文重解析 = 主线程被正则打满，流式期间用纯 Text 渲染，settle 后再交给 MarkdownBody。
- */
-@Composable
-private fun StreamingPlainText(text: String) {
-    val bodySp = DshTheme.textFontSizeSp
-    // 增量重排：稳定段落单独成一个 Text，参数不变时 Compose 直接跳过 measure/layout，
-    // 每帧只重测「最后一个未完成段落」那一小段。否则一条 5k 字的回复会被 20fps 全量重排
-    // （每字一帧 → 渲染泵 50ms 一次），长回复流式期间的主线程开销主要在这里。
-    val split = remember(text) { streamingStablePrefix(text) }
-    // 同一段落内 split 不变时复用前缀 String，不再每个 50ms 帧复制整段历史文本。
-    val stable = remember(split) { text.substring(0, split) }
-    val active = text.substring(split)
-    Column(Modifier.fillMaxWidth()) {
-        if (stable.isNotEmpty()) {
             Text(
-                text = stable,
-                fontFamily = DshTheme.fontFamily,
-                fontSize = bodySp.sp,
-                lineHeight = (bodySp * 1.62f).sp,
+                text = item.text,
+                fontSize = 13.sp,
+                lineHeight = 19.sp,
+                color = textColor,
+                modifier = Modifier.weight(1f),
             )
+            if (onRetryFailed != null) {
+                Spacer(Modifier.width(6.dp))
+                Surface(
+                    shape = RoundedCornerShape(6.dp),
+                    color = LinkBlue.copy(alpha = 0.14f),
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(6.dp))
+                        .clickable(onClick = onRetryFailed),
+                ) {
+                    Text(
+                        text = "重填",
+                        fontSize = 11.5.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = LinkBlue,
+                        modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp),
+                    )
+                }
+            }
+            if (onDismissFailed != null) {
+                Spacer(Modifier.width(4.dp))
+                Icon(
+                    imageVector = Icons.Filled.Close,
+                    contentDescription = "关闭提示",
+                    tint = textColor.copy(alpha = 0.75f),
+                    modifier = Modifier
+                        .size(20.dp)
+                        .clip(CircleShape)
+                        .clickable(onClick = onDismissFailed)
+                        .padding(2.dp),
+                )
+            }
         }
-        Text(
-            text = "$active ▍",
-            fontFamily = DshTheme.fontFamily,
-            fontSize = bodySp.sp,
-            lineHeight = (bodySp * 1.62f).sp,
-        )
     }
 }
 
@@ -1826,7 +1899,7 @@ private fun BotEmptyHero(
                 )
                 Spacer(Modifier.height(8.dp))
                 Text(
-                    text = "向右滑动打开左侧侧边栏，选择一个 BOT 或点击「新建 BOT」开始对话。",
+                    text = "向右滑动打开左侧侧边栏，选择一个 BOT 或点击右上角「+」新建 BOT 开始对话。",
                     color = TextGray,
                     fontSize = 13.sp,
                     lineHeight = 19.sp,
@@ -1921,8 +1994,12 @@ private fun BotRoomTranscriptView(
 ) {
     val listState = androidx.compose.foundation.lazy.rememberLazyListState()
     var roomArtifactsOpen by remember(room.id) { mutableStateOf(false) }
-    // 倒置列表：新消息在索引 0，所以这里按「新 → 旧」喂数据（remember 住，别每次重组都新建）
-    val transcriptDesc = remember(room.transcript) { room.transcript.asReversed() }
+    // 倒置列表：新消息在索引 0，所以这里按「新 → 旧」喂数据；同时过滤掉网关自动派发的 [vault] 等内部服务消息
+    val transcriptDesc = remember(room.transcript) {
+        room.transcript
+            .filterNot { m -> m.kind == "user" && InjectedContext.isHiddenSystemUserMessage(m.text) }
+            .asReversed()
+    }
     val roomArtifactCount = remember(artifacts, room.id) { artifacts.count { it.roomId == room.id } }
     // 倒置列表：索引 0 = 最新，LazyListState 初值就在底部，进群聊不再需要 scrollToItem(totalCount)。
 

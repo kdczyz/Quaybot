@@ -48,6 +48,8 @@ class DshRpc(
     private val lanBridgeProvider: (() -> LanBridgeEndpoint?)? = null,
     /** 仅对显式勾选自签证书的网关放松 TLS 校验（默认关闭）。 */
     private val allowInsecureTls: Boolean = false,
+    /** 可选端到端加密会话：非空时自动拦截全部业务 HTTP 请求走 `/__dsh/e2e` 密文通道。 */
+    val e2eSession: E2eSession? = null,
 ) {
     class RpcError(
         val code: String,
@@ -58,7 +60,7 @@ class DshRpc(
 
     class ProtocolException(message: String) : Exception(message)
 
-    private val client = OkHttpClient.Builder()
+    private val rawBaseClient = OkHttpClient.Builder()
         .connectTimeout(10, TimeUnit.SECONDS)
         .readTimeout(35, TimeUnit.SECONDS)
         .apply {
@@ -66,6 +68,14 @@ class DshRpc(
                 val tm = TlsSupport.trustAllManager()
                 sslSocketFactory(TlsSupport.trustAllContext(tm).socketFactory, tm)
                 hostnameVerifier(TlsSupport.acceptAllHostnames())
+            }
+        }
+        .build()
+
+    private val client = rawBaseClient.newBuilder()
+        .apply {
+            if (e2eSession != null) {
+                addInterceptor(E2eHttpInterceptor(e2eSession, hostHeaderProvider))
             }
         }
         .build()
@@ -90,8 +100,8 @@ class DshRpc(
                else http
     }
 
-    /** 供虚拟屏 WS 使用的 client：带 signed cookie / Host fence，长读超时、禁总超时。 */
-    fun newStreamWsClient(): okhttp3.OkHttpClient = client.newBuilder()
+    /** 供虚拟屏 WS 使用的 client：带 signed cookie / Host fence，长读超时、禁总超时（不挂 HTTP E2E 拦截器，WS 走 E2eWebSocket）。 */
+    fun newStreamWsClient(): okhttp3.OkHttpClient = rawBaseClient.newBuilder()
         .callTimeout(0, java.util.concurrent.TimeUnit.MILLISECONDS)
         .readTimeout(35, java.util.concurrent.TimeUnit.SECONDS)
         .pingInterval(20, java.util.concurrent.TimeUnit.SECONDS)

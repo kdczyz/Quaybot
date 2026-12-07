@@ -326,11 +326,14 @@ class BotModeClient(private val rpc: DshRpc) {
         type: String,
         payload: JsonObject = JsonObject(emptyMap()),
         timeoutMs: Long = 30_000,
+        retryOnTransportError: Boolean = false,
     ): Result<BotModeModels.BotCommandResult> = runCatching {
         val bodyObj = buildJsonObject {
             put("type", type)
             payload.forEach { (k, v) -> put(k, v) }
         }
+        // BOT 控制面命令（尤其是 bot.dispatch / room.send / bot.save / chat.create）大多非幂等：
+        // 隧道抖动/502/504 时若传输层自动重发，会导致同一条消息发两遍或创建重复 BOT。
         val res = rpc.httpCall(
             method = "POST",
             path = "/botmode/api/command",
@@ -338,6 +341,7 @@ class BotModeClient(private val rpc: DshRpc) {
             contentType = "application/json; charset=utf-8",
             accept = "application/json",
             timeoutMs = timeoutMs,
+            retryOnTransportError = retryOnTransportError,
         )
         val text = res.bodyString()
         if (!res.isSuccessful) {
@@ -440,29 +444,67 @@ class BotModeClient(private val rpc: DshRpc) {
         botId: String,
         text: String,
         images: List<BotModeModels.UploadedBotImage> = emptyList(),
+        mode: String? = null,
+        requestId: String? = null,
+        chatId: String? = null,
+        source: String = "chat",
     ): Result<BotModeModels.BotCommandResult> {
-        val payload = buildJsonObject {
-            put("botId", botId)
-            put("text", text)
-            if (images.isNotEmpty()) {
-                put("images", buildJsonArray {
-                    images.forEach { img ->
-                        add(buildJsonObject {
-                            put("attachmentId", img.attachmentId)
-                            put("mediaType", img.mediaType)
-                            // 完整引用必须带上宽高与字节数：服务端按 ref 逐字段校验图片对象，
-                            // 缺 width/height/bytes 会被判 metadata 不一致（ATTACHMENT_CORRUPT），
-                            // 并让该消息永久污染这条会话。
-                            if (img.width > 0) put("width", img.width)
-                            if (img.height > 0) put("height", img.height)
-                            if (img.bytes > 0L) put("bytes", img.bytes)
-                            if (img.name.isNotBlank()) put("name", img.name)
-                        })
-                    }
-                })
-            }
-        }
+        val payload = buildDispatchBotPayload(
+            botId = botId,
+            text = text,
+            images = images,
+            mode = mode,
+            requestId = requestId,
+            chatId = chatId,
+            source = source,
+        )
         return command("bot.dispatch", payload)
+    }
+
+    internal fun buildDispatchBotPayload(
+        botId: String,
+        text: String,
+        images: List<BotModeModels.UploadedBotImage> = emptyList(),
+        mode: String? = null,
+        requestId: String? = null,
+        chatId: String? = null,
+        source: String = "chat",
+    ): JsonObject = buildJsonObject {
+        put("botId", botId)
+        put("text", text)
+        val normalizedMode = mode?.trim()?.lowercase()
+        if (normalizedMode == "steer" || normalizedMode == "queue") {
+            put("mode", normalizedMode)
+        }
+        val cleanReqId = requestId?.trim().orEmpty()
+        if (cleanReqId.isNotBlank()) {
+            put("requestId", cleanReqId)
+        }
+        val cleanChatId = chatId?.trim().orEmpty()
+        if (cleanChatId.isNotBlank() && cleanChatId != "primary") {
+            put("chatId", cleanChatId)
+        }
+        val cleanSource = source.trim()
+        if (cleanSource.isNotBlank()) {
+            put("source", cleanSource)
+        }
+        if (images.isNotEmpty()) {
+            put("images", buildJsonArray {
+                images.forEach { img ->
+                    add(buildJsonObject {
+                        put("attachmentId", img.attachmentId)
+                        put("mediaType", img.mediaType)
+                        // 完整引用必须带上宽高与字节数：服务端按 ref 逐字段校验图片对象，
+                        // 缺 width/height/bytes 会被判 metadata 不一致（ATTACHMENT_CORRUPT），
+                        // 并让该消息永久污染这条会话。
+                        if (img.width > 0) put("width", img.width)
+                        if (img.height > 0) put("height", img.height)
+                        if (img.bytes > 0L) put("bytes", img.bytes)
+                        if (img.name.isNotBlank()) put("name", img.name)
+                    })
+                }
+            })
+        }
     }
 
     suspend fun stopBot(botId: String): Result<BotModeModels.BotCommandResult> =
@@ -698,6 +740,7 @@ class BotModeClient(private val rpc: DshRpc) {
             onFrame = onFrame,
             onState = onState,
             onError = onError,
+            e2eSession = rpc.e2eSession,
         )
         stream.connect()
         return stream

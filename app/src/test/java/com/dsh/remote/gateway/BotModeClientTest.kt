@@ -1035,4 +1035,51 @@ class BotModeClientTest {
             assertTrue(requests.last().second.startsWith("/botmode/api/vault/fill"))
         }
     }
+
+    @Test
+    fun `dispatchBot includes steer and queue mode with requestId and chatId`() = runBlocking {
+        val capturedBodies = mutableListOf<kotlinx.serialization.json.JsonObject>()
+        val (server, rpc) = startFakeGateway { _, path, _, _, body ->
+            if (path == "/botmode/api/command") {
+                capturedBodies += Json.parseToJsonElement(body.toString(Charsets.UTF_8)).jsonObject
+                Triple(200, mapOf("Content-Type" to "application/json"), """{"ok":true,"result":{"ok":true,"delivered":"steer"},"state":{"bots":[]}}""".toByteArray())
+            } else {
+                Triple(404, emptyMap(), """{"ok":false,"error":"not found"}""".toByteArray())
+            }
+        }
+        server.use {
+            val client = BotModeClient(rpc)
+            client.dispatchBot(
+                botId = "bot_1",
+                text = "先停一下看报错",
+                mode = "steer",
+                requestId = "bot-req-steer-1",
+                chatId = "primary",
+                source = "chat",
+            ).getOrThrow()
+            client.dispatchBot(
+                botId = "bot_1",
+                text = "下一轮跑单测",
+                mode = "queue",
+                requestId = "bot-req-queue-2",
+                chatId = "chat-sub-2",
+                source = "chat",
+            ).getOrThrow()
+
+            assertEquals(2, capturedBodies.size)
+            val firstPayload = capturedBodies[0]
+            assertEquals("bot.dispatch", firstPayload["type"]?.jsonPrimitive?.content)
+            assertEquals("bot_1", firstPayload["botId"]?.jsonPrimitive?.content)
+            assertEquals("steer", firstPayload["mode"]?.jsonPrimitive?.content)
+            assertEquals("bot-req-steer-1", firstPayload["requestId"]?.jsonPrimitive?.content)
+            assertEquals("chat", firstPayload["source"]?.jsonPrimitive?.content)
+            assertFalse(firstPayload.containsKey("chatId"))
+
+            val secondPayload = capturedBodies[1]
+            assertEquals("bot.dispatch", secondPayload["type"]?.jsonPrimitive?.content)
+            assertEquals("queue", secondPayload["mode"]?.jsonPrimitive?.content)
+            assertEquals("bot-req-queue-2", secondPayload["requestId"]?.jsonPrimitive?.content)
+            assertEquals("chat-sub-2", secondPayload["chatId"]?.jsonPrimitive?.content)
+        }
+    }
 }

@@ -220,11 +220,12 @@ fun GatewayApp(vm: GatewayViewModel = viewModel()) {
                         needsPasswordEntry = true,
                     )
                 } else if (payload.kind == ConnectionKind.GATEWAY && payload.encrypted) {
-                    android.widget.Toast.makeText(
-                        scanContext,
-                        "这是端到端加密链接（#k=），只能在浏览器打开；App 连接请在插件里切到「安卓 App」二维码，或使用 ?token= 启动链接",
-                        android.widget.Toast.LENGTH_LONG,
-                    ).show()
+                    // 端到端加密链接（#k=）：现已原生支持 E2EE v2，直接预填网关地址与 PSK
+                    addPrefill = AddDevicePrefill(
+                        kind = payload.kind,
+                        gatewayUrl = payload.gatewayUrl,
+                        e2ePsk = payload.token,
+                    )
                 } else {
                     addPrefill = AddDevicePrefill(
                         kind = payload.kind,
@@ -568,6 +569,7 @@ fun GatewayApp(vm: GatewayViewModel = viewModel()) {
                                 }
                             },
                             onOpenFeedback = { showFeedbackDialog = true },
+                            modeOverride = modeOverride,
                         )
                     } else {
                         vm.sendComposerInput(
@@ -767,10 +769,10 @@ fun GatewayApp(vm: GatewayViewModel = viewModel()) {
                 override fun onSelectAgentPreset(presetId: String) {
                     vm.selectNewSessionPreset(presetId)
                 }
-                override fun onNewSessionInWorkspace(cwd: String) {
+                override fun onNewSessionInWorkspace(cwd: String, workspaceId: String) {
                     accountPanelExpanded = false
                     showSettings = false
-                    vm.startNewSessionWithOptions(cwd = cwd, agentPreset = effectivePresetId)
+                    vm.startNewSessionWithOptions(cwd = cwd, workspaceId = workspaceId, agentPreset = effectivePresetId)
                     reloadSessions()
                 }
                 override fun onBrowseHostDirectory(path: String?) {
@@ -894,7 +896,7 @@ fun GatewayApp(vm: GatewayViewModel = viewModel()) {
             permissionOptions = permissionCatalog,
             permissionValue = permission.orEmpty(),
             promptMode = vm.promptMode,
-            queuedItems = queuedItems,
+            queuedItems = if (selectedMode == ChatMode.BOT && activeRoom != null) emptyList() else queuedItems,
             agentPresets = vm.agentPresets,
             activePresetId = effectivePresetId,
             hostHome = live.hostHome,
@@ -921,6 +923,7 @@ fun GatewayApp(vm: GatewayViewModel = viewModel()) {
             accountAvatarUrl = vm.dshAccount?.avatarUrl,
             accountDisplayName = vm.dshAccount?.displayName.orEmpty(),
             accountSignedIn = vm.dshAccount?.signedIn == true,
+            pendingActionLabel = vm.pendingActionLabel,
         )
         // 消息区与轨迹侧栏分别按需订阅 live.itemsFlow 与 live.usageFlow：流式吐字期间不再牵动顶栏/左栏/输入栏重组
         ChatReplicaScreen(
@@ -1204,6 +1207,10 @@ fun GatewayApp(vm: GatewayViewModel = viewModel()) {
                 downloadTasks = vm.downloadTasks,
                 onOpenDownloaded = { key -> vm.openDownloadedFile(key) },
                 onDownloadPresentedFile = { file -> vm.downloadPresentedDeliverable(file) },
+                onDismissFailedNotice = { key -> vm.dismissFailedNotice(key) },
+                onRetryFailedNotice = { key -> vm.retryFailedNotice(key) },
+                isBotLastErrorDismissed = { bid, err -> vm.isBotLastErrorDismissed(bid, err) },
+                onDismissBotLastError = { bid, err -> vm.dismissBotLastError(bid, err) },
             )
         }
         // 权限选择器：BOT 模式走 BOT 审批策略，普通模式走服务端 permissionPresets/catalog
@@ -1450,6 +1457,7 @@ fun GatewayApp(vm: GatewayViewModel = viewModel()) {
             error = vm.connectionBannerError,
         ),
         hostBotAvatarPrefs = blackNekoAvatarPrefs(),
+        pendingActionLabel = vm.pendingActionLabel,
     )
     val offlinePermission by vm.permission.collectAsState()
     com.dsh.remote.ui.screens.ChatReplicaScreen(
@@ -1688,6 +1696,7 @@ private data class AddDevicePrefill(
     val gatewayUrl: String = "",
     val gatewayToken: String = "",
     val connectPassword: String = "",
+    val e2ePsk: String = "",
     /** 扫码得到的是自托管 connect 链接，需要弹出密码输入框让用户确认/修改密码 */
     val needsPasswordEntry: Boolean = false,
 )
@@ -1737,16 +1746,34 @@ private fun AddDeviceDialog(
     var gatewayUrl by remember(prefill) { mutableStateOf(prefill?.gatewayUrl.orEmpty()) }
     var gatewayToken by remember(prefill) { mutableStateOf(prefill?.gatewayToken.orEmpty()) }
     var connectPassword by remember(prefill) { mutableStateOf(prefill?.connectPassword.orEmpty()) }
+    var e2ePsk by remember(prefill) { mutableStateOf(prefill?.e2ePsk.orEmpty()) }
+    var isConnectMode by remember(prefill) {
+        mutableStateOf(prefill?.needsPasswordEntry == true || !prefill?.connectPassword.isNullOrBlank())
+    }
     var showConnectPassword by remember { mutableStateOf(false) }
     var showGatewayQr by remember { mutableStateOf(false) }
     var showGatewayScan by remember { mutableStateOf(false) }
-    var gatewayScanMsg by remember { mutableStateOf("") }
+    var gatewayScanMsg by remember(prefill) {
+        mutableStateOf(
+            when {
+                !prefill?.e2ePsk.isNullOrBlank() -> "已识别端到端加密链接（#k=），将启用 E2EE v2 密文通道"
+                prefill?.needsPasswordEntry == true && prefill.connectPassword.isBlank() ->
+                    "已扫码识别加密隧道地址（无需填写 Token），请在下方输入你在插件中设定的连接密码即可连接"
+                prefill?.needsPasswordEntry == true ->
+                    "已扫码识别加密隧道地址与密码，点击「添加并连接」即可"
+                else -> ""
+            },
+        )
+    }
 
     val inputColors = themedInputColors()
     val fieldShape = RoundedCornerShape(14.dp)
 
     val (parsedGatewayUrl, parsedGatewayToken) = remember(gatewayUrl, gatewayToken) {
         normalizeGatewayUrlAndToken(gatewayUrl, gatewayToken)
+    }
+    val effectiveE2ePsk = remember(gatewayUrl, e2ePsk) {
+        e2ePsk.trim().ifBlank { com.dsh.remote.gateway.extractFragmentPsk(gatewayUrl) }
     }
     val urlHasEmbeddedToken = remember(gatewayUrl) {
         gatewayUrl.contains("token=", ignoreCase = true)
@@ -1762,8 +1789,13 @@ private fun AddDeviceDialog(
 
     val canSubmit = when (mode) {
         ConnectionKind.SSH -> composedSshHost.isNotBlank() && (sshHost.isNotBlank() || sshUser.contains('@'))
-        // 有连接密码时不需要 token；否则仍需 URL（token 可空但会在连接时报凭证缺失）
-        ConnectionKind.GATEWAY -> parsedGatewayUrl.isNotBlank() && (connectPassword.isNotBlank() || parsedGatewayToken.isNotBlank() || gatewayUrl.contains("token=", ignoreCase = true))
+        // 有连接密码或 E2EE #k= 密钥时不需要 token
+        ConnectionKind.GATEWAY -> parsedGatewayUrl.isNotBlank() && (
+            effectiveE2ePsk.isNotBlank() ||
+                connectPassword.isNotBlank() ||
+                parsedGatewayToken.isNotBlank() ||
+                gatewayUrl.contains("token=", ignoreCase = true)
+            )
     }
 
     StyledDeviceDialogCard(
@@ -2134,12 +2166,24 @@ private fun AddDeviceDialog(
                         sshHost = h
                         sshPort = p
                         mode = ConnectionKind.SSH
+                    } else if (trimmed.contains("/__dsh/connect")) {
+                        com.dsh.remote.gateway.parseConnectLink(trimmed)?.let { (rootUrl, pw) ->
+                            gatewayUrl = rootUrl
+                            if (pw.isNotBlank()) connectPassword = pw
+                            gatewayToken = ""
+                            isConnectMode = true
+                            gatewayScanMsg = if (pw.isNotBlank()) {
+                                "已识别加密隧道链接与密码，点击「添加并连接」即可"
+                            } else {
+                                "已识别加密隧道地址（无需填写 Token），请在下方输入连接密码后连接"
+                            }
+                        } ?: run { gatewayUrl = raw }
                     } else {
                         gatewayUrl = raw
                     }
                 },
-                label = { Text("网关地址 / 完整启动链接") },
-                placeholder = { Text("https://dsh.161.33.207.91.nip.io:8443/?token=...") },
+                label = { Text(if (isConnectMode) "远程隧道地址（已自动填入）" else "网关地址 / 完整启动链接") },
+                placeholder = { Text("https://<隧道域名>/__dsh/connect") },
                 minLines = 2,
                 maxLines = 4,
                 shape = fieldShape,
@@ -2149,31 +2193,33 @@ private fun AddDeviceDialog(
 
             Spacer(Modifier.height(10.dp))
 
-            OutlinedTextField(
-                value = gatewayToken,
-                onValueChange = { gatewayToken = it },
-                label = {
-                    Text(
-                        if (urlHasEmbeddedToken && gatewayToken.isBlank()) "启动 Token（已从链接自动提取，可选覆盖）"
-                        else "启动 Token（分开填写时必填）",
-                    )
-                },
-                placeholder = { Text("若上方链接未携带 ?token=，请在此填入") },
-                singleLine = true,
-                shape = fieldShape,
-                colors = inputColors,
-                modifier = Modifier.fillMaxWidth(),
-            )
+            // 扫码得到无 Token 密码连接模式时隐藏「启动 Token」输入框，避免误以为内容未填全
+            if (!isConnectMode) {
+                OutlinedTextField(
+                    value = gatewayToken,
+                    onValueChange = { gatewayToken = it },
+                    label = {
+                        Text(
+                            if (urlHasEmbeddedToken && gatewayToken.isBlank()) "启动 Token（已从链接自动提取，可选覆盖）"
+                            else "启动 Token（仅直连旧网关时填写）",
+                        )
+                    },
+                    placeholder = { Text("使用远程隧道密码连接时无需填写") },
+                    singleLine = true,
+                    shape = fieldShape,
+                    colors = inputColors,
+                    modifier = Modifier.fillMaxWidth(),
+                )
 
-            Spacer(Modifier.height(10.dp))
+                Spacer(Modifier.height(10.dp))
+            }
 
-            // 自托管连接密码：与启动 Token 二选一。填了密码就走 /__dsh/connect，
-            // 网关重启后 launch token 变化由服务端自动续期，这里无需更新。
+            // 自托管连接密码：与启动 Token 二选一。填了密码就走 E2EE v2 零知识口令绑定。
             OutlinedTextField(
                 value = connectPassword,
                 onValueChange = { connectPassword = it },
-                label = { Text("连接密码（自托管，与 Token 二选一）") },
-                placeholder = { Text("扫码自动填入；或输入插件里设置的连接密码") },
+                label = { Text(if (isConnectMode) "连接密码（必填，输入插件中设定的密码）" else "连接密码（推荐，无需 Token）") },
+                placeholder = { Text("输入你在远程模块中设定的连接密码") },
                 singleLine = true,
                 shape = fieldShape,
                 colors = inputColors,
@@ -2305,16 +2351,19 @@ private fun AddDeviceDialog(
                                 gatewayUrl = payload.gatewayUrl
                                 connectPassword = payload.connectPassword
                                 gatewayToken = ""
+                                isConnectMode = true
                                 gatewayScanMsg = if (payload.connectPassword.isNotBlank()) {
-                                    "已识别自托管链接并填入连接密码，确认无误后点「添加并连接」"
+                                    "已识别加密隧道链接与密码，确认无误后点「添加并连接」"
                                 } else {
-                                    "已识别自托管链接，请在下方输入连接密码后连接"
+                                    "已扫码识别加密隧道地址（无需填写 Token），请在下方输入连接密码后连接"
                                 }
                             }
                             payload.kind == ConnectionKind.GATEWAY && payload.encrypted -> {
                                 gatewayUrl = payload.gatewayUrl
                                 gatewayToken = ""
-                                gatewayScanMsg = "这是端到端加密链接（#k=），只能在浏览器打开；App 连接请扫插件「安卓 App」二维码（?token=）"
+                                connectPassword = ""
+                                e2ePsk = payload.token
+                                gatewayScanMsg = "已识别端到端加密链接（#k=），点击「添加并连接」将启用 E2EE v2 密文隧道"
                             }
                             payload.kind == ConnectionKind.GATEWAY -> {
                                 gatewayUrl = payload.gatewayUrl
@@ -2366,7 +2415,7 @@ private fun AddDeviceDialog(
                             adopt = adopt,
                         )
                     } else {
-                        vm.addGateway(name, gatewayUrl, gatewayToken, connectPassword)
+                        vm.addGateway(name, gatewayUrl, gatewayToken, connectPassword, effectiveE2ePsk)
                     }
                     onDismiss()
                     if (!alreadyConnecting && vm.activeLive != null && vm.activeLive?.entryId != entry.id) {

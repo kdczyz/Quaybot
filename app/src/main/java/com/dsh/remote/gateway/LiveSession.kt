@@ -82,6 +82,8 @@ class LiveSession(
      * 由 GatewayViewModel 把原文回填输入框：聊天流里那条假气泡会被撤下，用户一键重发即可。
      */
     private val onOrphanedDraft: ((String, String) -> Unit)? = null,
+    /** 可选端到端加密会话：非空时所有业务 HTTP/RPC/SSE/WS/虚拟屏流全程经 `/__dsh/e2e` 与 `/__dsh/ws` 加密传输。 */
+    val e2eSession: com.dsh.remote.net.E2eSession? = null,
 ) {
     private val scopeErrorHandler = CoroutineExceptionHandler { _, e ->
         if (e !is CancellationException) {
@@ -333,8 +335,10 @@ class LiveSession(
         var seenInQueue: Boolean = false,
         /** 已判定服务端不会执行这条：聊天流撤下、原文回填输入框（服务端没有这条，重发不会重复）。 */
         var orphaned: Boolean = false,
-        /** 这次发送的本地起点（毫秒）：内容兜底对账只认“这条之后才出现的真实行”。 */
+        /** 这次发送的本地起点（毫秒）：无服务端 seq 基线时作为兜底时间门槛。 */
         val createdAt: Long = System.currentTimeMillis(),
+        /** 发送瞬间本会话 transcript 已知的最大真实 seq：新到达的真实行只要 `seq > baselineMaxSeq` 即可免疫跨端时钟偏移。 */
+        val baselineMaxSeq: Int = -1,
     )
     private val optimistic = java.util.concurrent.CopyOnWriteArrayList<Optimistic>()
 
@@ -458,12 +462,14 @@ class LiveSession(
             // 已回灌成真实行 / 仍在 inbox 或本地队列里 → 交给聊天流或 QueueDock 表示，不重复画气泡。
             // 旧磁盘缓存可能只有文本/附件数而没有 rpcId；仅认“本次发送之后”落地的同内容真实行，
             // 既补上这条消重路径，也不会把用户后来有意重发的相同文案误判成旧消息。
+            val oClean = normalizeUserTextForMatch(o.text)
             val sameContentAttempts = optimistic.count { candidate ->
-                candidate.failed == null && candidate.text == o.text &&
+                candidate.failed == null &&
+                    normalizeUserTextForMatch(candidate.text) == oClean &&
                     candidate.images == o.images && candidate.files == o.files
             }
             val confirmedByContent = o.failed == null && sameContentAttempts == 1 && base.any { item ->
-                isMatchingDeliveredUser(item, o.text, o.images, o.files, o.createdAt, o.requestId)
+                isMatchingDeliveredUser(item, o.text, o.images, o.files, o.createdAt, o.requestId, o.baselineMaxSeq)
             }
             if (shouldHideOptimistic(
                     failed = o.failed,
@@ -516,13 +522,28 @@ class LiveSession(
      * 无 requestId（老网关/合成消息）时退回按内容配对。
      * @return 是否移除了乐观项
      */
+    private fun currentDurableMaxSeq(): Int =
+        transcript.items().asSequence().filter { !it.optimistic && it.seq >= 0 }.maxOfOrNull { it.seq } ?: -1
+
+    /**
+     * follow 回灌真实 user/message：优先按 requestId 精确配对移除乐观项；
+     * 无 requestId（BOT 模式 / 老网关 / 合成消息）时先剥离服务端注入的记忆/上下文标签
+     *（如 `<scene-navigation>`、`<relevant-memories>` 等），再按可见原文 + seq 基线精确配对。
+     * @return 是否移除了乐观项
+     */
     private fun confirmOptimistic(
         text: String,
         images: Int,
         files: Int = 0,
         rpcId: String = "",
         realTimeMillis: Long = 0L,
+        realSeq: Int = -1,
     ): Boolean {
+        val cleanText = normalizeUserTextForMatch(text)
+        fun isNotOlderThanAttempt(o: Optimistic): Boolean {
+            if (realSeq >= 0 && o.baselineMaxSeq >= 0) return realSeq > o.baselineMaxSeq
+            return realTimeMillis <= 0L || o.createdAt <= realTimeMillis + 5_000L
+        }
         // 同 requestId 的「失败红条」一并撤下：RPC 报错但 Host 收下了，
         // 流里既保留真实气泡又挂一条失败提示，就是“发了却说没发”的现场。
         if (rpcId.isNotBlank()) {
@@ -532,34 +553,178 @@ class LiveSession(
                 emitItemsChanged(force = true)
             }
         }
+        // 内容兜底撤下同内容且时间/序号合理的失败红条（例如 BOT 模式无 requestId 或老网关无 rpcId）
+        val contentMatchedFailed = optimistic.filter {
+            it.failed != null &&
+                (it.requestId.isBlank() || rpcId.isBlank()) &&
+                normalizeUserTextForMatch(it.text) == cleanText &&
+                it.images == images && it.files == files &&
+                isNotOlderThanAttempt(it)
+        }
+        if (contentMatchedFailed.isNotEmpty()) {
+            optimistic.removeAll(contentMatchedFailed.toSet())
+            emitItemsChanged(force = true)
+        }
         val match = if (rpcId.isNotBlank()) {
-            // 真实行已经带身份时只接受精确配对；不能按内容删掉另一个 requestId 的在途项。
+            // 真实行带身份时：先精确匹配同 requestId；若无精确匹配，再允许匹配 BOT 模式
+            // 产生的无 requestId 乐观项（showBotOptimistic 不经 session/prompt，没有客户端 requestId，
+            // 且服务端可能注入 <scene-navigation> 等记忆前缀）。
             optimistic.firstOrNull { it.failed == null && it.requestId == rpcId }
+                ?: optimistic.filter {
+                    it.failed == null && it.requestId.isBlank() &&
+                        normalizeUserTextForMatch(it.text) == cleanText &&
+                        it.images == images && it.files == files &&
+                        isNotOlderThanAttempt(it)
+                }.singleOrNull()
         } else {
-            // 老网关无 rpcId：只有内容候选唯一时才使用兜底，避免连续两条“继续”互相误配。
+            // BOT 模式 / 老网关无 rpcId：先剥离服务端注入的记忆标签再比对，仅唯一候选时移除。
             optimistic.filter {
-                it.failed == null && it.text == text && it.images == images && it.files == files &&
-                    (realTimeMillis <= 0L || it.createdAt <= realTimeMillis + 5_000L)
+                it.failed == null &&
+                    normalizeUserTextForMatch(it.text) == cleanText &&
+                    it.images == images && it.files == files &&
+                    isNotOlderThanAttempt(it)
             }.singleOrNull()
         } ?: return false
         optimistic.remove(match)
         return true
     }
 
+    /** 手动关闭一条底部「发送失败」提示，可选返回原文供回填输入框。 */
+    fun dismissFailedNotice(localKey: String): String? {
+        val target = optimistic.firstOrNull { it.localKey == localKey && it.failed != null } ?: return null
+        optimistic.remove(target)
+        emitItemsChanged(force = true)
+        return target.text
+    }
+
+    /** 清理本会话中已过时的发送失败红条（如用户随后成功发出新消息或新回合启动后，不再永久压在底部）。 */
+    fun clearFailedNotices(beforeTimeMillis: Long = Long.MAX_VALUE) {
+        val removed = optimistic.removeAll { it.failed != null && it.createdAt <= beforeTimeMillis }
+        if (removed) emitItemsChanged(force = true)
+    }
+
     /**
      * BOT 模式专用：HTTP dispatch（bot.dispatch）不经过 [prompt] 的乐观层，
      * 消息要等异步 follow 回灌才显示；归档/删除后 live 还挂在旧 session 时会更慢。
      * 发送前先插一条本地 User 气泡，立即可见；follow 回灌真实 user/message 时
-     * 由 [confirmOptimistic] 按内容配对自动撤下，不会重复。
+     * 由 [confirmOptimistic]（自动剥离 `<scene-navigation>` 等记忆前缀）自动撤下，不会重复或积压底部。
      *
      * @return 回滚句柄：dispatch 失败时调用，撤下乐观气泡。
      */
-    fun showBotOptimistic(text: String, images: Int = 0, files: Int = 0): () -> Unit {
+    fun showBotOptimistic(
+        text: String,
+        images: Int = 0,
+        files: Int = 0,
+        requestId: String = "",
+    ): () -> Unit {
         val localKey = "opt-bot-${UUID.randomUUID()}"
-        val o = Optimistic(localKey, text, images, files)
+        val o = Optimistic(
+            localKey = localKey,
+            text = text,
+            images = images,
+            files = files,
+            requestId = requestId,
+            baselineMaxSeq = currentDurableMaxSeq(),
+        )
         optimistic.add(o)
         emitItemsChanged(force = true)
+        // BOT 乐观气泡看门狗：若 follow 回灌丢帧或内容经过服务端改写未能精确配对，
+        // 一旦本会话出现更新的真实行或超时仍未匹配，主动清理避免永久积压底部。
+        scope.launch { watchBotOptimistic(localKey) }
         return { optimistic.remove(o); emitItemsChanged(force = true) }
+    }
+
+    /**
+     * BOT 模式运行中插话/排队专用：先进入 QueueDock 占位（不往聊天流底部硬插重复气泡），
+     * 等 `bot.dispatch` 把消息注入 DSH 原生 `agent.inbox` 后由 `inbox` 投影接管。
+     *
+     * @return 回滚句柄：dispatch 失败时调用，立即撤下本地排队占位。
+     */
+    fun showBotQueuePending(
+        requestId: String,
+        text: String,
+        mode: String,
+        imageCount: Int = 0,
+        fileCount: Int = 0,
+    ): () -> Unit {
+        val normalizedMode = if (mode == "steer") "steer" else "queue"
+        val item = QueuedMessageItem(
+            id = "pending-$requestId",
+            text = text,
+            imageCount = imageCount,
+            fileCount = fileCount,
+            editable = false,
+            placement = if (normalizedMode == "steer") "steering" else "sending",
+            requestId = requestId,
+        )
+        pendingQueueSubmissions.add(item)
+        publishQueue()
+        return {
+            if (pendingQueueSubmissions.removeAll { it.requestId == requestId }) {
+                publishQueue()
+            }
+        }
+    }
+
+    /**
+     * BOT 运行中 `bot.dispatch` 成功返回后：立即拉一次 `inbox` 投影让真实排队条目（带服务端 itemId，
+     * 支持编辑/移除/插话）接管本地占位，并启动兜底清理避免占位残留在 QueueDock。
+     */
+    fun confirmBotQueueSubmitted(requestId: String, mode: String) {
+        if (requestId.isBlank()) return
+        val normalizedMode = if (mode == "steer") "steer" else "queue"
+        scope.launch {
+            runCatching { refreshProjections() }
+            if (normalizedMode == "steer") {
+                kotlinx.coroutines.delay(250)
+                if (pendingQueueSubmissions.removeAll { it.requestId == requestId }) {
+                    publishQueue()
+                }
+            }
+            kotlinx.coroutines.delay(500)
+            if (pendingQueueSubmissions.any { it.requestId == requestId } && !_runningFlow.value) {
+                pendingQueueSubmissions.removeAll { it.requestId == requestId }
+                publishQueue()
+            }
+            kotlinx.coroutines.delay(30_000)
+            runCatching { sweepStaleQueueSubmission(requestId) }
+        }
+    }
+
+    private suspend fun watchBotOptimistic(localKey: String) {
+        for (step in 0 until 24) {
+            kotlinx.coroutines.delay(if (step < 3) 4_000L else 8_000L)
+            val o = optimistic.firstOrNull { it.localKey == localKey } ?: return
+            if (o.failed != null || o.orphaned) return
+            val items = transcript.items()
+            val oClean = normalizeUserTextForMatch(o.text)
+            val delivered = isContentDelivered(o) || items.any { item ->
+                !item.optimistic &&
+                    item.kind == ChatTranscript.Kind.User &&
+                    (if (item.seq >= 0 && o.baselineMaxSeq >= 0) item.seq > o.baselineMaxSeq else item.time >= o.createdAt - 5_000L) &&
+                    normalizeUserTextForMatch(item.text) == oClean
+            }
+            if (delivered) {
+                if (optimistic.remove(o)) emitItemsChanged(force = true)
+                return
+            }
+            // 若在发送后已经出现更新的真实 Assistant 回复且回合已结束，说明服务端早已消费该消息
+            if (!agentIsRunning() && step >= 1) {
+                val hasNewerReply = items.any { item ->
+                    !item.optimistic &&
+                        item.kind == ChatTranscript.Kind.Assistant &&
+                        (if (item.seq >= 0 && o.baselineMaxSeq >= 0) item.seq > o.baselineMaxSeq else item.time >= o.createdAt - 2_000L)
+                }
+                if (hasNewerReply) {
+                    if (optimistic.remove(o)) emitItemsChanged(force = true)
+                    return
+                }
+            }
+        }
+        val stale = optimistic.firstOrNull { it.localKey == localKey && it.failed == null } ?: return
+        if (!agentIsRunning() && optimistic.remove(stale)) {
+            emitItemsChanged(force = true)
+        }
     }
 
     /**
@@ -575,9 +740,30 @@ class LiveSession(
             val src = e.data["source"] as? JsonObject
             if ((src?.str("kind") ?: "user") != "user") continue
             val rpcId = src?.str("rpcId").orEmpty()
-            // 与增量路径共用同一套配对：rpcId 精确；缺失时仅唯一内容候选可兜底。
-            if (confirmOptimistic(mdTextOf(e.data), mdImageCountOf(e.data), mdFileCountOf(e.data), rpcId, e.time)) {
+            // 与增量路径共用同一套配对：rpcId 精确；缺失或 BOT 乐观项走剥离注入标签后的唯一内容兜底。
+            if (confirmOptimistic(mdTextOf(e.data), mdImageCountOf(e.data), mdFileCountOf(e.data), rpcId, e.time, e.seq)) {
                 changed = true
+            }
+        }
+        // 二次对账：针对已有 transcript 真实行再检查一次，防止增量合并/缓存回灌遗漏
+        val remaining = optimistic.toList()
+        for (o in remaining) {
+            if (o.failed != null || o.orphaned) continue
+            if (isPromptConfirmed(o.requestId) || isContentDelivered(o)) {
+                if (optimistic.remove(o)) changed = true
+            }
+        }
+        if (changed) emitItemsChanged(force = true)
+    }
+
+    /** 回合结束时清理已落地但因隧道抖动残留的乐观气泡，防止积压在会话栏底部。 */
+    private fun reconcileOptimisticAfterTurnEnd() {
+        if (optimistic.isEmpty()) return
+        var changed = false
+        for (o in optimistic.toList()) {
+            if (o.orphaned || o.failed != null) continue
+            if (isPromptConfirmed(o.requestId) || isContentDelivered(o)) {
+                if (optimistic.remove(o)) changed = true
             }
         }
         if (changed) emitItemsChanged(force = true)
@@ -598,14 +784,16 @@ class LiveSession(
      */
     private fun isContentDelivered(o: Optimistic): Boolean {
         if (o.text.isBlank() && o.images == 0 && o.files == 0) return false
+        val oClean = normalizeUserTextForMatch(o.text)
         // 多个同内容 attempt 同时在途时不猜 FIFO；只有 requestId 或稳定 key 才能证明归属。
         val sameContentAttempts = optimistic.count { candidate ->
-            candidate.failed == null && candidate.text == o.text &&
+            candidate.failed == null &&
+                normalizeUserTextForMatch(candidate.text) == oClean &&
                 candidate.images == o.images && candidate.files == o.files
         }
         if (sameContentAttempts != 1) return false
         return transcript.items().any { item ->
-            isMatchingDeliveredUser(item, o.text, o.images, o.files, o.createdAt, o.requestId)
+            isMatchingDeliveredUser(item, o.text, o.images, o.files, o.createdAt, o.requestId, o.baselineMaxSeq)
         }
     }
 
@@ -727,8 +915,17 @@ class LiveSession(
      * 进过队列又被移除的第 6 秒就处理，最迟 30 秒兜底，不会再永久挂一条假消息。
      */
     private suspend fun watchOptimistic(requestId: String, localKey: String) {
-        for (step in 0 until 3) {
-            kotlinx.coroutines.delay(if (step == 0) 6_000L else 8_000L)
+        // 持续复核直到该乐观项落地、被判孤儿或会话关闭/切换：
+        // 之前只循环 3 次（~22s），隧道抖动或长回合期间投影失败一次就会直接退出，
+        // 导致这条乐观气泡永久积压在会话栏底部。
+        for (step in 0 until 36) {
+            val waitMs = when {
+                step == 0 -> 6_000L
+                step < 3 -> 8_000L
+                else -> 10_000L
+            }
+            kotlinx.coroutines.delay(waitMs)
+            if (sessionClosed) return
             val o = optimistic.firstOrNull { it.localKey == localKey } ?: return
             if (o.failed != null || o.orphaned) return
             if (isPromptConfirmed(requestId) || isContentDelivered(o)) {
@@ -739,25 +936,16 @@ class LiveSession(
                 o.seenInQueue = true
                 continue
             }
-            if (o.seenInQueue) {
+            if (o.seenInQueue || step >= 2) {
                 if (!promptStillPending(o)) {
-                    markOrphaned(requestId, localKey, "排队消息未被执行")
+                    markOrphaned(
+                        requestId,
+                        localKey,
+                        if (o.seenInQueue) "排队消息未被执行" else "发送未确认",
+                    )
+                    return
                 }
-                return
             }
-        }
-        val o = optimistic.firstOrNull { it.localKey == localKey } ?: return
-        if (o.failed != null || o.orphaned) return
-        if (isPromptConfirmed(requestId) || isContentDelivered(o)) {
-            if (optimistic.remove(o)) emitItemsChanged(force = true)
-            return
-        }
-        if (projectedInboxItems.any { it.requestId == requestId }) {
-            o.seenInQueue = true
-            return
-        }
-        if (!promptStillPending(o)) {
-            markOrphaned(requestId, localKey, "发送未确认")
         }
     }
 
@@ -840,11 +1028,19 @@ class LiveSession(
     val queueFlow: StateFlow<List<QueuedMessageItem>> = _queueFlow
     @Volatile private var projectedInboxItems: List<QueuedMessageItem> = emptyList()
     private val pendingQueueSubmissions = java.util.concurrent.CopyOnWriteArrayList<QueuedMessageItem>()
+    // 队列操作本地先行层（移除 / 立即插话 / 编辑）：点击 0ms 生效，失败按代次精确回滚
+    private val queueRemoveIntent = LocalFirstOverlay<String, Boolean>()
+    private val queueSteerIntent = LocalFirstOverlay<String, Boolean>()
+    private val queueEditIntent = LocalFirstOverlay<String, String>()
 
     private fun publishQueue() {
         val admittedReqIds = projectedInboxItems.mapNotNullTo(HashSet()) { it.requestId }
         val pending = pendingQueueSubmissions.filter { it.requestId !in admittedReqIds }
-        _queueFlow.value = projectedInboxItems + pending
+        val combined = projectedInboxItems + pending
+        val removed = queueRemoveIntent.snapshot().filterValues { it }.keys
+        val steered = queueSteerIntent.snapshot().filterValues { it }.keys
+        val edited = queueEditIntent.snapshot()
+        _queueFlow.value = applyQueueOverlay(combined, removed, steered, edited)
     }
 
     /** 服务端官方斜杠命令目录（`commands/list`）。 */
@@ -922,6 +1118,9 @@ class LiveSession(
 
     /** 从 tool/call 构建的卡片（按 callId 索引）；投影刷新时与投影卡片合并去重。 */
     private val toolCards = java.util.concurrent.ConcurrentHashMap<String, DshCards.Card>()
+    /** 本地先行隐藏的卡片 / 审批（点击提交/批准/忽略后 0ms 收起，RPC 失败按代次精准回滚）。 */
+    private val cardDismissIntent = LocalFirstOverlay<String, Boolean>()
+    private val approvalDismissIntent = LocalFirstOverlay<String, Boolean>()
 
     private fun publishApprovals() {
         val sid = sessionId
@@ -929,9 +1128,11 @@ class LiveSession(
             _approvalsFlow.value = emptyList()
             return
         }
+        val dismissed = approvalDismissIntent.snapshot().filterValues { it }.keys
         val dedup = LinkedHashMap<String, PendingApproval>()
         for (pa in pendingApprovalsById.values) {
             if (pa.agentId != sid && pa.agentId.isNotBlank()) continue
+            if (pa.eventId in dismissed || (pa.callId.isNotBlank() && pa.callId in dismissed)) continue
             val key = pa.callId.ifBlank { pa.eventId }
             dedup[key] = pa
         }
@@ -1009,17 +1210,20 @@ class LiveSession(
         _cardsFlow.value = mergeCards()
     }
 
-    /** 投影卡片 + waterfall 提问卡 + 工具行卡片合并（按 callId 与未结算内容签名双重去重）。 */
+    /** 投影卡片 + waterfall 提问卡 + 工具行卡片合并（按 callId 与未结算内容签名双重去重，同时尊重本地先行提交意图）。 */
     private fun mergeCards(): List<DshCards.Card> {
         val sid = sessionId
         val activeWaterfalls = pendingQuestionWaterfalls.values
             .filter { wf -> sid.isBlank() || wf.agentId.isBlank() || wf.agentId == sid }
             .map { it.card }
-        return DshCards.mergeCardsList(
+        val merged = DshCards.mergeCardsList(
             projected = projectedCards,
             waterfalls = activeWaterfalls,
             toolCards = toolCards.values,
         )
+        val dismissed = cardDismissIntent.snapshot().filterValues { it }.keys
+        if (dismissed.isEmpty()) return merged
+        return merged.filterNot { !it.settled && it.callId in dismissed }
     }
 
     @Volatile private var projectedCards: List<DshCards.Card> = emptyList()
@@ -1225,10 +1429,12 @@ class LiveSession(
         }
     }
 
-    /** 回答 `$events` waterfall 审批请求（`$events/result`）。 */
+    /** 回答 `$events` waterfall 审批请求（`$events/result`），本地先行收起卡片，失败精准回滚。 */
     suspend fun respondApproval(eventId: String, allow: Boolean): Boolean {
         val clientId = mux.generation.value?.clientId ?: return false
         val outcome = if (allow) "allowed-once" else "rejected"
+        val seq = approvalDismissIntent.put(eventId, true)
+        publishApprovals()
         val ok = runCatching {
             rpc.callRaw("\$events/result", buildJsonObject {
                 put("clientId", clientId)
@@ -1245,13 +1451,17 @@ class LiveSession(
         }
         if (ok) {
             pendingApprovalsById.remove(eventId)
+            approvalDismissIntent.clear(eventId, seq)
+            publishApprovals()
+        } else {
+            approvalDismissIntent.clear(eventId, seq)
             publishApprovals()
         }
         return ok
     }
 
     /**
-     * 回答一张提问卡：
+     * 回答一张提问卡（本地先行隐藏卡片，失败按代次精确回滚）：
      * 1. 若当前存在匹配的 `$events` waterfall（`user-questions/request`，含阻塞版与前台倒计时期间），
      *    必须通过 `$events/result` 回传 `{ kind: "result", value: { answers: [...] } }`；
      * 2. 若已是超时转后台的 `continued` 问题（或无活跃 waterfall），走 `userQuestions/answer`。
@@ -1267,6 +1477,18 @@ class LiveSession(
                     (qIds.isNotEmpty() && wf.card.questions.mapTo(HashSet()) { it.id } == qIds)
                 )
         }
+        val dismissSeq = cardDismissIntent.put(callId, true)
+        val wfDismissSeq = matchedWf?.card?.callId?.takeIf { it != callId }?.let { cardDismissIntent.put(it, true) }
+        _cardsFlow.value = mergeCards()
+
+        fun rollbackDismiss() {
+            cardDismissIntent.clear(callId, dismissSeq)
+            if (matchedWf != null && wfDismissSeq != null) {
+                cardDismissIntent.clear(matchedWf.card.callId, wfDismissSeq)
+            }
+            _cardsFlow.value = mergeCards()
+        }
+
         var waterfallOk = false
         if (matchedWf != null) {
             val clientId = mux.generation.value?.clientId
@@ -1294,6 +1516,8 @@ class LiveSession(
                 if (wfSig != null) {
                     toolCards.entries.removeAll { (_, c) -> DshCards.activeSignature(c) == wfSig }
                 }
+                cardDismissIntent.clear(callId, dismissSeq)
+                if (wfDismissSeq != null) cardDismissIntent.clear(matchedWf.card.callId, wfDismissSeq)
                 _cardsFlow.value = mergeCards()
                 refreshCards()
                 return true
@@ -1308,23 +1532,33 @@ class LiveSession(
             val accepted = runCatching { resp.jsonPrimitive.content != "false" }.getOrDefault(true)
             if (accepted) {
                 toolCards.remove(callId)
+                matchedWf?.let { pendingQuestionWaterfalls.remove(it.eventId) }
+                cardDismissIntent.clear(callId, dismissSeq)
+                if (matchedWf != null && wfDismissSeq != null) {
+                    cardDismissIntent.clear(matchedWf.card.callId, wfDismissSeq)
+                }
                 _cardsFlow.value = mergeCards()
+            } else {
+                rollbackDismiss()
             }
             refreshCards()
             accepted
         }.getOrElse {
             android.util.Log.w("DshLive", "answerQuestion failed: ${it.message}")
+            rollbackDismiss()
             false
         }
     }
 
     /**
-     * 执行行动卡动作（actionCards/act）。
+     * 执行行动卡动作（actionCards/act，本地先行隐藏，失败按代次精确回滚）。
      * wire 参数：{ agentId, callId, verb, payload? }（对齐 Typert FaceModel）。
      * @param verb 动作名（accept / dismiss / …），payload 由卡片种类定义
      */
     suspend fun actOnCard(callId: String, verb: String, payload: JsonObject? = null): Boolean {
         if (sessionId.isBlank() || callId.isBlank()) return false
+        val dismissSeq = cardDismissIntent.put(callId, true)
+        _cardsFlow.value = mergeCards()
         return runCatching {
             rpc.call("actionCards/act", buildJsonObject {
                 put("agentId", sessionId)
@@ -1332,10 +1566,14 @@ class LiveSession(
                 put("verb", verb)
                 payload?.let { put("payload", it) }
             })
+            toolCards.remove(callId)
+            cardDismissIntent.clear(callId, dismissSeq)
             refreshCards()
             true
         }.getOrElse {
             android.util.Log.w("DshLive", "actOnCard failed: ${it.message}")
+            cardDismissIntent.clear(callId, dismissSeq)
+            _cardsFlow.value = mergeCards()
             false
         }
     }
@@ -1360,6 +1598,77 @@ class LiveSession(
 
     private val _workspaceState = MutableStateFlow(WorkspaceState())
     val workspaceState: StateFlow<WorkspaceState> = _workspaceState
+
+    // ------------------------------------------------------- 本地先行（optimistic UI）
+    // Host 真值单独存一份，对外 `workspaceState` / `sessionsFlow` 是「真值 + 未确认意图」的合并结果：
+    // 点击立刻生效，RPC 返回或推送到达时由 Host 接管，失败按代次精确回滚。
+    private val pinIntent = LocalFirstOverlay<String, Boolean>()
+    private val archiveIntent = LocalFirstOverlay<String, Boolean>()
+    private val titleIntent = LocalFirstOverlay<String, String>()
+    private val workspaceRenameIntent = LocalFirstOverlay<String, String>()
+    private val workspaceDeleteIntent = LocalFirstOverlay<String, Boolean>()
+    @Volatile private var hostWorkspaceState = WorkspaceState()
+    @Volatile private var hostSessions: List<SessionSummary> = emptyList()
+
+    private fun publishWorkspaceState() {
+        _workspaceState.value = mergeWorkspaceOverlay(
+            host = hostWorkspaceState,
+            pinned = pinIntent.snapshot(),
+            archived = archiveIntent.snapshot(),
+            renamedWorkspaces = workspaceRenameIntent.snapshot(),
+            deletedWorkspaceIds = workspaceDeleteIntent.snapshot().filterValues { it }.keys,
+        )
+    }
+
+    private fun publishSessions() {
+        val intents = titleIntent.snapshotWithSeq()
+        _sessionsFlow.value = applyTitleOverlay(hostSessions, intents.mapValues { it.value.value })
+        // Host 已采纳本地标题后释放意图，避免长期遮盖其他端改名
+        for ((sid, entry) in intents) {
+            if (hostSessions.firstOrNull { it.sessionId == sid }?.title == entry.value) {
+                titleIntent.clear(sid, entry.seq)
+            }
+        }
+    }
+
+    /** 清空未确认意图（断线/切换账号时调用，避免旧连接的状态串到新连接）。 */
+    internal fun clearLocalFirstIntents() {
+        pinIntent.clearAll()
+        archiveIntent.clearAll()
+        titleIntent.clearAll()
+        workspaceRenameIntent.clearAll()
+        workspaceDeleteIntent.clearAll()
+        queueRemoveIntent.clearAll()
+        queueSteerIntent.clearAll()
+        queueEditIntent.clearAll()
+        cardDismissIntent.clearAll()
+        approvalDismissIntent.clearAll()
+    }
+
+    /** 清理指定会话（或全部）失效的 `$events` waterfall 审批与提问卡，避免断线/回合结束后僵尸卡片积压底部。 */
+    private fun clearStaleWaterfalls(targetSessionId: String? = null) {
+        var approvalsChanged = false
+        var cardsChanged = false
+        if (targetSessionId == null) {
+            if (pendingApprovalsById.isNotEmpty()) {
+                pendingApprovalsById.clear()
+                approvalsChanged = true
+            }
+            if (pendingQuestionWaterfalls.isNotEmpty()) {
+                pendingQuestionWaterfalls.clear()
+                cardsChanged = true
+            }
+        } else {
+            if (pendingApprovalsById.entries.removeAll { (_, pa) -> pa.agentId == targetSessionId || pa.agentId.isBlank() }) {
+                approvalsChanged = true
+            }
+            if (pendingQuestionWaterfalls.entries.removeAll { (_, wf) -> wf.agentId == targetSessionId || wf.agentId.isBlank() }) {
+                cardsChanged = true
+            }
+        }
+        if (approvalsChanged) publishApprovals()
+        if (cardsChanged) _cardsFlow.value = mergeCards()
+    }
 
     /** 会话行菜单动作的统一结果；失败携带 Host 的错误码与可读原因。 */
     sealed class ActionResult {
@@ -1601,7 +1910,9 @@ class LiveSession(
                 endedAt = endedAt,
             )
         }
-        return parsed.also { _sessionsFlow.value = it }
+        hostSessions = parsed
+        publishSessions()
+        return parsed
     }
 
     private fun JsonObject?.str(key: String): String? =
@@ -1636,6 +1947,7 @@ class LiveSession(
                 },
                 lanBridgeProvider = { tunnel?.lanBridge },
                 allowInsecureTls = allowInsecureTls,
+                e2eSession = e2eSession,
             )
             rpc = DshRpc(
                 cookieProvider = { cookieJar.loadAllAsHeader() },
@@ -1646,6 +1958,7 @@ class LiveSession(
                 onRecoverLink = { refreshLink?.invoke() ?: true },
                 lanBridgeProvider = { tunnel?.lanBridge },
                 allowInsecureTls = allowInsecureTls,
+                e2eSession = e2eSession,
             )
         }
         if (!::rpc.isInitialized) {
@@ -1658,6 +1971,7 @@ class LiveSession(
                 onRecoverLink = { refreshLink?.invoke() ?: true },
                 lanBridgeProvider = { tunnel?.lanBridge },
                 allowInsecureTls = allowInsecureTls,
+                e2eSession = e2eSession,
             )
         }
         val ready = CompletableDeferred<DshMux.Generation>()
@@ -1715,10 +2029,17 @@ class LiveSession(
                                         }
                                     }
                                     if (sid == sessionId) {
-                                        transcript.applyStatus(isRun)
-                                        _runningFlow.value = transcript.running
-                                        _turnStartTimeFlow.value = transcript.activeTurnStartTime
-                                        emitItemsChanged(force = true)
+                                        val suppressRun = isRun && System.currentTimeMillis() < cancelSuppressUntilMs
+                                        if (!suppressRun) {
+                                            transcript.applyStatus(isRun)
+                                            _runningFlow.value = transcript.running
+                                            _turnStartTimeFlow.value = transcript.activeTurnStartTime
+                                            emitItemsChanged(force = true)
+                                        }
+                                        if (!isRun) {
+                                            clearStaleWaterfalls(sid)
+                                            reconcileOptimisticAfterTurnEnd()
+                                        }
                                     }
                                     _catalogDirty.tryEmit(Unit)
                                 }
@@ -1854,6 +2175,10 @@ class LiveSession(
                     android.util.Log.i("DshLive", "mux reconnected → resync follow")
                     disconnectAlertJob?.cancel()
                     disconnectAlertJob = null
+                    // 旧 mux 代际下的 $events waterfall eventId 在服务端已失效，必须立即清掉避免变成僵尸卡积压底部
+                    clearStaleWaterfalls(null)
+                    cardDismissIntent.clearAll()
+                    approvalDismissIntent.clearAll()
                     val recoveredFromLongOutage = hadDisconnectAlert
                     hadDisconnectAlert = false
                     emitNotification(
@@ -1868,6 +2193,7 @@ class LiveSession(
                         dedupKey = "gw-up:$entryId:${System.currentTimeMillis() / 5_000}",
                     )
                     runCatching { resyncFollow() }
+                    runCatching { refreshCards() }
                 }
             }
         }
@@ -2082,6 +2408,7 @@ class LiveSession(
         onLocalReady: (() -> Unit)? = null,
         clearOptimistic: Boolean = true,
         cwd: String? = null,
+        workspaceId: String? = null,
         agentPreset: String? = null,
     ): Boolean {
         val myGen = ++openGeneration
@@ -2108,6 +2435,12 @@ class LiveSession(
                     optimistic.clear()
                     pendingQueueSubmissions.clear()
                 }
+                queueRemoveIntent.clearAll()
+                queueSteerIntent.clearAll()
+                queueEditIntent.clearAll()
+                cardDismissIntent.clearAll()
+                approvalDismissIntent.clearAll()
+                cancelSuppressUntilMs = 0L
                 projectedInboxItems = emptyList()
                 publishQueue()
 
@@ -2210,11 +2543,12 @@ class LiveSession(
                 // 等锁期间先到的那次已经建好同一代空白会话 → 这里直接复用它，绝不再 mint 第二个。
                 val createdId = blankSessionMutex.withLock {
                     var result = ""
-                    var reuseId = resolveBlankReuseId(cwd)
+                    // 空白会话复用键按工作区区分：传了 workspaceId 用它，否则回退 cwd。
+                    var reuseId = resolveBlankReuseId(workspaceId ?: cwd)
                     var conflictRetried = false
                     while (true) {
                         try {
-                            result = createSession(cwd, agentPreset, reuseId)
+                            result = createSession(cwd, workspaceId, agentPreset, reuseId)
                             break
                         } catch (e: Exception) {
                             // 复用号失效（Host 侧它在别的目录 / 已被别的写者占用 / 归属已变）：
@@ -2236,12 +2570,16 @@ class LiveSession(
                 }
                 // 即使这次已经被更新的切换取代（superseded），也要把建出来的 id 记下来：
                 // 下次新建带同一个 id + 同一个目录回去就是“复用这张空白会话”，而不是又留一个孤儿。
+                // 传 workspaceId 时服务端以工作区 path 作 cwd；本地也要用它，保证手机端显示与服务端归属一致。
+                val effectiveCwd = cwd ?: workspaceId?.let { wid ->
+                    _workspaceState.value.workspaces.firstOrNull { it.workspaceId == wid }?.path
+                }
                 if (createdId.isNotBlank()) {
                     pendingBlankSessionId = createdId
-                    pendingBlankSessionCwd = cwd.orEmpty()
+                    pendingBlankSessionCwd = (workspaceId ?: cwd).orEmpty()
                 }
                 if (createdId.isBlank() || superseded(myGen)) return false
-                if (!cwd.isNullOrBlank()) sessionCwd = cwd
+                if (!effectiveCwd.isNullOrBlank()) sessionCwd = effectiveCwd
                 _agentPresetFlow.value = agentPreset?.takeIf { it.isNotBlank() }
                 val oldJobs = followJobs.toList()
                 followJobs.clear()
@@ -2252,10 +2590,35 @@ class LiveSession(
                     optimistic.clear()
                     pendingQueueSubmissions.clear()
                 }
+                queueRemoveIntent.clearAll()
+                queueSteerIntent.clearAll()
+                queueEditIntent.clearAll()
+                cardDismissIntent.clearAll()
+                approvalDismissIntent.clearAll()
+                cancelSuppressUntilMs = 0L
                 projectedInboxItems = emptyList()
                 publishQueue()
                 sessionId = createdId
                 _sessionIdFlow.value = createdId
+                // 本地先行把新空白会话补入目录列表并通知侧边栏刷新，避免慢网下新会话迟迟不出
+                if (hostSessions.none { it.sessionId == createdId }) {
+                    val nowMs = System.currentTimeMillis()
+                    hostSessions = listOf(
+                        SessionSummary(
+                            sessionId = createdId,
+                            title = "新会话",
+                            cwd = effectiveCwd.orEmpty(),
+                            createdAt = nowMs,
+                            turns = 0,
+                            running = false,
+                            blank = true,
+                            agentPreset = agentPreset.orEmpty(),
+                            endedAt = nowMs,
+                        ),
+                    ) + hostSessions
+                    publishSessions()
+                }
+                catalogDirtyTrigger()
                 _usageFlow.value = null
                 _permissionFlow.value = null
                 projectedCards = emptyList()
@@ -2328,6 +2691,59 @@ class LiveSession(
                 sessionOpening = false
             }
         }
+    }
+
+    /**
+     * 立即清空当前活跃会话的本地画面与订阅（用于 BOT 归档/删除聊天内容、删除最后一个 BOT 等场景）。
+     * 避免服务端已将 `bot.sessionId` 置空但屏幕仍残留旧聊天记录/旧卡片/旧运行条。
+     */
+    fun resetToEmptySession() {
+        ++openGeneration
+        val oldJobs = followJobs.toList()
+        followJobs.clear()
+        oldJobs.forEach { it.cancel() }
+        activeFollowMuxGen = -1
+        activeFollowSessionId = ""
+        sessionOpened = false
+        optimistic.clear()
+        pendingQueueSubmissions.clear()
+        queueRemoveIntent.clearAll()
+        queueSteerIntent.clearAll()
+        queueEditIntent.clearAll()
+        cardDismissIntent.clearAll()
+        approvalDismissIntent.clearAll()
+        cancelSuppressUntilMs = 0L
+        projectedInboxItems = emptyList()
+        publishQueue()
+        val prevSid = sessionId
+        sessionId = ""
+        _sessionIdFlow.value = ""
+        if (prevSid.isNotBlank()) clearStaleWaterfalls(prevSid)
+        toolCards.clear()
+        projectedCards = emptyList()
+        latestProjectedQuestions = emptyList()
+        latestProjectedActions = emptyList()
+        latestStatsObj = null
+        latestUsageObj = null
+        latestContextObj = null
+        latestCompactionObj = null
+        _usageFlow.value = null
+        _permissionFlow.value = null
+        _cardsFlow.value = emptyList()
+        _todosFlow.value = emptyList()
+        _approvalsFlow.value = emptyList()
+        _deliverablesFlow.value = emptyMap()
+        _changesSummaryFlow.value = emptyMap()
+        pendingSummarySeqs.clear()
+        lastDeliverablesVersion = -1
+        _runningFlow.value = false
+        _turnStartTimeFlow.value = null
+        _activityFlow.value = null
+        clearRunnerState()
+        transcript.reset()
+        displayQueue.clear()
+        displayAttemptId = null
+        _itemsFlow.value = emptyList()
     }
 
     /** 同步策略。 */
@@ -3967,16 +4383,11 @@ class LiveSession(
      */
     private suspend fun createSession(
         cwd: String? = null,
+        workspaceId: String? = null,
         agentPreset: String? = null,
         reuseId: String = "",
     ): String {
-        val args = buildJsonObject {
-            put("request", buildJsonObject {
-                cwd?.takeIf { it.isNotBlank() }?.let { put("cwd", it) }
-                agentPreset?.takeIf { it.isNotBlank() }?.let { put("agentPreset", it) }
-                reuseId.takeIf { it.isNotBlank() }?.let { put("sessionId", it) }
-            })
-        }
+        val args = buildJsonObject { put("request", sessionCreateRequest(cwd, workspaceId, agentPreset, reuseId)) }
         val v = rpc.call("session/create", args)
         return v.str("sessionId") ?: ""
     }
@@ -4223,11 +4634,13 @@ class LiveSession(
         } ?: emptyList()
 
     private fun applyPinned(v: JsonObject) {
-        _workspaceState.value = _workspaceState.value.copy(pinnedIds = v.stringArray("pinnedSessionIds"))
+        hostWorkspaceState = hostWorkspaceState.copy(pinnedIds = v.stringArray("pinnedSessionIds"))
+        publishWorkspaceState()
     }
 
     private fun applyArchived(v: JsonObject) {
-        _workspaceState.value = _workspaceState.value.copy(archivedIds = v.stringArray("archivedSessionIds").toSet())
+        hostWorkspaceState = hostWorkspaceState.copy(archivedIds = v.stringArray("archivedSessionIds").toSet())
+        publishWorkspaceState()
     }
 
     /** 订阅 workspace/follow：baseline/replace + archived/pinned 增量，置顶与归档完全以 Host 为准。 */
@@ -4270,37 +4683,41 @@ class LiveSession(
             "baseline", "replace" -> {
                 val v = frame["value"] as? JsonObject ?: return
                 val wsList = (v["items"] as? JsonArray)?.mapNotNull { (it as? JsonObject)?.let(::parseWorkspaceFolder) }
-                    ?: _workspaceState.value.workspaces
-                _workspaceState.value = WorkspaceState(
+                    ?: hostWorkspaceState.workspaces
+                hostWorkspaceState = WorkspaceState(
                     workspaces = wsList,
                     archivedIds = v.stringArray("archivedSessionIds").toSet(),
                     pinnedIds = v.stringArray("pinnedSessionIds"),
                 )
+                publishWorkspaceState()
                 _catalogDirty.tryEmit(Unit)
             }
             "upsert" -> {
                 val wsObj = frame["workspace"] as? JsonObject ?: return
                 val folder = parseWorkspaceFolder(wsObj) ?: return
-                val cur = _workspaceState.value.workspaces.toMutableList()
+                val cur = hostWorkspaceState.workspaces.toMutableList()
                 val idx = cur.indexOfFirst { it.workspaceId == folder.workspaceId }
                 if (idx >= 0) cur[idx] = folder else cur.add(0, folder)
-                _workspaceState.value = _workspaceState.value.copy(workspaces = cur)
+                hostWorkspaceState = hostWorkspaceState.copy(workspaces = cur)
+                publishWorkspaceState()
                 _catalogDirty.tryEmit(Unit)
             }
             "remove" -> {
                 val wid = frame.str("workspaceId") ?: return
-                _workspaceState.value = _workspaceState.value.copy(
-                    workspaces = _workspaceState.value.workspaces.filterNot { it.workspaceId == wid },
+                hostWorkspaceState = hostWorkspaceState.copy(
+                    workspaces = hostWorkspaceState.workspaces.filterNot { it.workspaceId == wid },
                 )
+                publishWorkspaceState()
                 _catalogDirty.tryEmit(Unit)
             }
             "order" -> {
                 val orderIds = frame.stringArray("workspaceIds")
                 if (orderIds.isNotEmpty()) {
-                    val byId = _workspaceState.value.workspaces.associateBy { it.workspaceId }
+                    val byId = hostWorkspaceState.workspaces.associateBy { it.workspaceId }
                     val ordered = orderIds.mapNotNull { byId[it] } +
-                        _workspaceState.value.workspaces.filter { it.workspaceId !in orderIds }
-                    _workspaceState.value = _workspaceState.value.copy(workspaces = ordered)
+                        hostWorkspaceState.workspaces.filter { it.workspaceId !in orderIds }
+                    hostWorkspaceState = hostWorkspaceState.copy(workspaces = ordered)
+                    publishWorkspaceState()
                     _catalogDirty.tryEmit(Unit)
                 }
             }
@@ -4340,7 +4757,14 @@ class LiveSession(
     private inline fun rpcAction(block: () -> ActionResult): ActionResult = try {
         block()
     } catch (e: DshRpc.RpcError) {
-        if (e.code == "workspace/session-active") {
+        rpcFailure(e)
+    } catch (e: Exception) {
+        rpcFailure(e)
+    }
+
+    /** 统一的 RPC 失败映射：`workspace/session-active` 转成「询问是否停止并归档」，其余为可读错误。 */
+    private fun rpcFailure(e: Throwable): ActionResult = when (e) {
+        is DshRpc.RpcError -> if (e.code == "workspace/session-active") {
             val list = parseActivity(e.details)
             ActionResult.Active(ActiveArchive(
                 sessionId = e.details.str("sessionId") ?: "",
@@ -4351,41 +4775,88 @@ class LiveSession(
         } else {
             ActionResult.Fail(e.code, e.detail)
         }
-    } catch (e: Exception) {
-        ActionResult.Fail("client/error", e.message ?: e.javaClass.simpleName)
+        else -> ActionResult.Fail("client/error", e.message ?: e.javaClass.simpleName)
     }
 
-    suspend fun renameSession(sid: String, title: String): ActionResult = rpcAction {
-        rpc.call("session/rename", buildJsonObject {
-            put("request", buildJsonObject { put("sessionId", sid); put("title", title) })
-        })
-        catalogDirtyTrigger()
-        ActionResult.Ok()
+    /**
+     * 重命名会话（本地先行）：标题立刻生效并参与列表排序/搜索，Host 列表确认后自动释放意图；
+     * 失败回滚到 Host 旧标题并给出可读错误。
+     */
+    suspend fun renameSession(sid: String, title: String): ActionResult {
+        val clean = title.trim()
+        if (clean.isEmpty()) return ActionResult.Fail("client/invalid", "标题不能为空")
+        val seq = titleIntent.put(sid, clean)
+        publishSessions()
+        return try {
+            rpc.call("session/rename", buildJsonObject {
+                put("request", buildJsonObject { put("sessionId", sid); put("title", clean) })
+            })
+            catalogDirtyTrigger()
+            ActionResult.Ok()
+        } catch (e: Throwable) {
+            titleIntent.clear(sid, seq)
+            publishSessions()
+            rpcFailure(e)
+        }
     }
 
-    suspend fun pinSession(sid: String, pin: Boolean): ActionResult = rpcAction {
-        val v = rpc.call(
-            if (pin) "workspace/pinSession" else "workspace/unpinSession",
-            sessionRequest(sid),
-        )
-        applyPinned(v)
-        ActionResult.Ok()
+    /** 置顶/取消置顶（本地先行）：列表分组与顺序立刻变化，失败回滚。 */
+    suspend fun pinSession(sid: String, pin: Boolean): ActionResult {
+        val seq = pinIntent.put(sid, pin)
+        publishWorkspaceState()
+        return try {
+            val v = rpc.call(
+                if (pin) "workspace/pinSession" else "workspace/unpinSession",
+                sessionRequest(sid),
+            )
+            pinIntent.clear(sid, seq)
+            applyPinned(v)
+            ActionResult.Ok()
+        } catch (e: Throwable) {
+            pinIntent.clear(sid, seq)
+            publishWorkspaceState()
+            rpcFailure(e)
+        }
     }
 
-    suspend fun archiveSession(sid: String, stopActivity: Boolean = false): ActionResult = rpcAction {
-        val v = rpc.call("workspace/archiveSession", sessionRequest(sid) {
-            if (stopActivity) put("stopActivity", true)
-        })
-        applyArchived(v)
-        catalogDirtyTrigger()
-        ActionResult.Ok()
+    /**
+     * 归档（本地先行）：会话立刻移入「已归档」，Host 拒绝（还有工作在跑）时回滚，
+     * 由 UI 弹出活动清单再确认「停止并归档」。
+     */
+    suspend fun archiveSession(sid: String, stopActivity: Boolean = false): ActionResult {
+        if (sid == pendingBlankSessionId) forgetPendingBlankSession()
+        val seq = archiveIntent.put(sid, true)
+        publishWorkspaceState()
+        return try {
+            val v = rpc.call("workspace/archiveSession", sessionRequest(sid) {
+                if (stopActivity) put("stopActivity", true)
+            })
+            archiveIntent.clear(sid, seq)
+            applyArchived(v)
+            catalogDirtyTrigger()
+            ActionResult.Ok()
+        } catch (e: Throwable) {
+            archiveIntent.clear(sid, seq)
+            publishWorkspaceState()
+            rpcFailure(e)
+        }
     }
 
-    suspend fun unarchiveSession(sid: String): ActionResult = rpcAction {
-        val v = rpc.call("workspace/unarchiveSession", sessionRequest(sid))
-        applyArchived(v)
-        catalogDirtyTrigger()
-        ActionResult.Ok()
+    /** 撤销归档（本地先行）：会话立刻回到原分组，失败回滚。 */
+    suspend fun unarchiveSession(sid: String): ActionResult {
+        val seq = archiveIntent.put(sid, false)
+        publishWorkspaceState()
+        return try {
+            val v = rpc.call("workspace/unarchiveSession", sessionRequest(sid))
+            archiveIntent.clear(sid, seq)
+            applyArchived(v)
+            catalogDirtyTrigger()
+            ActionResult.Ok()
+        } catch (e: Throwable) {
+            archiveIntent.clear(sid, seq)
+            publishWorkspaceState()
+            rpcFailure(e)
+        }
     }
 
     /** 宿主机目录树项（`directoryPicker/list` 或桌面版降级浏览）。 */
@@ -4773,56 +5244,99 @@ class LiveSession(
             })
             val folder = (v["workspace"] as? JsonObject)?.let(::parseWorkspaceFolder)
             if (folder != null) {
-                val cur = _workspaceState.value.workspaces.toMutableList()
+                val cur = hostWorkspaceState.workspaces.toMutableList()
                 val idx = cur.indexOfFirst { it.workspaceId == folder.workspaceId }
                 if (idx >= 0) cur[idx] = folder else cur.add(0, folder)
-                _workspaceState.value = _workspaceState.value.copy(workspaces = cur)
+                hostWorkspaceState = hostWorkspaceState.copy(workspaces = cur)
+                publishWorkspaceState()
             }
             catalogDirtyTrigger()
             folder
         }
     }
 
-    /** 重命名工作区显示名称（`workspace/rename`）。 */
-    suspend fun renameWorkspace(workspaceId: String, title: String): ActionResult = rpcAction {
-        rpc.call("workspace/rename", buildJsonObject {
-            put("request", buildJsonObject {
-                put("workspaceId", workspaceId)
-                put("title", title)
+    /** 重命名工作区显示名称（本地先行：`workspace/rename`，失败精准回滚）。 */
+    suspend fun renameWorkspace(workspaceId: String, title: String): ActionResult {
+        val clean = title.trim()
+        if (clean.isEmpty()) return ActionResult.Fail("client/invalid", "工作区名称不能为空")
+        val seq = workspaceRenameIntent.put(workspaceId, clean)
+        publishWorkspaceState()
+        return try {
+            rpc.call("workspace/rename", buildJsonObject {
+                put("request", buildJsonObject {
+                    put("workspaceId", workspaceId)
+                    put("title", clean)
+                })
             })
-        })
-        val cur = _workspaceState.value.workspaces.map { w ->
-            if (w.workspaceId == workspaceId) w.copy(title = title) else w
+            workspaceRenameIntent.clear(workspaceId, seq)
+            val cur = hostWorkspaceState.workspaces.map { w ->
+                if (w.workspaceId == workspaceId) w.copy(title = clean) else w
+            }
+            hostWorkspaceState = hostWorkspaceState.copy(workspaces = cur)
+            publishWorkspaceState()
+            catalogDirtyTrigger()
+            ActionResult.Ok()
+        } catch (e: Throwable) {
+            workspaceRenameIntent.clear(workspaceId, seq)
+            publishWorkspaceState()
+            rpcFailure(e)
         }
-        _workspaceState.value = _workspaceState.value.copy(workspaces = cur)
-        catalogDirtyTrigger()
-        ActionResult.Ok()
     }
 
-    /** 删除工作区文件夹入口（`workspace/delete`，仅移除分组，不删除物理磁盘文件）。 */
-    suspend fun deleteWorkspace(workspaceId: String): ActionResult = rpcAction {
-        rpc.call("workspace/delete", buildJsonObject {
-            put("request", buildJsonObject { put("workspaceId", workspaceId) })
-        })
-        _workspaceState.value = _workspaceState.value.copy(
-            workspaces = _workspaceState.value.workspaces.filterNot { it.workspaceId == workspaceId },
-        )
-        catalogDirtyTrigger()
-        ActionResult.Ok()
+    /** 删除工作区文件夹入口（本地先行：`workspace/delete`，仅移除分组，失败精准回滚）。 */
+    suspend fun deleteWorkspace(workspaceId: String): ActionResult {
+        val seq = workspaceDeleteIntent.put(workspaceId, true)
+        publishWorkspaceState()
+        return try {
+            rpc.call("workspace/delete", buildJsonObject {
+                put("request", buildJsonObject { put("workspaceId", workspaceId) })
+            })
+            workspaceDeleteIntent.clear(workspaceId, seq)
+            hostWorkspaceState = hostWorkspaceState.copy(
+                workspaces = hostWorkspaceState.workspaces.filterNot { it.workspaceId == workspaceId },
+            )
+            publishWorkspaceState()
+            catalogDirtyTrigger()
+            ActionResult.Ok()
+        } catch (e: Throwable) {
+            workspaceDeleteIntent.clear(workspaceId, seq)
+            publishWorkspaceState()
+            rpcFailure(e)
+        }
     }
 
-    /** 一键归档工作区内全部活跃会话。 */
+    /** 一键归档工作区内全部活跃会话（先批量写入本地归档意图瞬间清空，再逐条同步并只回滚未归档项）。 */
     suspend fun archiveWorkspaceSessions(sessionIds: List<String>, stopActivity: Boolean = false): ActionResult {
         val unique = sessionIds.filter { it.isNotBlank() }.distinct()
         if (unique.isEmpty()) return ActionResult.Ok()
+        if (pendingBlankSessionId.isNotBlank() && pendingBlankSessionId in unique) {
+            forgetPendingBlankSession()
+        }
+        val seqBySid = LinkedHashMap<String, Long>(unique.size)
+        for (sid in unique) {
+            seqBySid[sid] = archiveIntent.put(sid, true)
+        }
+        publishWorkspaceState()
         var archivedCount = 0
         var activeConflict: ActionResult.Active? = null
         var lastFail: ActionResult.Fail? = null
         for (sid in unique) {
-            when (val r = archiveSession(sid, stopActivity = stopActivity)) {
-                is ActionResult.Ok -> archivedCount++
-                is ActionResult.Active -> if (activeConflict == null) activeConflict = r
-                is ActionResult.Fail -> lastFail = r
+            val seq = seqBySid[sid] ?: continue
+            try {
+                val v = rpc.call("workspace/archiveSession", sessionRequest(sid) {
+                    if (stopActivity) put("stopActivity", true)
+                })
+                archiveIntent.clear(sid, seq)
+                applyArchived(v)
+                archivedCount++
+            } catch (e: Throwable) {
+                archiveIntent.clear(sid, seq)
+                publishWorkspaceState()
+                when (val r = rpcFailure(e)) {
+                    is ActionResult.Active -> if (activeConflict == null) activeConflict = r
+                    is ActionResult.Fail -> lastFail = r
+                    is ActionResult.Ok -> archivedCount++
+                }
             }
         }
         catalogDirtyTrigger()
@@ -4974,7 +5488,17 @@ class LiveSession(
         // 无论忙/闲都登记乐观项：忙时它被 QueueDock / inbox 抑制、不画气泡，
         // 但它同时是「服务端到底收没收下这条」的追踪锚点 —— 排队项被服务端静默丢弃时，
         // 靠它把假气泡撤下、把原文回填输入框，而不是永久挂在聊天流末尾。
-        optimistic.add(Optimistic(localKey, text, images.size, files.size, buildOptimisticAttachments(images, files), requestId = id))
+        optimistic.add(
+            Optimistic(
+                localKey = localKey,
+                text = text,
+                images = images.size,
+                files = files.size,
+                attachments = buildOptimisticAttachments(images, files),
+                requestId = id,
+                baselineMaxSeq = currentDurableMaxSeq(),
+            ),
+        )
         if (!isBusy) emitItemsChanged(force = true)
 
         if (boundSessionId.isBlank()) {
@@ -5040,6 +5564,8 @@ class LiveSession(
             // 「原样再发一次」会让 Host 真的收到两条同 requestId 的 prompt，聊天气泡就翻倍。
             // 失败时交给上层提示，真实结果由 follow 回灌的 source.rpcId 对账。
             rpc.call("session/prompt", args, retryOnTransportError = false)
+            // 本会话已成功发出新消息：清掉早先残留的「发送失败」红条，避免旧错误一直压在底部
+            clearFailedNotices(beforeTimeMillis = System.currentTimeMillis())
             // 这条空白会话已经吃到第一条消息：号被消费掉，下一次「新建会话」必须开新的一张，
             // 否则用户会以为新建了，实际又落回这张已有内容的会话里。
             if (boundSessionId == pendingBlankSessionId) forgetPendingBlankSession()
@@ -5104,22 +5630,22 @@ class LiveSession(
         if (pendingQueueSubmissions.removeAll { it.requestId == requestId }) publishQueue()
     }
 
-    /** 操作排队中的消息：edit（修改纯文本）/ remove（移除）/ steer（转为立即插话），对齐 `session/updateQueue`。 */
+    /** 操作排队中的消息：edit（修改纯文本）/ remove（移除）/ steer（转为立即插话），本地先行即时变 UI，失败精准回滚。 */
     suspend fun updateQueueItem(itemId: String, kind: String, editedText: String? = null): Result<Unit> = withContext(Dispatchers.IO) {
         val sid = sessionId
         if (sid.isBlank() || itemId.isBlank() || !::rpc.isInitialized) {
             return@withContext Result.failure(IllegalStateException("会话未就绪"))
         }
+        val cleanEdit = editedText?.trim().orEmpty()
         val actionObj = when (kind) {
             "edit" -> {
-                val txt = editedText?.trim().orEmpty()
-                if (txt.isEmpty()) return@withContext Result.failure(IllegalArgumentException("消息内容不能为空"))
+                if (cleanEdit.isEmpty()) return@withContext Result.failure(IllegalArgumentException("消息内容不能为空"))
                 buildJsonObject {
                     put("kind", "edit")
                     put("content", buildJsonArray {
                         add(buildJsonObject {
                             put("type", "text")
-                            put("text", txt)
+                            put("text", cleanEdit)
                         })
                     })
                 }
@@ -5128,16 +5654,29 @@ class LiveSession(
             "steer" -> buildJsonObject { put("kind", "steer") }
             else -> return@withContext Result.failure(IllegalArgumentException("未知队列动作：$kind"))
         }
-        // 用户主动移除：记下 requestId，撤下乐观项时不要回填原文；同时立刻从聊天流撤掉（不等对账）。
-        if (kind == "remove") {
-            val reqId = projectedInboxItems.firstOrNull { it.id == itemId }?.requestId
-                ?: pendingQueueSubmissions.firstOrNull { it.id == itemId }?.requestId
-            if (!reqId.isNullOrBlank()) {
-                userRemovedRequests.add(reqId)
-                optimistic.removeAll { it.requestId == reqId && it.failed == null }
+        // 本地先行：点击移除/插话/编辑瞬间更新 QueueDock，不再干等两个 RTT
+        val reqId = projectedInboxItems.firstOrNull { it.id == itemId }?.requestId
+            ?: pendingQueueSubmissions.firstOrNull { it.id == itemId }?.requestId
+        val removeSeq = if (kind == "remove") queueRemoveIntent.put(itemId, true) else null
+        val steerSeq = if (kind == "steer") queueSteerIntent.put(itemId, true) else null
+        val editSeq = if (kind == "edit") queueEditIntent.put(itemId, cleanEdit) else null
+        var removedOptimisticBackup: Optimistic? = null
+        if (kind == "remove" && !reqId.isNullOrBlank()) {
+            userRemovedRequests.add(reqId)
+            removedOptimisticBackup = optimistic.firstOrNull { it.requestId == reqId && it.failed == null }
+            if (removedOptimisticBackup != null) {
+                optimistic.remove(removedOptimisticBackup)
                 emitItemsChanged(force = true)
             }
         }
+        publishQueue()
+
+        fun clearIntents() {
+            if (removeSeq != null) queueRemoveIntent.clear(itemId, removeSeq)
+            if (steerSeq != null) queueSteerIntent.clear(itemId, steerSeq)
+            if (editSeq != null) queueEditIntent.clear(itemId, editSeq)
+        }
+
         val res = runCatching {
             rpc.call("session/updateQueue", buildJsonObject {
                 put("request", buildJsonObject {
@@ -5149,23 +5688,46 @@ class LiveSession(
         }
         res.onSuccess {
             runCatching { refreshProjections() }
+            clearIntents()
+            publishQueue()
         }.onFailure { err ->
             val msg = err.message.orEmpty()
             if (msg.contains("queue-item-not-found") || msg.contains("steer-unavailable")) {
                 runCatching { refreshProjections() }
-                if (kind == "steer") return@withContext Result.success(Unit)
+                clearIntents()
+                publishQueue()
+                if (kind == "steer" || kind == "remove") return@withContext Result.success(Unit)
+            } else {
+                // 失败回滚本地先行意图
+                clearIntents()
+                if (kind == "remove" && !reqId.isNullOrBlank()) {
+                    userRemovedRequests.remove(reqId)
+                    if (removedOptimisticBackup != null) {
+                        optimistic.add(removedOptimisticBackup)
+                        emitItemsChanged(force = true)
+                    }
+                }
+                publishQueue()
             }
         }.map { }
     }
 
-    /** 按 FIFO 顺序将当前所有排队的 next-turn 消息转为立即插话（对齐 DSH `InputHub.steerQueue`）。 */
+    /** 按 FIFO 顺序将当前所有排队的 next-turn 消息转为立即插话（本地先行全部切为插话中，再同步服务端）。 */
     suspend fun steerAllQueued(): Result<Unit> = withContext(Dispatchers.IO) {
         val queued = projectedInboxItems.filter { it.placement == "queued" }
-        for (item in queued) {
-            val r = updateQueueItem(item.id, "steer")
-            if (r.isFailure) return@withContext r
+        if (queued.isEmpty()) return@withContext Result.success(Unit)
+        val seqs = queued.associate { it.id to queueSteerIntent.put(it.id, true) }
+        publishQueue()
+        try {
+            for (item in queued) {
+                val r = updateQueueItem(item.id, "steer")
+                if (r.isFailure) return@withContext r
+            }
+            Result.success(Unit)
+        } finally {
+            for ((id, seq) in seqs) queueSteerIntent.clear(id, seq)
+            publishQueue()
         }
-        Result.success(Unit)
     }
 
     private fun parseInboxProjection(inboxObj: JsonObject?): List<QueuedMessageItem> =
@@ -5604,10 +6166,48 @@ class LiveSession(
         }.getOrDefault(false)
     }
 
+    /** 终止会话本地先行抑制截止时间戳（防止隧道延迟期间旧状态帧把已点的停止又点亮）。 */
+    @Volatile private var cancelSuppressUntilMs: Long = 0L
+
+    /** 立即在本地将运行态切为已停止（0ms 视觉反馈），不等待远端 RPC。 */
+    fun applyLocalCancelState() {
+        cancelSuppressUntilMs = System.currentTimeMillis() + 5_000L
+        _runningFlow.value = false
+        _turnStartTimeFlow.value = null
+        _activityFlow.value = null
+    }
+
     suspend fun cancel() {
+        val sid = sessionId
+        if (sid.isBlank() || !::rpc.isInitialized) return
         rpc.call("session/cancel", buildJsonObject {
-            put("request", buildJsonObject { put("sessionId", sessionId) })
-        })
+            put("request", buildJsonObject { put("sessionId", sid) })
+        }, timeoutMs = 15_000)
+    }
+
+    /** 本地先行终止会话：立即切换 UI 为停止状态，第一时间同步服务端；失败时恢复真值并返回错误。 */
+    suspend fun cancelOptimistic(): Result<Unit> = withContext(Dispatchers.IO) {
+        val sid = sessionId
+        if (sid.isBlank() || !::rpc.isInitialized) {
+            return@withContext Result.failure(IllegalStateException("会话尚未就绪"))
+        }
+        val wasRunning = _runningFlow.value || transcript.running
+        val prevTurnStart = _turnStartTimeFlow.value
+        applyLocalCancelState()
+        runCatching {
+            rpc.call("session/cancel", buildJsonObject {
+                put("request", buildJsonObject { put("sessionId", sid) })
+            }, timeoutMs = 15_000)
+            Unit
+        }.onSuccess {
+            runCatching { refreshProjections() }
+        }.onFailure {
+            cancelSuppressUntilMs = 0L
+            if (wasRunning && sessionId == sid && transcript.running) {
+                _runningFlow.value = true
+                _turnStartTimeFlow.value = prevTurnStart ?: transcript.activeTurnStartTime
+            }
+        }
     }
 
     /**
@@ -5721,6 +6321,7 @@ class LiveSession(
         stopAccountRelay()
         saveCache()
         sessionClosed = true
+        clearLocalFirstIntents()
         usageRefreshJob?.cancel()
         followJobs.forEach { it.cancel() }
         if (::mux.isInitialized) mux.close()
@@ -5821,6 +6422,8 @@ class LiveSession(
                 }
                 if (e.type == "turn/start") {
                     activeTurnEpoch += 1
+                    cancelSuppressUntilMs = 0L
+                    clearFailedNotices(beforeTimeMillis = if (e.time > 0L) e.time else System.currentTimeMillis())
                     if (sessionId.isNotBlank()) {
                         erroredSessionIds.remove(sessionId)
                         unreadCompletedSessionIds.remove(sessionId)
@@ -5828,6 +6431,11 @@ class LiveSession(
                 }
                 if (e.type == "turn/end") {
                     activeTurnEpoch += 1
+                    cancelSuppressUntilMs = 0L
+                    if (sessionId.isNotBlank()) {
+                        clearStaleWaterfalls(sessionId)
+                    }
+                    reconcileOptimisticAfterTurnEnd()
                     val reason = e.data["reason"] as? JsonObject
                     val kind = reason.str("kind") ?: "completed"
                     if (sessionId.isNotBlank()) {
@@ -5914,13 +6522,14 @@ class LiveSession(
                     val mImgs = mdImageCountOf(e.data)
                     val mFiles = mdFileCountOf(e.data)
                     val mRpcId = (e.data["source"] as? JsonObject)?.str("rpcId")
-                    val removedOptimistic = confirmOptimistic(mText, mImgs, mFiles, mRpcId.orEmpty(), e.time)
+                    val removedOptimistic = confirmOptimistic(mText, mImgs, mFiles, mRpcId.orEmpty(), e.time, e.seq)
                     if (removedOptimistic) emitItemsChanged(force = true)
                     val removedPending = if (!mRpcId.isNullOrBlank()) {
                         pendingQueueSubmissions.removeAll { p -> p.requestId == mRpcId }
                     } else {
+                        val mClean = normalizeUserTextForMatch(mText)
                         val candidates = pendingQueueSubmissions.filter { p ->
-                            p.text == mText && p.imageCount == mImgs && p.fileCount == mFiles
+                            normalizeUserTextForMatch(p.text) == mClean && p.imageCount == mImgs && p.fileCount == mFiles
                         }
                         if (candidates.size == 1) pendingQueueSubmissions.remove(candidates.single()) else false
                     }
@@ -5970,18 +6579,32 @@ class LiveSession(
                 val step = frame.int("step") ?: 0
                 when (frame.str("type")) {
                     "start" -> {
+                        displayQueue.clear()
+                        displayAttemptId = attemptId
                         transcript.applyStreamStarted(attemptId, turn, step)
                         emitItemsChanged()
                     }
                     "chunk" -> {
                         val chunk = ChatTranscript.parseChunk(frame)
                         if (transcript.applyChunk(attemptId, chunk.seqIndex, chunk)) {
+                            when (chunk.type) {
+                                "text-delta" -> {
+                                    // 接收端全量累积已完成，这里只入显示队列，不直接推 UI。
+                                    displayAttemptId = attemptId
+                                    displayQueue.enqueue(chunk.text)
+                                }
+                                "block-start", "block-end", "tool-call-delta", "reasoning-delta" -> {
+                                    // 状态类帧立即放行（不参与匀速化），保证思考块/工具轨迹不延迟。
+                                    displayQueue.enqueueUrgent()
+                                }
+                            }
                             if (chunk.type == "block-start" || chunk.type == "block-end" ||
                                 chunk.type == "tool-call-delta"
                             ) {
                                 publishRunningCommands()
                             }
-                            emitItemsChanged()
+                            // 只标记脏，不 force：文本帧等显示泵按节拍吐，避免每帧一次重组。
+                            if (chunk.type != "text-delta") emitItemsChanged()
                         }
                     }
                     "end" -> {
@@ -5989,6 +6612,9 @@ class LiveSession(
                         val committed = outcome.str("kind") == "committed"
                         val cseq = outcome.int("seq")
                         transcript.applyStreamEnded(attemptId, committed, cseq)
+                        // 不在这里一次性 settle：让显示泵把队列按节拍吐空后再放开，
+                        // 避免 end 帧一来就把积压 token 整段"跳"出来（那还是顿挫）。
+                        // 队列吐空且 run 结束的条件在 startRenderPump 里统一处理。
                         publishRunningCommands()
                         emitItemsChanged(force = true)
                     }
@@ -6001,23 +6627,46 @@ class LiveSession(
         }
     }
 
-    /** 渲染脏标记：delta 只置位，零开销。 */
+    /** 渲染脏标记：非流式变化只置位，零开销。 */
     private val itemsDirty = java.util.concurrent.atomic.AtomicBoolean(false)
 
+    /** 流式显示队列：接收端全量入队，显示端按帧匀速吐出（解耦「到得不匀」）。 */
+    private val displayQueue = StreamDisplayQueue()
+    /** 当前正在匀速吐字的 attemptId；end/force 时结算。 */
+    @Volatile private var displayAttemptId: String? = null
+
     /**
-     * 渲染泵：50ms（20fps）拉取一次 transcript.items() 推给 UI。
+     * 双速渲染泵：
+     * - 流式期间：每 16ms（≈60fps）从 [displayQueue] 取一帧，推进 transcript 的显示上限并发一帧 UI。
+     *   队列越长吐得越快（>200 加速追赶，<50 放慢），保证到达不均时显示依然匀速。
+     * - 非流式：沿用 [itemsDirty] 脏标记；force 事件（工具/状态/settle）立即刷新一次。
      *
-     * DSH 的流式是「每字一帧」，实测 100~215 帧/秒。若每帧都更新 StateFlow，
-     * Compose 会每秒重组上百次 → 主线程被 snapshot 系统淹没 → 表现为「卡住」。
-     * 对齐 dsh-Go 的 StreamController + 帧驱动渲染：事件全收，UI 按帧刷新。
+     * 关键：接收端 applyChunk 只做「全量累积 + 入队」，绝不直接推 UI；
+     * UI 只在显示泵里以固定节拍变化 —— 这就是「不顿挫」的核心。
      */
     private fun startRenderPump() {
         if (renderPumpStarted.getAndSet(true)) return
         scope.launch {
             while (!sessionClosed) {
-                kotlinx.coroutines.delay(50)
+                kotlinx.coroutines.delay(16)
                 if (sessionClosed) break
-                if (itemsDirty.getAndSet(false)) {
+                val attempt = displayAttemptId
+                var displayChanged = false
+                if (attempt != null) {
+                    val frame = displayQueue.drainFrame()
+                    if (frame.text.isNotEmpty()) {
+                        displayChanged = transcript.advanceDisplay(attempt, frame.text.length)
+                    }
+                    if (frame.urgent) displayChanged = true
+                }
+                val dirty = itemsDirty.getAndSet(false)
+                if (displayChanged || dirty) {
+                    runCatching { _itemsFlow.value = mergedItems() }
+                }
+                // 流结束且队列吐空：结算，放开全部文本，避免最后一个字卡在队列里。
+                if (attempt != null && displayQueue.isEmpty && !transcript.running) {
+                    transcript.settleDisplay(attempt)
+                    displayAttemptId = null
                     runCatching { _itemsFlow.value = mergedItems() }
                 }
             }
@@ -6047,8 +6696,11 @@ class LiveSession(
      */
     private fun emitItemsChanged(force: Boolean = false) {
         if (sessionClosed) return
-        _runningFlow.value = transcript.running
-        _turnStartTimeFlow.value = transcript.activeTurnStartTime
+        val suppressRun = transcript.running && System.currentTimeMillis() < cancelSuppressUntilMs
+        if (!suppressRun) {
+            _runningFlow.value = transcript.running
+            _turnStartTimeFlow.value = transcript.activeTurnStartTime
+        }
         refreshDeliverablesIfChanged()
         itemsDirty.set(true)
         if (force) {
@@ -6177,7 +6829,11 @@ class LiveSession(
             return false
         }
 
-        /** 真实用户行是否能证明本次发送已落地；时间门槛保护“同文案再次发送”。 */
+        /** 归一化用户文本用于乐观气泡配对：剥离 Host/Memory Hub 注入的 `<scene-navigation>`、`<relevant-memories>` 等前缀标签。 */
+        internal fun normalizeUserTextForMatch(raw: String): String =
+            com.dsh.remote.ui.md.InjectedContext.strip(raw).trim()
+
+        /** 真实用户行是否能证明本次发送已落地；优先用服务端 seq 基线（免疫手机/宿主机时钟偏移），否则走时间门槛保护“同文案再次发送”。 */
         internal fun isMatchingDeliveredUser(
             item: ChatTranscript.ChatItem,
             text: String,
@@ -6185,16 +6841,24 @@ class LiveSession(
             files: Int,
             sentAtMillis: Long,
             requestId: String,
+            baselineMaxSeq: Int = Int.MIN_VALUE,
         ): Boolean {
             if (item.kind != ChatTranscript.Kind.User || item.optimistic) return false
-            // 有 rpcId 时身份优先：不同 requestId 的同文案消息绝不能互相配对。
-            if (item.rpcId.isNotBlank()) return item.rpcId == requestId
+            // 双方都有非空身份时身份优先：不同 requestId 的同文案消息绝不能互相配对。
+            // 若乐观项本身没有 requestId（例如 BOT 模式的 showBotOptimistic），则允许按剥离记忆标签后的内容匹配。
+            if (requestId.isNotBlank() && item.rpcId.isNotBlank()) return item.rpcId == requestId
             // 旧缓存可能漏了 rpcId 字段，但稳定 key 仍保留完整身份。
-            if (item.key == "u:$requestId") return true
-            return item.text == text &&
-                item.images == images &&
-                item.files == files &&
-                item.time > 0L && item.time >= sentAtMillis - 5_000L
+            if (requestId.isNotBlank() && item.key == "u:$requestId") return true
+            if (normalizeUserTextForMatch(item.text) != normalizeUserTextForMatch(text) ||
+                item.images != images ||
+                item.files != files
+            ) {
+                return false
+            }
+            if (baselineMaxSeq >= 0 && item.seq >= 0) {
+                return item.seq > baselineMaxSeq
+            }
+            return item.time > 0L && item.time >= sentAtMillis - 5_000L
         }
 
         /** 工作区三种默认权限预设（简体中文）。 */
@@ -6474,12 +7138,13 @@ class LiveSession(
                     }
                     val source = o["source"] as? JsonObject
                     val rpcId = source?.strVal("rpcId")
+                    val cleanText = normalizeUserTextForMatch(sb.toString())
                     out += QueuedMessageItem(
                         id = id,
-                        text = sb.toString().trim(),
+                        text = cleanText,
                         imageCount = imgCount,
                         fileCount = fileCount,
-                        editable = placement == "queued" && textOnly && sb.isNotBlank(),
+                        editable = placement == "queued" && textOnly && cleanText.isNotBlank(),
                         placement = placement,
                         requestId = rpcId,
                     )
@@ -6506,4 +7171,25 @@ class LiveSession(
             }
         }
     }
+}
+
+/**
+ * 构造 `session/create` 的 request：`workspaceId` 与 `cwd` 互斥（服务端强校验）。
+ * 传 workspaceId 时服务端用该工作区 path 作 cwd 且 attachSession，会话才真正归入该工作区；
+ * 只传 cwd 时会话只写 header.cwd、落在 Ungrouped。抽成纯函数便于单测锁定这条规则。
+ */
+internal fun sessionCreateRequest(
+    cwd: String?,
+    workspaceId: String?,
+    agentPreset: String?,
+    reuseId: String,
+): JsonObject = buildJsonObject {
+    val wid = workspaceId?.takeIf { it.isNotBlank() }
+    if (wid != null) {
+        put("workspaceId", wid)
+    } else {
+        cwd?.takeIf { it.isNotBlank() }?.let { put("cwd", it) }
+    }
+    agentPreset?.takeIf { it.isNotBlank() }?.let { put("agentPreset", it) }
+    reuseId.takeIf { it.isNotBlank() }?.let { put("sessionId", it) }
 }

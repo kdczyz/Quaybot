@@ -201,6 +201,11 @@ class ChatTranscriptTest {
         t.applyStreamStarted("att1", 1, 1)
         t.applyChunk("att1", 0, ChatTranscript.StreamChunk(type = "text-delta", blockIndex = 0, text = "你"))
         t.applyChunk("att1", 1, ChatTranscript.StreamChunk(type = "text-delta", blockIndex = 0, text = "好"))
+        // 接收端已全量累积，但显示端按队列节拍推进：先吐 "你"，再吐 "好"。
+        assertEquals(2, t.receivedTextChars("att1"))
+        assertTrue(t.advanceDisplay("att1", 1))
+        assertEquals("你", t.items().first { it.kind == ChatTranscript.Kind.Assistant }.text)
+        assertTrue(t.advanceDisplay("att1", 1))
         val streaming = t.items().first { it.kind == ChatTranscript.Kind.Assistant }
         assertEquals("你好", streaming.text)
         assertTrue(streaming.streaming)

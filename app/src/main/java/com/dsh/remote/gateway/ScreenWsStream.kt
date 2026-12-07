@@ -15,6 +15,8 @@ import okhttp3.Request
 import okhttp3.Response
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
+import com.dsh.remote.net.E2eSession
+import com.dsh.remote.net.E2eWebSocket
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.concurrent.atomic.AtomicBoolean
@@ -37,6 +39,7 @@ class ScreenWsStream(
     private val onFrame: (Dsh1.Frame) -> Unit,
     private val onState: (open: Boolean) -> Unit = {},
     private val onError: (String) -> Unit = {},
+    private val e2eSession: E2eSession? = null,
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val json = Json { ignoreUnknownKeys = true }
@@ -59,14 +62,57 @@ class ScreenWsStream(
     }
 
     @Volatile private var socket: WebSocket? = null
+    @Volatile private var e2eSocket: E2eWebSocket? = null
     /** 连续解码不全的帧数，用于触发整帧重同步 */
     private var badFrames = 0
     @Volatile private var inputInFlight = false
     private val pendingQueue = java.util.concurrent.ConcurrentLinkedQueue<String>()
     @Volatile private var pendingMove: String? = null
 
+    private fun sendTextFrame(text: String): Boolean =
+        e2eSocket?.sendText(text) ?: socket?.send(text) ?: false
+
     fun connect() {
         if (closed.get()) return
+        val e2e = e2eSession
+        val relPath = e2e?.wsRelativePath(wsUrl)
+        if (e2e != null && relPath != null) {
+            val hostHdr = headers["Host"] ?: headers["host"]
+            val extra = LinkedHashMap<String, String>(headers)
+            extra["Accept"] = "application/octet-stream"
+            val bridge = E2eWebSocket(
+                client = client,
+                e2eSession = e2e,
+                targetPathAndQuery = relPath,
+                hostHeader = hostHdr,
+                extraHeaders = extra,
+                listener = object : E2eWebSocket.Listener {
+                    override fun onOpen(response: Response) {
+                        onState(true)
+                    }
+                    override fun onBinary(bytes: ByteArray) {
+                        if (closed.get()) return
+                        try {
+                            kotlinx.coroutines.runBlocking { frames.send(bytes) }
+                        } catch (_: Exception) {}
+                    }
+                    override fun onClosed(code: Int, reason: String) {
+                        onState(false)
+                        if (!closed.get() && code != 1000) {
+                            onError("ws closed ($code): $reason")
+                        }
+                    }
+                    override fun onFailure(error: Throwable, response: Response?) {
+                        onState(false)
+                        onError(error.message ?: "ws failure")
+                    }
+                },
+            )
+            e2eSocket = bridge
+            socket = bridge.connect()
+            return
+        }
+
         val req = Request.Builder().url(wsUrl)
         headers.forEach { (k, v) -> req.header(k, v) }
         req.header("Accept", "application/octet-stream")
@@ -119,9 +165,9 @@ class ScreenWsStream(
     private fun pump() {
         if (inputInFlight) return
         val next = pendingQueue.poll() ?: pendingMove.also { pendingMove = null } ?: return
-        val ws = socket ?: return
+        if (e2eSocket == null && socket == null) return
         inputInFlight = true
-        val ok = ws.send(next)
+        val ok = sendTextFrame(next)
         if (!ok) {
             inputInFlight = false
             return
@@ -161,9 +207,10 @@ class ScreenWsStream(
             // 否则那几块会永远停在旧内容上（拖影）。整帧丢弃 + 请服务端补一张整帧。
             badFrames++
             if (badFrames >= 3) {
+                e2eSocket?.close(1011, "tile-decode-failed")
                 socket?.close(1011, "tile-decode-failed")
             } else {
-                socket?.send("""{"type":"keyframe"}""")
+                sendTextFrame("""{"type":"keyframe"}""")
             }
             return
         }
@@ -173,6 +220,8 @@ class ScreenWsStream(
 
     fun close() {
         if (!closed.compareAndSet(false, true)) return
+        e2eSocket?.close(1000, "client-close")
+        e2eSocket = null
         socket?.close(1000, "client-close")
         socket = null
         frames.close()

@@ -45,6 +45,27 @@ object InjectedContext {
     /** 判断剥离后是否还有可展示内容（全部是注入块时为 false）。 */
     fun hasVisibleText(text: String?): Boolean = strip(text).isNotEmpty()
 
+    /**
+     * 网关/插件替用户自动派发给 Agent 的内部服务消息前缀（例如密码箱提交后自动唤醒的 `[vault] ...`、
+     * 机器人首次引导 `[bot-bootstrap-v1]` 等）。这些消息用于驱动模型继续执行任务，不应以「用户气泡」显示在前端会话页。
+     */
+    private val HIDDEN_SERVICE_USER_PREFIX = Regex(
+        """^\[(?:vault|bot-bootstrap(?:-[a-z0-9_]+)?|system|service|gateway|auto-resume|screen-help|routine)\](?:\s|$)""",
+        RegexOption.IGNORE_CASE,
+    )
+
+    /**
+     * 判断一条 `user` 角色消息是否属于「系统自动发送的内部服务/注入消息」，应当在前端会话页隐藏：
+     * 1. 先剥离 `<scene-navigation>` / `<relevant-memories>` / `<system-reminder>` 等前缀；
+     * 2. 剥离后为空且无图片/文件附件 → 隐藏（纯上下文注入，不画空气泡）；
+     * 3. 剥离后以 `[vault]`、`[bot-bootstrap-v1]` 等系统服务前缀开头 → 隐藏。
+     */
+    fun isHiddenSystemUserMessage(text: String?, hasAttachments: Boolean = false): Boolean {
+        val clean = strip(text).trim()
+        if (clean.isEmpty()) return !hasAttachments
+        return HIDDEN_SERVICE_USER_PREFIX.containsMatchIn(clean)
+    }
+
     private fun stripChunk(chunk: String): String {
         var out = chunk
         for (index in TAGS.indices) {

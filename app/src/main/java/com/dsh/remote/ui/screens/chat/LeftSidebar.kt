@@ -27,6 +27,10 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.waitForUpOrCancellation
+import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
@@ -45,8 +49,11 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -93,6 +100,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.State
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -108,7 +116,6 @@ import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.geometry.RoundRect
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.PathOperation
 import androidx.compose.ui.graphics.SolidColor
@@ -117,6 +124,9 @@ import androidx.compose.ui.graphics.drawscope.clipPath
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.layout.Layout
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.changedToUp
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
@@ -358,6 +368,89 @@ internal fun filterSidebarFolders(
     }
 }
 
+// ---- BOT 列表下拉刷新 ----
+/** BOT 列表下拉刷新手势状态：offsetPx 为当前下拉位移，thresholdPx 为触发刷新的阈值。 */
+internal class BotPullRefreshState(
+    val thresholdPx: Float,
+) {
+    var offsetPx by mutableFloatStateOf(0f)
+    var refreshingByGesture by mutableStateOf(false)
+}
+
+/** 记住一个下拉刷新状态（threshold 固定 72dp，随密度换算）。 */
+@Composable
+internal fun rememberBotPullRefresh(
+    enabled: Boolean,
+    refreshing: Boolean,
+    onRefresh: () -> Unit,
+): BotPullRefreshState {
+    val density = LocalDensity.current
+    val thresholdPx = with(density) { 72.dp.toPx() }
+    val state = remember { BotPullRefreshState(thresholdPx) }
+    state.refreshingByGesture = refreshing
+    return state
+}
+
+/**
+ * 把下拉刷新手势挂到 BOT 列表容器：仅在列表已滚动到顶时才拦截下拉，
+ * 下拉距离阻尼递减，松手越过阈值触发 [onRefresh] 并回弹。
+ */
+internal fun Modifier.botPullRefresh(
+    state: BotPullRefreshState,
+    listState: LazyListState,
+    onRefresh: () -> Unit,
+): Modifier = this.pointerInput(state, listState, onRefresh) {
+    detectVerticalDragGestures(
+        onDragStart = {},
+        onVerticalDrag = { change, dragAmount ->
+            val atTop = listState.firstVisibleItemIndex == 0 && listState.firstVisibleItemScrollOffset <= 0
+            if (atTop && dragAmount > 0f && !state.refreshingByGesture) {
+                change.consume()
+                // 阻尼：越往下拉增量越小，上限约 1.6 倍阈值
+                val headroom = (state.thresholdPx * 1.6f - state.offsetPx).coerceAtLeast(0f)
+                state.offsetPx += (dragAmount * 0.5f).coerceAtMost(headroom)
+            }
+        },
+        onDragEnd = {
+            val triggered = state.offsetPx >= state.thresholdPx
+            state.offsetPx = 0f
+            if (triggered) onRefresh()
+        },
+        onDragCancel = { state.offsetPx = 0f },
+    )
+}
+
+/** BOT 列表顶部下拉刷新进度指示：随下拉距离显现，越过阈值后转为旋转进度。 */
+@Composable
+internal fun BotPullRefreshIndicator(
+    offsetPx: Float,
+    thresholdPx: Float,
+    refreshing: Boolean,
+    modifier: Modifier = Modifier,
+) {
+    val progress = (offsetPx / thresholdPx).coerceIn(0f, 1f)
+    val visible = refreshing || offsetPx > 0.5f
+    val alpha = if (visible) 1f else 0f
+    Box(
+        contentAlignment = Alignment.Center,
+        modifier = modifier
+            .size(40.dp)
+            .graphicsLayer { this.alpha = alpha },
+    ) {
+        if (refreshing) {
+            CircularProgressIndicator(modifier = Modifier.size(22.dp), strokeWidth = 2.dp, color = LinkBlue)
+        } else if (visible) {
+            CircularProgressIndicator(
+                progress = { progress },
+                modifier = Modifier.size(22.dp),
+                strokeWidth = 2.dp,
+                color = LinkBlue,
+                trackColor = BorderLight.copy(alpha = 0.5f),
+            )
+        }
+    }
+}
+
 /** 普通模式下每个工作区文件夹默认最多显示的会话数，其余较旧会话折叠。 */
 internal const val SIDEBAR_MAX_VISIBLE_SESSIONS = 5
 
@@ -389,9 +482,9 @@ internal fun folderSessionsView(
 
 /**
  * 左侧边栏：
- * - 顶部：模式切换 + 新建会话
- * - 中部：会话分组列表（支持底部搜索按钮展开实时搜索过滤）
- * - 底部：`[ 🔍 搜索会话 ]  [ 锚定底部、水滴融合向上及两侧展开的主机胶囊 ]  [ ⚙ 设置 ]`
+ * - 顶部：搜索圆按钮 + 居中模式胶囊（标准/BOT）+ 新建圆按钮，三者等高
+ * - 中部：会话分组列表（点击左上角搜索按钮才调出搜索框）
+ * - 底部：`[ ⚙ 设置 ]  [ 锚定底部、水滴融合向上及两侧展开的主机胶囊 ]  [ 新建 ]`
  */
 internal fun formatRelativeTimeZh(timestampMs: Long, nowMs: Long = System.currentTimeMillis()): String {
     if (timestampMs <= 0L) return ""
@@ -434,7 +527,8 @@ private fun presetShortLabel(preset: com.dsh.remote.gateway.LiveSession.AgentPre
 }
 
 /**
- * 左侧边栏：顶栏（动态 Agent 预设选择 + 新建会话）→ 搜索条 → 工作区 + 会话分组列表 → 底部液态融合胶囊 Dock。
+ * 左侧边栏：顶栏（搜索圆钮 + 居中模式切换胶囊 + 新建圆钮，三者等高）→ 会话/BOT 列表 → 底部液态融合胶囊 Dock。
+ * 搜索框不再常驻：点击左上角搜索按钮才展开，收起时清空查询。
  */
 @Composable
 internal fun ReplicaLeftSidebar(
@@ -498,7 +592,7 @@ internal fun ReplicaLeftSidebar(
     agentPresets: List<com.dsh.remote.gateway.LiveSession.AgentPresetItem> = emptyList(),
     activePresetId: String = "standard",
     onSelectAgentPreset: (String) -> Unit = {},
-    onNewSessionInWorkspace: (String) -> Unit = {},
+    onNewSessionInWorkspace: (cwd: String, workspaceId: String) -> Unit = { _, _ -> },
     hostDirectoryListing: com.dsh.remote.gateway.LiveSession.HostDirectoryListing? = null,
     hostDirectoryLoading: Boolean = false,
     hostDirectoryError: String? = null,
@@ -530,6 +624,7 @@ internal fun ReplicaLeftSidebar(
 
     var showPresetPicker by remember { mutableStateOf(false) }
     var showCreateWorkspaceDialog by remember { mutableStateOf(false) }
+    var showCreatePicker by remember { mutableStateOf(false) }
     var showBotEditor by remember { mutableStateOf(false) }
     var editingBot by remember { mutableStateOf<com.dsh.remote.gateway.BotModeModels.BotInfo?>(null) }
     var actionCardBot by remember { mutableStateOf<com.dsh.remote.gateway.BotModeModels.BotInfo?>(null) }
@@ -648,12 +743,14 @@ internal fun ReplicaLeftSidebar(
                         .fillMaxSize()
                         .padding(start = 18.dp, end = 14.dp, top = 14.dp, bottom = 22.dp),
                 ) {
-                    // 顶部一行：对称等高分段式滑动模式切换器 + 固定尺寸圆角主新建按钮（切换模式零宽度跳动）
+                    // 顶部一行：搜索圆钮 + 居中模式胶囊（标准/BOT）+ 新建圆钮，三者等高对齐
                     val isBotMode = selectedMode == ChatMode.BOT
                     SidebarTopHeaderBar(
                         isBotMode = isBotMode,
                         activePresetShortLabel = activePresetShortLabel,
                         botAvatarPrefs = headerBotAvatarPrefs,
+                        searchOpen = searchOpen,
+                        onToggleSearch = { searchOpen = !searchOpen },
                         onSelectStandard = {
                             if (isBotMode) {
                                 haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
@@ -669,10 +766,77 @@ internal fun ReplicaLeftSidebar(
                                 onSelectMode(ChatMode.BOT)
                             }
                         },
+                        onCreateBot = { showCreatePicker = true },
                         onCreateWorkspace = { showCreateWorkspaceDialog = true },
                     )
 
                     Spacer(modifier = Modifier.height(10.dp))
+
+                    // 搜索框不再常驻：点击顶栏搜索按钮才从上方推入，收起时清空查询
+                    AnimatedVisibility(
+                        visible = searchOpen,
+                        enter = expandVertically(
+                            animationSpec = tween(220, easing = FastOutSlowInEasing),
+                            expandFrom = Alignment.Top,
+                        ) + fadeIn(tween(180)),
+                        exit = shrinkVertically(
+                            animationSpec = tween(180, easing = FastOutSlowInEasing),
+                            shrinkTowards = Alignment.Top,
+                        ) + fadeOut(tween(140)),
+                    ) {
+                        Surface(
+                            shape = RoundedCornerShape(16.dp),
+                            color = SurfaceWhite,
+                            border = BorderStroke(1.dp, BorderLight.copy(alpha = 0.6f)),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(bottom = 4.dp),
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                            ) {
+                                Icon(Icons.Filled.Search, contentDescription = null, tint = LinkBlue, modifier = Modifier.size(16.dp))
+                                Spacer(Modifier.width(7.dp))
+                                BasicTextField(
+                                    value = searchQuery,
+                                    onValueChange = { searchQuery = it },
+                                    singleLine = true,
+                                    cursorBrush = SolidColor(LinkBlue),
+                                    textStyle = TextStyle(color = TextWhite, fontSize = 13.sp),
+                                    decorationBox = { inner ->
+                                        if (searchQuery.isEmpty()) {
+                                            Text(
+                                                text = if (selectedMode == ChatMode.BOT) "搜索 BOT 名称或角色…" else "搜索会话标题或工作目录…",
+                                                color = TextGray,
+                                                fontSize = 12.5.sp,
+                                                maxLines = 1,
+                                            )
+                                        }
+                                        inner()
+                                    },
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .focusRequester(searchFocusRequester),
+                                )
+                                Spacer(Modifier.width(6.dp))
+                                Box(
+                                    contentAlignment = Alignment.Center,
+                                    modifier = Modifier
+                                        .size(24.dp)
+                                        .clip(CircleShape)
+                                        .clickable { searchOpen = false },
+                                ) {
+                                    Icon(
+                                        Icons.Filled.Close,
+                                        contentDescription = "关闭搜索",
+                                        tint = TextGray,
+                                        modifier = Modifier.size(16.dp),
+                                    )
+                                }
+                            }
+                        }
+                    }
 
                     if (isBotMode) {
                         // BOT 模式列表区：左侧会话列表切换为不同的 BOT（按 Section 分组）以及群聊
@@ -699,83 +863,17 @@ internal fun ReplicaLeftSidebar(
                         val sections = botModeState?.sections.orEmpty()
                         val screensMap = botModeState?.screens.orEmpty()
 
-                        // 顶部留白：给悬浮搜索框让位，避免遮挡首个分组
-                        Spacer(modifier = Modifier.height(52.dp))
-
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(6.dp),
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(horizontal = 4.dp),
-                        ) {
-                            Text(
-                                text = if (searchQuery.isNotBlank()) "搜索 BOT" else "BOT 团队 (${allBots.size})",
-                                color = TextGray,
-                                fontSize = 12.5.sp,
-                                fontWeight = FontWeight.Medium,
-                                modifier = Modifier.weight(1f),
-                            )
-                            Surface(
-                                shape = RoundedCornerShape(999.dp),
-                                color = LinkBlue.copy(alpha = 0.11f),
-                                border = BorderStroke(1.dp, LinkBlue.copy(alpha = 0.32f)),
-                                modifier = Modifier
-                                    .clip(RoundedCornerShape(999.dp))
-                                    .clickable {
-                                        editingBot = null
-                                        showBotEditor = true
-                                    },
-                            ) {
-                                Row(
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.5.dp),
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.Filled.Add,
-                                        contentDescription = "新建 BOT",
-                                        tint = LinkBlue,
-                                        modifier = Modifier.size(13.5.dp),
-                                    )
-                                    Spacer(Modifier.width(3.dp))
-                                    Text(
-                                        text = "新建 BOT",
-                                        fontSize = 11.5.sp,
-                                        fontWeight = FontWeight.SemiBold,
-                                        color = LinkBlue,
-                                    )
-                                }
-                            }
-                            Surface(
-                                shape = CircleShape,
-                                color = ChipBg,
-                                border = BorderStroke(1.dp, BorderLight.copy(alpha = 0.6f)),
-                                modifier = Modifier
-                                    .size(28.dp)
-                                    .clip(CircleShape)
-                                    .clickable { onRefreshBotMode() },
-                            ) {
-                                Box(contentAlignment = Alignment.Center) {
-                                    if (botModeLoading) {
-                                        CircularProgressIndicator(
-                                            modifier = Modifier.size(13.dp),
-                                            strokeWidth = 1.8.dp,
-                                            color = LinkBlue,
-                                        )
-                                    } else {
-                                        Icon(
-                                            imageVector = Icons.Filled.Refresh,
-                                            contentDescription = "刷新 BOT",
-                                            tint = TextGray,
-                                            modifier = Modifier.size(14.dp),
-                                        )
-                                    }
-                                }
-                            }
-                        }
-                        Spacer(modifier = Modifier.height(6.dp))
-
-                        Box(modifier = Modifier.weight(1f)) {
+                        // BOT 列表：无分组标题、无「BOT 团队 / 群聊 / 新建群 / 暂无群聊」标签、无刷新按钮。
+                        // 刷新改为在顶部下拉触发，覆盖加载/错误/空态/列表所有状态。
+                        val botListState = rememberLazyListState()
+                        BotPullRefreshBox(
+                            refreshing = botModeLoading,
+                            onRefresh = {
+                                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                onRefreshBotMode()
+                            },
+                            modifier = Modifier.weight(1f),
+                        ) { pullProgress ->
                             when {
                                 botModeLoading && botModeState == null -> {
                                     Column(
@@ -930,168 +1028,78 @@ internal fun ReplicaLeftSidebar(
                                             )
                                             Spacer(Modifier.height(8.dp))
                                             Text(
-                                                text = if (searchQuery.isNotBlank()) "未找到匹配的 BOT 或群聊" else "还没有 BOT",
+                                                text = if (searchQuery.isNotBlank()) "未找到匹配的 BOT" else "还没有 BOT",
                                                 color = TextWhite,
                                                 fontSize = 14.sp,
                                                 fontWeight = FontWeight.SemiBold,
                                             )
                                             Spacer(Modifier.height(4.dp))
                                             Text(
-                                                text = "点击右上角「新建 BOT」创建你的第一个长期助手与专属虚拟屏幕。",
+                                                text = "点击右上角「+」新建 BOT 或创建 BOT 团队。",
                                                 color = TextGray,
                                                 fontSize = 12.sp,
                                                 lineHeight = 17.sp,
                                             )
                                             if (!searchOpen) {
                                                 Spacer(Modifier.height(8.dp))
-                                                TextButton(onClick = {
-                                                    editingBot = null
-                                                    showBotEditor = true
-                                                }) {
-                                                    Text("新建 BOT", color = LinkBlue, fontWeight = FontWeight.SemiBold)
+                                                TextButton(onClick = { showCreatePicker = true }) {
+                                                    Text("新建", color = LinkBlue, fontWeight = FontWeight.SemiBold)
                                                 }
                                             }
                                         }
                                     }
                                 }
                                 else -> {
-                                    val uniqueBots = remember(filteredBots) {
-                                        filteredBots.distinctBy { it.id }
-                                    }
-                                    val uniqueSections = remember(sections) {
-                                        sections.distinctBy { it.id }
-                                    }
-                                    val sectionGroups = remember(uniqueSections, uniqueBots) {
-                                        uniqueSections.mapNotNull { sec ->
-                                            val list = uniqueBots.filter { it.sectionId == sec.id }
-                                            if (list.isEmpty()) null else sec to list
+                                    // BOT 列表扁平展示：所有分组标题（常规/群聊等）与区块标签均已移除，
+                                    // BOT 与群聊条目直接平铺，仅靠图标与名称区分。
+                                    val displayBots = remember(sections, filteredBots) {
+                                        val uniqueBots = filteredBots.distinctBy { it.id }
+                                        val uniqueSections = sections.distinctBy { it.id }
+                                        val ordered = uniqueSections.flatMap { sec ->
+                                            uniqueBots.filter { it.sectionId == sec.id }
                                         }
-                                    }
-                                    val orphanBots = remember(uniqueSections, uniqueBots) {
                                         val known = uniqueSections.map { it.id }.toSet()
-                                        uniqueBots.filter { it.sectionId !in known }
+                                        ordered + uniqueBots.filter { it.sectionId !in known }
                                     }
                                     LazyColumn(
+                                        state = botListState,
                                         modifier = Modifier.fillMaxSize(),
                                         contentPadding = PaddingValues(bottom = 60.dp),
                                     ) {
-                                        sectionGroups.forEach { (sec, groupBots) ->
-                                            item(key = "bot-sec-${sec.id}") {
-                                                Text(
-                                                    text = sec.displayName,
-                                                    color = TextGray,
-                                                    fontSize = 12.sp,
-                                                    fontWeight = FontWeight.SemiBold,
-                                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 6.dp),
-                                                )
-                                            }
-                                            items(groupBots, key = { it.id }) { bot ->
-                                                BotSidebarRow(
-                                                    bot = bot,
-                                                    screen = screensMap[bot.id],
-                                                    isActive = activeRoomId == null && bot.id == activeBotId,
-                                                    isSwitching = bot.sessionId.isNotBlank() && bot.sessionId == switchingSessionId,
-                                                    onClick = {
-                                                        searchOpen = false
-                                                        onSelectBot(bot.id)
-                                                    },
-                                                    onLongClick = { actionCardBot = bot },
-                                                )
-                                            }
+                                        items(displayBots, key = { it.id }) { bot ->
+                                            BotSidebarRow(
+                                                bot = bot,
+                                                screen = screensMap[bot.id],
+                                                isActive = activeRoomId == null && bot.id == activeBotId,
+                                                isSwitching = bot.sessionId.isNotBlank() && bot.sessionId == switchingSessionId,
+                                                onClick = {
+                                                    searchOpen = false
+                                                    onSelectBot(bot.id)
+                                                },
+                                                onLongClick = { actionCardBot = bot },
+                                            )
                                         }
-                                        if (orphanBots.isNotEmpty()) {
-                                            if (sectionGroups.isNotEmpty()) {
-                                                item(key = "bot-sec-other") {
-                                                    Text(
-                                                        text = "其它",
-                                                        color = TextGray,
-                                                        fontSize = 12.sp,
-                                                        fontWeight = FontWeight.SemiBold,
-                                                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 6.dp),
-                                                    )
-                                                }
-                                            }
-                                            items(orphanBots, key = { it.id }) { bot ->
-                                                BotSidebarRow(
-                                                    bot = bot,
-                                                    screen = screensMap[bot.id],
-                                                    isActive = activeRoomId == null && bot.id == activeBotId,
-                                                    isSwitching = bot.sessionId.isNotBlank() && bot.sessionId == switchingSessionId,
-                                                    onClick = {
-                                                        searchOpen = false
-                                                        onSelectBot(bot.id)
-                                                    },
-                                                    onLongClick = { actionCardBot = bot },
-                                                )
-                                            }
-                                        }
-
-                                        // 群聊列表区块
-                                        item(key = "bot-rooms-header") {
-                                            Row(
-                                                verticalAlignment = Alignment.CenterVertically,
-                                                modifier = Modifier
-                                                    .fillMaxWidth()
-                                                    .padding(start = 6.dp, end = 4.dp, top = 12.dp, bottom = 6.dp),
-                                            ) {
-                                                Text(
-                                                    text = "群聊 (${filteredRooms.size})",
-                                                    color = TextGray,
-                                                    fontSize = 12.sp,
-                                                    fontWeight = FontWeight.SemiBold,
-                                                    modifier = Modifier.weight(1f),
-                                                )
-                                                if (allBots.isNotEmpty()) {
-                                                    Text(
-                                                        text = "+ 新建群",
-                                                        color = LinkBlue,
-                                                        fontSize = 12.sp,
-                                                        fontWeight = FontWeight.SemiBold,
-                                                        modifier = Modifier
-                                                            .clip(RoundedCornerShape(8.dp))
-                                                            .clickable {
-                                                                editingRoom = null
-                                                                showRoomEditor = true
-                                                            }
-                                                            .padding(horizontal = 6.dp, vertical = 2.dp),
-                                                    )
-                                                }
-                                            }
-                                        }
-                                        if (filteredRooms.isEmpty()) {
-                                            item(key = "bot-rooms-empty") {
-                                                Text(
-                                                    text = if (searchQuery.isNotBlank()) "无匹配群聊" else "暂无群聊，点击「+ 新建群」拉多个 BOT 协作",
-                                                    color = TextGray.copy(alpha = 0.72f),
-                                                    fontSize = 11.5.sp,
-                                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
-                                                )
-                                            }
-                                        } else {
-                                            items(filteredRooms, key = { "room-${it.id}" }) { room ->
-                                                RoomSidebarRow(
-                                                    room = room,
-                                                    isActive = room.id == activeRoomId,
-                                                    onClick = {
-                                                        searchOpen = false
-                                                        onSelectRoom(room.id)
-                                                    },
-                                                    onLongClick = { actionCardRoom = room },
-                                                )
-                                            }
+                                        // 群聊、BOT 均无分组标题/新建入口/空态标签：条目直接平铺，靠图标与名称区分
+                                        items(filteredRooms, key = { "room-${it.id}" }) { room ->
+                                            RoomSidebarRow(
+                                                room = room,
+                                                isActive = room.id == activeRoomId,
+                                                onClick = {
+                                                    searchOpen = false
+                                                    onSelectRoom(room.id)
+                                                },
+                                                onLongClick = { actionCardRoom = room },
+                                            )
                                         }
                                     }
                                 }
                             }
                         }
                     } else {
-                        // 工作区标题行（「工作区」+「新建工作区」）已移除：顶部为常驻搜索框，新建工作区入口移到顶栏「+」。
-                        Spacer(modifier = Modifier.height(2.dp))
-
-                        // 会话分组列表（悬浮搜索框/底部胶囊叠在其上，靠 contentPadding 保证不被遮挡）
+                        // 会话分组列表（搜索框按需从顶部展开，展开时由 AnimatedVisibility 推入，不必常驻预留）
                         LazyColumn(
                             modifier = Modifier.fillMaxWidth().weight(1f),
-                            contentPadding = PaddingValues(top = 50.dp, bottom = 60.dp),
+                            contentPadding = PaddingValues(top = 4.dp, bottom = 60.dp),
                         ) {
                             if (displayedFolders.isEmpty() && searchQuery.isNotBlank()) {
                                 item(key = "search-empty") {
@@ -1127,7 +1135,7 @@ internal fun ReplicaLeftSidebar(
                                         onClick = { onFolderToggle(folder.id) },
                                         onLongClick = { actionCardFolder = folder },
                                         onQuickNewSession = if (!folder.isSpecialGroup && folder.cwd.isNotBlank()) {
-                                            { onNewSessionInWorkspace(folder.cwd) }
+                                            { onNewSessionInWorkspace(folder.cwd, folder.id) }
                                         } else null,
                                     )
                                 }
@@ -1171,72 +1179,6 @@ internal fun ReplicaLeftSidebar(
                     }
 
                     // 底部胶囊以悬浮层叠在列表之上，安全区由各列表 contentPadding 保证
-                }
-            }
-        }
-
-        // 悬浮搜索框：浮在会话列表之上（列表可滚动到其下方），输入框自身不透明、无背板遮罩
-        if (!showingSettings) {
-            // 顶部/底部渐变雾化：列表滚动到悬浮搜索框、底部胶囊下方时柔和淡出，避免硬遮挡
-            Box(
-                modifier = Modifier
-                    .align(Alignment.TopCenter)
-                    .fillMaxWidth()
-                    .offset(y = 56.dp)
-                    .height(68.dp)
-                    .background(
-                        Brush.verticalGradient(
-                            colors = listOf(BgBlack, BgBlack.copy(alpha = 0.68f), Color.Transparent),
-                        ),
-                    ),
-            )
-            Box(
-                modifier = Modifier
-                    .align(Alignment.BottomCenter)
-                    .fillMaxWidth()
-                    .height(112.dp)
-                    .background(
-                        Brush.verticalGradient(
-                            colors = listOf(Color.Transparent, BgBlack.copy(alpha = 0.78f), BgBlack),
-                        ),
-                    ),
-            )
-            Surface(
-                shape = RoundedCornerShape(16.dp),
-                color = SurfaceWhite,
-                shadowElevation = 8.dp,
-                modifier = Modifier
-                    .align(Alignment.TopCenter)
-                    .fillMaxWidth()
-                    .padding(start = 18.dp, end = 14.dp, top = 60.dp),
-            ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
-                ) {
-                    Icon(Icons.Filled.Search, contentDescription = null, tint = LinkBlue, modifier = Modifier.size(16.dp))
-                    Spacer(Modifier.width(7.dp))
-                    BasicTextField(
-                        value = searchQuery,
-                        onValueChange = { searchQuery = it },
-                        singleLine = true,
-                        cursorBrush = SolidColor(LinkBlue),
-                        textStyle = TextStyle(color = TextWhite, fontSize = 13.sp),
-                        decorationBox = { inner ->
-                            if (searchQuery.isEmpty()) {
-                                Text(
-                                    text = if (selectedMode == ChatMode.BOT) "搜索 BOT 名称或角色…" else "搜索会话标题或工作目录…",
-                                    color = TextGray,
-                                    fontSize = 12.5.sp,
-                                    maxLines = 1,
-                                )
-                            }
-                            inner()
-                        },
-                        modifier = Modifier
-                            .weight(1f)
-                            .focusRequester(searchFocusRequester),
-                    )
                 }
             }
         }
@@ -1444,7 +1386,7 @@ internal fun ReplicaLeftSidebar(
             onDismiss = { actionCardFolder = null },
             onNewSession = {
                 actionCardFolder = null
-                if (folder.cwd.isNotBlank()) onNewSessionInWorkspace(folder.cwd)
+                if (folder.cwd.isNotBlank()) onNewSessionInWorkspace(folder.cwd, folder.id)
             },
             onRename = {
                 actionCardFolder = null
@@ -1519,6 +1461,23 @@ internal fun ReplicaLeftSidebar(
                     label = { Text("工作区显示名称") },
                     modifier = Modifier.fillMaxWidth(),
                 )
+            },
+        )
+    }
+
+    // ---- BOT 模式右上角「+」创建卡片 ----
+    if (showCreatePicker) {
+        BotCreatePickerDialog(
+            onDismiss = { showCreatePicker = false },
+            onCreateBot = {
+                showCreatePicker = false
+                editingBot = null
+                showBotEditor = true
+            },
+            onCreateTeam = {
+                showCreatePicker = false
+                editingRoom = null
+                showRoomEditor = true
             },
         )
     }
@@ -2836,29 +2795,25 @@ private fun RoomEditorDialog(
 }
 
 /**
- * 左侧边栏顶部重塑栏：
- * - 左侧：带平滑滑动指示块的双段模式切换器（标准/预设 <-> BOT），文案精简不截断、零宽度跳动
- * - 右侧：固定 42dp 同圆角主新建按钮（标准模式「新建会话」浅蓝通透态 <-> BOT 模式「新建 BOT」实心主色态）
+ * 左侧边栏顶部重塑栏（参考样式）：
+ * - 左：搜索圆按钮（点击调出/收起搜索框，未展开时其为唯一搜索入口）
+ * - 中：标准 / BOT 双段模式切换胶囊，水平居中于左右两个圆按钮之间，胶囊高度与两侧圆按钮一致（44dp）
+ * - 右：新建圆按钮（标准模式新建工作区 / BOT 模式新建 BOT）
+ * 三者等高对齐，切换模式不改变布局宽度。
  */
 @Composable
 private fun SidebarTopHeaderBar(
     isBotMode: Boolean,
     activePresetShortLabel: String,
     botAvatarPrefs: BotAvatarPrefs,
+    searchOpen: Boolean,
+    onToggleSearch: () -> Unit,
     onSelectStandard: () -> Unit,
     onSelectBot: () -> Unit,
+    onCreateBot: () -> Unit,
     onCreateWorkspace: () -> Unit,
 ) {
-    val actionBg by animateColorAsState(
-        targetValue = if (isBotMode) LinkBlue else LinkBlue.copy(alpha = 0.13f),
-        animationSpec = tween(220, easing = FastOutSlowInEasing),
-        label = "sidebarHeaderActionBg",
-    )
-    val actionBorder by animateColorAsState(
-        targetValue = if (isBotMode) LinkBlue else LinkBlue.copy(alpha = 0.35f),
-        animationSpec = tween(220, easing = FastOutSlowInEasing),
-        label = "sidebarHeaderActionBorder",
-    )
+    val headerH = 44.dp
     val sliderBg by animateColorAsState(
         targetValue = if (isBotMode) LinkBlue else SurfaceWhite,
         animationSpec = tween(220, easing = FastOutSlowInEasing),
@@ -2867,165 +2822,381 @@ private fun SidebarTopHeaderBar(
 
     Row(
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(10.dp),
-        modifier = Modifier.fillMaxWidth(),
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(headerH),
     ) {
-        // 左侧：等宽双段滑动模式切换胶囊
-        Surface(
-            shape = RoundedCornerShape(14.dp),
-            color = BubbleGray,
-            border = BorderStroke(1.dp, BorderLight.copy(alpha = 0.6f)),
+        // 左：搜索圆按钮（与右侧 + 等大；胶囊 44dp 高，两侧圆钮同高）
+        HeaderCircleButton(
+            size = headerH,
+            glyph = Icons.Filled.Search,
+            contentDescription = if (searchOpen) "关闭搜索" else "搜索会话",
+            tint = if (searchOpen) LinkBlue else TextWhite,
+            background = if (searchOpen) LinkBlue.copy(alpha = 0.16f) else BubbleGray,
+            border = if (searchOpen) BorderStroke(1.dp, LinkBlue.copy(alpha = 0.55f)) else BorderStroke(1.dp, BorderLight.copy(alpha = 0.6f)),
+            onClick = onToggleSearch,
+        )
+
+        // 中：模式切换胶囊，中间区宽度 = 两侧圆钮之间的净空，Arrangement.Center 保证胶囊真正居中
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.Center,
             modifier = Modifier
                 .weight(1f)
-                .height(42.dp),
+                .padding(horizontal = 8.dp),
         ) {
-            BoxWithConstraints(
+            Surface(
+                shape = RoundedCornerShape(14.dp),
+                color = BubbleGray,
+                border = BorderStroke(1.dp, BorderLight.copy(alpha = 0.6f)),
                 modifier = Modifier
-                    .fillMaxSize()
-                    .padding(3.dp),
+                    .height(headerH)
+                    .widthIn(min = 150.dp, max = 200.dp)
+                    .weight(1f, fill = false),
             ) {
-                val segWidth = maxWidth / 2f
-                val sliderOffset by animateDpAsState(
-                    targetValue = if (isBotMode) segWidth else 0.dp,
-                    animationSpec = tween(220, easing = FastOutSlowInEasing),
-                    label = "sidebarModeSliderOffset",
-                )
-
-                // 平滑左右移动的高亮滑块
-                Surface(
-                    shape = RoundedCornerShape(11.dp),
-                    color = sliderBg,
-                    border = if (!isBotMode) BorderStroke(1.dp, BorderLight.copy(alpha = 0.78f)) else null,
-                    shadowElevation = if (!isBotMode && DshTheme.isLight) 1.dp else 0.dp,
+                BoxWithConstraints(
                     modifier = Modifier
-                        .offset(x = sliderOffset)
-                        .width(segWidth)
-                        .fillMaxHeight(),
-                ) {}
-
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    modifier = Modifier.fillMaxSize(),
+                        .fillMaxSize()
+                        .padding(3.dp),
                 ) {
-                    // 左段：标准模式（已选中时点击弹出预设选择器）
-                    Box(
-                        contentAlignment = Alignment.Center,
+                    val segWidth = maxWidth / 2f
+                    val sliderOffset by animateDpAsState(
+                        targetValue = if (isBotMode) segWidth else 0.dp,
+                        animationSpec = tween(220, easing = FastOutSlowInEasing),
+                        label = "sidebarModeSliderOffset",
+                    )
+
+                    // 平滑左右移动的高亮滑块
+                    Surface(
+                        shape = RoundedCornerShape(11.dp),
+                        color = sliderBg,
+                        border = if (!isBotMode) BorderStroke(1.dp, BorderLight.copy(alpha = 0.78f)) else null,
+                        shadowElevation = if (!isBotMode && DshTheme.isLight) 1.dp else 0.dp,
                         modifier = Modifier
-                            .weight(1f)
-                            .fillMaxHeight()
-                            .clip(RoundedCornerShape(11.dp))
-                            .clickable(
-                                interactionSource = remember { MutableInteractionSource() },
-                                indication = null,
-                                onClick = onSelectStandard,
-                            )
-                            .padding(horizontal = 6.dp),
-                    ) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.Center,
-                        ) {
-                            Icon(
-                                imageVector = Icons.Filled.Hub,
-                                contentDescription = "标准模式",
-                                tint = if (!isBotMode) LinkBlue else TextGray,
-                                modifier = Modifier.size(14.dp),
-                            )
-                            Spacer(Modifier.width(4.dp))
-                            Text(
-                                text = if (!isBotMode) activePresetShortLabel else "标准",
-                                color = if (!isBotMode) TextWhite else TextGray,
-                                fontSize = 12.5.sp,
-                                fontWeight = if (!isBotMode) FontWeight.SemiBold else FontWeight.Medium,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                            if (!isBotMode) {
-                                Spacer(Modifier.width(1.dp))
-                                Icon(
-                                    imageVector = Icons.Filled.KeyboardArrowDown,
-                                    contentDescription = "切换预设",
-                                    tint = TextGray,
-                                    modifier = Modifier.size(13.dp),
+                            .offset(x = sliderOffset)
+                            .width(segWidth)
+                            .fillMaxHeight(),
+                    ) {}
+
+                    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxSize()) {
+                        // 左段：标准模式（已选中时点击弹出预设选择器）
+                        Box(
+                            contentAlignment = Alignment.Center,
+                            modifier = Modifier
+                                .weight(1f)
+                                .fillMaxHeight()
+                                .clip(RoundedCornerShape(11.dp))
+                                .clickable(
+                                    interactionSource = remember { MutableInteractionSource() },
+                                    indication = null,
+                                    onClick = onSelectStandard,
                                 )
+                                .padding(horizontal = 4.dp),
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.Center,
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Filled.Hub,
+                                    contentDescription = "标准模式",
+                                    tint = if (!isBotMode) LinkBlue else TextGray,
+                                    modifier = Modifier.size(14.dp),
+                                )
+                                Spacer(Modifier.width(3.dp))
+                                Text(
+                                    text = if (!isBotMode) activePresetShortLabel else "标准",
+                                    color = if (!isBotMode) TextWhite else TextGray,
+                                    fontSize = 12.5.sp,
+                                    fontWeight = if (!isBotMode) FontWeight.SemiBold else FontWeight.Medium,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                if (!isBotMode) {
+                                    Icon(
+                                        imageVector = Icons.Filled.KeyboardArrowDown,
+                                        contentDescription = "切换预设",
+                                        tint = TextGray,
+                                        modifier = Modifier.size(13.dp),
+                                    )
+                                }
                             }
                         }
-                    }
 
-                    // 右段：BOT 模式
-                    Box(
-                        contentAlignment = Alignment.Center,
-                        modifier = Modifier
-                            .weight(1f)
-                            .fillMaxHeight()
-                            .clip(RoundedCornerShape(11.dp))
-                            .clickable(
-                                interactionSource = remember { MutableInteractionSource() },
-                                indication = null,
-                                onClick = onSelectBot,
-                            )
-                            .padding(horizontal = 6.dp),
-                    ) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.Center,
+                        // 右段：BOT 模式
+                        Box(
+                            contentAlignment = Alignment.Center,
+                            modifier = Modifier
+                                .weight(1f)
+                                .fillMaxHeight()
+                                .clip(RoundedCornerShape(11.dp))
+                                .clickable(
+                                    interactionSource = remember { MutableInteractionSource() },
+                                    indication = null,
+                                    onClick = onSelectBot,
+                                )
+                                .padding(horizontal = 4.dp),
                         ) {
-                            // 用内置 bot 形象替代原 SVG 机器人图标（同一形象模块顶部展示的渲染器）。
-                            // 非 BOT 模式时降透明度作弱化，选中时全彩显示。
-                            Box(
-                                modifier = Modifier
-                                    .size(18.dp)
-                                    .graphicsLayer { alpha = if (isBotMode) 1f else 0.55f },
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.Center,
                             ) {
-                                BotAvatarView(
-                                    prefs = botAvatarPrefs,
-                                    stateKey = "idle",
-                                    animated = false,
-                                    modifier = Modifier.fillMaxSize(),
+                                Box(
+                                    modifier = Modifier
+                                        .size(18.dp)
+                                        .graphicsLayer { alpha = if (isBotMode) 1f else 0.55f },
+                                ) {
+                                    BotAvatarView(
+                                        prefs = botAvatarPrefs,
+                                        stateKey = "idle",
+                                        animated = false,
+                                        modifier = Modifier.fillMaxSize(),
+                                    )
+                                }
+                                Spacer(Modifier.width(3.dp))
+                                Text(
+                                    text = "BOT",
+                                    color = if (isBotMode) Color.White else TextGray,
+                                    fontSize = 12.5.sp,
+                                    fontWeight = if (isBotMode) FontWeight.SemiBold else FontWeight.Medium,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
                                 )
                             }
-                            Spacer(Modifier.width(4.dp))
-                            Text(
-                                text = "BOT",
-                                color = if (isBotMode) Color.White else TextGray,
-                                fontSize = 12.5.sp,
-                                fontWeight = if (isBotMode) FontWeight.SemiBold else FontWeight.Medium,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
                         }
                     }
                 }
             }
         }
 
-        // 右侧：固定 42dp 同圆角主操作按钮（标准模式：新建会话 / BOT 模式：新建 BOT）
-        Surface(
-            shape = RoundedCornerShape(14.dp),
-            color = actionBg,
-            border = BorderStroke(1.dp, actionBorder),
-            modifier = Modifier
-                .size(42.dp)
-                .clip(RoundedCornerShape(14.dp))
-                .clickable { onCreateWorkspace() },
-        ) {
-            Box(contentAlignment = Alignment.Center) {
-                AnimatedContent(
-                    targetState = isBotMode,
-                    transitionSpec = {
-                        (fadeIn(tween(180)) + scaleIn(initialScale = 0.85f, animationSpec = tween(180)))
-                            .togetherWith(fadeOut(tween(140)) + scaleOut(targetScale = 0.85f, animationSpec = tween(140)))
-                    },
-                    label = "sidebarHeaderNewActionIcon",
-                ) { botMode ->
-                    Icon(
-                        imageVector = Icons.Filled.Add,
-                        contentDescription = "新建工作区",
-                        tint = if (botMode) Color.White else LinkBlue,
-                        modifier = Modifier.size(20.dp),
-                    )
+        // 右：新建圆按钮（标准模式新建工作区 / BOT 模式新建 BOT）
+        HeaderCircleButton(
+            size = headerH,
+            glyph = Icons.Filled.Add,
+            contentDescription = if (isBotMode) "新建 BOT" else "新建工作区",
+            tint = if (isBotMode) Color.White else LinkBlue,
+            background = if (isBotMode) LinkBlue else LinkBlue.copy(alpha = 0.13f),
+            border = BorderStroke(1.dp, if (isBotMode) LinkBlue else LinkBlue.copy(alpha = 0.35f)),
+            onClick = { if (isBotMode) onCreateBot() else onCreateWorkspace() },
+        )
+    }
+}
+
+/** 顶部等大圆按钮：搜索与新建共用，保证与中间胶囊等高、点击区完整。 */
+@Composable
+private fun HeaderCircleButton(
+    size: androidx.compose.ui.unit.Dp,
+    glyph: androidx.compose.ui.graphics.vector.ImageVector,
+    contentDescription: String,
+    tint: Color,
+    background: Color,
+    border: BorderStroke?,
+    onClick: () -> Unit,
+) {
+    Surface(
+        shape = CircleShape,
+        color = background,
+        border = border,
+        modifier = Modifier
+            .size(size)
+            .clip(CircleShape)
+            .clickable(onClick = onClick),
+    ) {
+        Box(contentAlignment = Alignment.Center) {
+            Icon(
+                imageVector = glyph,
+                contentDescription = contentDescription,
+                tint = tint,
+                modifier = Modifier.size(20.dp),
+            )
+        }
+    }
+}
+
+/**
+ * BOT 列表下拉刷新容器：仅当手指从容器顶部区域开始并向下拖动时进入下拉态，
+ * 下拉到阈值松手触发 [onRefresh]。不依赖子列表类型，加载/错误/空态/列表四种状态均可下拉。
+ * [content] 收到 0..1 的下拉进度，可用于联动顶部指示。
+ */
+@Composable
+private fun BotPullRefreshBox(
+    refreshing: Boolean,
+    onRefresh: () -> Unit,
+    modifier: Modifier = Modifier,
+    content: @Composable (pullProgress: Float) -> Unit,
+) {
+    val density = LocalDensity.current
+    val thresholdPx = with(density) { 62.dp.toPx() }
+    val topZonePx = with(density) { 88.dp.toPx() }
+    var pullOffset by remember { mutableStateOf(0f) }
+
+    val animatedOffset by animateFloatAsState(
+        targetValue = if (refreshing) thresholdPx else pullOffset,
+        animationSpec = tween(180, easing = FastOutSlowInEasing),
+        label = "botPullOffset",
+    )
+    val progress = (animatedOffset / thresholdPx).coerceIn(0f, 1f)
+
+    Box(
+        modifier = modifier.pointerInput(Unit) {
+            awaitEachGesture {
+                val down = awaitFirstDown(requireUnconsumed = false)
+                if (down.position.y > topZonePx) return@awaitEachGesture
+                var lastY = down.position.y
+                var decided = false
+                var pulling = false
+                while (true) {
+                    val event = awaitPointerEvent(PointerEventPass.Initial)
+                    val change = event.changes.firstOrNull() ?: break
+                    if (event.changes.all { it.changedToUp() }) {
+                        if (pulling && pullOffset >= thresholdPx) onRefresh()
+                        pullOffset = 0f
+                        break
+                    }
+                    val dy = change.position.y - lastY
+                    lastY = change.position.y
+                    if (!decided) {
+                        if (dy > 5f) { decided = true; pulling = true }
+                        else if (dy < -5f) return@awaitEachGesture
+                    }
+                    if (decided) {
+                        change.consume()
+                        pullOffset = (pullOffset + dy).coerceIn(0f, thresholdPx * 1.5f)
+                    }
                 }
             }
+        },
+    ) {
+        content(progress)
+        // 下拉指示：随进度淡入，松手刷新后随 refreshing 保持旋转
+        if (animatedOffset > 0.5f || refreshing) {
+            Box(
+                contentAlignment = Alignment.TopCenter,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(top = 6.dp),
+            ) {
+                Surface(
+                    shape = CircleShape,
+                    color = SurfaceWhite.copy(alpha = 0.92f),
+                    border = BorderStroke(1.dp, BorderLight.copy(alpha = 0.7f)),
+                    shadowElevation = 2.dp,
+                    modifier = Modifier.size(28.dp).graphicsLayer { alpha = if (refreshing) 1f else progress.coerceIn(0.35f, 1f) },
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        if (refreshing) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(17.dp),
+                                strokeWidth = 2.dp,
+                                color = LinkBlue,
+                            )
+                        } else {
+                            CircularProgressIndicator(
+                                progress = { progress },
+                                modifier = Modifier.size(17.dp),
+                                strokeWidth = 2.dp,
+                                color = LinkBlue,
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/** BOT 模式右上角「+」创建卡片：创建 bot / 创建 bot 团队 两个选项。 */
+@Composable
+private fun BotCreatePickerDialog(
+    onDismiss: () -> Unit,
+    onCreateBot: () -> Unit,
+    onCreateTeam: () -> Unit,
+) {
+    Dialog(onDismissRequest = onDismiss) {
+        Surface(
+            shape = RoundedCornerShape(20.dp),
+            color = SurfaceWhite,
+            border = BorderStroke(1.dp, BorderLight.copy(alpha = 0.6f)),
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Column(modifier = Modifier.padding(18.dp)) {
+                Text(
+                    text = "创建",
+                    color = TextWhite,
+                    fontSize = 17.sp,
+                    fontWeight = FontWeight.SemiBold,
+                )
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    text = "选择要创建的类型",
+                    color = TextGray,
+                    fontSize = 12.5.sp,
+                )
+                Spacer(Modifier.height(16.dp))
+                BotCreateOption(
+                    icon = Icons.Filled.SmartToy,
+                    title = "创建 bot",
+                    desc = "新建一个长期助手与专属虚拟屏幕",
+                    onClick = onCreateBot,
+                )
+                Spacer(Modifier.height(10.dp))
+                BotCreateOption(
+                    icon = Icons.Filled.Hub,
+                    title = "创建 bot 团队",
+                    desc = "新建一个群聊，拉多个 BOT 协作",
+                    onClick = onCreateTeam,
+                )
+                Spacer(Modifier.height(14.dp))
+                TextButton(
+                    onClick = onDismiss,
+                    modifier = Modifier.fillMaxWidth(),
+                ) { Text("取消", color = TextGray) }
+            }
+        }
+    }
+}
+
+@Composable
+private fun BotCreateOption(
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    title: String,
+    desc: String,
+    onClick: () -> Unit,
+) {
+    Surface(
+        shape = RoundedCornerShape(14.dp),
+        color = BubbleGray,
+        border = BorderStroke(1.dp, BorderLight.copy(alpha = 0.6f)),
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(14.dp))
+            .clickable(onClick = onClick),
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier.padding(14.dp),
+        ) {
+            Surface(
+                shape = CircleShape,
+                color = LinkBlue.copy(alpha = 0.16f),
+                modifier = Modifier.size(40.dp),
+            ) {
+                Box(contentAlignment = Alignment.Center) {
+                    Icon(icon, contentDescription = null, tint = LinkBlue, modifier = Modifier.size(20.dp))
+                }
+            }
+            Spacer(Modifier.width(12.dp))
+            Column(modifier = Modifier.weight(1f)) {
+                Text(title, color = TextWhite, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+                Spacer(Modifier.height(2.dp))
+                Text(desc, color = TextGray, fontSize = 11.5.sp)
+            }
+            Icon(
+                imageVector = Icons.AutoMirrored.Filled.KeyboardArrowRight,
+                contentDescription = null,
+                tint = TextGray,
+                modifier = Modifier.size(18.dp),
+            )
         }
     }
 }

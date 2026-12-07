@@ -4,8 +4,10 @@ import android.app.Application
 import android.content.Intent
 import android.graphics.BitmapFactory
 import android.net.Uri
+import android.os.SystemClock
 import android.provider.OpenableColumns
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.core.content.FileProvider
@@ -36,12 +38,18 @@ import com.dsh.remote.gateway.DshSettingsSnapshot
 import com.dsh.remote.gateway.GatewayEntry
 import com.dsh.remote.gateway.GatewayRegistry
 import com.dsh.remote.gateway.LiveSession
+import com.dsh.remote.gateway.LocalFirstOverlay
+import com.dsh.remote.gateway.filterBotSuppression
+import com.dsh.remote.gateway.filterRoomSuppression
+import com.dsh.remote.gateway.filterRoutineSuppression
 import com.dsh.remote.gateway.gatewayAuthority
 import com.dsh.remote.gateway.normalizeGatewayUrlAndToken
 import com.dsh.remote.island.DailyUsageTracker
 import com.dsh.remote.island.IslandActionReceiver
 import com.dsh.remote.island.IslandPublisher
 import com.dsh.remote.island.IslandSource
+import com.dsh.remote.gateway.extractFragmentPsk
+import com.dsh.remote.net.E2eSession
 import com.dsh.remote.net.GatewayHttpClient
 import com.dsh.remote.net.MemoryCookieJar
 import com.dsh.remote.notify.DshKeepAliveService
@@ -412,15 +420,18 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
         url: String,
         launchToken: String,
         connectPassword: String = "",
+        e2ePsk: String = "",
     ): GatewayEntry {
+        val extractedPsk = e2ePsk.trim().ifBlank { extractFragmentPsk(url) }
         val (cleanUrl, cleanToken) = normalizeGatewayUrlAndToken(url, launchToken)
         val entry = GatewayEntry(
             id = UUID.randomUUID().toString(),
             kind = ConnectionKind.GATEWAY,
             name = name.trim().ifBlank { cleanUrl },
             url = cleanUrl,
-            launchToken = cleanToken,
+            launchToken = if (extractedPsk.isNotBlank()) "" else cleanToken,
             connectPassword = connectPassword,
+            e2ePsk = extractedPsk,
         )
         upsert(entry)
         if (activeLive == null) connectAndChat(entry, freshSession = startupSessionMode == "new")
@@ -527,6 +538,7 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
                 val cookieJar = MemoryCookieJar()
                 cookieJarHolder = cookieJar
                 var tunnel: SshTunnelConnector? = null
+                var e2eSession: E2eSession? = null
                 when (entry.kind) {
                     ConnectionKind.SSH -> {
                         val connector = SshTunnelConnector(
@@ -563,6 +575,7 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
                     }
                     ConnectionKind.GATEWAY -> {
                         val currentEntry = registry.find(entry.id) ?: entry
+                        val effectivePsk = currentEntry.e2ePsk.ifBlank { extractFragmentPsk(currentEntry.url) }
                         val (cleanUrl, effectiveToken) = normalizeGatewayUrlAndToken(currentEntry.url, currentEntry.launchToken)
                         val authority = gatewayAuthority(cleanUrl)
                         hostHeader = authority
@@ -573,11 +586,61 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
                         val http = GatewayHttpClient(cookieJar, allowInsecureTls = currentEntry.allowInsecureTls, hostHeader = authority)
                         showConnectingBanner("正在连接中…")
                         var authed = false
-                        // 1) 若已持久化 30 天有效期的 dsh-auth-* cookie，先校验是否仍被网关接受（切网关/重启 App/网关重启后均直接复用）
-                        if (cookieJar.hasCookieFor(authority) && http.checkHealth(cleanUrl, authority)) {
+
+                        // 0) 端到端加密（E2EE v2）优先：支持 `#k=<psk>` 与零知识连接密码（明文密码永不上网）
+                        if (effectivePsk.isNotBlank() || currentEntry.connectPassword.isNotBlank()) {
+                            val cred = if (effectivePsk.isNotBlank()) {
+                                E2eSession.E2eCredential.Psk(effectivePsk)
+                            } else {
+                                E2eSession.E2eCredential.Password(currentEntry.connectPassword)
+                            }
+                            val candidateE2e = E2eSession(
+                                rawBaseUrl = cleanUrl,
+                                credential = cred,
+                                hostHeader = authority,
+                                allowInsecureTls = currentEntry.allowInsecureTls,
+                                onPskRenewed = { newPsk, _ ->
+                                    val latestNow = registry.find(entry.id) ?: return@E2eSession
+                                    if (latestNow.e2ePsk != newPsk) {
+                                        update(latestNow.copy(e2ePsk = newPsk))
+                                    }
+                                },
+                            )
+                            when (val bindRes = candidateE2e.ensureBound()) {
+                                is E2eSession.BindResult.Success -> {
+                                    e2eSession = candidateE2e
+                                    authed = true
+                                    android.util.Log.i("DshVM", "E2EE v${bindRes.session.protoVersion} bound (auth=${bindRes.session.authMode}, tunnel=${bindRes.session.tunnelId})")
+                                }
+                                is E2eSession.BindResult.AuthRejected -> {
+                                    showErrorBanner("连接失败，点击重试")
+                                    actionMessage = bindRes.reason
+                                    return@launch
+                                }
+                                is E2eSession.BindResult.Failed -> {
+                                    if (effectivePsk.isNotBlank() || candidateE2e.serverStrictMode) {
+                                        showErrorBanner("连接失败，点击重试")
+                                        actionMessage = bindRes.reason
+                                        return@launch
+                                    }
+                                    android.util.Log.w("DshVM", "E2EE bind failed in compat mode, trying fallback: ${bindRes.reason}")
+                                }
+                                is E2eSession.BindResult.Unsupported -> {
+                                    if (effectivePsk.isNotBlank()) {
+                                        showErrorBanner("连接失败，点击重试")
+                                        actionMessage = "目标网关未启用 E2EE，无法使用 #k= 加密链接"
+                                        return@launch
+                                    }
+                                    android.util.Log.i("DshVM", "gateway has no v2 E2EE password bind (${bindRes.reason}), falling back to legacy connect")
+                                }
+                            }
+                        }
+
+                        // 1) 兼容模式：若未启用 E2EE，复用 30 天有效期的 dsh-auth-* cookie
+                        if (!authed && cookieJar.hasCookieFor(authority) && http.checkHealth(cleanUrl, authority)) {
                             authed = true
                         }
-                        // 2a) 自托管模式：用连接密码换会话（服务端用实时 launch token，网关重启无感）
+                        // 2a) 兼容旧版自托管网关：明文 /__dsh/connect（仅在 E2EE 探测为 Unsupported 时触达）
                         if (!authed && currentEntry.connectPassword.isNotBlank()) {
                             cookieJar.clear()
                             authed = http.exchangePasswordForCookie(cleanUrl, currentEntry.connectPassword, authority)
@@ -592,20 +655,21 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
                         }
                         if (!authed) {
                             showErrorBanner("连接失败，点击重试")
-                            if (actionMessage.isNullOrBlank()) actionMessage = "凭证兑换失败（过期请更新启动 token 或连接密码）"
+                            if (actionMessage.isNullOrBlank()) actionMessage = "凭证兑换失败（过期请更新启动 token、连接密码或加密链接）"
                             return@launch
                         }
                         val exportedCookies = cookieJar.exportJson()
                         // secret_* 是桌面客户端的 browser-session 主密钥：只在内存使用，
                         // 绝不写进（即使已加密的）注册表，避免手机成为长期可伪造的会话来源。
                         val isSecretToken = effectiveToken.startsWith("secret_")
-                        val persistedToken = if (isSecretToken) "" else effectiveToken
-                        val persistedCookies = if (isSecretToken) "" else {
+                        val persistedToken = if (isSecretToken || effectivePsk.isNotBlank()) "" else effectiveToken
+                        val persistedCookies = if (isSecretToken || e2eSession != null) "" else {
                             exportedCookies.ifBlank { currentEntry.authCookieJson }
                         }
                         val updatedEntry = currentEntry.copy(
                             url = cleanUrl,
                             launchToken = persistedToken,
+                            e2ePsk = effectivePsk,
                             authCookieJson = persistedCookies,
                         )
                         if (updatedEntry != currentEntry) {
@@ -620,6 +684,7 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
                 live = LiveSession(
                     entry.id, localPort, hostHeader, cookieJar, tunnel, baseUrl, sessionCache,
                     allowInsecureTls = entry.allowInsecureTls,
+                    e2eSession = e2eSession,
                     // 排队项被服务端丢弃 / 发送迟迟没有回执：聊天流里那条假气泡已撤下，
                     // 这里把原文交回输入框，用户回车即可重发（服务端并没有这条消息，不会重复）。
                     onOrphanedDraft = { text, reason ->
@@ -679,6 +744,27 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
                                 val auth = gatewayAuthority(u)
                                 if (live.hostHeader != auth) {
                                     live.hostHeader = auth
+                                }
+                                // E2EE 模式重连：直接重新握手/绑定（零知识密码或 PSK 均无感恢复）
+                                val activeE2e = live.e2eSession
+                                if (activeE2e != null) {
+                                    val latestPsk = latest.e2ePsk.ifBlank { extractFragmentPsk(latest.url) }
+                                    if (latestPsk.isNotBlank()) {
+                                        activeE2e.credential = E2eSession.E2eCredential.Psk(latestPsk)
+                                    } else if (latest.connectPassword.isNotBlank()) {
+                                        activeE2e.credential = E2eSession.E2eCredential.Password(latest.connectPassword)
+                                    }
+                                    return@refreshLink when (val re = activeE2e.rebind(activeE2e.current()?.sid)) {
+                                        is E2eSession.BindResult.Success -> true
+                                        is E2eSession.BindResult.AuthRejected -> {
+                                            connectingStatus = re.reason
+                                            false
+                                        }
+                                        else -> {
+                                            connectingStatus = "端到端加密会话重连中…"
+                                            false
+                                        }
+                                    }
                                 }
                                 val http = GatewayHttpClient(cookieJar, allowInsecureTls = latest.allowInsecureTls, hostHeader = auth)
                                 if (cookieJar.hasCookieFor(auth) && http.checkHealth(u, auth)) {
@@ -883,6 +969,75 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
 
     fun clearActionMessage() { actionMessage = null; actionUndo = null }
 
+    /** 全局轻量操作加载提示（如「正在新建会话…」「正在创建 BOT…」「正在终止会话…」），支持并发操作栈。 */
+    var pendingActionLabel by mutableStateOf<String?>(null)
+        private set
+    private val pendingActionsLock = Any()
+    private var pendingActionSeq = 0L
+    private val pendingActionStack = LinkedHashMap<Long, String>()
+
+    private fun beginPendingAction(label: String): Long {
+        val token: Long
+        val latest: String?
+        synchronized(pendingActionsLock) {
+            token = ++pendingActionSeq
+            pendingActionStack[token] = label
+            latest = pendingActionStack.values.lastOrNull()
+        }
+        viewModelScope.launch(Dispatchers.Main.immediate) {
+            pendingActionLabel = latest
+        }
+        return token
+    }
+
+    private fun endPendingAction(token: Long) {
+        val latest: String?
+        synchronized(pendingActionsLock) {
+            pendingActionStack.remove(token)
+            latest = pendingActionStack.values.lastOrNull()
+        }
+        viewModelScope.launch(Dispatchers.Main.immediate) {
+            pendingActionLabel = latest
+        }
+    }
+
+    /** 用户手动关闭（或随后重新发言覆盖）的 BOT 最近错误卡片（botId -> 已忽略的 lastError 文本）。 */
+    private val dismissedBotErrors = mutableStateMapOf<String, String>()
+
+    fun dismissBotLastError(botId: String, errorText: String) {
+        if (botId.isNotBlank() && errorText.isNotBlank()) {
+            dismissedBotErrors[botId] = errorText
+        }
+    }
+
+    fun isBotLastErrorDismissed(botId: String, errorText: String): Boolean =
+        botId.isNotBlank() && errorText.isNotBlank() && dismissedBotErrors[botId] == errorText
+
+    /** 关闭底部「发送失败」红条。 */
+    fun dismissFailedNotice(localKey: String) {
+        activeLive?.dismissFailedNotice(localKey)
+    }
+
+    /** 点击底部「发送失败」红条的「填入重发」：撤下红条并将原文放回输入框。 */
+    fun retryFailedNotice(localKey: String) {
+        val text = activeLive?.dismissFailedNotice(localKey)
+        if (!text.isNullOrBlank()) {
+            _composerDraft.value = text
+        }
+    }
+
+    // 发送极短防抖：避免隧道卡顿/手指误触连点在 500ms 内把同一句发出两遍
+    @Volatile private var lastSendFingerprint: String = ""
+    @Volatile private var lastSendAtMs: Long = 0L
+
+    private fun isRapidDuplicateSend(fingerprint: String): Boolean {
+        val now = SystemClock.elapsedRealtime()
+        if (fingerprint == lastSendFingerprint && now - lastSendAtMs < 500L) return true
+        lastSendFingerprint = fingerprint
+        lastSendAtMs = now
+        return false
+    }
+
     /** 轻提示（沿用顶层 Toast 通道）。 */
     fun showToast(message: String) {
         actionMessage = message
@@ -924,14 +1079,32 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    /** 归档当前查看会话后自动切离：优先选下一个未归档的活跃会话，否则切到空白态。 */
+    private fun switchAwayFromArchivedSession(live: LiveSession, archivedSid: String) {
+        if (live.sessionId != archivedSid) return
+        val archivedNow = live.workspaceState.value.archivedIds + archivedSid
+        val next = live.sessionsFlow.value.firstOrNull {
+            it.sessionId != archivedSid && it.sessionId !in archivedNow && !it.blank
+        }
+        if (next != null) {
+            openHistorical(next.sessionId)
+        } else {
+            live.resetToEmptySession()
+        }
+    }
+
     /** 普通归档不带 stopActivity：Host 列出仍在跑的工作时由 UI 询问后再提交。 */
     fun archiveSession(sid: String, title: String) {
         val live = activeLive ?: return
+        val wasCurrent = live.sessionId == sid
         viewModelScope.launch(kotlinx.coroutines.Dispatchers.IO) {
             val result = live.archiveSession(sid, stopActivity = false)
             if (result is LiveSession.ActionResult.Active) {
                 archiveConfirm = result.info.copy(sessionId = sid, title = title)
             } else {
+                if (result is LiveSession.ActionResult.Ok && wasCurrent) {
+                    withContext(Dispatchers.Main) { switchAwayFromArchivedSession(live, sid) }
+                }
                 report(result, "会话已归档", sid)
             }
         }
@@ -942,11 +1115,20 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
         val info = archiveConfirm ?: return
         val live = activeLive ?: return
         archiveConfirmBusy = true
+        val token = beginPendingAction("正在停止并归档…")
+        val wasCurrent = live.sessionId == info.sessionId
         viewModelScope.launch(kotlinx.coroutines.Dispatchers.IO) {
-            val result = live.archiveSession(info.sessionId, stopActivity = true)
-            archiveConfirmBusy = false
-            if (result !is LiveSession.ActionResult.Active) archiveConfirm = null
-            report(result, "已停止并归档", info.sessionId)
+            try {
+                val result = live.archiveSession(info.sessionId, stopActivity = true)
+                archiveConfirmBusy = false
+                if (result !is LiveSession.ActionResult.Active) archiveConfirm = null
+                if (result is LiveSession.ActionResult.Ok && wasCurrent) {
+                    withContext(Dispatchers.Main) { switchAwayFromArchivedSession(live, info.sessionId) }
+                }
+                report(result, "已停止并归档", info.sessionId)
+            } finally {
+                endPendingAction(token)
+            }
         }
     }
 
@@ -964,8 +1146,13 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
 
     fun forkSession(sid: String) {
         val live = activeLive ?: return
+        val token = beginPendingAction("正在分叉会话…")
         viewModelScope.launch(kotlinx.coroutines.Dispatchers.IO) {
-            report(live.forkSession(sid), "已创建分支会话")
+            try {
+                report(live.forkSession(sid), "已创建分支会话")
+            } finally {
+                endPendingAction(token)
+            }
         }
     }
 
@@ -2544,6 +2731,7 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
         if (!hasCached) {
             switchingSessionId = sessionId
         }
+        val loadingToken = if (!hasCached) beginPendingAction("正在加载会话…") else null
         switchJob?.cancel()
         val gen = ++switchGeneration
         switchJob = viewModelScope.launch(kotlinx.coroutines.Dispatchers.IO) {
@@ -2556,6 +2744,7 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
                             if (gen == switchGeneration) {
                                 switchingSessionId = null
                                 connectingStatus = null
+                                loadingToken?.let(::endPendingAction)
                             }
                         },
                     )
@@ -2581,6 +2770,7 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
                     }
                 }
             } finally {
+                loadingToken?.let(::endPendingAction)
                 // 只有当前这一代切换才清状态（被取代的旧任务不动，避免抹掉新切换的提示）
                 if (gen == switchGeneration) {
                     switchingSessionId = null
@@ -2643,14 +2833,19 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
         val live = activeLive ?: return
         val clean = path.trim()
         if (clean.isBlank()) return
+        val token = beginPendingAction("正在添加工作区…")
         viewModelScope.launch(kotlinx.coroutines.Dispatchers.IO) {
-            live.createWorkspace(clean).onSuccess { folder ->
-                actionMessage = "已添加工作区：${folder?.title ?: clean.substringAfterLast('/')}"
-                actionUndo = null
-                onDone?.invoke(folder)
-            }.onFailure { e ->
-                actionMessage = "添加工作区失败：${e.message ?: "未知错误"}"
-                actionUndo = null
+            try {
+                live.createWorkspace(clean).onSuccess { folder ->
+                    actionMessage = "已添加工作区：${folder?.title ?: clean.substringAfterLast('/')}"
+                    actionUndo = null
+                    onDone?.invoke(folder)
+                }.onFailure { e ->
+                    actionMessage = "添加工作区失败：${e.message ?: "未知错误"}"
+                    actionUndo = null
+                }
+            } finally {
+                endPendingAction(token)
             }
         }
     }
@@ -2681,21 +2876,30 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
             actionUndo = null
             return
         }
+        val wasCurrentArchived = live.sessionId in sessionIds
+        val token = beginPendingAction("正在归档「$workspaceTitle」会话…")
         viewModelScope.launch(kotlinx.coroutines.Dispatchers.IO) {
-            val res = live.archiveWorkspaceSessions(sessionIds, stopActivity = false)
-            when (res) {
-                is LiveSession.ActionResult.Ok -> {
-                    actionMessage = res.value?.takeIf { it.isNotBlank() } ?: "已一键归档「$workspaceTitle」会话"
-                    actionUndo = null
+            try {
+                val res = live.archiveWorkspaceSessions(sessionIds, stopActivity = false)
+                when (res) {
+                    is LiveSession.ActionResult.Ok -> {
+                        if (wasCurrentArchived && live.sessionId in live.workspaceState.value.archivedIds) {
+                            withContext(Dispatchers.Main) { switchAwayFromArchivedSession(live, live.sessionId) }
+                        }
+                        actionMessage = res.value?.takeIf { it.isNotBlank() } ?: "已一键归档「$workspaceTitle」会话"
+                        actionUndo = null
+                    }
+                    is LiveSession.ActionResult.Active -> {
+                        // 工作区有运行中会话：询问用户确认停止并归档
+                        archiveConfirm = res.info.copy(title = "$workspaceTitle（含运行中任务）")
+                    }
+                    is LiveSession.ActionResult.Fail -> {
+                        actionMessage = "归档失败：${res.message}"
+                        actionUndo = null
+                    }
                 }
-                is LiveSession.ActionResult.Active -> {
-                    // 工作区有运行中会话：询问用户确认停止并归档
-                    archiveConfirm = res.info.copy(title = "$workspaceTitle（含运行中任务）")
-                }
-                is LiveSession.ActionResult.Fail -> {
-                    actionMessage = "归档失败：${res.message}"
-                    actionUndo = null
-                }
+            } finally {
+                endPendingAction(token)
             }
         }
     }
@@ -2705,12 +2909,22 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
         val live = activeLive ?: return
         val target = cwd.trim()
         if (target.isBlank()) return
-        viewModelScope.launch(kotlinx.coroutines.Dispatchers.IO) {
+        switchJob?.cancel()
+        val gen = ++switchGeneration
+        val token = beginPendingAction("正在切换工作区…")
+        switchJob = viewModelScope.launch(kotlinx.coroutines.Dispatchers.IO) {
             try {
-                // 同时注册工作区分组（若已存在服务端会幂等返回）并用新 cwd 建空白会话
-                runCatching { live.createWorkspace(target) }
+                // 同时注册工作区分组（若已存在服务端会幂等返回）并用新 cwd 建空白会话。
+                // 关键：必须拿到 workspaceId 传给 session/create，服务端才会 attachSession 让会话真正归入该分组；
+                // 只传 cwd 会让会话落在 Ungrouped（手机端此前靠本地 cwd 兜底显示，制造假象）。
+                val folder = runCatching { live.createWorkspace(target).getOrNull() }.getOrNull()
+                val resolvedWorkspaceId = folder?.workspaceId?.takeIf { it.isNotBlank() }
+                    ?: live.workspaceState.value.workspaces
+                        .firstOrNull { it.path.trimEnd('/') == target.trimEnd('/') }
+                        ?.workspaceId
                 val activePreset = live.agentPresetFlow.value ?: uiPrefs.defaultPreset
-                val ok = live.openSession(null, cwd = target, agentPreset = activePreset)
+                val ok = live.openSession(null, cwd = target, workspaceId = resolvedWorkspaceId, agentPreset = activePreset)
+                if (gen != switchGeneration) return@launch
                 if (ok && live.sessionId.isNotBlank()) {
                     prefs.edit().putString("lastSessionId_${live.entryId}", live.sessionId).apply()
                     refreshPermission()
@@ -2718,9 +2932,15 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
                     actionMessage = "切换工作区失败：${live.status.value}"
                     actionUndo = null
                 }
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
             } catch (e: Exception) {
-                actionMessage = "切换工作区失败：${e.message ?: e.javaClass.simpleName}"
-                actionUndo = null
+                if (gen == switchGeneration) {
+                    actionMessage = "切换工作区失败：${e.message ?: e.javaClass.simpleName}"
+                    actionUndo = null
+                }
+            } finally {
+                endPendingAction(token)
             }
         }
     }
@@ -2728,45 +2948,90 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
     /** 切换工作模式（动态支持全部 DSH Agent 预设，含用户自定义预设）：优先直调 `agentPresets/select` 或带 `agentPreset` 新建会话。 */
     fun selectNewSessionPreset(presetId: String) {
         val live = activeLive ?: return
+        val presetName = agentPresets.firstOrNull { it.id == presetId }?.name ?: presetId
+        val token = beginPendingAction("正在切换模式「$presetName」…")
         viewModelScope.launch(kotlinx.coroutines.Dispatchers.IO) {
-            mutateDshSetting("agent-preset-registry", listOf("selectedDefault"), kotlinx.serialization.json.JsonPrimitive(presetId))
-            val curCwd = live.sessionCwd.takeIf { it.isNotBlank() }
-            if (live.sessionId.isNotBlank()) {
-                val res = live.selectAgentPreset(presetId, live.sessionId)
-                if (res.isSuccess) {
-                    refreshPermission()
-                    actionMessage = "已切换为「${agentPresets.firstOrNull { it.id == presetId }?.name ?: presetId}」"
-                    actionUndo = null
-                    return@launch
+            try {
+                mutateDshSetting("agent-preset-registry", listOf("selectedDefault"), kotlinx.serialization.json.JsonPrimitive(presetId))
+                val curCwd = live.sessionCwd.takeIf { it.isNotBlank() }
+                if (live.sessionId.isNotBlank()) {
+                    val res = live.selectAgentPreset(presetId, live.sessionId)
+                    if (res.isSuccess) {
+                        refreshPermission()
+                        actionMessage = "已切换为「$presetName」"
+                        actionUndo = null
+                        return@launch
+                    }
                 }
-            }
-            if (live.itemsFlow.value.isEmpty()) {
-                val ok = live.openSession(null, cwd = curCwd, agentPreset = presetId)
-                if (ok && live.sessionId.isNotBlank()) {
-                    prefs.edit().putString("lastSessionId_${live.entryId}", live.sessionId).apply()
-                    refreshPermission()
+                if (live.itemsFlow.value.isEmpty()) {
+                    val ok = live.openSession(null, cwd = curCwd, agentPreset = presetId)
+                    if (ok && live.sessionId.isNotBlank()) {
+                        prefs.edit().putString("lastSessionId_${live.entryId}", live.sessionId).apply()
+                        refreshPermission()
+                    }
                 }
+                actionMessage = "已切换为「$presetName」"
+                actionUndo = null
+            } finally {
+                endPendingAction(token)
             }
-            actionMessage = "已切换为「${agentPresets.firstOrNull { it.id == presetId }?.name ?: presetId}」"
-            actionUndo = null
         }
     }
 
-    /** 新建会话并进入聊天 */
+    /**
+     * 新建会话并进入聊天：绑定到当前会话所属的工作区。
+     * 与桌面端「新建会话」胶囊一致——当前打开的是 public-bot 工作区的会话，
+     * 点新建就落回 public-bot；当前会话不在任何工作区时维持原行为（服务端默认目录）。
+     */
     fun startNewSession() {
-        startNewSessionWithOptions(cwd = null, agentPreset = null)
+        val currentLive = activeLive
+        if (currentLive == null) {
+            startNewSessionWithOptions(cwd = null, agentPreset = null)
+            return
+        }
+        val state = currentLive.workspaceState.value
+        val currentSid = currentLive.sessionId
+        val currentCwd = currentLive.sessionCwd.trimEnd('/')
+        // 优先按当前 Session 归属查工作区（对应桌面端 currentWorkspaceId）；
+        // 归属尚未随 workspace/follow 同步到位时，用当前会话 cwd 兜底匹配工作区 path。
+        val currentWorkspace = state.workspaces.firstOrNull { wid ->
+            currentSid.isNotBlank() && wid.sessionIds.contains(currentSid)
+        } ?: state.workspaces.firstOrNull { wid ->
+            currentCwd.isNotBlank() && wid.path.trimEnd('/') == currentCwd
+        }
+        startNewSessionWithOptions(
+            cwd = currentWorkspace?.path,
+            workspaceId = currentWorkspace?.workspaceId,
+            agentPreset = null,
+        )
     }
 
-    /** 新建会话并进入聊天（可选指定工作区目录与预设，默认沿用已选预设）。 */
-    fun startNewSessionWithOptions(cwd: String? = null, agentPreset: String? = null) {
+    /** 新建会话并进入聊天（可选指定工作区目录/工作区 id 与预设，默认沿用已选预设）。 */
+    fun startNewSessionWithOptions(cwd: String? = null, workspaceId: String? = null, agentPreset: String? = null) {
         val live = activeLive ?: return
         showPicker = false
         clearPendingAttachments()
-        viewModelScope.launch(kotlinx.coroutines.Dispatchers.IO) {
+        switchJob?.cancel()
+        val gen = ++switchGeneration
+        val token = beginPendingAction("正在新建会话…")
+        // 本地先行清空旧聊天画面：点击「新建会话」0ms 进入空白态，再同步远端 session/create + follow
+        live.resetToEmptySession()
+        switchJob = viewModelScope.launch(kotlinx.coroutines.Dispatchers.IO) {
             connectingStatus = null
             try {
                 val resolvedPreset = agentPreset ?: uiPrefs.defaultPreset.takeIf { it.isNotBlank() }
-                val ok = live.openSession(null, cwd = cwd, agentPreset = resolvedPreset)
+                val ok = withTimeoutOrNull(45_000) {
+                    live.openSession(
+                        sid = null,
+                        cwd = cwd,
+                        workspaceId = workspaceId,
+                        agentPreset = resolvedPreset,
+                        onLocalReady = {
+                            if (gen == switchGeneration) endPendingAction(token)
+                        },
+                    )
+                } ?: false
+                if (gen != switchGeneration) return@launch
                 if (!ok) {
                     actionMessage = "新建会话失败：${live.status.value}"
                     actionUndo = null
@@ -2777,9 +3042,17 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
             } catch (e: kotlinx.coroutines.CancellationException) {
                 throw e
             } catch (e: Exception) {
-                android.util.Log.e("DshVM", "startNewSession failed", e)
-                actionMessage = "新建会话失败：${e.message ?: e.javaClass.simpleName}"
-                actionUndo = null
+                if (gen == switchGeneration) {
+                    android.util.Log.e("DshVM", "startNewSession failed", e)
+                    actionMessage = "新建会话失败：${e.message ?: e.javaClass.simpleName}"
+                    actionUndo = null
+                }
+            } finally {
+                endPendingAction(token)
+                if (gen == switchGeneration) {
+                    switchingSessionId = null
+                    connectingStatus = null
+                }
             }
         }
     }
@@ -3214,6 +3487,8 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
         }
 
         if (trimmed.isEmpty() && images.isEmpty() && files.isEmpty()) return false
+        val fp = "h:${live.sessionId}:$trimmed:${images.size}:${files.size}:${modeOverride.orEmpty()}"
+        if (isRapidDuplicateSend(fp)) return true
         clearPendingAttachments()
         viewModelScope.launch(Dispatchers.IO) {
             runCatching { live.prompt(trimmed, images, files, modeOverride = modeOverride) }
@@ -3225,9 +3500,19 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
         return true
     }
 
+    private suspend fun ensureQueueSessionReady(live: LiveSession) {
+        if (selectedMode == ChatMode.BOT && activeRoom() == null) {
+            val sid = activeBot()?.sessionId.orEmpty()
+            if (sid.isNotBlank() && live.sessionId != sid) {
+                live.openSession(sid, clearOptimistic = false)
+            }
+        }
+    }
+
     fun editQueuedMessage(itemId: String, newText: String) {
         val live = activeLive ?: return
         viewModelScope.launch(Dispatchers.IO) {
+            ensureQueueSessionReady(live)
             live.updateQueueItem(itemId, "edit", newText)
                 .onFailure { e ->
                     actionMessage = "修改排队消息失败：${e.message ?: "未知错误"}"
@@ -3239,6 +3524,7 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
     fun removeQueuedMessage(itemId: String) {
         val live = activeLive ?: return
         viewModelScope.launch(Dispatchers.IO) {
+            ensureQueueSessionReady(live)
             live.updateQueueItem(itemId, "remove")
                 .onFailure { e ->
                     actionMessage = "移除排队消息失败：${e.message ?: "未知错误"}"
@@ -3250,6 +3536,7 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
     fun steerQueuedMessage(itemId: String) {
         val live = activeLive ?: return
         viewModelScope.launch(Dispatchers.IO) {
+            ensureQueueSessionReady(live)
             live.updateQueueItem(itemId, "steer")
                 .onFailure { e ->
                     actionMessage = "立即插话失败：${e.message ?: "未知错误"}"
@@ -3261,6 +3548,7 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
     fun steerAllQueuedMessages() {
         val live = activeLive ?: return
         viewModelScope.launch(Dispatchers.IO) {
+            ensureQueueSessionReady(live)
             live.steerAllQueued()
                 .onFailure { e ->
                     actionMessage = "全部插话失败：${e.message ?: "未知错误"}"
@@ -3283,8 +3571,17 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
 
     fun cancelRun() {
         val live = activeLive ?: return
+        val token = beginPendingAction("正在终止会话…")
+        live.applyLocalCancelState()
         viewModelScope.launch(kotlinx.coroutines.Dispatchers.IO) {
-            runCatching { live.cancel() }
+            try {
+                live.cancelOptimistic().onFailure { e ->
+                    actionMessage = "终止会话失败：${e.message ?: "请检查网络连接"}"
+                    actionUndo = null
+                }
+            } finally {
+                endPendingAction(token)
+            }
         }
     }
 
@@ -3377,6 +3674,66 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
         private set
     var botModeError by mutableStateOf<String?>(null)
         private set
+
+    // ---- BOT 模式的本地先行意图层（LocalFirstOverlay） ----
+    // BOT 状态来自 3 秒轮询快照，所有写操作（删除/停止/清空聊天/编辑/群聊/例程/审批卡片）在 RPC 确认前
+    // 都由代际精确的 LocalFirstOverlay 保护：点击 0ms 生效、不因慢网超时提前过期复活，失败按代次精准回滚。
+    private val botDeleteIntent = LocalFirstOverlay<String, Boolean>()
+    private val botStopIntent = LocalFirstOverlay<String, Boolean>()
+    private val botClearChatIntent = LocalFirstOverlay<String, Boolean>()
+    private val botEditIntent = LocalFirstOverlay<String, BotModeModels.BotDraft>()
+    private val roomDeleteIntent = LocalFirstOverlay<String, Boolean>()
+    private val roomStatusIntent = LocalFirstOverlay<String, String>()
+    private val routineDeleteIntent = LocalFirstOverlay<String, Boolean>()
+    private val routineToggleIntent = LocalFirstOverlay<String, Boolean>()
+    private val botApprovalDismissIntent = LocalFirstOverlay<String, Boolean>()
+    private val botQuestionDismissIntent = LocalFirstOverlay<String, Boolean>()
+    private val botScreenHelpDismissIntent = LocalFirstOverlay<String, Boolean>()
+    /** 最近一次服务端原始快照（用于本地意图变更/回滚时 0ms 重建视图，不丢 Host 真值）。 */
+    private var lastRawBotModeSnapshot: BotModeModels.BotModeSnapshot? = null
+    /** 新建 BOT / 新建群聊防并发连点锁。 */
+    @Volatile private var creatingBotInFlight = false
+    @Volatile private var creatingRoomInFlight = false
+
+    private fun clearAllBotLocalIntents() {
+        botDeleteIntent.clearAll()
+        botStopIntent.clearAll()
+        botClearChatIntent.clearAll()
+        botEditIntent.clearAll()
+        roomDeleteIntent.clearAll()
+        roomStatusIntent.clearAll()
+        routineDeleteIntent.clearAll()
+        routineToggleIntent.clearAll()
+        botApprovalDismissIntent.clearAll()
+        botQuestionDismissIntent.clearAll()
+        botScreenHelpDismissIntent.clearAll()
+        dismissedBotErrors.clear()
+        lastRawBotModeSnapshot = null
+        creatingBotInFlight = false
+        creatingRoomInFlight = false
+    }
+
+    /** 抑制窗口内的 BOT 视图：已请求删除的不出现，已请求停止/清空聊天/编辑的按本地意图渲染。 */
+    private fun applyBotSuppressWindows(bots: List<BotModeModels.BotInfo>): List<BotModeModels.BotInfo> {
+        val deleted = botDeleteIntent.snapshot().filterValues { it }.keys
+        val stopped = botStopIntent.snapshot().filterValues { it }.keys
+        val cleared = botClearChatIntent.snapshot().filterValues { it }.keys
+        val edited = botEditIntent.snapshot()
+        if (deleted.isEmpty() && stopped.isEmpty() && cleared.isEmpty() && edited.isEmpty()) return bots
+        return filterBotSuppression(
+            bots = bots,
+            deletedIds = deleted,
+            stoppedIds = stopped,
+            clearedChatBotIds = cleared,
+            editedBots = edited,
+        )
+    }
+
+    /** 仅基于当前已有的服务端快照重新应用本地先行意图，0ms 更新 UI。 */
+    private fun reapplyBotModeOverlay() {
+        val raw = lastRawBotModeSnapshot ?: botModeState ?: return
+        applyBotModeSnapshot(raw, saveRaw = false)
+    }
 
     /** BOT 模式插件（`dsh-quay-bot`）缺失时的一键安装进度，驱动 BOT 页安装卡片。 */
     var botPluginInstall by mutableStateOf(BotModeModels.BotPluginInstall())
@@ -3480,6 +3837,7 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
         lastHarnessSessionId = null
         botClientCache = null
         lastBotAvatarSyncAt = 0L
+        clearAllBotLocalIntents()
     }
 
     fun activeBot(): BotModeModels.BotInfo? {
@@ -3536,8 +3894,12 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
      * - 服务端已带 `bot.avatar` 时立即写入该 `botId` 的本地独立缓存
      * - 旧网关未返回 `bot.avatar` 时从该 `botId` 独立缓存恢复，绝不串用普通模式形象
      */
-    private fun applyBotModeSnapshot(snap: BotModeModels.BotModeSnapshot) {
-        val hydratedBots = snap.bots.map { b ->
+    private fun applyBotModeSnapshot(
+        snap: BotModeModels.BotModeSnapshot,
+        saveRaw: Boolean = true,
+    ): BotModeModels.BotModeSnapshot {
+        if (saveRaw) lastRawBotModeSnapshot = snap
+        val hydratedBots = applyBotSuppressWindows(snap.bots.map { b ->
             val av = b.avatar
             if (av != null) {
                 perBotAvatarStore.save(b.id, av.toPrefs())
@@ -3551,16 +3913,38 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
                     b
                 }
             }
-        }
+        })
         // 群聊成员补全：网关可能只给 memberIds 或 members 缺 avatar，用 BOT 名单 + 本地缓存补齐，
         // 保证消息列表里每条 BOT 回复都能显示头像与名字（见 BotRoomTranscriptView）。
-        val hydratedRooms = snap.rooms.map { r ->
+        val enrichedRooms = snap.rooms.map { r ->
             r.enrichMembers(hydratedBots) { id -> perBotAvatarStore.load(id) }
         }
-        botModeState = snap.copy(bots = hydratedBots, rooms = hydratedRooms)
+        val filteredRooms = filterRoomSuppression(
+            rooms = enrichedRooms,
+            deletedIds = roomDeleteIntent.snapshot().filterValues { it }.keys,
+            statusOverrides = roomStatusIntent.snapshot(),
+        )
+        val filteredRoutines = filterRoutineSuppression(
+            routines = snap.routines,
+            deletedIds = routineDeleteIntent.snapshot().filterValues { it }.keys,
+            enabledOverrides = routineToggleIntent.snapshot(),
+        )
+        val dismissedApprovals = botApprovalDismissIntent.snapshot().filterValues { it }.keys
+        val dismissedQuestions = botQuestionDismissIntent.snapshot().filterValues { it }.keys
+        val dismissedHelps = botScreenHelpDismissIntent.snapshot().filterValues { it }.keys
+        val effective = snap.copy(
+            bots = hydratedBots,
+            rooms = filteredRooms,
+            routines = filteredRoutines,
+            approvals = if (dismissedApprovals.isEmpty()) snap.approvals else snap.approvals.filterNot { it.id in dismissedApprovals },
+            questions = if (dismissedQuestions.isEmpty()) snap.questions else snap.questions.filterNot { it.id in dismissedQuestions },
+            screenHelps = if (dismissedHelps.isEmpty()) snap.screenHelps else snap.screenHelps.filterNot { it.id in dismissedHelps },
+        )
+        botModeState = effective
         if (snap.artifacts.isNotEmpty()) {
             botArtifacts = snap.artifacts
         }
+        return effective
     }
 
     private fun startBotModePolling() {
@@ -3572,27 +3956,29 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
                 val client = botClient() ?: break
                 client.fetchState().onSuccess { snap ->
                     withContext(Dispatchers.Main) {
-                        applyBotModeSnapshot(snap)
-                        botModeError = if (snap.supported) null else snap.error
-                        val roomStillExists = activeRoomId != null && snap.rooms.any { it.id == activeRoomId }
+                        val effective = applyBotModeSnapshot(snap)
+                        botModeError = if (effective.supported) null else effective.error
+                        val roomStillExists = activeRoomId != null && effective.rooms.any { it.id == activeRoomId }
                         if (!roomStillExists) {
                             val roomJustClosed = activeRoomId != null
                             if (activeRoomId != null) activeRoomId = null
                             val savedBotId = activeLive?.let { prefs.getString("lastBotId_${it.entryId}", null) }
                             // 归档/删除后该 BOT 仍在列表里，但 sessionId 被清空后由 Host 惰性换新。
-                            // 只要当前 BOT 的 sessionId 与 live 流绑定的不一致，就重新挂到新会话，
-                            // 否则用户发的消息会写进新 Session、而 UI 还盯着旧流 → 只有等输出才显示。
-                            val active = snap.visibleBots.firstOrNull { it.id == activeBotId }
+                            // 必须基于过滤后的 effective.visibleBots 做决策，绝不能用原始 snap 把正在删除的 BOT 选回来。
+                            val active = effective.visibleBots.firstOrNull { it.id == activeBotId }
                             if (active != null && active.sessionId.isNotBlank() && activeLive?.sessionId != active.sessionId) {
                                 openBotSession(active)
-                            } else if (activeBotId == null || snap.visibleBots.none { it.id == activeBotId } || roomJustClosed) {
-                                val chosen = snap.visibleBots.firstOrNull { it.id == savedBotId }
-                                    ?: snap.visibleBots.firstOrNull()
+                            } else if (activeBotId == null || effective.visibleBots.none { it.id == activeBotId } || roomJustClosed) {
+                                val chosen = effective.visibleBots.firstOrNull { it.id == savedBotId }
+                                    ?: effective.visibleBots.firstOrNull()
                                 if (chosen != null) {
                                     activeBotId = chosen.id
                                     if (chosen.sessionId.isNotBlank() && activeLive?.sessionId != chosen.sessionId) {
                                         openBotSession(chosen)
                                     }
+                                } else if (activeBotId != null) {
+                                    activeBotId = null
+                                    activeLive?.resetToEmptySession()
                                 }
                             }
                         }
@@ -3620,10 +4006,10 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch(Dispatchers.IO) {
             client.fetchState().onSuccess { snap ->
                 withContext(Dispatchers.Main) {
-                    applyBotModeSnapshot(snap)
+                    val effective = applyBotModeSnapshot(snap)
                     botModeLoading = false
-                    botModeError = if (snap.supported) null else snap.error
-                    if (!snap.supported) {
+                    botModeError = if (effective.supported) null else effective.error
+                    if (!effective.supported) {
                         // 插件若在安装后被卸载/停用，把「已完成」退回未安装，重新给出一键安装入口。
                         if (botPluginInstall.phase == BotModeModels.BotPluginInstallPhase.Done) {
                             botPluginInstall = botPluginInstall.copy(
@@ -3634,11 +4020,11 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
                         }
                         probeBotPluginLatest()
                     }
-                    if (snap.supported && selectedMode == ChatMode.BOT) {
-                        val roomStillExists = activeRoomId != null && snap.rooms.any { it.id == activeRoomId }
+                    if (effective.supported && selectedMode == ChatMode.BOT) {
+                        val roomStillExists = activeRoomId != null && effective.rooms.any { it.id == activeRoomId }
                         if (!roomStillExists) {
                             if (activeRoomId != null) activeRoomId = null
-                            val bots = snap.visibleBots
+                            val bots = effective.visibleBots
                             val savedBotId = activeLive?.let { prefs.getString("lastBotId_${it.entryId}", null) }
                             val target = bots.firstOrNull { it.id == activeBotId }
                                 ?: bots.firstOrNull { it.id == savedBotId }
@@ -3653,6 +4039,7 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
                                 }
                             } else {
                                 activeBotId = null
+                                activeLive?.resetToEmptySession()
                             }
                         }
                     }
@@ -4130,67 +4517,129 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
         onDone: () -> Unit = {},
     ) {
         val client = botClient() ?: return
+        if (roomId.isNullOrBlank() && creatingRoomInFlight) {
+            actionMessage = "正在创建群聊，请稍候"
+            actionUndo = null
+            return
+        }
+        if (roomId.isNullOrBlank()) creatingRoomInFlight = true
+        val token = beginPendingAction(if (roomId.isNullOrBlank()) "正在创建群聊「${draft.name.trim()}」…" else "正在保存群聊设置…")
         viewModelScope.launch(Dispatchers.IO) {
-            client.saveRoom(roomId, draft).onSuccess { res ->
-                withContext(Dispatchers.Main) {
-                    applyBotModeSnapshot(res.state)
-                    botModeError = null
-                    val createdId = res.result?.get("id")?.let { (it as? kotlinx.serialization.json.JsonPrimitive)?.content }
-                        ?: res.state.rooms.lastOrNull { it.name == draft.name.trim() }?.id
-                    val targetId = roomId ?: createdId
-                    if (!targetId.isNullOrBlank()) {
-                        activeRoomId = targetId
-                        activeBotId = null
+            try {
+                client.saveRoom(roomId, draft).onSuccess { res ->
+                    withContext(Dispatchers.Main) {
+                        val effective = applyBotModeSnapshot(res.state)
+                        botModeError = null
+                        val createdId = res.result?.get("id")?.let { (it as? kotlinx.serialization.json.JsonPrimitive)?.content }
+                            ?: effective.rooms.lastOrNull { it.name == draft.name.trim() }?.id
+                        val targetId = roomId ?: createdId
+                        if (!targetId.isNullOrBlank()) {
+                            activeRoomId = targetId
+                            activeBotId = null
+                        }
+                        actionMessage = if (roomId.isNullOrBlank()) "已创建群聊「${draft.name.trim()}」" else "已保存群聊设置"
+                        actionUndo = null
+                        onDone()
                     }
-                    actionMessage = if (roomId.isNullOrBlank()) "已创建群聊「${draft.name.trim()}」" else "已保存群聊设置"
-                    actionUndo = null
-                    onDone()
+                }.onFailure { err ->
+                    withContext(Dispatchers.Main) {
+                        actionMessage = err.message ?: "保存群聊失败"
+                        actionUndo = null
+                    }
                 }
-            }.onFailure { err ->
-                withContext(Dispatchers.Main) {
-                    actionMessage = err.message ?: "保存群聊失败"
-                    actionUndo = null
-                }
+            } finally {
+                if (roomId.isNullOrBlank()) creatingRoomInFlight = false
+                endPendingAction(token)
             }
         }
     }
 
+    /** 删除群聊（本地先行）：列表立即消失并切回首个 BOT，失败按代次精准回滚。 */
     fun deleteRoom(roomId: String) {
         val client = botClient() ?: return
+        val beforeActiveRoomId = activeRoomId
+        val beforeActiveBotId = activeBotId
+        val seq = roomDeleteIntent.put(roomId, true)
+        reapplyBotModeOverlay()
+        if (activeRoomId == roomId) {
+            activeRoomId = null
+            val nextBot = botModeState?.visibleBots?.firstOrNull()
+            activeBotId = nextBot?.id
+            if (nextBot != null && nextBot.sessionId.isNotBlank()) {
+                openBotSession(nextBot)
+            } else {
+                activeLive?.resetToEmptySession()
+            }
+        }
+        val token = beginPendingAction("正在删除群聊…")
         viewModelScope.launch(Dispatchers.IO) {
-            client.deleteRoom(roomId).onSuccess { res ->
-                withContext(Dispatchers.Main) {
-                    applyBotModeSnapshot(res.state)
-                    if (activeRoomId == roomId) {
-                        activeRoomId = null
-                        val nextBot = res.state.visibleBots.firstOrNull()
-                        activeBotId = nextBot?.id
-                        if (nextBot != null && nextBot.sessionId.isNotBlank()) {
-                            openBotSession(nextBot)
+            try {
+                client.deleteRoom(roomId).onSuccess { res ->
+                    withContext(Dispatchers.Main) {
+                        roomDeleteIntent.clear(roomId, seq)
+                        val effective = applyBotModeSnapshot(res.state)
+                        if (activeRoomId == roomId) {
+                            activeRoomId = null
+                            val nextBot = effective.visibleBots.firstOrNull()
+                            activeBotId = nextBot?.id
+                            if (nextBot != null && nextBot.sessionId.isNotBlank()) {
+                                openBotSession(nextBot)
+                            }
                         }
+                        actionMessage = "已删除群聊"
+                        actionUndo = null
                     }
-                    actionMessage = "已删除群聊"
-                    actionUndo = null
+                }.onFailure { err ->
+                    withContext(Dispatchers.Main) {
+                        roomDeleteIntent.clear(roomId, seq)
+                        reapplyBotModeOverlay()
+                        activeRoomId = beforeActiveRoomId
+                        activeBotId = beforeActiveBotId
+                        actionMessage = "删除群聊失败：${err.message ?: "未知错误"}"
+                        actionUndo = null
+                    }
                 }
-            }.onFailure { err ->
-                withContext(Dispatchers.Main) {
-                    actionMessage = "删除群聊失败：${err.message ?: "未知错误"}"
-                    actionUndo = null
-                }
+            } finally {
+                endPendingAction(token)
             }
         }
     }
 
+    /** 控制群聊（pause / resume / stop）：本地先行变更状态，第一时间同步服务端，失败精确回滚。 */
     fun controlRoom(roomId: String, action: String) {
         val client = botClient() ?: return
+        val targetStatus = when (action.lowercase()) {
+            "stop" -> "stopped"
+            "pause" -> "paused"
+            "resume", "start" -> "running"
+            else -> null
+        }
+        val seq = targetStatus?.let { roomStatusIntent.put(roomId, it) }
+        if (seq != null) reapplyBotModeOverlay()
+        val label = when (action.lowercase()) {
+            "stop" -> "正在停止群聊…"
+            "pause" -> "正在暂停群聊…"
+            "resume", "start" -> "正在恢复群聊…"
+            else -> "正在同步群聊控制…"
+        }
+        val token = beginPendingAction(label)
         viewModelScope.launch(Dispatchers.IO) {
-            client.controlRoom(roomId, action).onSuccess { res ->
-                withContext(Dispatchers.Main) { applyBotModeSnapshot(res.state) }
-            }.onFailure { err ->
-                withContext(Dispatchers.Main) {
-                    actionMessage = err.message ?: "群聊控制失败"
-                    actionUndo = null
+            try {
+                client.controlRoom(roomId, action).onSuccess { res ->
+                    withContext(Dispatchers.Main) {
+                        if (seq != null) roomStatusIntent.clear(roomId, seq)
+                        applyBotModeSnapshot(res.state)
+                    }
+                }.onFailure { err ->
+                    withContext(Dispatchers.Main) {
+                        if (seq != null) roomStatusIntent.clear(roomId, seq)
+                        reapplyBotModeOverlay()
+                        actionMessage = err.message ?: "群聊控制失败"
+                        actionUndo = null
+                    }
                 }
+            } finally {
+                endPendingAction(token)
             }
         }
     }
@@ -4199,13 +4648,19 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
         val live = activeLive ?: return
         val sid = bot.sessionId
         if (sid.isBlank()) return
+        val hasCached = live.hasCachedSession(sid)
+        switchJob?.cancel()
         val gen = ++switchGeneration
         switchingSessionId = sid
-        viewModelScope.launch(Dispatchers.IO) {
+        val loadToken = if (!hasCached) beginPendingAction("正在加载「${bot.name}」会话…") else null
+        switchJob = viewModelScope.launch(Dispatchers.IO) {
             try {
                 val ok = withTimeoutOrNull(45_000) {
                     live.openSession(sid, clearOptimistic = clearOptimistic, onLocalReady = {
-                        if (gen == switchGeneration) switchingSessionId = null
+                        if (gen == switchGeneration) {
+                            switchingSessionId = null
+                            loadToken?.let(::endPendingAction)
+                        }
                     })
                 } ?: false
                 if (gen == switchGeneration) {
@@ -4226,120 +4681,224 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
                     actionMessage = "打开 BOT 对话失败：${e.message ?: e.javaClass.simpleName}"
                     actionUndo = null
                 }
+            } finally {
+                loadToken?.let(::endPendingAction)
             }
         }
     }
 
+    /**
+     * 创建/保存 BOT：
+     * - 编辑已有 BOT：本地先行更新列表与标题，失败按代次精确回滚；
+     * - 新建 BOT：加防连点锁并立刻展示「正在创建 BOT「xxx」…」加载提示，成功后自动切入该 BOT。
+     */
     fun saveBot(
         botId: String? = null,
         draft: BotModeModels.BotDraft,
         onDone: () -> Unit = {},
     ) {
         val client = botClient() ?: return
+        val isCreate = botId.isNullOrBlank()
+        if (isCreate && creatingBotInFlight) {
+            actionMessage = "正在创建 BOT，请稍候"
+            actionUndo = null
+            return
+        }
+        if (isCreate) creatingBotInFlight = true
+        val editSeq = if (!isCreate) {
+            botEditIntent.put(botId!!, draft).also { reapplyBotModeOverlay() }
+        } else null
+        val displayName = draft.name.trim().ifBlank { "BOT" }
+        val token = beginPendingAction(if (isCreate) "正在创建 BOT「$displayName」…" else "正在保存 BOT 设置…")
         viewModelScope.launch(Dispatchers.IO) {
-            client.saveBot(botId, draft).onSuccess { res ->
-                withContext(Dispatchers.Main) {
-                    applyBotModeSnapshot(res.state)
-                    botModeError = null
-                    val savedBot = res.bot ?: res.state.visibleBots.lastOrNull { it.name == draft.name.trim() }
-                    if (savedBot != null) {
-                        activeBotId = savedBot.id
-                        activeLive?.let { prefs.edit().putString("lastBotId_${it.entryId}", savedBot.id).apply() }
-                        syncLiveModelProjectionForBot(savedBot)
-                        if (savedBot.sessionId.isNotBlank() && activeLive?.sessionId != savedBot.sessionId) {
-                            openBotSession(savedBot)
+            try {
+                client.saveBot(botId, draft).onSuccess { res ->
+                    withContext(Dispatchers.Main) {
+                        if (!isCreate && editSeq != null) botEditIntent.clear(botId!!, editSeq)
+                        val effective = applyBotModeSnapshot(res.state)
+                        botModeError = null
+                        val savedBot = res.bot ?: effective.visibleBots.lastOrNull { it.name == draft.name.trim() }
+                        if (savedBot != null) {
+                            activeRoomId = null
+                            activeBotId = savedBot.id
+                            activeLive?.let { prefs.edit().putString("lastBotId_${it.entryId}", savedBot.id).apply() }
+                            syncLiveModelProjectionForBot(savedBot)
+                            if (savedBot.sessionId.isNotBlank() && activeLive?.sessionId != savedBot.sessionId) {
+                                openBotSession(savedBot)
+                            } else if (savedBot.sessionId.isBlank()) {
+                                activeLive?.resetToEmptySession()
+                            }
                         }
+                        actionMessage = if (isCreate) "已创建 BOT「$displayName」" else "已保存 BOT 设置"
+                        actionUndo = null
+                        onDone()
                     }
-                    actionMessage = if (botId.isNullOrBlank()) "已创建 BOT「${draft.name.trim()}」" else "已保存 BOT 设置"
-                    actionUndo = null
-                    onDone()
+                }.onFailure { err ->
+                    withContext(Dispatchers.Main) {
+                        if (!isCreate && editSeq != null) {
+                            botEditIntent.clear(botId!!, editSeq)
+                            reapplyBotModeOverlay()
+                        }
+                        actionMessage = err.message ?: if (isCreate) "创建 BOT 失败" else "保存 BOT 失败"
+                        actionUndo = null
+                    }
                 }
-            }.onFailure { err ->
-                withContext(Dispatchers.Main) {
-                    actionMessage = err.message ?: "保存 BOT 失败"
-                    actionUndo = null
-                }
+            } finally {
+                if (isCreate) creatingBotInFlight = false
+                endPendingAction(token)
             }
         }
     }
 
+    /**
+     * 删除 BOT（本地先行）：列表里立刻消失并切到下一个 BOT（若删的是最后一个则立即清屏），
+     * 在途期间持续抑制 3 秒轮询旧快照不复活；失败按代次精准回滚并恢复原会话。
+     */
     fun deleteBot(botId: String) {
         val client = botClient() ?: return
+        val beforeActiveId = activeBotId
+        val beforeBot = botModeState?.bots?.firstOrNull { it.id == botId }
+        val seq = botDeleteIntent.put(botId, true)
+        reapplyBotModeOverlay()
+        val next = botModeState?.visibleBots?.firstOrNull { it.id != botId }
+        if (activeBotId == botId) {
+            activeBotId = next?.id
+            if (next != null && next.sessionId.isNotBlank()) {
+                openBotSession(next)
+            } else {
+                activeLive?.resetToEmptySession()
+            }
+        }
+        val token = beginPendingAction("正在删除 BOT…")
         viewModelScope.launch(Dispatchers.IO) {
-            client.deleteBot(botId).onSuccess { res ->
-                withContext(Dispatchers.Main) {
-                    perBotAvatarStore.remove(botId)
-                    applyBotModeSnapshot(res.state)
-                    if (activeBotId == botId) {
-                        val next = res.state.visibleBots.firstOrNull()
-                        activeBotId = next?.id
-                        if (next != null && next.sessionId.isNotBlank()) {
-                            openBotSession(next)
+            try {
+                client.deleteBot(botId).onSuccess { res ->
+                    withContext(Dispatchers.Main) {
+                        perBotAvatarStore.remove(botId)
+                        val effective = applyBotModeSnapshot(res.state)
+                        if (activeBotId == botId) {
+                            val nextBot = effective.visibleBots.firstOrNull()
+                            activeBotId = nextBot?.id
+                            if (nextBot != null && nextBot.sessionId.isNotBlank()) {
+                                openBotSession(nextBot)
+                            } else {
+                                activeLive?.resetToEmptySession()
+                            }
                         }
+                        actionMessage = "已删除 BOT"
+                        actionUndo = null
                     }
-                    actionMessage = "已删除 BOT"
-                    actionUndo = null
+                    // 成功后保留短暂缓冲（3s）吸收可能乱序晚到的旧轮询包，再释放意图
+                    delay(3_000L)
+                    botDeleteIntent.clear(botId, seq)
+                }.onFailure { err ->
+                    withContext(Dispatchers.Main) {
+                        botDeleteIntent.clear(botId, seq)
+                        reapplyBotModeOverlay()
+                        activeBotId = beforeActiveId
+                        if (beforeActiveId == botId && beforeBot != null && beforeBot.sessionId.isNotBlank()) {
+                            openBotSession(beforeBot)
+                        }
+                        actionMessage = "删除 BOT 失败：${err.message ?: "未知错误"}"
+                        actionUndo = null
+                    }
                 }
-            }.onFailure { err ->
-                withContext(Dispatchers.Main) {
-                    actionMessage = "删除 BOT 失败：${err.message ?: "未知错误"}"
-                    actionUndo = null
-                }
+            } finally {
+                endPendingAction(token)
             }
         }
     }
 
-    /** 归档指定 BOT 的聊天内容：History 存到宿主 archives/，BOT 记忆与技能保留。 */
+    /** 归档指定 BOT 的聊天内容（本地先行清屏）：History 存到宿主 archives/，BOT 记忆与技能保留。 */
     fun archiveBotChat(botId: String, chatId: String = "primary") {
         val client = botClient() ?: return
+        val beforeBot = botModeState?.bots?.firstOrNull { it.id == botId }
+        val isActiveBot = activeRoomId == null && activeBotId == botId
+        val seq = botClearChatIntent.put(botId, true)
+        reapplyBotModeOverlay()
+        if (isActiveBot) {
+            activeLive?.resetToEmptySession()
+        }
+        val token = beginPendingAction("正在归档聊天内容…")
         viewModelScope.launch(Dispatchers.IO) {
-            client.archiveChat(botId, chatId).onSuccess { res ->
-                withContext(Dispatchers.Main) {
-                    applyBotModeSnapshot(res.state)
-                    actionMessage = "聊天内容已归档（记忆保留）"
-                    actionUndo = null
-                    if (activeBotId == botId) reopenActiveBotSession(res.state)
+            try {
+                client.archiveChat(botId, chatId).onSuccess { res ->
+                    withContext(Dispatchers.Main) {
+                        botClearChatIntent.clear(botId, seq)
+                        val effective = applyBotModeSnapshot(res.state)
+                        actionMessage = "聊天内容已归档（记忆保留）"
+                        actionUndo = null
+                        if (activeBotId == botId) reopenActiveBotSession(effective)
+                    }
+                }.onFailure { err ->
+                    withContext(Dispatchers.Main) {
+                        botClearChatIntent.clear(botId, seq)
+                        reapplyBotModeOverlay()
+                        if (isActiveBot && beforeBot != null && beforeBot.sessionId.isNotBlank()) {
+                            openBotSession(beforeBot)
+                        }
+                        actionMessage = "归档失败：${err.message ?: "未知错误"}"
+                        actionUndo = null
+                    }
                 }
-            }.onFailure { err ->
-                withContext(Dispatchers.Main) {
-                    actionMessage = "归档失败：${err.message ?: "未知错误"}"
-                    actionUndo = null
-                }
+            } finally {
+                endPendingAction(token)
             }
         }
     }
 
-    /** 删除指定 BOT 的聊天内容：不可恢复，但 BOT 记忆与技能保留。 */
+    /** 删除指定 BOT 的聊天内容（本地先行清屏）：不可恢复，但 BOT 记忆与技能保留。 */
     fun deleteBotChat(botId: String, chatId: String = "primary") {
         val client = botClient() ?: return
+        val beforeBot = botModeState?.bots?.firstOrNull { it.id == botId }
+        val isActiveBot = activeRoomId == null && activeBotId == botId
+        val seq = botClearChatIntent.put(botId, true)
+        reapplyBotModeOverlay()
+        if (isActiveBot) {
+            activeLive?.resetToEmptySession()
+        }
+        val token = beginPendingAction("正在删除聊天内容…")
         viewModelScope.launch(Dispatchers.IO) {
-            client.deleteChat(botId, chatId).onSuccess { res ->
-                withContext(Dispatchers.Main) {
-                    applyBotModeSnapshot(res.state)
-                    actionMessage = "聊天内容已删除（记忆保留）"
-                    actionUndo = null
-                    if (activeBotId == botId) reopenActiveBotSession(res.state)
+            try {
+                client.deleteChat(botId, chatId).onSuccess { res ->
+                    withContext(Dispatchers.Main) {
+                        botClearChatIntent.clear(botId, seq)
+                        val effective = applyBotModeSnapshot(res.state)
+                        actionMessage = "聊天内容已删除（记忆保留）"
+                        actionUndo = null
+                        if (activeBotId == botId) reopenActiveBotSession(effective)
+                    }
+                }.onFailure { err ->
+                    withContext(Dispatchers.Main) {
+                        botClearChatIntent.clear(botId, seq)
+                        reapplyBotModeOverlay()
+                        if (isActiveBot && beforeBot != null && beforeBot.sessionId.isNotBlank()) {
+                            openBotSession(beforeBot)
+                        }
+                        actionMessage = "删除聊天内容失败：${err.message ?: "未知错误"}"
+                        actionUndo = null
+                    }
                 }
-            }.onFailure { err ->
-                withContext(Dispatchers.Main) {
-                    actionMessage = "删除聊天内容失败：${err.message ?: "未知错误"}"
-                    actionUndo = null
-                }
+            } finally {
+                endPendingAction(token)
             }
         }
     }
 
     /**
      * 清空聊天后该 BOT 的 sessionId 被置空，下一次发言会换一个全新空 Session。
-     * 先取消当前 live 会话避免旧流残留，再从最新快照重开（若已有新 sessionId）。
+     * 若新快照 sessionId 仍为空，必须立即清屏并取消旧流，不能让旧聊天记录继续挂在屏幕上。
      */
     private fun reopenActiveBotSession(snap: BotModeModels.BotModeSnapshot) {
         val live = activeLive
         val fresh = snap.bots.firstOrNull { it.id == activeBotId } ?: return
         if (fresh.sessionId.isBlank()) {
-            // 会话尚未创建：取消旧流，等下一次发言时由 Host 惰性创建。
             if (live != null) {
-                viewModelScope.launch(Dispatchers.IO) { runCatching { live.cancel() } }
+                val oldSid = live.sessionId
+                live.resetToEmptySession()
+                if (oldSid.isNotBlank()) {
+                    viewModelScope.launch(Dispatchers.IO) { runCatching { live.cancel() } }
+                }
             }
             return
         }
@@ -4352,6 +4911,7 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
         onOpenModel: () -> Unit,
         onOpenPermission: () -> Unit,
         onOpenFeedback: () -> Unit,
+        modeOverride: String? = null,
     ): Boolean {
         val live = activeLive ?: return false
         val client = botClient() ?: return false
@@ -4457,22 +5017,50 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
             actionMessage = "BOT 对话当前仅支持文本与图片附件，已忽略普通文件附件"
             actionUndo = null
         }
+        val effectiveMode = (modeOverride ?: promptMode).let { if (it == "steer") "steer" else "queue" }
+        val fp = "b:${bot.id}:$trimmed:${images.size}:$effectiveMode"
+        if (isRapidDuplicateSend(fp)) return true
+        if (bot.lastError.isNotBlank()) {
+            dismissBotLastError(bot.id, bot.lastError)
+        }
         clearPendingAttachments()
-        // BOT 模式走 HTTP dispatch（不经过 LiveSession.prompt 的乐观层），消息气泡要靠
-        // follow 回灌才出现；归档/删除后的新会话因 live 暂未挂对，回灌更慢。
-        // 这里先插一条乐观 User 气泡，发送瞬间可见；失败回滚、成功由 follow 自动清除。
-        val rollbackOptimistic = live.showBotOptimistic(trimmed, images.size, files.size)
+        val requestId = "bot-req-${UUID.randomUUID()}"
+        val botBusy = bot.running || live.runningFlow.value
+        val useQueuePending = botBusy && bot.sessionId.isNotBlank()
+        // 空闲态立即渲染乐观 User 气泡；运行中走 QueueDock 占位（由服务端 inbox 投影接管），
+        // 避免插话/排队消息在聊天流底部卡出重复假气泡。
+        val rollbackOptimistic = if (useQueuePending) {
+            live.showBotQueuePending(
+                requestId = requestId,
+                text = trimmed,
+                mode = effectiveMode,
+                imageCount = images.size,
+                fileCount = 0,
+            )
+        } else {
+            live.showBotOptimistic(trimmed, images.size, 0, requestId = requestId)
+        }
         viewModelScope.launch(Dispatchers.IO) {
             try {
                 if (bot.sessionId.isNotBlank() && live.sessionId != bot.sessionId) {
-                    live.openSession(bot.sessionId)
+                    live.openSession(bot.sessionId, clearOptimistic = false)
                 }
                 val uploadedImages = mutableListOf<BotModeModels.UploadedBotImage>()
                 for (img in images) {
                     val up = client.uploadImage(img.bytes, img.mediaType, img.name ?: "image.jpg").getOrThrow()
                     uploadedImages.add(up)
                 }
-                val res = client.dispatchBot(bot.id, trimmed, uploadedImages).getOrThrow()
+                val res = client.dispatchBot(
+                    botId = bot.id,
+                    text = trimmed,
+                    images = uploadedImages,
+                    mode = effectiveMode,
+                    requestId = requestId,
+                    source = "chat",
+                ).getOrThrow()
+                if (useQueuePending) {
+                    live.confirmBotQueueSubmitted(requestId, effectiveMode)
+                }
                 withContext(Dispatchers.Main) {
                     applyBotModeSnapshot(res.state)
                 }
@@ -4517,48 +5105,63 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     /** 精准停止指定 BOT 的运行（供侧边栏长按任意 BOT 停止使用，不误停其它活跃 BOT）。 */
+    /**
+     * 停止 BOT（本地先行）：运行标记立刻熄灭 + 聊天运行态 0ms 切为停止，
+     * 在途期间持续抑制旧快照不点亮，失败按代次精准回滚并提示。
+     */
     fun stopBot(botId: String) {
         val client = botClient() ?: return
         val live = activeLive
         val isCurrentActive = activeRoom() == null && activeBot()?.id == botId
+        val seq = botStopIntent.put(botId, true)
+        reapplyBotModeOverlay()
+        if (isCurrentActive) {
+            live?.applyLocalCancelState()
+        }
+        val token = beginPendingAction("正在停止 BOT…")
         viewModelScope.launch(Dispatchers.IO) {
-            client.stopBot(botId).onSuccess { res ->
-                withContext(Dispatchers.Main) {
-                    applyBotModeSnapshot(res.state)
-                    actionMessage = "已请求停止 BOT"
-                    actionUndo = null
+            try {
+                val res = client.stopBot(botId)
+                if (isCurrentActive && live != null) {
+                    runCatching { live.cancelOptimistic() }
                 }
-            }.onFailure { err ->
-                withContext(Dispatchers.Main) {
-                    actionMessage = "停止 BOT 失败：${err.message ?: "未知错误"}"
-                    actionUndo = null
+                res.onSuccess { cmd ->
+                    withContext(Dispatchers.Main) {
+                        applyBotModeSnapshot(cmd.state)
+                        actionMessage = "已请求停止 BOT"
+                        actionUndo = null
+                    }
+                    // 若 Host 快照已确认停机则立即释放；否则留 3s 缓冲防止旧轮询回弹
+                    if (cmd.state.bots.firstOrNull { it.id == botId }?.running == true) {
+                        delay(3_000L)
+                    }
+                    botStopIntent.clear(botId, seq)
+                }.onFailure { err ->
+                    withContext(Dispatchers.Main) {
+                        botStopIntent.clear(botId, seq)
+                        reapplyBotModeOverlay()
+                        actionMessage = "停止 BOT 失败：${err.message ?: "未知错误"}"
+                        actionUndo = null
+                    }
                 }
-            }
-            if (isCurrentActive && live != null) {
-                runCatching { live.cancel() }
+            } finally {
+                endPendingAction(token)
             }
         }
     }
 
     fun cancelBotRun() {
         val room = activeRoom()
-        val bot = activeBot()
-        val client = botClient()
-        val live = activeLive
-        viewModelScope.launch(Dispatchers.IO) {
-            if (room != null && client != null) {
-                client.controlRoom(room.id, "stop").onSuccess { res ->
-                    withContext(Dispatchers.Main) { applyBotModeSnapshot(res.state) }
-                }
-            } else if (bot != null && client != null) {
-                client.stopBot(bot.id).onSuccess { res ->
-                    withContext(Dispatchers.Main) { applyBotModeSnapshot(res.state) }
-                }
-            }
-            if (live != null && room == null) {
-                runCatching { live.cancel() }
-            }
+        if (room != null) {
+            controlRoom(room.id, "stop")
+            return
         }
+        val bot = activeBot()
+        if (bot != null) {
+            stopBot(bot.id)
+            return
+        }
+        cancelRun()
     }
 
     // ---- 虚拟屏幕与 BOT 例程 / 审批 / 文件 ----
@@ -5556,37 +6159,49 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
         tz: String = java.util.TimeZone.getDefault().id,
     ) {
         val client = botClient() ?: return
+        val token = beginPendingAction(if (routineId.isNullOrBlank()) "正在创建定时任务…" else "正在保存定时任务…")
         viewModelScope.launch(Dispatchers.IO) {
-            client.routineSave(
-                botId = botId,
-                name = name,
-                cron = cron,
-                prompt = prompt,
-                enabled = true,
-                routineId = routineId,
-                tz = tz,
-            ).onSuccess { res ->
-                withContext(Dispatchers.Main) {
-                    applyBotModeSnapshot(res.state)
-                    actionMessage = if (routineId.isNullOrBlank()) "已创建定时任务" else "已更新定时任务"
-                    actionUndo = null
+            try {
+                client.routineSave(
+                    botId = botId,
+                    name = name,
+                    cron = cron,
+                    prompt = prompt,
+                    enabled = true,
+                    routineId = routineId,
+                    tz = tz,
+                ).onSuccess { res ->
+                    withContext(Dispatchers.Main) {
+                        applyBotModeSnapshot(res.state)
+                        actionMessage = if (routineId.isNullOrBlank()) "已创建定时任务" else "已更新定时任务"
+                        actionUndo = null
+                    }
+                }.onFailure { err ->
+                    withContext(Dispatchers.Main) {
+                        actionMessage = "保存定时任务失败：${err.message ?: "未知错误"}"
+                        actionUndo = null
+                    }
                 }
-            }.onFailure { err ->
-                withContext(Dispatchers.Main) {
-                    actionMessage = "保存定时任务失败：${err.message ?: "未知错误"}"
-                    actionUndo = null
-                }
+            } finally {
+                endPendingAction(token)
             }
         }
     }
 
     fun toggleBotRoutine(routineId: String, enabled: Boolean) {
         val client = botClient() ?: return
+        val seq = routineToggleIntent.put(routineId, enabled)
+        reapplyBotModeOverlay()
         viewModelScope.launch(Dispatchers.IO) {
             client.routineToggle(routineId, enabled).onSuccess { res ->
-                withContext(Dispatchers.Main) { applyBotModeSnapshot(res.state) }
+                withContext(Dispatchers.Main) {
+                    routineToggleIntent.clear(routineId, seq)
+                    applyBotModeSnapshot(res.state)
+                }
             }.onFailure { err ->
                 withContext(Dispatchers.Main) {
+                    routineToggleIntent.clear(routineId, seq)
+                    reapplyBotModeOverlay()
                     actionMessage = err.message ?: "操作失败"
                     actionUndo = null
                 }
@@ -5596,29 +6211,41 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
 
     fun runBotRoutine(routineId: String) {
         val client = botClient() ?: return
+        val token = beginPendingAction("正在触发定时任务…")
         viewModelScope.launch(Dispatchers.IO) {
-            client.routineRun(routineId).onSuccess { res ->
-                withContext(Dispatchers.Main) {
-                    applyBotModeSnapshot(res.state)
-                    actionMessage = "已触发定时任务"
-                    actionUndo = null
+            try {
+                client.routineRun(routineId).onSuccess { res ->
+                    withContext(Dispatchers.Main) {
+                        applyBotModeSnapshot(res.state)
+                        actionMessage = "已触发定时任务"
+                        actionUndo = null
+                    }
+                }.onFailure { err ->
+                    withContext(Dispatchers.Main) {
+                        actionMessage = err.message ?: "触发失败"
+                        actionUndo = null
+                    }
                 }
-            }.onFailure { err ->
-                withContext(Dispatchers.Main) {
-                    actionMessage = err.message ?: "触发失败"
-                    actionUndo = null
-                }
+            } finally {
+                endPendingAction(token)
             }
         }
     }
 
     fun deleteBotRoutine(routineId: String) {
         val client = botClient() ?: return
+        val seq = routineDeleteIntent.put(routineId, true)
+        reapplyBotModeOverlay()
         viewModelScope.launch(Dispatchers.IO) {
             client.routineDelete(routineId).onSuccess { res ->
-                withContext(Dispatchers.Main) { applyBotModeSnapshot(res.state) }
+                withContext(Dispatchers.Main) {
+                    routineDeleteIntent.clear(routineId, seq)
+                    applyBotModeSnapshot(res.state)
+                }
             }.onFailure { err ->
                 withContext(Dispatchers.Main) {
+                    routineDeleteIntent.clear(routineId, seq)
+                    reapplyBotModeOverlay()
                     actionMessage = err.message ?: "删除失败"
                     actionUndo = null
                 }
@@ -5628,11 +6255,18 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
 
     fun decideBotApproval(approvalId: String, decision: String) {
         val client = botClient() ?: return
+        val seq = botApprovalDismissIntent.put(approvalId, true)
+        reapplyBotModeOverlay()
         viewModelScope.launch(Dispatchers.IO) {
             client.decideApproval(approvalId, decision).onSuccess { res ->
-                withContext(Dispatchers.Main) { applyBotModeSnapshot(res.state) }
+                withContext(Dispatchers.Main) {
+                    botApprovalDismissIntent.clear(approvalId, seq)
+                    applyBotModeSnapshot(res.state)
+                }
             }.onFailure { err ->
                 withContext(Dispatchers.Main) {
+                    botApprovalDismissIntent.clear(approvalId, seq)
+                    reapplyBotModeOverlay()
                     actionMessage = err.message ?: "审批操作失败"
                     actionUndo = null
                 }
@@ -5642,11 +6276,18 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
 
     fun decideBotQuestion(questionId: String, answers: JsonObject) {
         val client = botClient() ?: return
+        val seq = botQuestionDismissIntent.put(questionId, true)
+        reapplyBotModeOverlay()
         viewModelScope.launch(Dispatchers.IO) {
             client.decideQuestion(questionId, answers).onSuccess { res ->
-                withContext(Dispatchers.Main) { applyBotModeSnapshot(res.state) }
+                withContext(Dispatchers.Main) {
+                    botQuestionDismissIntent.clear(questionId, seq)
+                    applyBotModeSnapshot(res.state)
+                }
             }.onFailure { err ->
                 withContext(Dispatchers.Main) {
+                    botQuestionDismissIntent.clear(questionId, seq)
+                    reapplyBotModeOverlay()
                     actionMessage = err.message ?: "提交回答失败"
                     actionUndo = null
                 }
@@ -5656,11 +6297,18 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
 
     fun decideBotScreenHelp(helpId: String, decision: String = "release", note: String = "") {
         val client = botClient() ?: return
+        val seq = botScreenHelpDismissIntent.put(helpId, true)
+        reapplyBotModeOverlay()
         viewModelScope.launch(Dispatchers.IO) {
             client.decideScreenHelp(helpId, decision, note).onSuccess { res ->
-                withContext(Dispatchers.Main) { applyBotModeSnapshot(res.state) }
+                withContext(Dispatchers.Main) {
+                    botScreenHelpDismissIntent.clear(helpId, seq)
+                    applyBotModeSnapshot(res.state)
+                }
             }.onFailure { err ->
                 withContext(Dispatchers.Main) {
+                    botScreenHelpDismissIntent.clear(helpId, seq)
+                    reapplyBotModeOverlay()
                     actionMessage = err.message ?: "操作失败"
                     actionUndo = null
                 }

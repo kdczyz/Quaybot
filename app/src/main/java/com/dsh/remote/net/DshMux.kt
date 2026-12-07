@@ -63,6 +63,8 @@ class DshMux(
     private val lanBridgeProvider: (() -> LanBridgeEndpoint?)? = null,
     /** 仅对显式勾选自签证书的网关放松 TLS 校验（默认关闭）。 */
     private val allowInsecureTls: Boolean = false,
+    /** 可选端到端加密会话：非空时 `/api/remote.mux` 经 `/__dsh/ws` 全程端到端加密。 */
+    private val e2eSession: E2eSession? = null,
 ) {
     companion object {
         const val EVENTS = "\$events"
@@ -245,7 +247,7 @@ class DshMux(
                 ?: "ws://127.0.0.1:$localPort"
             val url = "$wsBase/api/remote.mux"
             val hostHeader = hostHeaderProvider()
-            socket = GatewayWebSocket(sharedWsClient, url, hostHeader)
+            socket = GatewayWebSocket(sharedWsClient, url, hostHeader, e2eSession = e2eSession)
             lanSocket = null
             ws = socket
             lanWs = null

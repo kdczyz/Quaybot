@@ -1,5 +1,6 @@
 package com.dsh.remote.gateway
 
+import com.dsh.remote.net.E2eSession
 import com.dsh.remote.net.GatewayHttpClient
 import com.dsh.remote.net.GatewayWebSocket
 import com.dsh.remote.net.MemoryCookieJar
@@ -112,11 +113,70 @@ class ConnectionTester {
         val legs = mutableListOf<Leg>()
         val cookieJar = MemoryCookieJar()
         val (cleanUrl, effectiveToken) = normalizeGatewayUrlAndToken(entry.url, entry.launchToken)
+        val effectivePsk = entry.e2ePsk.ifBlank { extractFragmentPsk(entry.url) }
         val authority = gatewayAuthority(cleanUrl)
         if (entry.authCookieJson.isNotBlank()) {
             cookieJar.importJson(entry.authCookieJson, authority)
         }
         val http = GatewayHttpClient(cookieJar, allowInsecureTls = entry.allowInsecureTls, hostHeader = authority)
+
+        // 优先走 E2EE v2（#k= 密钥或零知识连接密码）
+        var activeE2e: E2eSession? = null
+        var e2eAuthFailed = false
+        var e2eFailMsg = ""
+        if (effectivePsk.isNotBlank() || entry.connectPassword.isNotBlank()) {
+            val cred = if (effectivePsk.isNotBlank()) {
+                E2eSession.E2eCredential.Psk(effectivePsk)
+            } else {
+                E2eSession.E2eCredential.Password(entry.connectPassword)
+            }
+            val candidate = E2eSession(
+                rawBaseUrl = cleanUrl,
+                credential = cred,
+                hostHeader = authority,
+                allowInsecureTls = entry.allowInsecureTls,
+            )
+            when (val bindRes = candidate.ensureBound()) {
+                is E2eSession.BindResult.Success -> {
+                    activeE2e = candidate
+                    val tid = bindRes.session.tunnelId ?: "v1"
+                    val modeText = if (bindRes.session.authMode == "password") "零知识口令 E2EE v2" else "PSK E2EE v2"
+                    legs += Leg.Step("端到端加密握手", true, "$modeText 已建立（隧道 $tid）")
+                }
+                is E2eSession.BindResult.AuthRejected -> {
+                    e2eAuthFailed = true
+                    e2eFailMsg = bindRes.reason
+                    legs += Leg.Step("端到端加密握手", false, bindRes.reason)
+                }
+                is E2eSession.BindResult.Failed -> {
+                    if (effectivePsk.isNotBlank() || candidate.serverStrictMode) {
+                        e2eAuthFailed = true
+                        e2eFailMsg = bindRes.reason
+                        legs += Leg.Step("端到端加密握手", false, bindRes.reason)
+                    }
+                }
+                is E2eSession.BindResult.Unsupported -> {
+                    if (effectivePsk.isNotBlank()) {
+                        e2eAuthFailed = true
+                        e2eFailMsg = "目标网关不支持 E2EE (#k=)"
+                        legs += Leg.Step("端到端加密握手", false, e2eFailMsg)
+                    }
+                }
+            }
+        }
+
+        if (activeE2e != null) {
+            val wsUrl = cleanUrl.trimEnd('/').replaceFirst("https://", "wss://").replaceFirst("http://", "ws://") + "/api/remote.mux"
+            val wsOk = probeWs(http, cookieJar, wsUrl, authority, activeE2e)
+            legs += Leg.Step(
+                "WebSocket 腿 (E2EE)", wsOk,
+                if (wsOk) "/__dsh/ws → /api/remote.mux 密文隧道建立成功" else "E2EE 加密 WS 隧道建立失败",
+            )
+            return@withContext TestReport(legs, legs.all { it.ok }).also { _lastReport.value = it }
+        }
+        if (e2eAuthFailed) {
+            return@withContext TestReport(legs, false).also { _lastReport.value = it }
+        }
 
         val httpLeg = http.probeRoot(cleanUrl, null, authority)
         legs += Leg.Step("HTTP 腿", httpLeg != GatewayHttpClient.HttpLegResult.UNREACHABLE,
@@ -160,9 +220,15 @@ class ConnectionTester {
      * WS 升级探测：复用 HTTP 客户端（同 cookieJar / 同 Host 头拦截器）。
      * 收到 Opened 即成功；失败（IOException/401/403）即失败。8 秒超时。
      */
-    private suspend fun probeWs(http: GatewayHttpClient, jar: MemoryCookieJar, wsUrl: String, hostHeader: String?): Boolean {
+    private suspend fun probeWs(
+        http: GatewayHttpClient,
+        jar: MemoryCookieJar,
+        wsUrl: String,
+        hostHeader: String?,
+        e2eSession: E2eSession? = null,
+    ): Boolean {
         val client = GatewayWebSocket.httpClientWithCookies(http, jar)
-        val ws = GatewayWebSocket(client, wsUrl, hostHeader)
+        val ws = GatewayWebSocket(client, wsUrl, hostHeader, e2eSession = e2eSession)
         return try {
             // 注意：collect{} 里的 return@collect 只跳出当前 lambda，不会终止收集 →
             // Opened 之后仍挂到超时。改用 CompletableDeferred：第一个裁定事件即完成。

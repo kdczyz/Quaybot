@@ -18,7 +18,9 @@ import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
@@ -50,6 +52,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.TransformOrigin
+import androidx.compose.ui.graphics.asComposeRenderEffect
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
@@ -180,10 +183,9 @@ import kotlinx.coroutines.launch
 // 缓冲区那段位移不补发。缓冲区内还会提前预挂载对应侧侧栏、冻结流式刷新、收起键盘，
 // 把首次挂载整棵侧栏的开销落在页面静止的帧里（第一帧不再掉）；竖向滚动/子层已消费时自动放手；
 // 抬手用 VelocityTracker 真实速度判定惯性。
-// 同一版加了侧栏展开层 sidebarRevealLayer：展开过程由深到浅（压暗 0.55×(1-f)² 逐渐退掉）
-// + 从屏幕内向外推出（scale 0.90→1.00、向内侧压 28dp 归零，锚点固定在屏幕外缘），
-// 全部在 graphicsLayer / drawWithContent 里算，拖动中每帧只重绘侧栏图层，0 次内容重组。
-// 另：拖动开始时键盘没开就跳过 IME 收起（窗口 resize + 列表重排会撞上拖动的第一帧）。
+// v12（2026-12-07）：侧栏展开层由「压暗由深到浅」改为「高斯模糊由糊到清晰 + 从屏幕内向外推出」，
+// 去掉侧栏两层黑色遮罩与主页面 0.14 压暗，全程不叠灰色阴影；blur/缩放/位移仍在 graphicsLayer 绘制阶段算。
+// v11（2026-11-30）：draggable 换成 sidebarSwipeGesture，语义从 v10 的「过阈值立刻补齐位移」
 @Composable
 fun ChatReplicaScreen(
     state: ChatReplicaUiState,
@@ -508,9 +510,11 @@ fun ChatReplicaScreen(
         val maxCornerShape = remember { RoundedCornerShape(28.dp) }
         // 侧栏「从屏幕内向外推出」的起始压深：展开初段先向屏幕内侧压 28dp，到位归 0
         val revealDepthShiftPx = with(density) { 28.dp.toPx() }
+        // 侧栏「由模糊变清楚」的最大模糊半径：完全收起时最糊，随展开退到 0；不用灰色遮罩表达纵深
+        val revealMaxBlurPx = with(density) { 18.dp.toPx() }
 
         // 侧栏展开进度：0 = 完全收起（整层被主页面盖住），1 = 完全展开。
-        // 只在 graphicsLayer / drawWithContent 的 lambda 里读：拖动中每帧只重绘侧栏图层，
+        // 只在 graphicsLayer 的 lambda 里读：拖动中每帧只更新侧栏图层的模糊/缩放/位移，
         // 不触发任何内容重组（和主页面位移同一套口径）。
         fun sidebarRevealFraction(): Float =
             ((offsetAnim.value + dragOffsetPx).absoluteValue / sidebarWidthPx).coerceIn(0f, 1f)
@@ -525,6 +529,7 @@ fun ChatReplicaScreen(
                         isRightSide = false,
                         reveal = { sidebarRevealFraction() },
                         depthShiftPx = revealDepthShiftPx,
+                        maxBlurPx = revealMaxBlurPx,
                     ),
                 selectedMode = state.selectedMode,
                 onModeToggle = { actions.onModeToggle() },
@@ -606,8 +611,8 @@ fun ChatReplicaScreen(
                 agentPresets = state.agentPresets,
                 activePresetId = state.activePresetId,
                 onSelectAgentPreset = { actions.onSelectAgentPreset(it) },
-                onNewSessionInWorkspace = { cwd ->
-                    actions.onNewSessionInWorkspace(cwd)
+                onNewSessionInWorkspace = { cwd, workspaceId ->
+                    actions.onNewSessionInWorkspace(cwd, workspaceId)
                     showSidebar = false
                     animateOffsetTo(0f)
                 },
@@ -635,6 +640,7 @@ fun ChatReplicaScreen(
                                 isRightSide = true,
                                 reveal = { sidebarRevealFraction() },
                                 depthShiftPx = revealDepthShiftPx,
+                                maxBlurPx = revealMaxBlurPx,
                             )
                     ) {
                         rightSidebarContent()
@@ -648,6 +654,7 @@ fun ChatReplicaScreen(
                                 isRightSide = true,
                                 reveal = { sidebarRevealFraction() },
                                 depthShiftPx = revealDepthShiftPx,
+                                maxBlurPx = revealMaxBlurPx,
                             ),
                         events = state.traceEvents,
                         items = state.traceChatItems,
@@ -696,7 +703,7 @@ fun ChatReplicaScreen(
                     val total = offsetAnim.value + dragOffsetPx
                     val f = (total.absoluteValue / sidebarWidthPx).coerceIn(0f, 1f)
                     if (f > 0.001f) {
-                        drawRect(Color.Black.copy(alpha = 0.14f * f))
+                        // 不再给主页面压灰色遮罩，侧栏展开只靠圆角描边与位移表达层次
                         val r = rounded28Px * f
                         drawRoundRect(
                             color = borderColor.copy(alpha = f),
@@ -844,7 +851,7 @@ fun ChatReplicaScreen(
                     .onSizeChanged { inputStackHeightPx = it.height }
             )
 
-            // 展开时点主页面任意处收起侧边栏（左或右），透明点击拦截层（视觉变暗已由 drawWithContent GPU 绘制）
+            // 展开时点主页面任意处收起侧边栏（左或右），透明点击拦截层（不再压暗，侧栏靠模糊+位移表达）
             if (overlayVisible) {
                 Box(
                     modifier = Modifier
@@ -965,6 +972,43 @@ fun ChatReplicaScreen(
                     .statusBarsPadding()
                     .padding(top = 8.dp),
             )
+        }
+
+        // 全局非阻塞操作加载胶囊（点击无法纯本地预判的按钮或正在同步远端时立刻反馈「正在 xxx…」）
+        val actionLoadingLabel = state.pendingActionLabel
+        if (!actionLoadingLabel.isNullOrBlank()) {
+            androidx.compose.material3.Surface(
+                shape = RoundedCornerShape(20.dp),
+                color = com.dsh.remote.ui.screens.chat.SurfaceWhite.copy(alpha = 0.96f),
+                border = androidx.compose.foundation.BorderStroke(
+                    1.dp,
+                    com.dsh.remote.ui.screens.chat.LinkBlue.copy(alpha = 0.35f),
+                ),
+                shadowElevation = 4.dp,
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .statusBarsPadding()
+                    .padding(top = if (isBotMode) 64.dp else 56.dp),
+            ) {
+                androidx.compose.foundation.layout.Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 7.dp),
+                ) {
+                    androidx.compose.material3.CircularProgressIndicator(
+                        modifier = Modifier.size(14.dp),
+                        strokeWidth = 2.dp,
+                        color = com.dsh.remote.ui.screens.chat.LinkBlue,
+                    )
+                    androidx.compose.foundation.layout.Spacer(Modifier.width(8.dp))
+                    Text(
+                        text = actionLoadingLabel,
+                        fontSize = 12.5.sp,
+                        fontWeight = androidx.compose.ui.text.font.FontWeight.Medium,
+                        color = TextWhite,
+                        maxLines = 1,
+                    )
+                }
+            }
         }
     }
 }
@@ -1209,23 +1253,25 @@ private fun Modifier.sidebarSwipeGesture(
 }
 
 /**
- * 侧边栏展开层：「由深到浅 + 从屏幕内向外推出」。
+ * 侧边栏展开层：「由模糊变清晰 + 从屏幕内向外推出」。
  *
- * 全部读写都在绘制阶段（graphicsLayer / drawWithContent）完成：拖动中每帧只重绘这一层，
- * 不触发任何内容重组 —— 和主页面位移同一套口径，保证 60/120fps 满帧跟手。
+ * 全部读写都在绘制阶段（graphicsLayer / drawWithContent 之外无重组）完成：拖动中每帧只更新这一层的
+ * 渲染参数，不触发任何内容重组 —— 和主页面位移同一套口径，保证 60/120fps 满帧跟手。
  *   · scale：0.90 → 1.00，锚点固定在屏幕外缘，像被从屏幕深处推到台前；
  *   · translateX：展开前向屏幕内侧压 [depthShiftPx]，到位归 0（「推出来」的那口气）；
- *   · veil：整层压暗 0.55 × (1-f)²，越开越亮，完全展开时归零（由深到浅）；
- *   · edge：屏幕外缘一侧再叠 0.30 × (1-f) 的横向渐隐，强化纵深。
+ *   · blur：展开初段整层高斯模糊，radius 由 [maxBlurPx] 递减到 0，到位彻底清晰（由模糊变清楚）。
+ * 不再叠加任何黑色遮罩/灰色阴影：侧栏自始至终保持自身配色，只靠模糊与位移表达纵深。
  *
  * @param isRightSide 右侧栏锚点在屏幕右缘，缩放/位移方向与左侧栏镜像。
  * @param reveal 展开进度 0..1（在绘制阶段调用，读的是拖动/落位的位移状态）。
  * @param depthShiftPx 展开初段向屏幕内侧的压深（px）。
+ * @param maxBlurPx 完全收起时的最大模糊半径（px），随展开线性退到 0。
  */
 private fun Modifier.sidebarRevealLayer(
     isRightSide: Boolean,
     reveal: () -> Float,
     depthShiftPx: Float,
+    maxBlurPx: Float,
 ): Modifier = this
     .graphicsLayer {
         val f = reveal().coerceIn(0f, 1f)
@@ -1234,20 +1280,17 @@ private fun Modifier.sidebarRevealLayer(
         scaleX = 0.90f + 0.10f * f
         scaleY = 0.94f + 0.06f * f
         translationX = dir * depthShiftPx * (1f - f)
-    }
-    .drawWithContent {
-        drawContent()
-        val depth = (1f - reveal()).coerceIn(0f, 1f)
-        if (depth <= 0.002f) return@drawWithContent
-        // 由深到浅：展开初段整层压暗，开到位彻底透亮
-        drawRect(color = Color.Black, alpha = 0.55f * depth * depth)
-        // 屏幕外缘更深、向内侧渐浅：纵深
-        val edgeAlpha = 0.30f * depth
-        val edgeColor = Color.Black.copy(alpha = edgeAlpha)
-        drawRect(
-            brush = Brush.horizontalGradient(
-                colors = if (isRightSide) listOf(Color.Transparent, edgeColor) else listOf(edgeColor, Color.Transparent),
-            ),
-            size = size,
-        )
+        // 由模糊变清晰：radius 随展开进度线性退到 0；到位后移除 effect，避免无谓的离屏缓冲。
+        // 底层 RenderEffect 需要 Android 12（API 31），低版本退回无模糊（仅保留缩放位移的推出效果）。
+        val blurRadius = maxBlurPx * (1f - f)
+        renderEffect = if (
+            blurRadius > 0.5f &&
+            android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.S
+        ) {
+            android.graphics.RenderEffect.createBlurEffect(
+                blurRadius, blurRadius, android.graphics.Shader.TileMode.CLAMP,
+            ).asComposeRenderEffect()
+        } else {
+            null
+        }
     }

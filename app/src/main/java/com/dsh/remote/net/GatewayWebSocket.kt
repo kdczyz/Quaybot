@@ -1,8 +1,12 @@
 package com.dsh.remote.net
 
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.launch
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
@@ -22,6 +26,8 @@ class GatewayWebSocket(
     private val url: String,
     /** 显式 Host 头（隧道场景下 = 远端 authority，DSH fence 校验用）。 */
     private val hostHeader: String? = null,
+    /** 可选端到端加密会话：非空时自动走 `wss://<gateway>/__dsh/ws` 密文隧道。 */
+    private val e2eSession: E2eSession? = null,
 ) {
     sealed class WsEvent {
         data class Opened(val response: Response) : WsEvent()
@@ -30,48 +36,98 @@ class GatewayWebSocket(
         data class Failed(val error: Throwable) : WsEvent()
     }
 
+    /**
+     * WS 帧总线：容量放大到 1024，满时**挂起发射**而不是丢弃。
+     *
+     * 历史 bug：`extraBufferCapacity=256, DROP_OLDEST`。DSH 流式是「每字一帧」，实测 100~215 帧/秒，
+     * OkHttp 的 onMessage 在 IO 线程连续到达，UI 稍卡或瞬时 burst 超过 256 帧就会静默丢中间的
+     * token 帧 —— 表现就是文字「一段一段蹦」。流式 token 一帧都不能丢（审批/状态帧更不能丢），
+     * 这里把溢出策略改成 SUSPEND：收集端在独立协程里只做轻量的 JSON 分发，永不阻塞 IO 线程。
+     */
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+    private val emitScope = CoroutineScope(SupervisorJob() + Dispatchers.IO.limitedParallelism(1))
     private val _events = MutableSharedFlow<WsEvent>(
-        replay = 0, extraBufferCapacity = 256, onBufferOverflow = BufferOverflow.DROP_OLDEST
+        replay = 0, extraBufferCapacity = 1024, onBufferOverflow = BufferOverflow.SUSPEND
     )
     val events: SharedFlow<WsEvent> = _events
 
+    /** 无丢帧投递：缓冲区满时挂起当前发射协程（IO 线程），一条不丢。 */
+    private fun emit(event: WsEvent) {
+        if (!_events.tryEmit(event)) emitScope.launch { _events.emit(event) }
+    }
+
     private var socket: WebSocket? = null
+    private var e2eSocket: E2eWebSocket? = null
 
     /** 链路是否处于打开态：onClosed/onFailure/close 都会翻成 false。
      *  DshMux 与前台自愈据此判断是否需要强制重连（不必等 15s ping 探测）。 */
     @Volatile var isOpen: Boolean = false
         private set
 
-    fun connect(): WebSocket {
+    fun connect(): WebSocket? {
+        val e2e = e2eSession
+        val relPath = e2e?.wsRelativePath(url)
+        if (e2e != null && relPath != null) {
+            val bridge = E2eWebSocket(
+                client = client,
+                e2eSession = e2e,
+                targetPathAndQuery = relPath,
+                hostHeader = hostHeader,
+                listener = object : E2eWebSocket.Listener {
+                    override fun onOpen(response: Response) {
+                        isOpen = true
+                        emit(WsEvent.Opened(response))
+                    }
+                    override fun onText(text: String) {
+                        emit(WsEvent.Text(text))
+                    }
+                    override fun onClosed(code: Int, reason: String) {
+                        isOpen = false
+                        emit(WsEvent.Closed(code, reason))
+                    }
+                    override fun onFailure(error: Throwable, response: Response?) {
+                        isOpen = false
+                        android.util.Log.e("DshWs", "e2e ws failure: ${error.javaClass.simpleName}: ${error.message} respCode=${response?.code}", error)
+                        emit(WsEvent.Failed(error))
+                    }
+                },
+            )
+            e2eSocket = bridge
+            socket = bridge.connect()
+            return socket
+        }
+
         val b = Request.Builder().url(url).get()
         if (!hostHeader.isNullOrBlank()) b.header("Host", hostHeader)
         val request = b.build()
         val ws = client.newWebSocket(request, object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
                 isOpen = true
-                _events.tryEmit(WsEvent.Opened(response))
+                emit(WsEvent.Opened(response))
             }
             override fun onMessage(webSocket: WebSocket, text: String) {
-                _events.tryEmit(WsEvent.Text(text))
+                emit(WsEvent.Text(text))
             }
             override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
                 isOpen = false
-                _events.tryEmit(WsEvent.Closed(code, reason))
+                emit(WsEvent.Closed(code, reason))
             }
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
                 isOpen = false
                 android.util.Log.e("DshWs", "ws failure: ${t.javaClass.simpleName}: ${t.message} respCode=${response?.code} respMsg=${response?.message}", t)
-                _events.tryEmit(WsEvent.Failed(t))
+                emit(WsEvent.Failed(t))
             }
         })
         socket = ws
         return ws
     }
 
-    fun send(text: String): Boolean = socket?.send(text) ?: false
+    fun send(text: String): Boolean = e2eSocket?.sendText(text) ?: socket?.send(text) ?: false
 
     fun close() {
         isOpen = false
+        runCatching { e2eSocket?.close(1000, "client-close") }
+        e2eSocket = null
         runCatching { socket?.close(1000, "client-close") }
         socket = null
         // 不 shutdown executorService：client 可能被后续请求共享；连接池随空闲自动回收

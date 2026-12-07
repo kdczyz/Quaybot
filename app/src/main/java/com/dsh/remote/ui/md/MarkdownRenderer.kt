@@ -1,5 +1,7 @@
 package com.dsh.remote.ui.md
 
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.getValue
@@ -9,12 +11,14 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.border
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.text.ClickableText
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.text.selection.DisableSelection
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.LocalTextStyle
@@ -543,8 +547,15 @@ internal fun isClickableReplyToken(value: String): Boolean {
     return v.matches(Regex(".*\\.[A-Za-z0-9]{1,8}"))
 }
 
-/** 真正的可点击文字控件：没有 LinkAnnotation 覆盖层，也不会吞掉点击后毫无反馈。 */
-@Suppress("DEPRECATION")
+/**
+ * 正文行内文字：统一用 [androidx.compose.foundation.text.BasicText] 渲染。
+ *
+ * 这段曾经在「含链接」时退化成 DisableSelection + ClickableText：结果整段无法选中，
+ * 且 ClickableText 每次重组都要重建 gesturing/measure，长回复跨多块时选中拖动非常卡。
+ * 现在只用一个 BasicText：文字选择交给外层 SelectionContainer（原生、整段可选，链接文字同样可选），
+ * 链接点击用 detectTapGestures 的 onTap（只有真正的点按、不是拖选）按字符坐标命中注解后分派。
+ * onTap 与长按拖选由手势库天然互斥，不再互相抢事件。
+ */
 @Composable
 private fun MarkdownInlineText(
     text: AnnotatedString,
@@ -562,42 +573,36 @@ private fun MarkdownInlineText(
 ) {
     val hasCustomLinks = onLinkClick != null &&
         text.getStringAnnotations(MARKDOWN_LINK_TAG, 0, text.length).isNotEmpty()
-    if (hasCustomLinks) {
-        val resolvedColor = if (color != Color.Unspecified) color else LocalContentColor.current
-        val style = LocalTextStyle.current.copy(
-            color = resolvedColor,
-            fontSize = fontSize,
-            fontFamily = fontFamily,
-            fontWeight = fontWeight,
-            letterSpacing = letterSpacing,
-            lineHeight = lineHeight,
-            textAlign = textAlign ?: androidx.compose.ui.text.style.TextAlign.Unspecified,
-        )
-        DisableSelection {
-            ClickableText(
-                text = text,
-                modifier = modifier,
-                style = style,
-                maxLines = maxLines,
-                overflow = overflow,
-                onClick = { offset -> dispatchMarkdownLinkAt(text, offset, onLinkClick) },
-            )
+    // 布局结果用于把点击像素坐标换算成字符下标；用 mutableStateOf 触发重组，
+    // 但只在布局真正变化时更新（文本不变时不重算），不承担每次流式帧的开销。
+    var layoutResult by remember(text) { mutableStateOf<androidx.compose.ui.text.TextLayoutResult?>(null) }
+    val style = LocalTextStyle.current.copy(
+        color = if (color != Color.Unspecified) color else LocalContentColor.current,
+        fontSize = fontSize,
+        fontFamily = fontFamily,
+        // 暗底光渗让同样字重显粗 10%~15%：暗色下统一减一档（Medium→Normal, SemiBold→Medium, Bold→SemiBold）。
+        fontWeight = adjustWeightForDark(fontWeight),
+        letterSpacing = letterSpacing,
+        lineHeight = lineHeight,
+        textAlign = textAlign ?: androidx.compose.ui.text.style.TextAlign.Unspecified,
+    )
+    val linkHandler = onLinkClick?.takeIf { hasCustomLinks }
+    val linkModifier = if (linkHandler != null) {
+        Modifier.pointerInput(linkHandler, text) {
+            detectTapGestures { pos ->
+                val offset = layoutResult?.getOffsetForPosition(pos) ?: return@detectTapGestures
+                dispatchMarkdownLinkAt(text, offset, linkHandler)
+            }
         }
-    } else {
-        Text(
-            text = text,
-            modifier = modifier,
-            color = color,
-            fontSize = fontSize,
-            fontFamily = fontFamily,
-            fontWeight = fontWeight,
-            letterSpacing = letterSpacing,
-            lineHeight = lineHeight,
-            textAlign = textAlign,
-            maxLines = maxLines,
-            overflow = overflow,
-        )
-    }
+    } else Modifier
+    androidx.compose.foundation.text.BasicText(
+        text = text,
+        modifier = modifier.then(linkModifier),
+        style = style,
+        onTextLayout = { layoutResult = it },
+        maxLines = maxLines,
+        overflow = overflow,
+    )
 }
 
 @Composable
@@ -741,6 +746,104 @@ fun MarkdownBody(
     }
 }
 
+/**
+ * 流式回复正文（匀速吐字版）。
+ *
+ * 核心纪律：流式期间**不**对每个 token 做 Markdown 解析/全量重排。
+ * - 稳定前缀（段落边界之前）：走 [MarkdownBody] 的 LRU 缓存，文本不变时 Compose 直接跳过重组。
+ * - 活跃尾段：纯文本追加重排，使用 [inlineMarkdown] 只处理行内样式与链接，**不**做块级 Markdown 解析；
+ *   每来一帧用 120ms 的淡入 + 轻微上浮做「水墨晕染」入场，相邻帧天然错开（帧间 16ms 递进）。
+ * - 回答落定（streaming=false）：调用方切到完整 [MarkdownBlock]，**一次**全量渲染块级结构。
+ *
+ * 这一段是「渲染得不匀」的修复点：旧实现对活跃尾段每 token 都 `MdBlocks.parse(streaming=true)`，
+ * 长回答越到后面每帧解析越重 → 掉帧顿挫。改为纯文本追加后，每帧成本与总长度无关。
+ *
+ * @param stablePrefix 稳定切点（字符下标，开发层用 streamingStablePrefix 算出）。
+ */
+@Composable
+fun StreamingMarkdownBody(
+    md: String,
+    stablePrefix: Int,
+    modifier: Modifier = Modifier,
+    onLinkClick: ((String) -> Unit)? = null,
+) {
+    val cut = stablePrefix.coerceIn(0, md.length)
+    val head = if (cut > 0) md.substring(0, cut) else ""
+    val tail = if (cut < md.length) md.substring(cut) else ""
+    Column(modifier.fillMaxWidth()) {
+        if (head.isNotEmpty()) {
+            MarkdownBody(md = head, onLinkClick = onLinkClick)
+        }
+        if (tail.isNotEmpty()) {
+            // key 按文本长度：每吐一帧重建尾段动画（120ms 淡入 + 轻微上浮 = 水墨晕染）。
+            // 节点数恒定为 1，不随回答长度增长。
+            androidx.compose.runtime.key(tail.length) {
+                StreamingTailText(text = tail, onLinkClick = onLinkClick)
+            }
+        }
+    }
+}
+
+/**
+ * 活跃尾段：纯文本 + 行内链接，带「水墨晕染」入场。
+ *
+ * - 不做块级 Markdown 解析（标题/列表/表格等结构等落定时一次渲染），每帧成本 O(尾部增量)。
+ * - 入场动画：新内容整体 alpha 0→1、translateY 3dp→0，120ms，cubic-bezier(.16,1,.3,1)。
+ *   这是 Compose 里对 CSS blur(6px)→0 的等价低成本实现：文字渲染不做逐字 blur（那会撑爆图层），
+ *   用短促淡入 + 极小位移呈现同样的「晕开」质感；相邻帧因 16ms 依次触发自然错开约 30ms 的观感。
+ * - 动画只作用于**整个尾段容器**，不是每个字一个 span；长回答 DOM/节点数恒定。
+ */
+@Composable
+private fun StreamingTailText(
+    text: String,
+    onLinkClick: ((String) -> Unit)? = null,
+) {
+    val progress by animateFloatAsState(
+        targetValue = 1f,
+        animationSpec = tween(durationMillis = 120, easing = InkEasing),
+        label = "ink-reveal",
+    )
+    val lightBg = isLightBackground(MaterialTheme.colorScheme.onSurface)
+    val codeBg = if (lightBg) Color(0xFFE6E9EF) else MaterialTheme.colorScheme.surface
+    val linkColor = if (lightBg) Color(0xFF0A7CFF) else MaterialTheme.colorScheme.primary
+    val inlineCodeSp = LocalDshCodeFontSizeSp.current.coerceIn(10f, 20f)
+    val codeTextColor = MaterialTheme.colorScheme.onSurface
+    val rendered = remember(text, codeBg, linkColor, codeTextColor, inlineCodeSp, onLinkClick) {
+        inlineMarkdown(text, codeBg, linkColor, codeTextColor, inlineCodeSp, onLinkClick)
+    }
+    val bodySp = LocalDshTextFontSizeSp.current
+    val lineSp = (bodySp * LocalDshLineHeightMult.current).coerceAtLeast(bodySp + 6f)
+    val offsetY = (3f * (1f - progress)).dp
+    MarkdownInlineText(
+        text = rendered,
+        onLinkClick = onLinkClick,
+        modifier = Modifier
+            .graphicsLayer { alpha = 0.35f + 0.65f * progress; translationY = offsetY.toPx() },
+        fontSize = bodySp.sp,
+        fontFamily = LocalDshFontFamily.current,
+        letterSpacing = LocalDshLetterSpacingSp.current.sp,
+        lineHeight = lineSp.sp,
+    )
+}
+
+/** cubic-bezier(.16,1,.3,1) 的等价实现（Android 端缓动：低起点快速爬升、末尾平稳收住）。 */
+private val InkEasing: androidx.compose.animation.core.Easing =
+    androidx.compose.animation.core.Easing { t ->
+        val c = 1f - t
+        1f - (c * c * c * c)
+    }
+
+/** 暗底减一档字重：抵消光渗导致的视觉偏粗（wght 500 在暗底显粗 ~10-15%）。 */
+private fun adjustWeightForDark(w: FontWeight?): FontWeight? {
+    if (w == null || DshTheme.isLight) return w
+    return when (w.weight) {
+        in 700..Int.MAX_VALUE -> FontWeight.SemiBold
+        in 600..699 -> FontWeight.Medium
+        in 500..599 -> FontWeight.Normal
+        else -> w
+    }
+}
+
 /** 解析结果 LRU 缓存（同一文本多次重组只解析一次；上限 60 篇，防内存膨胀）。 */
 private object MdCache {
     private val map = object : LinkedHashMap<String, List<MdBlocks.Block>>(64, 0.75f, true) {
@@ -776,6 +879,14 @@ private fun CodeCard(lang: String, code: String) {
     val cardBg = if (lightBg) Color.White else scheme.surface
     val clipboard = androidx.compose.ui.platform.LocalClipboardManager.current
     var copied by remember(code) { mutableStateOf(false) }
+    // 复制反馈：明确利落——scale 用短促 spring（不拖泥带水），与流式淡入的缓动刻意不同。
+    val copyScale by animateFloatAsState(
+        targetValue = if (copied) 1.06f else 1f,
+        animationSpec = androidx.compose.animation.core.spring(
+            dampingRatio = 0.5f, stiffness = 600f
+        ),
+        label = "copy-pop",
+    )
     val codeSp = LocalDshCodeFontSizeSp.current
     val codeLineSp = (codeSp * 1.5f).coerceAtLeast(codeSp + 4f)
     Column(
@@ -800,17 +911,21 @@ private fun CodeCard(lang: String, code: String) {
                 Text(
                     "${lines.size} 行",
                     fontSize = 11.sp,
+                    // 计数数字锁等宽，代码块行数/计时变化时宽度不抖。
+                    style = androidx.compose.ui.text.TextStyle(fontFeatureSettings = "tnum"),
                     color = scheme.onSurfaceVariant,
                 )
                 Spacer(Modifier.width(10.dp))
                 Text(
-                    if (copied) "已复制" else "复制",
+                    if (copied) "✓ 已复制" else "复制",
                     fontSize = 11.sp,
                     color = if (copied) scheme.primary else scheme.onSurfaceVariant,
-                    modifier = Modifier.clickable {
-                        clipboard.setText(AnnotatedString(code))
-                        copied = true
-                    },
+                    modifier = Modifier
+                        .graphicsLayer { scaleX = copyScale; scaleY = copyScale }
+                        .clickable {
+                            clipboard.setText(AnnotatedString(code))
+                            copied = true
+                        },
                 )
             }
         }

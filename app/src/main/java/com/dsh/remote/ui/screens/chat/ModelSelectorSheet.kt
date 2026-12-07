@@ -361,14 +361,10 @@ private fun ModelMainPane(
             )
             QuickTile(
                 icon = Icons.Filled.SwapHoriz,
-                title = if (isBotMode) "派发模式" else "投递方式",
-                subtitle = when {
-                    isBotMode -> "队列串行"
-                    promptMode == "steer" -> "插话发送"
-                    else -> "排队发送"
-                },
-                active = !isBotMode && promptMode == "steer",
-                enabled = !isBotMode,
+                title = "投递方式",
+                subtitle = if (promptMode == "steer") "插话发送" else "排队发送",
+                active = promptMode == "steer",
+                enabled = true,
                 onClick = onOpenDeliveryPane,
                 modifier = Modifier.weight(1f),
             )

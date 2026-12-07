@@ -61,6 +61,13 @@ fun DshCardView(
     val selected = remember(card.callId) { mutableStateMapOf<String, Set<String>>() }
     val customText = remember(card.callId) { mutableStateMapOf<String, String>() }
     var submitting by remember(card.callId) { mutableStateOf(false) }
+    // 防锁死兜底：若外层提交因网络异常回滚或超时，12 秒后自动解锁按钮允许重试
+    androidx.compose.runtime.LaunchedEffect(submitting, card.callId) {
+        if (submitting) {
+            kotlinx.coroutines.delay(12_000L)
+            submitting = false
+        }
+    }
 
     val accent = if (light) Color(0xFF0A7CFF) else Color(0xFF4C9AFF)
     val titleColor = if (light) Color(0xFF1F2937) else Color(0xFFECEEF4)
@@ -216,8 +223,8 @@ fun DshCardView(
             Row(horizontalArrangement = Arrangement.End, modifier = Modifier.fillMaxWidth()) {
                 // 行动卡 / 审批卡：接受 + 忽略
                 if (card.kind == DshCards.Kind.ACTION_CARD || card.kind == DshCards.Kind.APPROVAL) {
-                    TextButton(onClick = { onAct("dismiss") }, enabled = !submitting) {
-                        Text("忽略", fontSize = 14.sp, color = bodyColor)
+                    TextButton(onClick = { submitting = true; onAct("dismiss") }, enabled = !submitting) {
+                        Text(if (submitting) "处理中…" else "忽略", fontSize = 14.sp, color = bodyColor)
                     }
                     Spacer(Modifier.width(8.dp))
                     Button(
@@ -225,7 +232,7 @@ fun DshCardView(
                         enabled = !submitting,
                         colors = ButtonDefaults.buttonColors(containerColor = accent),
                         shape = RoundedCornerShape(9.dp),
-                    ) { Text("接受", fontSize = 14.sp) }
+                    ) { Text(if (submitting) "正在提交…" else "接受", fontSize = 14.sp) }
                 } else {
                     // 提问卡 / 计划审查：提交回答
                     Button(
@@ -244,7 +251,11 @@ fun DshCardView(
                         colors = ButtonDefaults.buttonColors(containerColor = accent),
                         shape = RoundedCornerShape(9.dp),
                     ) {
-                        Text(if (card.kind == DshCards.Kind.PLAN_REVIEW) "提交" else "发送回答", fontSize = 14.sp)
+                        Text(
+                            if (submitting) "正在提交…"
+                            else if (card.kind == DshCards.Kind.PLAN_REVIEW) "提交" else "发送回答",
+                            fontSize = 14.sp,
+                        )
                     }
                 }
             }

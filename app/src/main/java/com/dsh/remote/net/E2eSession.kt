@@ -1,0 +1,388 @@
+package com.dsh.remote.net
+
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.booleanOrNull
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.intOrNull
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.put
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+import java.net.URI
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicLong
+
+/**
+ * 单个远程网关的端到端加密（E2EE v2）会话管理器。
+ *
+ * 特性：
+ * - 自动探测 `/__dsh/handshake`，支持 PSK（`#k=`）与零知识连接密码（PBKDF2+HMAC，明文密码永不上网）；
+ * - 强制绑定每网关唯一 `tunnelId`（v2 域分离），不同网关间密文与密钥完全隔离；
+ * - 线程安全：双检锁避免并发请求重复握手，401 时按 sid 原子失效并自动重绑；
+ * - 支持服务端 PSK 轮换 `renew` 回调持久化。
+ */
+class E2eSession(
+    rawBaseUrl: String,
+    @Volatile var credential: E2eCredential,
+    private val hostHeader: String? = null,
+    private val allowInsecureTls: Boolean = false,
+    private val onPskRenewed: ((newPsk: String, kid: String?) -> Unit)? = null,
+) {
+    sealed class E2eCredential {
+        data class Psk(val psk: String) : E2eCredential()
+        data class Password(val password: String) : E2eCredential()
+    }
+
+    sealed class BindResult {
+        data class Success(val session: ActiveSession) : BindResult()
+        /** 远端不是 dsh-remote（或不支持零知识口令且非严格模式），允许兼容回退。 */
+        data class Unsupported(val reason: String) : BindResult()
+        data class AuthRejected(val reason: String) : BindResult()
+        data class Failed(val reason: String) : BindResult()
+    }
+
+    class ActiveSession(
+        val sid: String,
+        val sidBytes: ByteArray,
+        val tunnelId: String?,
+        val protoVersion: Int,
+        val authMode: String,
+        val c2sKey: ByteArray,
+        val s2cKey: ByteArray,
+        val pskKid: String?,
+    ) {
+        private val c2sSeq = AtomicLong(0L)
+        private val s2cWindow = E2eCrypto.ReplayWindow(1024)
+        private val c2sAad: ByteArray = E2eCrypto.frameAadExtra(
+            "c2s",
+            if (protoVersion >= E2eCrypto.PROTO_VERSION_V2) tunnelId else null,
+        )
+        private val s2cAad: ByteArray = E2eCrypto.frameAadExtra(
+            "s2c",
+            if (protoVersion >= E2eCrypto.PROTO_VERSION_V2) tunnelId else null,
+        )
+
+        fun nextSeq(): Long = c2sSeq.getAndIncrement()
+
+        fun sealC2s(type: Byte, plaintext: ByteArray): ByteArray =
+            E2eCrypto.sealFrame(
+                key = c2sKey,
+                sid = sidBytes,
+                seq = nextSeq(),
+                type = type,
+                plaintext = plaintext,
+                aadExtra = c2sAad,
+            )
+
+        fun openS2c(frame: ByteArray): E2eCrypto.OpenedFrame {
+            val opened = E2eCrypto.openFrame(
+                key = s2cKey,
+                sid = sidBytes,
+                frame = frame,
+                aadExtra = s2cAad,
+            )
+            if (!s2cWindow.accept(opened.seq)) {
+                throw SecurityException("replayed or out-of-window s2c frame seq=${opened.seq}")
+            }
+            return opened
+        }
+    }
+
+    val baseUrl: String = rawBaseUrl.trimEnd('/')
+    val origin: String = computeOrigin(baseUrl)
+    val basePathPrefix: String = computePathPrefix(baseUrl)
+
+    private val json = Json { ignoreUnknownKeys = true }
+    private val lock = Any()
+
+    @Volatile
+    private var active: ActiveSession? = null
+
+    @Volatile
+    var lastTunnelId: String? = null
+        private set
+
+    @Volatile
+    var lastFingerprint: String? = null
+        private set
+
+    @Volatile
+    var serverStrictMode: Boolean = false
+        private set
+
+    /** 专用于 E2E 控制面与 `/__dsh/e2e` 密文帧传输的干净底层客户端（绝不挂载 E2eHttpInterceptor）。 */
+    val rawClient: OkHttpClient = OkHttpClient.Builder()
+        .connectTimeout(10, TimeUnit.SECONDS)
+        .readTimeout(45, TimeUnit.SECONDS)
+        .writeTimeout(45, TimeUnit.SECONDS)
+        .followRedirects(false)
+        .apply {
+            if (allowInsecureTls) {
+                val tm = TlsSupport.trustAllManager()
+                sslSocketFactory(TlsSupport.trustAllContext(tm).socketFactory, tm)
+                hostnameVerifier(TlsSupport.acceptAllHostnames())
+            }
+        }
+        .build()
+
+    fun current(): ActiveSession? = active
+
+    fun isActive(): Boolean = active != null
+
+    fun invalidate(expectedSid: String? = null) {
+        synchronized(lock) {
+            if (expectedSid == null || active?.sid == expectedSid) {
+                active = null
+            }
+        }
+    }
+
+    fun applyRenewal(newPsk: String, kid: String?) {
+        if (newPsk.isBlank()) return
+        if (credential is E2eCredential.Psk) {
+            credential = E2eCredential.Psk(newPsk)
+        }
+        runCatching { onPskRenewed?.invoke(newPsk, kid) }
+    }
+
+    fun ensureBound(client: OkHttpClient = rawClient): BindResult {
+        active?.let { return BindResult.Success(it) }
+        synchronized(lock) {
+            active?.let { return BindResult.Success(it) }
+            return handshakeAndBindLocked(client)
+        }
+    }
+
+    fun rebind(failedSid: String?, client: OkHttpClient = rawClient): BindResult {
+        synchronized(lock) {
+            if (failedSid != null && active != null && active?.sid != failedSid) {
+                return BindResult.Success(active!!)
+            }
+            active = null
+            return handshakeAndBindLocked(client)
+        }
+    }
+
+    private fun handshakeAndBindLocked(client: OkHttpClient): BindResult {
+        val hsReq = Request.Builder()
+            .url("$baseUrl/__dsh/handshake")
+            .get()
+            .header("Cache-Control", "no-store")
+            .also { if (!hostHeader.isNullOrBlank()) it.header("Host", hostHeader) }
+            .build()
+
+        val challenge: JsonObject = try {
+            client.newCall(hsReq).execute().use { resp ->
+                if (resp.code == 404 || resp.code == 405) {
+                    return BindResult.Unsupported("gateway does not expose /__dsh/handshake (${resp.code})")
+                }
+                if (!resp.isSuccessful) {
+                    return BindResult.Failed("handshake HTTP ${resp.code}")
+                }
+                val text = resp.body?.string().orEmpty()
+                json.parseToJsonElement(text).jsonObject
+            }
+        } catch (e: Exception) {
+            return BindResult.Failed("handshake failed: ${e.message ?: e.javaClass.simpleName}")
+        }
+
+        val kid = challenge["kid"]?.jsonPrimitive?.content.orEmpty()
+        val spk = challenge["spk"]?.jsonPrimitive?.content.orEmpty()
+        val nonce = challenge["nonce"]?.jsonPrimitive?.content.orEmpty()
+        if (kid.isBlank() || spk.isBlank() || nonce.isBlank()) {
+            return BindResult.Unsupported("invalid handshake payload")
+        }
+
+        val protoMax = challenge["protoMax"]?.jsonPrimitive?.intOrNull ?: 1
+        val tunnelId = challenge["tunnelId"]?.jsonPrimitive?.content?.takeIf { it.isNotBlank() }
+        val strict = challenge["e2eStrict"]?.jsonPrimitive?.booleanOrNull ?: false
+        val fingerprint = challenge["fingerprint"]?.jsonPrimitive?.content?.takeIf { it.isNotBlank() }
+        serverStrictMode = strict
+        lastTunnelId = tunnelId
+        lastFingerprint = fingerprint
+
+        val useV2 = protoMax >= E2eCrypto.PROTO_VERSION_V2 && !tunnelId.isNullOrBlank()
+        val cred = credential
+        val authMode: String
+        val secretKey: ByteArray
+
+        when (cred) {
+            is E2eCredential.Psk -> {
+                authMode = "psk"
+                secretKey = try {
+                    E2eCrypto.unb64u(cred.psk)
+                } catch (e: Exception) {
+                    return BindResult.AuthRejected("无效的端到端密钥 (#k=)")
+                }
+            }
+            is E2eCredential.Password -> {
+                val pwKdf = challenge["pwKdf"] as? JsonObject
+                if (!useV2 || pwKdf == null) {
+                    return if (strict) {
+                        BindResult.Failed("网关开启了严格零知识模式但未启用零知识密码认证")
+                    } else {
+                        BindResult.Unsupported("gateway does not advertise v2 password E2EE")
+                    }
+                }
+                authMode = "password"
+                val iterations = pwKdf["iterations"]?.jsonPrimitive?.intOrNull ?: E2eCrypto.DEFAULT_PW_KDF_ITERATIONS
+                val saltOverride = pwKdf["salt"]?.jsonPrimitive?.content?.takeIf { it.isNotBlank() }
+                secretKey = E2eCrypto.derivePasswordKey(cred.password, tunnelId!!, iterations, saltOverride)
+            }
+        }
+
+        val keyPair = E2eCrypto.generateEcKeyPair()
+        val cpk = E2eCrypto.spkiB64u(keyPair)
+        val proof = E2eCrypto.bindProof(
+            secretKey = secretKey,
+            kid = kid,
+            spk = spk,
+            cpk = cpk,
+            nonceB64 = nonce,
+            tunnelId = if (useV2) tunnelId else null,
+            auth = authMode,
+        )
+
+        val bindBodyJson = buildJsonObject {
+            put("v", if (useV2) E2eCrypto.PROTO_VERSION_V2 else E2eCrypto.PROTO_VERSION_V1)
+            if (useV2) {
+                put("auth", authMode)
+                put("tunnelId", tunnelId!!)
+            }
+            put("kid", kid)
+            put("cpk", cpk)
+            put("nonce", nonce)
+            put("proof", E2eCrypto.b64u(proof))
+        }.toString()
+
+        val bindReq = Request.Builder()
+            .url("$baseUrl/__dsh/bind")
+            .post(bindBodyJson.toRequestBody("application/json; charset=utf-8".toMediaType()))
+            .header("Origin", origin)
+            .header("Cache-Control", "no-store")
+            .also { if (!hostHeader.isNullOrBlank()) it.header("Host", hostHeader) }
+            .build()
+
+        val bindRespJson: JsonObject = try {
+            client.newCall(bindReq).execute().use { resp ->
+                val text = resp.body?.string().orEmpty()
+                if (resp.code == 429) {
+                    val obj = runCatching { json.parseToJsonElement(text).jsonObject }.getOrNull()
+                    val sec = obj?.get("retryAfterSec")?.jsonPrimitive?.intOrNull ?: 30
+                    val hint = obj?.get("hint")?.jsonPrimitive?.content ?: "密码错误次数过多，请等待 ${sec} 秒后再试"
+                    return BindResult.AuthRejected(hint)
+                }
+                if (resp.code == 401) {
+                    val obj = runCatching { json.parseToJsonElement(text).jsonObject }.getOrNull()
+                    val errCode = obj?.get("error")?.jsonPrimitive?.content
+                    val hint = obj?.get("hint")?.jsonPrimitive?.content
+                    val msg = when {
+                        !hint.isNullOrBlank() -> hint
+                        errCode == "bad_connect_password" -> "连接密码错误"
+                        errCode == "challenge_expired" -> "握手挑战已过期"
+                        else -> "端到端加密密钥被拒绝（可能已轮换）"
+                    }
+                    return BindResult.AuthRejected(msg)
+                }
+                if (resp.code == 403) {
+                    val errCode = runCatching { json.parseToJsonElement(text).jsonObject["error"]?.jsonPrimitive?.content }.getOrNull()
+                    return BindResult.Failed(if (errCode == "tunnel_mismatch") "隧道身份不匹配，已拦截跨隧道连接" else "绑定被策略拒绝 (403)")
+                }
+                if (!resp.isSuccessful) {
+                    return BindResult.Failed("bind HTTP ${resp.code}: ${text.take(120)}")
+                }
+                json.parseToJsonElement(text).jsonObject
+            }
+        } catch (e: Exception) {
+            return BindResult.Failed("bind failed: ${e.message ?: e.javaClass.simpleName}")
+        }
+
+        val sid = bindRespJson["sid"]?.jsonPrimitive?.content.orEmpty()
+        if (sid.isBlank()) return BindResult.Failed("bind response missing sid")
+        val sidBytes = E2eCrypto.unb64u(sid)
+        val negotiatedTunnelId = if (useV2) (bindRespJson["tunnelId"]?.jsonPrimitive?.content?.takeIf { it.isNotBlank() } ?: tunnelId) else null
+        val negotiatedProto = if (useV2) E2eCrypto.PROTO_VERSION_V2 else E2eCrypto.PROTO_VERSION_V1
+        val pskKid = bindRespJson["pskKid"]?.jsonPrimitive?.content
+
+        val shared = E2eCrypto.sharedSecret(keyPair.private, spk)
+        val derived = E2eCrypto.deriveKeys(
+            secret = shared,
+            salt = E2eCrypto.unb64u(nonce),
+            kid = kid,
+            spk = spk,
+            cpk = cpk,
+            sessionId = sidBytes,
+            tunnelId = negotiatedTunnelId,
+        )
+
+        val session = ActiveSession(
+            sid = sid,
+            sidBytes = sidBytes,
+            tunnelId = negotiatedTunnelId,
+            protoVersion = negotiatedProto,
+            authMode = authMode,
+            c2sKey = derived.c2s,
+            s2cKey = derived.s2c,
+            pskKid = pskKid,
+        )
+        active = session
+        return BindResult.Success(session)
+    }
+
+    /** 检查一个完整 HTTP(S) URL 是否属于本 E2EE 网关（且不是 `/__dsh/` 控制面）。 */
+    fun shouldEncryptUrl(rawUrl: String): Boolean {
+        val u = rawUrl.trim()
+        if (!u.startsWith(baseUrl, ignoreCase = true)) return false
+        val rel = relativePathAndQuery(u) ?: return false
+        return !rel.startsWith("/__dsh/") && rel != "/__dsh"
+    }
+
+    /** 将完整 URL 转换为相对网关根的路径 + query（如 `/botmode/api/state?x=1`）。 */
+    fun relativePathAndQuery(rawUrl: String): String? {
+        val u = rawUrl.trim()
+        if (!u.startsWith(baseUrl, ignoreCase = true)) return null
+        val rest = u.substring(baseUrl.length)
+        if (rest.isEmpty()) return "/"
+        if (rest.startsWith("/")) return rest
+        if (rest.startsWith("?")) return "/$rest"
+        return null
+    }
+
+    fun wsEndpointUrl(): String {
+        val wsBase = when {
+            baseUrl.startsWith("https://", ignoreCase = true) -> "wss://" + baseUrl.substring(8)
+            baseUrl.startsWith("http://", ignoreCase = true) -> "ws://" + baseUrl.substring(7)
+            else -> baseUrl
+        }
+        return "$wsBase/__dsh/ws"
+    }
+
+    fun wsRelativePath(wsUrl: String): String? {
+        val httpEquiv = when {
+            wsUrl.startsWith("wss://", ignoreCase = true) -> "https://" + wsUrl.substring(6)
+            wsUrl.startsWith("ws://", ignoreCase = true) -> "http://" + wsUrl.substring(5)
+            else -> wsUrl
+        }
+        return relativePathAndQuery(httpEquiv)
+    }
+
+    companion object {
+        private fun computeOrigin(baseUrl: String): String = runCatching {
+            val uri = URI(baseUrl)
+            val scheme = (uri.scheme ?: "https").lowercase()
+            val host = uri.host ?: return@runCatching baseUrl
+            val port = uri.port
+            val isDefault = port <= 0 || (scheme == "http" && port == 80) || (scheme == "https" && port == 443)
+            if (isDefault) "$scheme://$host" else "$scheme://$host:$port"
+        }.getOrDefault(baseUrl)
+
+        private fun computePathPrefix(baseUrl: String): String = runCatching {
+            val path = URI(baseUrl).rawPath.orEmpty().trimEnd('/')
+            path
+        }.getOrDefault("")
+    }
+}
