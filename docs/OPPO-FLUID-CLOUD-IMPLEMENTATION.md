@@ -546,6 +546,24 @@ S0–S4 不依赖 OPPO 审批，可先上；S5 是增益。
 
 注：`island_show_daily_stats` 开关仍控制运行态面板是否显示今日统计；静止态现在恒显示设备信息。
 
+### 优化：计划态胶囊显示完成进度 + 灵动岛图标随工具实时切换（已落地）
+
+按用户反馈再优化两点：
+
+1. **有任务计划时胶囊不再显示运行状态**：会话存在 `todos` 计划时，胶囊改为
+   `CapsuleView.PlanProgress(done, total)`——标题「任务计划 5/6」、副文本「已完成 5 项 · 共 6 项」，
+   优先级高于运行计数/单任务动作。展开态仍是 `PanelView.Plan` 逐步骤清单。
+   计划完成进度变化（任一 todo 状态翻转）经 `todosFlow → scheduleMerge()` 实时刷新。
+2. **左侧小图标随实时工具调用变化**：不再固定 `ic_stat_dsh`。新增 12 个单色通知图标
+   （thinking / file / search / edit / terminal / code / web / subagent / plan / question / tool / plan_progress），
+   `IslandIcons.iconName(kind)` 把 `ActivityKind` 映射到图标资源名。
+   - `IslandSnapshot.activityKind` 记录当前最新工具活动（`LiveSession.activityFlow`）；
+   - `IslandNotificationSpec.iconName` 随 spec 持久化，进程重启重建岛时图标不丢；
+   - 前台服务/兜底/Live Updates 三条通知构建路径统一用 `IslandIcons.resolve()` 解析资源 id；
+   - 图标名纳入 `fingerprint`，所以"工具变了但文案没变"也会触发刷新；
+   - 计划态也跟随实时工具：turn/end 清空 activity 后回落为计划清单图标。
+   单测 `IslandIconsTest` 6 条覆盖图标多样性与计划态优先级。
+
 ---
 
 ## 参考

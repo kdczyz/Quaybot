@@ -286,6 +286,7 @@ fun ChatReplicaScreen(
     // 关键修复：键盘/输入卡片展开时不再逐帧 dispatchRawDelta（那会在 260ms 动画里发 16+ 次
     // 命令式滚动，每次强制 LazyColumn 全量 relayout，并与消息列表自己的贴底协程抢 MutatorMutex）。
     // 现在只更新 contentPadding：LazyColumn 在贴底状态下会自动把末项顶上来，零命令式滚动。
+    // 卡片区改为固定高度后，padding 直接跟随即可——不再需要「快增慢减」延迟（那会让正文卡在半空）。
     LaunchedEffect(density, listState) {
         snapshotFlow {
             chatBottomContentPaddingPx(
@@ -802,6 +803,7 @@ fun ChatReplicaScreen(
                 onInputChange = { actions.onInputChange(it) },
                 onSend = { actions.onSend(it) },
                 onSendWithMode = { text, modeOverride -> actions.onSendWithMode(text, modeOverride) },
+                onSendFork = { text -> actions.onSendFork(text) },
                 onCancel = { actions.onCancel() },
                 isRunning = state.isRunning,
                 promptMode = state.promptMode,

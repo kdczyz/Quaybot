@@ -223,6 +223,7 @@ interface ChatReplicaActions {
     fun onInputChange(text: String)
     fun onSend(text: String)
     fun onSendWithMode(text: String, modeOverride: String?) { onSend(text) }
+    fun onSendFork(text: String) {}
     fun onPromptModeToggle() {}
     fun onSteerQueuedItem(itemId: String) {}
     fun onEditQueuedItem(itemId: String, text: String) {}

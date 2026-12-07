@@ -373,7 +373,8 @@ private fun PresentedFilesList(
                             Spacer(Modifier.height(2.dp))
                             Text(
                                 text = when {
-                                    running -> "${task.percentText} · ${task.sizeText}"
+                                    running -> task?.progressDetailText?.takeIf { it.isNotBlank() }
+                                        ?: "${task?.percentText.orEmpty()} · ${task?.sizeText.orEmpty()}"
                                     downloaded != null -> "已保存 · ${downloaded.location}"
                                     task?.isFailed == true -> "下载失败 · 点击重试"
                                     else -> subtitle
@@ -767,7 +768,11 @@ internal fun DeliverablePreviewSheet(
                 }
                 Spacer(Modifier.height(4.dp))
                 Text(
-                    text = "${downloadTask?.percentText.orEmpty()} · ${downloadTask?.sizeText.orEmpty()} · ${file.fileName}",
+                    text = buildString {
+                        append(downloadTask?.progressDetailText?.takeIf { it.isNotBlank() }
+                            ?: "${downloadTask?.percentText.orEmpty()} · ${downloadTask?.sizeText.orEmpty()}")
+                        append(" · ${file.fileName}")
+                    },
                     color = LinkBlue,
                     fontSize = 11.5.sp,
                 )

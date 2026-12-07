@@ -140,6 +140,7 @@ object IslandText {
     fun fingerprint(snapshot: IslandSnapshot): String {
         val cap = when (val c = snapshot.capsule) {
             is CapsuleView.RunningCount -> "rc:${c.count}"
+            is CapsuleView.PlanProgress -> "pp:${c.done}/${c.total}"
             is CapsuleView.SingleActivity -> "sa:${c.sid}:${c.kind}:${c.label}:${c.detail}"
             is CapsuleView.DailyOverview -> "do:${c.workTimeText}:${c.tokensText}"
             is CapsuleView.DeviceStatus -> "dev:${c.deviceName}:${c.online}"
@@ -153,6 +154,6 @@ object IslandText {
             is PanelView.Plan -> "pl:${p.done}/${p.total}:" + p.steps.joinToString("|") { "${it.index}:${it.status}:${it.content}" }
             is PanelView.Device -> "dv:${p.name}:${p.online}:${p.detail}"
         }
-        return "$cap#$pane"
+        return "$cap#$pane#icon:${snapshot.activityKind ?: "none"}"
     }
 }

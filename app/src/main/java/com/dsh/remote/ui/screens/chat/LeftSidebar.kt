@@ -44,6 +44,8 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.PaddingValues
@@ -87,14 +89,17 @@ import androidx.compose.material.icons.filled.Terminal
 import androidx.compose.material.icons.filled.Unarchive
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TextField
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.ui.window.Dialog
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -2233,6 +2238,7 @@ private fun SessionTrailingText(
     }
 }
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun SessionActionCardDialog(
     session: ReplicaSession,
@@ -2243,22 +2249,37 @@ private fun SessionActionCardDialog(
     onCopyId: () -> Unit,
     onArchive: () -> Unit,
 ) {
-    Dialog(onDismissRequest = onDismiss) {
-        Surface(
-            shape = RoundedCornerShape(18.dp),
-            color = SurfaceWhite,
-            border = BorderStroke(1.dp, BorderLight.copy(alpha = 0.7f)),
-            modifier = Modifier.fillMaxWidth(),
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = sheetState,
+        containerColor = SurfaceWhite,
+        contentColor = TextWhite,
+        dragHandle = {
+            Box(
+                Modifier
+                    .padding(top = 10.dp, bottom = 6.dp)
+                    .size(width = 38.dp, height = 4.dp)
+                    .clip(CircleShape)
+                    .background(Color(0xFFC9CFD8)),
+            )
+        },
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .navigationBarsPadding()
+                .padding(horizontal = 18.dp)
+                .padding(bottom = 20.dp),
         ) {
-            Column(modifier = Modifier.padding(14.dp)) {
-                Text(
-                    text = session.title,
-                    fontSize = 15.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    color = TextWhite,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis,
-                )
+            Text(
+                text = session.title,
+                fontSize = 15.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = TextWhite,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+            )
                 if (session.cwd.isNotBlank()) {
                     Spacer(Modifier.height(2.dp))
                     Text(
@@ -2299,10 +2320,10 @@ private fun SessionActionCardDialog(
                     onClick = onArchive,
                 )
             }
-        }
     }
 }
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun WorkspaceActionCardDialog(
     folder: ReplicaFolder,
@@ -2313,26 +2334,41 @@ private fun WorkspaceActionCardDialog(
     onArchiveAll: () -> Unit,
     onDelete: () -> Unit,
 ) {
-    Dialog(onDismissRequest = onDismiss) {
-        Surface(
-            shape = RoundedCornerShape(18.dp),
-            color = SurfaceWhite,
-            border = BorderStroke(1.dp, BorderLight.copy(alpha = 0.7f)),
-            modifier = Modifier.fillMaxWidth(),
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = sheetState,
+        containerColor = SurfaceWhite,
+        contentColor = TextWhite,
+        dragHandle = {
+            Box(
+                Modifier
+                    .padding(top = 10.dp, bottom = 6.dp)
+                    .size(width = 38.dp, height = 4.dp)
+                    .clip(CircleShape)
+                    .background(Color(0xFFC9CFD8)),
+            )
+        },
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .navigationBarsPadding()
+                .padding(horizontal = 18.dp)
+                .padding(bottom = 20.dp),
         ) {
-            Column(modifier = Modifier.padding(14.dp)) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Icon(Icons.Filled.FolderOpen, contentDescription = null, tint = LinkBlue, modifier = Modifier.size(18.dp))
-                    Spacer(Modifier.width(8.dp))
-                    Text(
-                        text = folder.name,
-                        fontSize = 15.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        color = TextWhite,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                }
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Icon(Icons.Filled.FolderOpen, contentDescription = null, tint = LinkBlue, modifier = Modifier.size(18.dp))
+                Spacer(Modifier.width(8.dp))
+                Text(
+                    text = folder.name,
+                    fontSize = 15.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = TextWhite,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
                 if (folder.cwd.isNotBlank()) {
                     Spacer(Modifier.height(2.dp))
                     Text(
@@ -2372,7 +2408,6 @@ private fun WorkspaceActionCardDialog(
                     onClick = onDelete,
                 )
             }
-        }
     }
 }
 
@@ -2599,6 +2634,7 @@ private fun RoomSidebarRow(
     }
 }
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun RoomActionCardDialog(
     room: com.dsh.remote.gateway.BotModeModels.BotRoomInfo,
@@ -2606,17 +2642,32 @@ private fun RoomActionCardDialog(
     onEdit: () -> Unit,
     onDelete: () -> Unit,
 ) {
-    Dialog(onDismissRequest = onDismiss) {
-        Surface(
-            shape = RoundedCornerShape(18.dp),
-            color = SurfaceWhite,
-            border = BorderStroke(1.dp, BorderLight.copy(alpha = 0.6f)),
-            modifier = Modifier.fillMaxWidth(),
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = sheetState,
+        containerColor = SurfaceWhite,
+        contentColor = TextWhite,
+        dragHandle = {
+            Box(
+                Modifier
+                    .padding(top = 10.dp, bottom = 6.dp)
+                    .size(width = 38.dp, height = 4.dp)
+                    .clip(CircleShape)
+                    .background(Color(0xFFC9CFD8)),
+            )
+        },
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .navigationBarsPadding()
+                .padding(horizontal = 18.dp)
+                .padding(bottom = 20.dp),
         ) {
-            Column(modifier = Modifier.padding(14.dp)) {
-                Text(room.name, color = TextWhite, fontSize = 15.5.sp, fontWeight = FontWeight.SemiBold)
-                Text("${room.memberIds.size} 位 BOT 成员 · 模式 ${room.mode}", color = TextGray, fontSize = 12.sp)
-                Spacer(Modifier.height(10.dp))
+            Text(room.name, color = TextWhite, fontSize = 15.5.sp, fontWeight = FontWeight.SemiBold)
+            Text("${room.memberIds.size} 位 BOT 成员 · 模式 ${room.mode}", color = TextGray, fontSize = 12.sp)
+            Spacer(Modifier.height(10.dp))
                 ActionCardItem(icon = Icons.Filled.Edit, label = "编辑群聊设置", onClick = onEdit)
                 ActionCardItem(
                     icon = Icons.Filled.DeleteOutline,
@@ -2625,7 +2676,6 @@ private fun RoomActionCardDialog(
                     onClick = onDelete,
                 )
             }
-        }
     }
 }
 
@@ -3106,52 +3156,69 @@ private fun BotPullRefreshBox(
 }
 
 /** BOT 模式右上角「+」创建卡片：创建 bot / 创建 bot 团队 两个选项。 */
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun BotCreatePickerDialog(
     onDismiss: () -> Unit,
     onCreateBot: () -> Unit,
     onCreateTeam: () -> Unit,
 ) {
-    Dialog(onDismissRequest = onDismiss) {
-        Surface(
-            shape = RoundedCornerShape(20.dp),
-            color = SurfaceWhite,
-            border = BorderStroke(1.dp, BorderLight.copy(alpha = 0.6f)),
-            modifier = Modifier.fillMaxWidth(),
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = sheetState,
+        containerColor = SurfaceWhite,
+        contentColor = TextWhite,
+        dragHandle = {
+            Box(
+                Modifier
+                    .padding(top = 10.dp, bottom = 6.dp)
+                    .size(width = 38.dp, height = 4.dp)
+                    .clip(CircleShape)
+                    .background(Color(0xFFC9CFD8)),
+            )
+        },
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .navigationBarsPadding()
+                .padding(horizontal = 18.dp)
+                .padding(bottom = 16.dp),
         ) {
-            Column(modifier = Modifier.padding(18.dp)) {
-                Text(
-                    text = "创建",
-                    color = TextWhite,
-                    fontSize = 17.sp,
-                    fontWeight = FontWeight.SemiBold,
-                )
-                Spacer(Modifier.height(4.dp))
-                Text(
-                    text = "选择要创建的类型",
-                    color = TextGray,
-                    fontSize = 12.5.sp,
-                )
-                Spacer(Modifier.height(16.dp))
-                BotCreateOption(
-                    icon = Icons.Filled.SmartToy,
-                    title = "创建 bot",
-                    desc = "新建一个长期助手与专属虚拟屏幕",
-                    onClick = onCreateBot,
-                )
-                Spacer(Modifier.height(10.dp))
-                BotCreateOption(
-                    icon = Icons.Filled.Hub,
-                    title = "创建 bot 团队",
-                    desc = "新建一个群聊，拉多个 BOT 协作",
-                    onClick = onCreateTeam,
-                )
-                Spacer(Modifier.height(14.dp))
-                TextButton(
-                    onClick = onDismiss,
-                    modifier = Modifier.fillMaxWidth(),
-                ) { Text("取消", color = TextGray) }
-            }
+            Text(
+                text = "创建",
+                color = TextWhite,
+                fontSize = 17.sp,
+                fontWeight = FontWeight.SemiBold,
+            )
+            Spacer(Modifier.height(4.dp))
+            Text(
+                text = "选择要创建的类型",
+                color = TextGray,
+                fontSize = 12.5.sp,
+            )
+            Spacer(Modifier.height(16.dp))
+            BotCreateOption(
+                icon = Icons.Filled.SmartToy,
+                title = "创建 bot",
+                desc = "新建一个长期助手与专属虚拟屏幕",
+                onClick = onCreateBot,
+            )
+            Spacer(Modifier.height(10.dp))
+            BotCreateOption(
+                icon = Icons.Filled.Hub,
+                title = "创建 bot 团队",
+                desc = "新建一个群聊，拉多个 BOT 协作",
+                onClick = onCreateTeam,
+            )
+            Spacer(Modifier.height(14.dp))
+            TextButton(
+                onClick = onDismiss,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(48.dp),
+            ) { Text("取消", color = TextGray) }
         }
     }
 }

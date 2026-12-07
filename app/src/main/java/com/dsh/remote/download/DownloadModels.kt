@@ -56,6 +56,10 @@ data class DownloadTaskState(
     val phase: DownloadPhase = DownloadPhase.RUNNING,
     val bytesReceived: Long = 0L,
     val bytesTotal: Long = 0L,
+    /** 实时下载速度（字节/秒）；由进度回调按滑动窗口计算，未知时为 null。 */
+    val speedBps: Long? = null,
+    /** 预计剩余秒数；由剩余字节/实时速度推算，未知时为 null。 */
+    val etaSeconds: Long? = null,
     val saved: SavedDownload? = null,
     val error: String? = null,
     val startedAt: Long = System.currentTimeMillis(),
@@ -64,15 +68,98 @@ data class DownloadTaskState(
     val isFinished: Boolean get() = phase == DownloadPhase.DONE && saved?.canOpen == true
     val isFailed: Boolean get() = phase == DownloadPhase.FAILED
 
-    /** 0f..1f 的进度；未知总长时返回 null（UI 用不确定进度条）。 */
+    /** 当前百分比（0..100）。总长未知时用渐近估算；完成态固定 100%。 */
+    val percent: Int?
+        get() = when {
+            phase == DownloadPhase.DONE -> 100
+            bytesTotal > 0L -> DownloadFormat.percent(bytesReceived, bytesTotal)
+            else -> UnknownTotalProgress.estimatePercent(bytesReceived)
+        }
+
+    /** 0f..1f 的进度；总长未知时用估算值（进度条不再是无限转圈）。 */
     val fraction: Float?
-        get() = DownloadFormat.fraction(bytesReceived, bytesTotal)
+        get() = percent?.let { it / 100f }
 
     /** 通知栏与按钮上的百分比文案，如「42%」。 */
-    val percentText: String get() = DownloadFormat.percentText(bytesReceived, bytesTotal)
+    val percentText: String get() = percent?.let { "$it%" } ?: "下载中…"
 
     /** 右侧胶囊文案，如「1.2 MB / 3.4 MB」。 */
     val sizeText: String get() = DownloadFormat.sizeProgressText(bytesReceived, bytesTotal)
+
+    /**
+     * 进度详情文案（通知栏与卡片副标题共用）：`百分比 · 大小 · 速度 · 剩余时间`。
+     * 总长未知时不显示 ETA（无法准确推算），但百分比仍显示（来自渐近估算）。
+     */
+    val progressDetailText: String
+        get() = buildString {
+            append(percentText)
+            append(" · ")
+            append(sizeText)
+            speedBps?.let { append(" · ${DownloadFormat.speedText(it)}") }
+            if (bytesTotal > 0L) etaSeconds?.let { append(" · 剩余 ${DownloadFormat.etaText(it)}") }
+        }
+}
+
+/**
+ * 下载速度/剩余时间的滑动窗口估算器（纯逻辑，无 Android 依赖）。
+ *
+ * 用最近 [windowMs] 毫秒内的字节增量算平均速度，比「总字节/总时长」更能反映当前网速；
+ * 窗口内样本不足 [minWindowMs] 时不给速度（避免刚开始的瞬时尖刺误导），随后用
+ * 指数平滑抑制抖动。ETA = 剩余字节 / 平滑后速度，向上取整。
+ */
+class DownloadRateEstimator(
+    private val windowMs: Long = 2_000L,
+    private val minWindowMs: Long = 400L,
+) {
+    private data class Sample(val atMs: Long, val bytes: Long)
+
+    private val samples = ArrayDeque<Sample>()
+    private var smoothedBps: Long = 0L
+
+    /** 喂入一次进度样本，返回当前 (每秒字节数, 剩余秒数)；无法估算时对应值为 null。 */
+    fun onProgress(received: Long, total: Long, nowMs: Long): Pair<Long?, Long?> {
+        samples.addLast(Sample(nowMs, received))
+        while (samples.size > 2 && samples.first().atMs < nowMs - windowMs) samples.removeFirst()
+
+        val first = samples.first()
+        val elapsed = nowMs - first.atMs
+        if (elapsed < minWindowMs) return smoothedBps.takeIf { it > 0L }?.let { it to etaOf(it, received, total) } ?: (null to null)
+
+        val delta = received - first.bytes
+        if (delta <= 0L) return smoothedBps.takeIf { it > 0L }?.let { it to etaOf(it, received, total) } ?: (null to null)
+        val instantBps = delta * 1000L / elapsed
+        smoothedBps = if (smoothedBps <= 0L) instantBps else (smoothedBps * 0.6 + instantBps * 0.4).toLong()
+        return smoothedBps to etaOf(smoothedBps, received, total)
+    }
+
+    private fun etaOf(bps: Long, received: Long, total: Long): Long? {
+        if (total <= 0L || bps <= 0L) return null
+        val remaining = total - received
+        if (remaining <= 0L) return 0L
+        return (remaining + bps - 1L) / bps // 向上取整
+    }
+}
+
+/**
+ * 总长完全未知时的百分比估算（纯逻辑）。
+ *
+ * 没有 Content-Length、也没有元数据时，用一个「渐近上限」模型给出会持续增长的百分比：
+ * 把预期总量设为「当前已收字节 × 放大系数」，使百分比随下载推进平滑爬升但永远 <100，
+ * 完成时由调用方收敛到 100。这样即使最差的兜底链路也有可见百分比，而不是一直「下载中…」。
+ */
+object UnknownTotalProgress {
+    /** 半程常数：已收字节达到该值时百分比约 50%；越大爬升越慢。 */
+    private const val HALF_AT_BYTES = 1024L * 1024L // 1 MB
+
+    /**
+     * 渐近百分比：`100 × received / (received + K)`，单调增长、趋近但不到 100，
+     * 完成时由调用方收敛到 100。总长未知时用它给进度条一个持续增长的可信百分比。
+     */
+    fun estimatePercent(received: Long): Int {
+        if (received <= 0L) return 0
+        val pct = (received.toDouble() / (received + HALF_AT_BYTES.toDouble()) * 100.0).toInt()
+        return pct.coerceIn(0, 99)
+    }
 }
 
 /** 下载相关的纯函数集合（格式化、文件名清洗、进度换算）。 */
@@ -96,6 +183,29 @@ object DownloadFormat {
 
     fun sizeProgressText(received: Long, total: Long): String =
         if (total > 0L) "${formatBytes(received)} / ${formatBytes(total)}" else formatBytes(received)
+
+    /** 实时速度文案：`1.2 MB/s`、`340 KB/s`、`512 B/s`；无有效速度时返回空串。 */
+    fun speedText(bytesPerSecond: Long?): String {
+        if (bytesPerSecond == null || bytesPerSecond <= 0L) return ""
+        return "${formatBytes(bytesPerSecond)}/s"
+    }
+
+    /**
+     * 剩余时间文案：`1 小时 5 分`、`3 分 20 秒`、`45 秒`、`不足 1 秒`。
+     * 传入 null/负数返回空串；向上取整避免出现「剩余 0 秒」却还在下载的误导。
+     */
+    fun etaText(seconds: Long?): String {
+        if (seconds == null || seconds < 0L) return ""
+        if (seconds == 0L) return "不足 1 秒"
+        val h = seconds / 3600L
+        val m = (seconds % 3600L) / 60L
+        val s = seconds % 60L
+        return when {
+            h > 0L -> if (m > 0L) "$h 小时 $m 分" else "$h 小时"
+            m > 0L -> if (s > 0L) "$m 分 $s 秒" else "$m 分"
+            else -> "$s 秒"
+        }
+    }
 
     fun formatBytes(bytes: Long): String = when {
         bytes >= 1024L * 1024L * 1024L -> String.format(Locale.US, "%.2f GB", bytes / (1024.0 * 1024.0 * 1024.0))

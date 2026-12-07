@@ -286,8 +286,8 @@ fun GatewayApp(vm: GatewayViewModel = viewModel()) {
         val cards by live.cardsFlow.collectAsState()
         val todos by live.todosFlow.collectAsState()
         val runningCommands by live.runningCommandsFlow.collectAsState()
-        val approvals by live.approvalsFlow.collectAsState()
         val queuedItems by live.queueFlow.collectAsState()
+        val approvals by live.approvalsFlow.collectAsState()
         val running by live.runningFlow.collectAsState()
         val permission by live.permissionFlow.collectAsState()
         val permissionCatalog by live.permissionCatalogFlow.collectAsState()
@@ -587,6 +587,17 @@ fun GatewayApp(vm: GatewayViewModel = viewModel()) {
                             modeOverride = modeOverride,
                         )
                     }
+                    if (dispatched) input = ""
+                }
+                override fun onSendFork(text: String) {
+                    // fork 是网关会话层操作，切到子会话后统一按普通消息发送（modeOverride=null）。
+                    val dispatched = vm.sendForkAndSend(
+                        rawText = text,
+                        onPickFile = launchFiles,
+                        onOpenModel = { vm.loadModelCatalog(); showModelPicker = true },
+                        onOpenPermission = { vm.loadModelCatalog(); showPermissionPicker = true },
+                        onOpenFeedback = { showFeedbackDialog = true },
+                    )
                     if (dispatched) input = ""
                 }
                 override fun onPromptModeToggle() { vm.togglePromptMode() }
@@ -1622,6 +1633,7 @@ private fun ModeTabButton(
     }
 }
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun StyledDeviceDialogCard(
     title: String,
@@ -1629,62 +1641,65 @@ private fun StyledDeviceDialogCard(
     onDismiss: () -> Unit,
     content: @Composable ColumnScope.() -> Unit,
 ) {
-    Dialog(
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    ModalBottomSheet(
         onDismissRequest = onDismiss,
-        properties = DialogProperties(usePlatformDefaultWidth = false),
+        sheetState = sheetState,
+        containerColor = SurfaceWhite,
+        contentColor = TextWhite,
+        dragHandle = {
+            Box(
+                Modifier
+                    .padding(top = 10.dp, bottom = 6.dp)
+                    .size(width = 38.dp, height = 4.dp)
+                    .clip(RoundedCornerShape(999.dp))
+                    .background(Color(0xFFC9CFD8)),
+            )
+        },
     ) {
-        Surface(
-            shape = RoundedCornerShape(24.dp),
-            color = SurfaceWhite,
-            border = BorderStroke(1.dp, BorderLight.copy(alpha = 0.85f)),
-            tonalElevation = 8.dp,
+        Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 16.dp, vertical = 20.dp)
-                .widthIn(max = 520.dp)
-                .imePadding(),
+                .verticalScroll(rememberScrollState())
+                .imePadding()
+                .navigationBarsPadding()
+                .padding(horizontal = 20.dp)
+                .padding(bottom = 20.dp),
         ) {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .verticalScroll(rememberScrollState())
-                    .padding(horizontal = 20.dp, vertical = 18.dp),
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.fillMaxWidth(),
             ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    modifier = Modifier.fillMaxWidth(),
+                Column(Modifier.weight(1f)) {
+                    Text(
+                        text = title,
+                        fontSize = 20.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = TextWhite,
+                    )
+                    Spacer(Modifier.height(2.dp))
+                    Text(
+                        text = subtitle,
+                        fontSize = 12.5.sp,
+                        color = TextGray,
+                    )
+                }
+                Surface(
+                    shape = CircleShape,
+                    color = ChipBg,
+                    border = BorderStroke(1.dp, BorderLight),
+                    modifier = Modifier
+                        .size(44.dp)
+                        .clip(CircleShape)
+                        .clickable(onClick = onDismiss),
                 ) {
-                    Column(Modifier.weight(1f)) {
-                        Text(
-                            text = title,
-                            fontSize = 20.sp,
-                            fontWeight = FontWeight.Bold,
-                            color = TextWhite,
-                        )
-                        Spacer(Modifier.height(2.dp))
-                        Text(
-                            text = subtitle,
-                            fontSize = 12.5.sp,
-                            color = TextGray,
-                        )
-                    }
-                    Surface(
-                        shape = CircleShape,
-                        color = ChipBg,
-                        border = BorderStroke(1.dp, BorderLight),
-                        modifier = Modifier
-                            .size(34.dp)
-                            .clip(CircleShape)
-                            .clickable(onClick = onDismiss),
-                    ) {
-                        Box(contentAlignment = Alignment.Center) {
-                            Icon(Icons.Filled.Close, contentDescription = "关闭", tint = TextGray, modifier = Modifier.size(18.dp))
-                        }
+                    Box(contentAlignment = Alignment.Center) {
+                        Icon(Icons.Filled.Close, contentDescription = "关闭", tint = TextGray, modifier = Modifier.size(18.dp))
                     }
                 }
-                Spacer(Modifier.height(14.dp))
-                content()
             }
+            Spacer(Modifier.height(14.dp))
+            content()
         }
     }
 }

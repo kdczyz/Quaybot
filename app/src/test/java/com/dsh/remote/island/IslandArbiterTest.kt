@@ -310,7 +310,11 @@ class IslandArbiterTest {
                 plan = samplePlan(),
             )
         )
-        assertTrue(s.capsule is CapsuleView.SingleActivity) // 胶囊仍显示当前动作
+        // 有任务计划时胶囊优先展示计划完成进度（用户要求），面板仍是计划步骤。
+        assertTrue(s.capsule is CapsuleView.PlanProgress)
+        assertEquals(6, (s.capsule as CapsuleView.PlanProgress).total)
         assertTrue(s.panel is PanelView.Plan)               // 面板显示计划
+        // 图标仍跟随当前工具调用（计划态不丢活动图标）。
+        assertEquals(ActivityKind.EDIT, s.activityKind)
     }
 }

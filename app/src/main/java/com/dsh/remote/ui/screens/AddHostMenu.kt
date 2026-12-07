@@ -10,6 +10,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -22,10 +23,13 @@ import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Public
 import androidx.compose.material.icons.filled.QrCodeScanner
 import androidx.compose.material.icons.filled.Terminal
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
+import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -54,6 +58,7 @@ import com.dsh.remote.ui.screens.chat.TextWhite
  * 「添加主机」二级菜单：SSH 链接 / 网关连接 / 扫码链接。
  * 所有添加入口（主机胶囊、空态按钮、横幅）统一先走这里，再进入对应的表单。
  */
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun AddHostMenu(
     onSsh: () -> Unit,
@@ -61,71 +66,78 @@ fun AddHostMenu(
     onScan: () -> Unit,
     onDismiss: () -> Unit,
 ) {
-    Dialog(
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    ModalBottomSheet(
         onDismissRequest = onDismiss,
-        properties = DialogProperties(usePlatformDefaultWidth = false),
+        sheetState = sheetState,
+        containerColor = SurfaceWhite,
+        contentColor = TextWhite,
+        dragHandle = {
+            Box(
+                Modifier
+                    .padding(top = 10.dp, bottom = 6.dp)
+                    .size(width = 38.dp, height = 4.dp)
+                    .clip(RoundedCornerShape(999.dp))
+                    .background(Color(0xFFC9CFD8)),
+            )
+        },
     ) {
-        Surface(
-            shape = RoundedCornerShape(24.dp),
-            color = SurfaceWhite,
-            border = BorderStroke(1.dp, BorderLight.copy(alpha = 0.85f)),
-            tonalElevation = 8.dp,
-            modifier = Modifier
+        Column(
+            Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 16.dp, vertical = 20.dp)
-                .widthIn(max = 520.dp),
+                .navigationBarsPadding()
+                .padding(horizontal = 20.dp)
+                .padding(bottom = 20.dp),
         ) {
-            Column(Modifier.padding(horizontal = 20.dp, vertical = 18.dp)) {
-                Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
-                    Column(Modifier.weight(1f)) {
-                        Text("添加主机", fontSize = 20.sp, fontWeight = FontWeight.Bold, color = TextWhite)
-                        Spacer(Modifier.height(2.dp))
-                        Text("选择连接方式", fontSize = 12.5.sp, color = TextGray)
-                    }
-                    Surface(
-                        shape = CircleShape,
-                        color = ChipBg,
-                        border = BorderStroke(1.dp, BorderLight),
-                        modifier = Modifier
-                            .size(34.dp)
-                            .clip(CircleShape)
-                            .clickable(onClick = onDismiss),
-                    ) {
-                        Box(contentAlignment = Alignment.Center) {
-                            Icon(
-                                Icons.Filled.Close,
-                                contentDescription = "关闭菜单",
-                                tint = TextGray,
-                                modifier = Modifier.size(18.dp),
-                            )
-                        }
+            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+                Column(Modifier.weight(1f)) {
+                    Text("添加主机", fontSize = 20.sp, fontWeight = FontWeight.Bold, color = TextWhite)
+                    Spacer(Modifier.height(2.dp))
+                    Text("选择连接方式", fontSize = 12.5.sp, color = TextGray)
+                }
+                Surface(
+                    shape = CircleShape,
+                    color = ChipBg,
+                    border = BorderStroke(1.dp, BorderLight),
+                    modifier = Modifier
+                        .size(44.dp)
+                        .clip(CircleShape)
+                        .clickable(onClick = onDismiss),
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        Icon(
+                            Icons.Filled.Close,
+                            contentDescription = "关闭菜单",
+                            tint = TextGray,
+                            modifier = Modifier.size(18.dp),
+                        )
                     }
                 }
-
-                Spacer(Modifier.height(14.dp))
-
-                AddHostMenuItem(
-                    icon = Icons.Filled.Terminal,
-                    title = "SSH 链接",
-                    subtitle = "user@host:port + 密码或私钥，客户端托管隧道",
-                    onClick = onSsh,
-                )
-                Spacer(Modifier.height(8.dp))
-                AddHostMenuItem(
-                    icon = Icons.Filled.Public,
-                    title = "网关连接",
-                    subtitle = "粘贴 https://host/?token=… 完整启动链接，远程直连",
-                    onClick = onGateway,
-                )
-                Spacer(Modifier.height(8.dp))
-                AddHostMenuItem(
-                    icon = Icons.Filled.QrCodeScanner,
-                    title = "扫码链接",
-                    subtitle = "扫描二维码自动识别网关链接或 SSH 串并预填",
-                    highlight = true,
-                    onClick = onScan,
-                )
             }
+
+            Spacer(Modifier.height(14.dp))
+
+            AddHostMenuItem(
+                icon = Icons.Filled.Terminal,
+                title = "SSH 链接",
+                subtitle = "user@host:port + 密码或私钥，客户端托管隧道",
+                onClick = onSsh,
+            )
+            Spacer(Modifier.height(8.dp))
+            AddHostMenuItem(
+                icon = Icons.Filled.Public,
+                title = "网关连接",
+                subtitle = "粘贴 https://host/?token=… 完整启动链接，远程直连",
+                onClick = onGateway,
+            )
+            Spacer(Modifier.height(8.dp))
+            AddHostMenuItem(
+                icon = Icons.Filled.QrCodeScanner,
+                title = "扫码链接",
+                subtitle = "扫描二维码自动识别网关链接或 SSH 串并预填",
+                highlight = true,
+                onClick = onScan,
+            )
         }
     }
 }
@@ -174,6 +186,7 @@ private fun AddHostMenuItem(
  * 二维码展示弹窗：把「完整启动链接」渲染成二维码，可复制链接。
  * `note` 用于「二维码不含 token，请使用启动链接」这类提示。
  */
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun QrLinkDialog(
     title: String,
@@ -184,49 +197,57 @@ fun QrLinkDialog(
 ) {
     val clipboard = LocalClipboardManager.current
     val context = LocalContext.current
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
 
-    Dialog(
+    ModalBottomSheet(
         onDismissRequest = onDismiss,
-        properties = DialogProperties(usePlatformDefaultWidth = false),
+        sheetState = sheetState,
+        containerColor = SurfaceWhite,
+        contentColor = TextWhite,
+        dragHandle = {
+            Box(
+                Modifier
+                    .padding(top = 10.dp, bottom = 6.dp)
+                    .size(width = 38.dp, height = 4.dp)
+                    .clip(RoundedCornerShape(999.dp))
+                    .background(Color(0xFFC9CFD8)),
+            )
+        },
     ) {
-        Surface(
-            shape = RoundedCornerShape(24.dp),
-            color = SurfaceWhite,
-            border = BorderStroke(1.dp, BorderLight.copy(alpha = 0.85f)),
-            tonalElevation = 8.dp,
-            modifier = Modifier
+        Column(
+            Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 16.dp, vertical = 20.dp)
-                .widthIn(max = 520.dp),
+                .navigationBarsPadding()
+                .padding(horizontal = 20.dp)
+                .padding(bottom = 20.dp),
         ) {
-            Column(Modifier.padding(horizontal = 20.dp, vertical = 18.dp)) {
-                Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
-                    Column(Modifier.weight(1f)) {
-                        Text(title, fontSize = 20.sp, fontWeight = FontWeight.Bold, color = TextWhite)
-                        Spacer(Modifier.height(2.dp))
-                        Text(subtitle, fontSize = 12.5.sp, color = TextGray)
-                    }
-                    Surface(
-                        shape = CircleShape,
-                        color = ChipBg,
-                        border = BorderStroke(1.dp, BorderLight),
-                        modifier = Modifier
-                            .size(34.dp)
-                            .clip(CircleShape)
-                            .clickable(onClick = onDismiss),
-                    ) {
-                        Box(contentAlignment = Alignment.Center) {
-                            Icon(
-                                Icons.Filled.Close,
-                                contentDescription = "关闭二维码",
-                                tint = TextGray,
-                                modifier = Modifier.size(18.dp),
-                            )
-                        }
+            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+                Column(Modifier.weight(1f)) {
+                    Text(title, fontSize = 20.sp, fontWeight = FontWeight.Bold, color = TextWhite)
+                    Spacer(Modifier.height(2.dp))
+                    Text(subtitle, fontSize = 12.5.sp, color = TextGray)
+                }
+                Surface(
+                    shape = CircleShape,
+                    color = ChipBg,
+                    border = BorderStroke(1.dp, BorderLight),
+                    modifier = Modifier
+                        .size(44.dp)
+                        .clip(CircleShape)
+                        .clickable(onClick = onDismiss),
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        Icon(
+                            Icons.Filled.Close,
+                            contentDescription = "关闭二维码",
+                            tint = TextGray,
+                            modifier = Modifier.size(18.dp),
+                        )
                     }
                 }
+            }
 
-                Spacer(Modifier.height(14.dp))
+            Spacer(Modifier.height(14.dp))
 
                 Box(
                     contentAlignment = Alignment.Center,
@@ -316,6 +337,5 @@ fun QrLinkDialog(
                     }
                 }
             }
-        }
     }
 }

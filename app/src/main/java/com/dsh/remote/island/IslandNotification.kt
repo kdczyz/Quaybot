@@ -15,6 +15,8 @@ data class IslandNotificationSpec(
     val anchorMs: Long,
     val promoted: Boolean,
     val actions: List<IslandAction>,
+    /** 灵动岛左侧小图标资源名（随工具实时变化）。 */
+    val iconName: String = IslandIcons.DEFAULT,
 ) : Serializable
 
 object IslandNotification {
@@ -27,6 +29,7 @@ object IslandNotification {
     private const val K_ANCHOR = "anchor"
     private const val K_PROMOTED = "promoted"
     private const val K_ACTIONS = "actions"
+    private const val K_ICON = "icon_name"
     private const val K_VALID = "valid"
 
     /** 从快照生成通知所需文本（复用兜底渲染的文案逻辑）。 */
@@ -34,6 +37,7 @@ object IslandNotification {
         val (title, text, lines) = NotificationFallback.compose(snap)
         val chip = when (val c = snap.capsule) {
             is CapsuleView.RunningCount -> "${c.count} 项运行"
+            is CapsuleView.PlanProgress -> "${c.done}/${c.total}"
             is CapsuleView.SingleActivity -> IslandText.fit(c.label, 14)
             is CapsuleView.DailyOverview -> "今日概览"
             is CapsuleView.DeviceStatus -> IslandText.fit(
@@ -44,10 +48,14 @@ object IslandNotification {
         val anchor = when (val c = snap.capsule) {
             is CapsuleView.SingleActivity -> c.sinceMs
             is CapsuleView.RunningCount -> c.sinceMs
+            is CapsuleView.PlanProgress -> c.sinceMs
             else -> 0L
         }
         val actions = (snap.panel as? PanelView.Pending)?.items?.firstOrNull()?.actions.orEmpty()
-        return IslandNotificationSpec(title, text, lines, chip, anchor, promoted, actions)
+        return IslandNotificationSpec(
+            title, text, lines, chip, anchor, promoted, actions,
+            iconName = IslandIcons.iconNameFor(snap),
+        )
     }
 
     fun save(context: Context, spec: IslandNotificationSpec) {
@@ -63,6 +71,7 @@ object IslandNotification {
                 listOf(a.op, a.label, a.eventId, a.callId, a.questionId, a.optionIndex.toString(), a.sid)
                     .joinToString(",") { it.replace(",", "%2C").replace(";", "%3B") }
             })
+            .putString(K_ICON, spec.iconName)
             .apply()
     }
 
@@ -86,6 +95,7 @@ object IslandNotification {
             anchorMs = sp.getLong(K_ANCHOR, 0L),
             promoted = sp.getBoolean(K_PROMOTED, false),
             actions = actions,
+            iconName = sp.getString(K_ICON, IslandIcons.DEFAULT).orEmpty().ifBlank { IslandIcons.DEFAULT },
         )
     }
 

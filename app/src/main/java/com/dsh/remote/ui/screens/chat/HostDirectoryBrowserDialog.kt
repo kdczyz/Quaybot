@@ -17,8 +17,10 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ChevronRight
 import androidx.compose.material.icons.filled.CreateNewFolder
@@ -26,14 +28,16 @@ import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.Home
 import androidx.compose.material.icons.filled.Refresh
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -57,6 +61,7 @@ import com.dsh.remote.gateway.LiveSession
  * - 支持查看/切换隐藏目录、一键新建子文件夹；
  * - 选中当前目录后通过 [onConfirmPath] 创建工作区或切换新建会话工作目录。
  */
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun HostDirectoryBrowserDialog(
     title: String,
@@ -84,63 +89,83 @@ fun HostDirectoryBrowserDialog(
         listing?.entries.orEmpty().filter { showHidden || !it.hidden }
     }
 
-    AlertDialog(
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+
+    ModalBottomSheet(
         onDismissRequest = onDismiss,
+        sheetState = sheetState,
         containerColor = SurfaceWhite,
-        titleContentColor = TextWhite,
-        textContentColor = TextWhite,
-        title = {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                modifier = Modifier.fillMaxWidth(),
-            ) {
-                Icon(
-                    imageVector = Icons.Filled.FolderOpen,
-                    contentDescription = null,
-                    tint = LinkBlue,
-                    modifier = Modifier.size(18.dp),
-                )
-                Spacer(Modifier.width(8.dp))
-                Text(
-                    text = title,
-                    fontSize = 15.5.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    modifier = Modifier.weight(1f),
-                )
-                if (currentPath.isNotBlank()) {
-                    IconButton(
-                        onClick = {
-                            newFolderName = ""
-                            showCreateFolder = !showCreateFolder
-                        },
-                        modifier = Modifier.size(30.dp),
-                    ) {
-                        Icon(
-                            imageVector = Icons.Filled.CreateNewFolder,
-                            contentDescription = "新建文件夹",
-                            tint = LinkBlue,
-                            modifier = Modifier.size(18.dp),
-                        )
-                    }
-                }
+        contentColor = TextWhite,
+        dragHandle = {
+            Box(
+                Modifier
+                    .padding(top = 10.dp, bottom = 6.dp)
+                    .size(width = 38.dp, height = 4.dp)
+                    .clip(RoundedCornerShape(999.dp))
+                    .background(Color(0xFFC9CFD8)),
+            )
+        },
+    ) {
+        // 标题栏
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 18.dp)
+                .padding(bottom = 8.dp),
+        ) {
+            Icon(
+                imageVector = Icons.Filled.FolderOpen,
+                contentDescription = null,
+                tint = LinkBlue,
+                modifier = Modifier.size(18.dp),
+            )
+            Spacer(Modifier.width(8.dp))
+            Text(
+                text = title,
+                fontSize = 15.5.sp,
+                fontWeight = FontWeight.SemiBold,
+                modifier = Modifier.weight(1f),
+            )
+            if (currentPath.isNotBlank()) {
                 IconButton(
-                    onClick = { onBrowsePath(currentPath.ifBlank { null }) },
-                    modifier = Modifier.size(30.dp),
+                    onClick = {
+                        newFolderName = ""
+                        showCreateFolder = !showCreateFolder
+                    },
+                    modifier = Modifier.size(44.dp),
                 ) {
                     Icon(
-                        imageVector = Icons.Filled.Refresh,
-                        contentDescription = "刷新目录",
-                        tint = TextGray,
-                        modifier = Modifier.size(17.dp),
+                        imageVector = Icons.Filled.CreateNewFolder,
+                        contentDescription = "新建文件夹",
+                        tint = LinkBlue,
+                        modifier = Modifier.size(18.dp),
                     )
                 }
             }
-        },
-        text = {
-            Column(
-                verticalArrangement = Arrangement.spacedBy(8.dp),
-                modifier = Modifier.fillMaxWidth(),
+            IconButton(
+                onClick = { onBrowsePath(currentPath.ifBlank { null }) },
+                modifier = Modifier.size(44.dp),
             ) {
+                Icon(
+                    imageVector = Icons.Filled.Refresh,
+                    contentDescription = "刷新目录",
+                    tint = TextGray,
+                    modifier = Modifier.size(17.dp),
+                )
+            }
+        }
+
+        // 内容区（独立滚动，锁死底层穿透）
+        Column(
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+            modifier = Modifier
+                .fillMaxWidth()
+                .weight(1f, fill = false)
+                .heightIn(max = 520.dp)
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 18.dp),
+        ) {
                 // 常用工作区快捷入口（若有）
                 if (recentWorkspaces.isNotEmpty()) {
                     Row(
@@ -403,19 +428,37 @@ fun HostDirectoryBrowserDialog(
                     )
                 }
             }
-        },
-        confirmButton = {
+
+            // 底部动作栏（避让系统手势条，触控热区 ≥44dp）
+        Row(
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+            modifier = Modifier
+                .fillMaxWidth()
+                .navigationBarsPadding()
+                .padding(horizontal = 18.dp, vertical = 12.dp),
+        ) {
+            TextButton(
+                onClick = onDismiss,
+                modifier = Modifier
+                    .weight(1f)
+                    .height(48.dp),
+            ) {
+                Text("取消", color = TextGray, fontSize = 14.sp)
+            }
             TextButton(
                 enabled = currentPath.isNotBlank() && !loading,
                 onClick = { onConfirmPath(currentPath) },
+                modifier = Modifier
+                    .weight(1f)
+                    .height(48.dp),
             ) {
-                Text(confirmLabel, color = if (currentPath.isNotBlank()) LinkBlue else TextGray, fontWeight = FontWeight.SemiBold)
+                Text(
+                    confirmLabel,
+                    color = if (currentPath.isNotBlank() && !loading) LinkBlue else TextGray,
+                    fontWeight = FontWeight.SemiBold,
+                    fontSize = 14.sp,
+                )
             }
-        },
-        dismissButton = {
-            TextButton(onClick = onDismiss) {
-                Text("取消", color = TextGray)
-            }
-        },
-    )
+        }
+    }
 }

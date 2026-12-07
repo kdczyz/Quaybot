@@ -35,6 +35,7 @@ class Android16LiveAdapter(private val context: Context) {
         val chip = when (val c = snap.capsule) {
             is CapsuleView.RunningCount -> "${c.count} 项运行"
             is CapsuleView.SingleActivity -> IslandText.fit(c.label, 14)
+            is CapsuleView.PlanProgress -> "计划 ${c.done}/${c.total}"
             is CapsuleView.DailyOverview -> "今日概览"
             is CapsuleView.DeviceStatus -> IslandText.fit(
                 if (c.online) c.deviceName else "离线·${c.deviceName}", 14
@@ -52,7 +53,7 @@ class Android16LiveAdapter(private val context: Context) {
         )
 
         val builder = NotificationCompat.Builder(context, DshNotificationManager.CHANNEL_ISLAND)
-            .setSmallIcon(R.drawable.ic_stat_dsh)
+            .setSmallIcon(IslandIcons.resolve(context, IslandIcons.iconNameFor(snap)))
             .setContentTitle(title)
             .setContentText(lines.joinToString(" · "))
             .setStyle(NotificationCompat.BigTextStyle().bigText(lines.joinToString("\n")))

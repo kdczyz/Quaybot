@@ -28,6 +28,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -41,10 +42,13 @@ import androidx.compose.material.icons.filled.QrCodeScanner
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
+import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -97,6 +101,7 @@ import kotlin.coroutines.resume
  * - 识别成功只回调一次，随后立即关闭弹窗并解绑相机；
  * - 弹窗销毁时 clearAnalyzer + unbindAll，analyzer 里每个 ImageProxy 都 close。
  */
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun QrScannerDialog(
     onResult: (String) -> Unit,
@@ -216,52 +221,61 @@ fun QrScannerDialog(
         }
     }
 
-    Dialog(
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+
+    ModalBottomSheet(
         onDismissRequest = onDismiss,
-        properties = DialogProperties(usePlatformDefaultWidth = false),
+        sheetState = sheetState,
+        containerColor = SurfaceWhite,
+        contentColor = TextWhite,
+        dragHandle = {
+            Box(
+                Modifier
+                    .padding(top = 10.dp, bottom = 6.dp)
+                    .size(width = 38.dp, height = 4.dp)
+                    .clip(RoundedCornerShape(999.dp))
+                    .background(Color(0xFFC9CFD8)),
+            )
+        },
     ) {
-        Surface(
-            shape = RoundedCornerShape(24.dp),
-            color = SurfaceWhite,
-            border = BorderStroke(1.dp, BorderLight.copy(alpha = 0.85f)),
-            tonalElevation = 8.dp,
-            modifier = Modifier
+        Column(
+            Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 16.dp, vertical = 20.dp)
-                .widthIn(max = 520.dp),
+                .navigationBarsPadding()
+                .padding(horizontal = 20.dp)
+                .padding(bottom = 20.dp),
         ) {
-            Column(Modifier.padding(horizontal = 20.dp, vertical = 18.dp)) {
-                Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
-                    Column(Modifier.weight(1f)) {
-                        Text("扫码填入", fontSize = 20.sp, fontWeight = FontWeight.Bold, color = TextWhite)
-                        Spacer(Modifier.height(2.dp))
-                        Text(
-                            "对准二维码自动识别，或从相册导入图片",
-                            fontSize = 12.5.sp,
-                            color = TextGray,
+            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+                Column(Modifier.weight(1f)) {
+                    Text("扫码填入", fontSize = 20.sp, fontWeight = FontWeight.Bold, color = TextWhite)
+                    Spacer(Modifier.height(2.dp))
+                    Text(
+                        "对准二维码自动识别，或从相册导入图片",
+                        fontSize = 12.5.sp,
+                        color = TextGray,
+                    )
+                }
+                Surface(
+                    shape = CircleShape,
+                    color = ChipBg,
+                    border = BorderStroke(1.dp, BorderLight),
+                    modifier = Modifier
+                        .size(44.dp)
+                        .clip(CircleShape)
+                        .clickable(onClick = onDismiss),
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        Icon(
+                            Icons.Filled.Close,
+                            contentDescription = "关闭扫码",
+                            tint = TextGray,
+                            modifier = Modifier.size(18.dp),
                         )
                     }
-                    Surface(
-                        shape = CircleShape,
-                        color = ChipBg,
-                        border = BorderStroke(1.dp, BorderLight),
-                        modifier = Modifier
-                            .size(34.dp)
-                            .clip(CircleShape)
-                            .clickable(onClick = onDismiss),
-                    ) {
-                        Box(contentAlignment = Alignment.Center) {
-                            Icon(
-                                Icons.Filled.Close,
-                                contentDescription = "关闭扫码",
-                                tint = TextGray,
-                                modifier = Modifier.size(18.dp),
-                            )
-                        }
-                    }
                 }
+            }
 
-                Spacer(Modifier.height(14.dp))
+            Spacer(Modifier.height(14.dp))
 
                 Box(
                     modifier = Modifier
@@ -373,7 +387,6 @@ fun QrScannerDialog(
                     }
                 }
             }
-        }
     }
 }
 

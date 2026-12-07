@@ -38,7 +38,7 @@ class NotificationFallback(private val context: Context) {
 
         val lines = spec.lines.ifEmpty { listOf(spec.title, spec.text).filter { it.isNotBlank() } }
         val builder = NotificationCompat.Builder(context, DshNotificationManager.CHANNEL_ISLAND)
-            .setSmallIcon(R.drawable.ic_stat_dsh)
+            .setSmallIcon(IslandIcons.resolve(context, spec.iconName))
             .setContentTitle(spec.title)
             .setContentText(spec.text)
             .setStyle(NotificationCompat.BigTextStyle().bigText(lines.joinToString("\n")))
@@ -105,6 +105,10 @@ class NotificationFallback(private val context: Context) {
                 is CapsuleView.SingleActivity -> {
                     title = c.label
                     text = c.detail.ifBlank { IslandText.durationText(c.sinceMs, System.currentTimeMillis()) }
+                }
+                is CapsuleView.PlanProgress -> {
+                    title = "任务计划 ${c.done}/${c.total}"
+                    text = "已完成 ${c.done} 项 · 共 ${c.total} 项"
                 }
                 is CapsuleView.DailyOverview -> {
                     title = "今日工作 ${c.workTimeText}"

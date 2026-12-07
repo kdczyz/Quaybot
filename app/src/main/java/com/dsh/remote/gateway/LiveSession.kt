@@ -5348,8 +5348,10 @@ class LiveSession(
     }
 
     /** Fork 后按桌面客户端语义给子会话递增标题（避开已被占用的标题）。 */
-    suspend fun forkSession(sid: String): ActionResult = rpcAction {
-        val v = rpc.call("session/fork", sessionRequest(sid))
+    suspend fun forkSession(sid: String, atSeq: Int? = null): ActionResult = rpcAction {
+        val v = rpc.call("session/fork", sessionRequest(sid) {
+            if (atSeq != null && atSeq >= 0) put("atSeq", atSeq)
+        })
         val child = v.str("sessionId")?.takeIf { it.isNotBlank() }
             ?: return@rpcAction ActionResult.Fail("session/fork", "Host 未返回新会话 id")
         val rows = runCatching { listSessions() }.getOrDefault(emptyList())
@@ -6045,7 +6047,10 @@ class LiveSession(
                 val b64 = ssh.runHostScript(script, timeoutMs = 45_000).getOrThrow()
                 val clean = b64.replace(Regex("[^A-Za-z0-9+/=]"), "")
                 if (clean.isEmpty()) throw rpcRes.exceptionOrNull()!!
-                return@runCatching android.util.Base64.decode(clean, android.util.Base64.DEFAULT)
+                val decoded = android.util.Base64.decode(clean, android.util.Base64.DEFAULT)
+                // SSH base64 兜底是一次拿全量，无法报中间进度；收尾补一帧让卡片收敛到 100%
+                onProgress?.invoke(decoded.size.toLong(), decoded.size.toLong())
+                return@runCatching decoded
             }
             throw rpcRes.exceptionOrNull()!!
         }

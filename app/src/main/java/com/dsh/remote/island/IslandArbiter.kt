@@ -179,7 +179,13 @@ object IslandArbiter {
         }
 
         // 3. 胶囊内容
+        // 有任务计划时优先显示"计划完成进度"，不再显示运行状态（用户要求）。
+        val planDone = input.plan.count { it.isDone }
+        val planTotal = input.plan.size
+        val earliestStart = running.minByOrNull { it.sinceMs }?.sinceMs ?: input.now
+        // 受理时进入胶囊的 tool 图标：计划态也跟随当前工具调用实时变化
         val capsule = when {
+            planTotal > 0 -> CapsuleView.PlanProgress(planDone, planTotal, earliestStart)
             running.size >= 2 -> {
                 val earliest = running.minByOrNull { it.sinceMs }?.sinceMs ?: input.now
                 CapsuleView.RunningCount(running.size, earliest)
@@ -237,7 +243,9 @@ object IslandArbiter {
         // 5. 冷却：无待办时轨迹/计数静默；退后台的今日概览也尊重冷却（用户划掉后 5 分钟不打扰）
         if (cooldownActive && !hasPending) return idle(caps)
 
-        val snap = IslandSnapshot(capsule, panel, input.now, "", caps)
+        // 图标跟随当前工具：即使胶囊显示计划进度，左侧图标仍取最新一步工具调用。
+        val iconKind = input.activity?.kind
+        val snap = IslandSnapshot(capsule, panel, input.now, "", caps, activityKind = iconKind)
         return snap.copy(fingerprint = IslandText.fingerprint(snap))
     }
 

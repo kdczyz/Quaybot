@@ -387,6 +387,18 @@ class ChatTranscript(private val showSynthetic: Boolean = false) {
             cachedLastTurnStartSeq >= 0 && cachedLastTurnEndSeq < cachedLastTurnStartSeq
         }
 
+    /**
+     * 最后一个「已完成回合」的分叉边界 seq（对齐服务端 `latestCompletedPrefixBoundary`）。
+     * 运行中会话没有新的完成回合时，用这个边界作为 session/fork 的 atSeq，
+     * 否则服务端会因"no completed turn to fork from"返回 session/fork-unavailable。
+     * 返回 -1 表示日志里还没有任何 turn/end（从未完成过回合，无法分叉）。
+     */
+    val lastCompletedTurnBoundary: Int
+        get() = synchronized(stateLock) {
+            ensureTurnBoundsLocked()
+            cachedLastTurnEndSeq
+        }
+
     /** 当前运行中 Turn 的开始时间戳（ms），供实时“深度求索中，用时 Xs”计时器使用。 */
     val activeTurnStartTime: Long?
         get() = synchronized(stateLock) {

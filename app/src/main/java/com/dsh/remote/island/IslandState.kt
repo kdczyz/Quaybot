@@ -44,6 +44,13 @@ sealed interface CapsuleView {
         val sinceMs: Long,
     ) : CapsuleView
 
+    /** 有任务计划时：胶囊显示计划完成进度（如 4/6），替代运行状态。 */
+    data class PlanProgress(
+        val done: Int,
+        val total: Int,
+        val sinceMs: Long,
+    ) : CapsuleView
+
     /** 无运行会话但需常驻展示今日概览（退后台空闲态也上岛）。 */
     data class DailyOverview(
         val workTimeText: String,
@@ -130,6 +137,8 @@ data class IslandSnapshot(
     /** 文本 + 图标 + 计时锚点的哈希；相同则不重复 notify。 */
     val fingerprint: String,
     val capabilities: IslandCapabilities,
+    /** 当前最新工具活动，用于灵动岛左侧小图标实时切换。 */
+    val activityKind: ActivityKind? = null,
 )
 
 data class IslandCapabilities(

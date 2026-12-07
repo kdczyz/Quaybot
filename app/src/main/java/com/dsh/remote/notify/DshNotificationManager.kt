@@ -497,13 +497,18 @@ object DshNotificationManager {
         }
     }
 
-    /** 通知栏实时进度；[received]/[total] 中 total 未知时显示不确定进度条。 */
+    /**
+     * 通知栏实时进度；[received]/[total] 中 total 未知时显示不确定进度条。
+     * [speedBps]/[etaSeconds] 为实时速度与剩余秒数，未知传 null（不显示这两段）。
+     */
     fun postDownloadProgress(
         context: Context,
         key: String,
         fileName: String,
         received: Long,
         total: Long,
+        speedBps: Long? = null,
+        etaSeconds: Long? = null,
     ): Boolean {
         ensureChannels(context)
         if (!loadPrefs(context).enabled) return false
@@ -511,11 +516,18 @@ object DshNotificationManager {
         if (!prefs.notifyProgress) return false
         if (!hasNotificationPermission(context)) return false
 
+        // 总长未知时用渐近估算，保证通知栏也有可见百分比，而不是一直「下载中…」
         val pct = com.dsh.remote.download.DownloadFormat.percent(received, total)
-        val body = if (pct != null) {
-            "$pct% · ${com.dsh.remote.download.DownloadFormat.sizeProgressText(received, total)}"
-        } else {
-            "已下载 ${com.dsh.remote.download.DownloadFormat.formatBytes(received)}"
+            ?: com.dsh.remote.download.UnknownTotalProgress.estimatePercent(received)
+        val body = buildString {
+            append("$pct% · ")
+            append(com.dsh.remote.download.DownloadFormat.sizeProgressText(received, total))
+            val speed = com.dsh.remote.download.DownloadFormat.speedText(speedBps)
+            if (speed.isNotBlank()) append(" · $speed")
+            if (total > 0L) {
+                val eta = com.dsh.remote.download.DownloadFormat.etaText(etaSeconds)
+                if (eta.isNotBlank()) append(" · 剩余 $eta")
+            }
         }
         val launchIntent = Intent(context, MainActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
@@ -531,8 +543,9 @@ object DshNotificationManager {
             .setColor(0xFF2563EB.toInt())
             .setContentTitle("正在下载 ${fileName.take(40)}")
             .setContentText(body)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(body))
             .setSubText("产物下载")
-            .setProgress(100, pct ?: 0, pct == null)
+            .setProgress(100, pct, false)
             .setOngoing(true)
             .setOnlyAlertOnce(true)
             .setSilent(true)

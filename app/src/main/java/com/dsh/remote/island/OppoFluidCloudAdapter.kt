@@ -61,6 +61,10 @@ class OppoFluidCloudAdapter(private val context: Context) {
                 put("capsule.main", c.label)
                 put("capsule.sub", c.detail.ifBlank { IslandText.durationText(c.sinceMs, now) })
             }
+            is CapsuleView.PlanProgress -> {
+                put("capsule.main", "任务计划 ${c.done}/${c.total}")
+                put("capsule.sub", "已完成 ${c.done} 项 · 共 ${c.total} 项")
+            }
             is CapsuleView.DailyOverview -> {
                 put("capsule.main", "今日工作 ${c.workTimeText}")
                 put("capsule.sub", "消耗 ${c.tokensText}")

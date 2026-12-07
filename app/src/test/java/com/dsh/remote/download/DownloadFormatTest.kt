@@ -101,6 +101,69 @@ class DownloadFormatTest {
     }
 
     @Test
+    fun `speedText 按字节速率输出可读文案`() {
+        assertEquals("", DownloadFormat.speedText(null))
+        assertEquals("", DownloadFormat.speedText(0L))
+        assertEquals("512 B/s", DownloadFormat.speedText(512L))
+        assertEquals("1.5 MB/s", DownloadFormat.speedText(1024L * 1024L * 3 / 2))
+    }
+
+    @Test
+    fun `etaText 按时长输出中文倒计时`() {
+        assertEquals("", DownloadFormat.etaText(null))
+        assertEquals("", DownloadFormat.etaText(-1L))
+        assertEquals("不足 1 秒", DownloadFormat.etaText(0L))
+        assertEquals("45 秒", DownloadFormat.etaText(45L))
+        assertEquals("3 分 20 秒", DownloadFormat.etaText(200L))
+        assertEquals("5 分", DownloadFormat.etaText(300L))
+        assertEquals("1 小时 5 分", DownloadFormat.etaText(3900L))
+        assertEquals("2 小时", DownloadFormat.etaText(7200L))
+    }
+
+    @Test
+    fun `DownloadRateEstimator 用滑动窗口算速度并推算剩余时间`() {
+        val est = DownloadRateEstimator(windowMs = 2_000L, minWindowMs = 400L)
+        // 首个样本窗口不足，速度未知
+        assertEquals(null to null, est.onProgress(0L, 1_000L, 0L))
+        // 1 秒内收 500B → 约 500B/s；剩余 500B → 约 1 秒
+        val (speed, eta) = est.onProgress(500L, 1_000L, 1_000L)
+        assertTrue(speed != null && speed in 480L..520L)
+        assertEquals(1L, eta!!)
+    }
+
+    @Test
+    fun `progressDetailText 拼百分比 大小 速度与剩余时间`() {
+        val running = DownloadTaskState(
+            key = "artifact:x", fileName = "a.bin",
+            bytesReceived = 50L, bytesTotal = 100L,
+            speedBps = 1024L, etaSeconds = 12L,
+        )
+        assertEquals("50% · 50 B / 100 B · 1.0 KB/s · 剩余 12 秒", running.progressDetailText)
+        // 总长未知也显示估算百分比，但不显示 ETA（无法准确推算）
+        val unknown = running.copy(bytesTotal = 0L, speedBps = 1024L, etaSeconds = null)
+        assertEquals("0% · 50 B · 1.0 KB/s", unknown.progressDetailText)
+        // 完成态固定 100%
+        val saved = SavedDownload("下载/a.bin", "content://x", "a.bin", "application/octet-stream", 100L)
+        val done = running.copy(
+            phase = DownloadPhase.DONE, saved = saved,
+            bytesReceived = 100L, bytesTotal = 100L,
+        )
+        assertEquals("100% · 100 B / 100 B · 1.0 KB/s · 剩余 12 秒", done.progressDetailText)
+    }
+
+    @Test
+    fun `UnknownTotalProgress 单调增长且趋近但不到 100`() {
+        assertEquals(0, UnknownTotalProgress.estimatePercent(0L))
+        val p1 = UnknownTotalProgress.estimatePercent(256L * 1024L)
+        val p2 = UnknownTotalProgress.estimatePercent(1024L * 1024L)
+        val p3 = UnknownTotalProgress.estimatePercent(10L * 1024L * 1024L)
+        assertTrue("p1=$p1 p2=$p2", p1 < p2)
+        assertTrue("p2=$p2 p3=$p3", p2 < p3)
+        assertTrue("p3=$p3", p3 in 90..99)
+        assertEquals(50, UnknownTotalProgress.estimatePercent(1024L * 1024L))
+    }
+
+    @Test
     fun `下载任务键保持稳定`() {
         assertEquals("artifact:abc", artifactDownloadKey(" abc "))
         assertEquals("presented:/tmp/报告.pdf", presentedDownloadKey("/tmp/报告.pdf"))

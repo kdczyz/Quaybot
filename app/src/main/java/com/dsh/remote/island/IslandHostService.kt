@@ -10,7 +10,6 @@ import android.os.Build
 import android.os.IBinder
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
-import com.dsh.remote.R
 import com.dsh.remote.notify.DshNotificationManager
 import com.dsh.remote.ui.MainActivity
 
@@ -111,7 +110,7 @@ class IslandHostService : Service() {
             )
             val lines = spec.lines.ifEmpty { listOf(spec.title, spec.text).filter { it.isNotBlank() } }
             val builder = NotificationCompat.Builder(context, DshNotificationManager.CHANNEL_ISLAND)
-                .setSmallIcon(R.drawable.ic_stat_dsh)
+                .setSmallIcon(IslandIcons.resolve(context, spec.iconName))
                 .setContentTitle(spec.title)
                 .setContentText(spec.text)
                 .setStyle(NotificationCompat.BigTextStyle().bigText(lines.joinToString("\n")))

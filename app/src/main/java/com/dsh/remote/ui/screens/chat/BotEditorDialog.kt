@@ -18,6 +18,8 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -32,14 +34,16 @@ import androidx.compose.material.icons.filled.DeleteForever
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Face
 import androidx.compose.material.icons.filled.Stop
-import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
+import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -64,7 +68,7 @@ internal fun parseBotColor(hex: String, fallback: Color = Color(0xFF4D6BFE)): Co
     return Color((0xFF000000L or parsed).toInt())
 }
 
-@OptIn(ExperimentalLayoutApi::class)
+@OptIn(ExperimentalLayoutApi::class, ExperimentalMaterial3Api::class)
 @Composable
 internal fun BotEditorDialog(
     initialBot: BotModeModels.BotInfo? = null,
@@ -134,33 +138,51 @@ internal fun BotEditorDialog(
 
     val canSubmit = name.trim().isNotEmpty() && (!useCustomModel || (provider.isNotBlank() && modelId.isNotBlank()))
 
-    AlertDialog(
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+
+    ModalBottomSheet(
         onDismissRequest = onDismiss,
+        sheetState = sheetState,
         containerColor = SurfaceWhite,
-        titleContentColor = TextWhite,
-        textContentColor = TextWhite,
-        title = {
-            Text(
-                text = if (isEdit) "编辑 BOT" else "新建 BOT",
-                color = TextWhite,
-                fontSize = 16.sp,
-                fontWeight = FontWeight.SemiBold,
+        contentColor = TextWhite,
+        dragHandle = {
+            Box(
+                Modifier
+                    .padding(top = 10.dp, bottom = 6.dp)
+                    .size(width = 38.dp, height = 4.dp)
+                    .clip(RoundedCornerShape(999.dp))
+                    .background(Color(0xFFC9CFD8)),
             )
         },
-        text = {
-            Column(
-                verticalArrangement = Arrangement.spacedBy(10.dp),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .heightIn(max = 460.dp)
-                    .verticalScroll(rememberScrollState()),
-            ) {
-                Text(
-                    text = "每个 BOT 拥有独立工作目录、SOUL/MEMORY 人格记忆、永久私聊会话和专属虚拟屏幕。",
-                    fontSize = 12.sp,
-                    color = TextGray,
-                    lineHeight = 17.sp,
-                )
+    ) {
+        // 标题栏
+        Text(
+            text = if (isEdit) "编辑 BOT" else "新建 BOT",
+            color = TextWhite,
+            fontSize = 16.sp,
+            fontWeight = FontWeight.SemiBold,
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 20.dp)
+                .padding(bottom = 8.dp),
+        )
+
+        // 内容区（独立滚动，锁死底层穿透）
+        Column(
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+            modifier = Modifier
+                .fillMaxWidth()
+                .weight(1f, fill = false)
+                .heightIn(max = 520.dp)
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 20.dp),
+        ) {
+            Text(
+                text = "每个 BOT 拥有独立工作目录、SOUL/MEMORY 人格记忆、永久私聊会话和专属虚拟屏幕。",
+                fontSize = 12.sp,
+                color = TextGray,
+                lineHeight = 17.sp,
+            )
                 OutlinedTextField(
                     value = name,
                     onValueChange = { name = it },
@@ -502,8 +524,24 @@ internal fun BotEditorDialog(
                     }
                 }
             }
-        },
-        confirmButton = {
+
+            // 底部动作栏（避让系统手势条与软键盘，触控热区 ≥48dp）
+        Row(
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+            modifier = Modifier
+                .fillMaxWidth()
+                .imePadding()
+                .navigationBarsPadding()
+                .padding(horizontal = 20.dp, vertical = 12.dp),
+        ) {
+            TextButton(
+                onClick = onDismiss,
+                modifier = Modifier
+                    .weight(1f)
+                    .height(48.dp),
+            ) {
+                Text("取消", color = TextGray, fontSize = 14.sp)
+            }
             TextButton(
                 enabled = canSubmit,
                 onClick = {
@@ -526,16 +564,19 @@ internal fun BotEditorDialog(
                         ),
                     )
                 },
+                modifier = Modifier
+                    .weight(2f)
+                    .height(48.dp),
             ) {
-                Text(if (isEdit) "保存" else "创建 BOT", color = if (canSubmit) LinkBlue else TextGray, fontWeight = FontWeight.SemiBold)
+                Text(
+                    if (isEdit) "保存" else "创建 BOT",
+                    color = if (canSubmit) LinkBlue else TextGray,
+                    fontWeight = FontWeight.SemiBold,
+                    fontSize = 14.sp,
+                )
             }
-        },
-        dismissButton = {
-            TextButton(onClick = onDismiss) {
-                Text("取消", color = TextGray)
-            }
-        },
-    )
+        }
+    }
 
     if (showAvatarCustomizer) {
         BotAvatarCustomizerDialog(
@@ -555,6 +596,7 @@ internal fun BotEditorDialog(
     }
 }
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun BotActionCardDialog(
     bot: BotModeModels.BotInfo,
@@ -572,15 +614,30 @@ internal fun BotActionCardDialog(
     // 聊天内容的归档/删除 confirmation，独立于「删除 BOT」。
     var chatAction by remember { mutableStateOf<String?>(null) } // "archive" | "delete"
 
-    Dialog(onDismissRequest = onDismiss) {
-        Surface(
-            shape = RoundedCornerShape(18.dp),
-            color = SurfaceWhite,
-            border = BorderStroke(1.dp, BorderLight.copy(alpha = 0.7f)),
-            modifier = Modifier.fillMaxWidth(),
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = sheetState,
+        containerColor = SurfaceWhite,
+        contentColor = TextWhite,
+        dragHandle = {
+            Box(
+                Modifier
+                    .padding(top = 10.dp, bottom = 6.dp)
+                    .size(width = 38.dp, height = 4.dp)
+                    .clip(RoundedCornerShape(999.dp))
+                    .background(Color(0xFFC9CFD8)),
+            )
+        },
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .navigationBarsPadding()
+                .padding(horizontal = 18.dp)
+                .padding(bottom = 20.dp),
         ) {
-            Column(modifier = Modifier.padding(14.dp)) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
                     Box(
                         contentAlignment = Alignment.Center,
                         modifier = Modifier.size(36.dp),
@@ -737,6 +794,5 @@ internal fun BotActionCardDialog(
                     )
                 }
             }
-        }
     }
 }

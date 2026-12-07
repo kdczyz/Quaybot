@@ -21,6 +21,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -1560,6 +1561,8 @@ private fun DshElapsedTimerTail(startTime: Long?, light: Boolean) {
         verticalAlignment = Alignment.CenterVertically,
         modifier = Modifier
             .fillMaxWidth()
+            // 耗时显示整体上移 5dp：用 offset（支持负值）而非 padding（负值会抛异常崩溃）。
+            .offset(y = (-5).dp)
             .padding(top = 2.dp, end = 2.dp),
     ) {
         ShimmerSweepText(

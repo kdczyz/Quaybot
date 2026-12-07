@@ -19,6 +19,7 @@ import com.dsh.remote.download.DownloadHistoryStore
 import com.dsh.remote.download.DownloadPhase
 import com.dsh.remote.download.DownloadPreferences
 import com.dsh.remote.download.DownloadPrefsStore
+import com.dsh.remote.download.DownloadRateEstimator
 import com.dsh.remote.download.DownloadTaskState
 import com.dsh.remote.download.BUNDLE_DOWNLOAD_KEY
 import com.dsh.remote.download.artifactDownloadKey
@@ -1154,6 +1155,58 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
                 endPendingAction(token)
             }
         }
+    }
+
+    /**
+     * 「新建分叉分支会话并发送」：从当前会话 fork 出子会话，切到子会话后再把文本发出。
+     * 同步返回是否受理（activeLive 存在即 true），真正的 fork / 切会话 / 发送在协程里完成。
+     */
+    fun sendForkAndSend(
+        rawText: String,
+        onPickFile: () -> Unit,
+        onOpenModel: () -> Unit,
+        onOpenPermission: () -> Unit,
+        onOpenFeedback: () -> Unit,
+    ): Boolean {
+        val source = activeLive ?: return false
+        val sid = source.sessionId
+        // 运行中会话没有新的完成回合，fork 会因 "no completed turn to fork from" 失败；
+        // 带上最后一个已完成回合的边界作为 atSeq，从上一个完成点分叉。
+        val boundary = source.transcript.lastCompletedTurnBoundary.takeIf { it >= 0 }
+        viewModelScope.launch(kotlinx.coroutines.Dispatchers.IO) {
+            try {
+                val result = source.forkSession(sid, atSeq = boundary)
+                val childId = (result as? LiveSession.ActionResult.Ok)?.value?.takeIf { it.isNotBlank() }
+                if (childId == null) {
+                    val detail = if (result is LiveSession.ActionResult.Fail) {
+                        val code = result.code
+                        if (code.contains("fork-unavailable", ignoreCase = true) ||
+                            result.message.contains("completed turn", ignoreCase = true)
+                        ) "当前会话还没有已完成的回合，无法分叉。请稍等本轮结束后再试。" else result.text
+                    } else "分叉会话失败：未获得新会话 id"
+                    showNotice(detail)
+                    return@launch
+                }
+                val opened = source.openSession(childId, onLocalReady = { })
+                if (!opened) {
+                    showNotice("切换到分支会话失败")
+                    return@launch
+                }
+                sendComposerInput(
+                    rawText = rawText,
+                    onPickFile = onPickFile,
+                    onOpenModel = onOpenModel,
+                    onOpenPermission = onOpenPermission,
+                    onOpenFeedback = onOpenFeedback,
+                    modeOverride = null,
+                )
+            } catch (e: Exception) {
+                withContext(kotlinx.coroutines.Dispatchers.Main) {
+                    showNotice("分叉发送失败：${e.message ?: e.javaClass.simpleName}")
+                }
+            }
+        }
+        return true
     }
 
     fun openInApp(cwd: String, app: LiveSession.OpenApp) {
@@ -5853,6 +5906,8 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
         key: String,
         fileName: String,
         busyId: String? = null,
+        /** 下载前已知的真实总长（来自产物元数据）；HTTP 未给 Content-Length 时用它算百分比。 */
+        expectedTotal: Long = 0L,
         fetch: suspend (onProgress: suspend (Long, Long) -> Unit) -> Result<BotModeModels.DownloadedArtifact>,
     ) {
         if (downloadTasks[key]?.isRunning == true) return
@@ -5861,13 +5916,20 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
         botArtifactBusyId = busyId
         // 新任务只覆盖同 key 的旧状态；其它完成记录继续保留并持久化。
         // 旧逻辑每下载一个文件就只留最近 6 条完成态，会让仍在本地的文件重新显示成未下载。
-        downloadTasks = downloadTasks + (key to DownloadTaskState(key = key, fileName = safeName))
-        DshNotificationManager.postDownloadProgress(app, key, safeName, 0L, 0L)
+        downloadTasks = downloadTasks + (
+            key to DownloadTaskState(key = key, fileName = safeName, bytesTotal = expectedTotal)
+            )
+        DshNotificationManager.postDownloadProgress(app, key, safeName, 0L, expectedTotal)
 
         viewModelScope.launch(Dispatchers.IO) {
             var lastNotifyAt = 0L
             var lastPercent = -2
-            val result = fetch { received, total ->
+            val rateEstimator = DownloadRateEstimator()
+            val result = fetch { received, rawTotal ->
+                // HTTP 没给 Content-Length（chunked/兜底路径）时用元数据总长兜底，保证百分比可见
+                val total = rawTotal.takeIf { it > 0L } ?: expectedTotal
+                val now = System.currentTimeMillis()
+                val (speedBps, etaSeconds) = rateEstimator.onProgress(received, total, now)
                 withContext(Dispatchers.Main.immediate) {
                     val cur = downloadTasks[key] ?: return@withContext
                     if (cur.phase != DownloadPhase.RUNNING) return@withContext
@@ -5875,17 +5937,20 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
                         key to cur.copy(
                             bytesReceived = received,
                             bytesTotal = total,
+                            speedBps = speedBps,
+                            etaSeconds = etaSeconds,
                             phase = DownloadPhase.RUNNING,
                         )
                         )
                 }
-                val now = System.currentTimeMillis()
                 val percent = DownloadFormat.percent(received, total) ?: -1
                 // 未知总长时按时间窗刷新，已知百分比时只在百分比变化时刷新，兼顾流畅与省电
                 if (now - lastNotifyAt >= 400L && (percent != lastPercent || percent < 0)) {
                     lastNotifyAt = now
                     lastPercent = percent
-                    DshNotificationManager.postDownloadProgress(app, key, safeName, received, total)
+                    DshNotificationManager.postDownloadProgress(
+                        app, key, safeName, received, total, speedBps, etaSeconds,
+                    )
                 }
             }
 
@@ -5964,6 +6029,7 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
             key = key,
             fileName = artifact.effectiveFilename.ifBlank { "artifact-${artifact.id}" },
             busyId = artifact.id,
+            expectedTotal = artifact.sizeBytes,
         ) { onProgress ->
             client.downloadArtifact(
                 artifactId = artifact.id,
@@ -6146,7 +6212,6 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
                 }
             }
         }
-        onProgress?.invoke(0L, 0L)
         live.downloadDeliverableBytes(path)
     }
 
