@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources xmlns:tools="http://schemas.android.com/tools"
+    tools:keep="
+        @drawable/ic_stat_dsh,
+        @drawable/ic_stat_thinking,
+        @drawable/ic_stat_file,
+        @drawable/ic_stat_search,
+        @drawable/ic_stat_edit,
+        @drawable/ic_stat_terminal,
+        @drawable/ic_stat_code,
+        @drawable/ic_stat_web,
+        @drawable/ic_stat_subagent,
+        @drawable/ic_stat_plan,
+        @drawable/ic_stat_plan_progress,
+        @drawable/ic_stat_question,
+        @drawable/ic_stat_tool
+    " />

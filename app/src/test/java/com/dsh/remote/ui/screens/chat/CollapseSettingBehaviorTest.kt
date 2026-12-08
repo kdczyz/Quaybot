@@ -68,8 +68,8 @@ class CollapseSettingBehaviorTest {
         // 总开关=仅最终回答 + next-input：最新一轮保持展开，直到下一轮消息进来
         assertTrue(expanded("standard", "final", "next-input", closed = true, latest = true, running = false))
         assertEquals(false, expanded("standard", "final", "next-input", closed = true, latest = false, running = false))
-        // 完全展开档永远展开
-        assertTrue(expanded("verbose", "final", "completion", closed = true, latest = false, running = false))
+        // 已下线的「完全展开」读入归到详细：不再恒展开，历史轮次照样收起
+        assertEquals(false, expanded("verbose", "final", "completion", closed = true, latest = false, running = false))
         // 全部回复不改变流程时机：运行中展开，next-input 下最新轮结束后仍保持展开
         assertTrue(expanded("standard", "all", "completion", closed = false, latest = true, running = true))
         assertTrue(expanded("standard", "all", "next-input", closed = true, latest = true, running = false))
@@ -90,7 +90,7 @@ class CollapseSettingBehaviorTest {
     fun `completion mode clears manual expansion only when collapse is enabled`() {
         fun fn(folded: String, timing: String, closed: Boolean, latest: Boolean, running: Boolean) =
             DshChatModel.TranscriptViewMode.shouldClearManualExpansionOnClose(
-                folded, timing, closed, latest, running, view = "standard",
+                folded, timing, closed, latest, running,
             )
         // 回答已结束（running=false）才清
         assertTrue(fn("final", "completion", true, true, false))
@@ -119,8 +119,7 @@ class CollapseSettingBehaviorTest {
     }
 
     @Test
-    fun `detailed history folds while verbose remains expanded`() {
-        assertEquals(false, DshChatModel.TranscriptViewMode.alwaysOpen("detailed"))
+    fun `detailed history folds and only the expanded group shows steps`() {
         assertTrue(
             DshChatModel.TranscriptViewMode.collapsesToSummary(
                 view = "detailed", foldedReplies = "all", collapseTiming = "completion",
@@ -130,8 +129,8 @@ class CollapseSettingBehaviorTest {
         assertEquals(
             false,
             DshChatModel.TranscriptViewMode.collapsesToSummary(
-                view = "verbose", foldedReplies = "final", collapseTiming = "completion",
-                groupClosed = true, isLatestTurn = false, running = false, expanded = false,
+                view = "detailed", foldedReplies = "final", collapseTiming = "completion",
+                groupClosed = true, isLatestTurn = false, running = false, expanded = true,
             ),
         )
     }

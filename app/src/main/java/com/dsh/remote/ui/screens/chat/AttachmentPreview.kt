@@ -2,48 +2,81 @@ package com.dsh.remote.ui.screens.chat
 
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.widget.Toast
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.detectTransformGestures
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.asPaddingValues
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Download
+import androidx.compose.material.icons.filled.MoreHoriz
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
-import com.dsh.remote.gateway.ChatTranscript
+import androidx.compose.ui.window.DialogWindowProvider
+import androidx.core.view.WindowCompat
+import com.dsh.remote.download.DownloadPrefsStore
+import com.dsh.remote.download.LocalDownloadStore
 import com.dsh.remote.gateway.MessageAttachment
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 /**
@@ -216,61 +249,269 @@ internal fun AttachmentImageThumb(
     }
 }
 
-/** 图片全屏预览：黑底、等比铺满、右上角关闭。 */
+/**
+ * 图片全屏预览（展开态）：对齐参考稿的展开样式。
+ *
+ * 1. 顶部两个气泡位置固定：左上角关闭气泡，右上角下载气泡（下载 + 「···」更多）；
+ * 2. 中间白底圆角卡片铺图，双指缩放 / 拖动 / 双击复位，缩放和位移都裁在卡片内，
+ *    所以图片怎么动都推不到顶部气泡，两个气泡的坐标恒定；
+ * 3. 点幕布空白关闭；字节还没解码完时给加载指示，不留黑屏。
+ */
 @Composable
 private fun ImagePreviewOverlay(payload: AttachmentPreviewPayload, onDismiss: () -> Unit) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     val bmp by produceState<Bitmap?>(null, payload.imageBytes) {
         value = payload.imageBytes?.let { withContext(Dispatchers.Default) { AttachmentBitmapCache.decode(it, 2048) } }
     }
+    var scale by remember { mutableFloatStateOf(1f) }
+    var pan by remember { mutableStateOf(Offset.Zero) }
+    var saving by remember { mutableStateOf(false) }
+    var moreOpen by remember { mutableStateOf(false) }
+    val insets = WindowInsets.safeDrawing.asPaddingValues()
+    val topInset = insets.calculateTopPadding()
+
+    val light = MaterialTheme.colorScheme.surface.luminance() > 0.5f
+    val backdrop = if (light) Color(0xFFEFF1F4) else Color(0xFF0B0C10)
+    val cardBg = if (light) Color.White else Color(0xFF15171D)
+    val pillBg = if (light) Color.White else Color(0xFF20232B)
+    val pillBorder = if (light) Color(0xFFE2E5EC) else Color.White.copy(alpha = 0.14f)
+    val pillTint = if (light) Color(0xFF16181D) else Color(0xFFECEEF4)
+    val pillShadow = if (light) 9.dp else 0.dp
+
+    fun save(toAlbum: Boolean) {
+        if (saving) return
+        val bytes = payload.imageBytes
+        if (bytes == null) {
+            Toast.makeText(context, "图片还没准备好，稍后再试", Toast.LENGTH_SHORT).show()
+            return
+        }
+        scope.launch {
+            saving = true
+            // 「保存到相册」不依赖设置里的默认开关，显式把图片落进 Pictures/DSH。
+            val prefs = DownloadPrefsStore.load(context).copy(galleryForImages = toAlbum)
+            val result = LocalDownloadStore.save(
+                context = context,
+                fileName = payload.name.ifBlank { "图片" },
+                bytes = bytes,
+                asPhoto = toAlbum,
+                prefs = prefs,
+                mimeHint = payload.mediaType,
+            )
+            saving = false
+            result.onSuccess { saved ->
+                Toast.makeText(context, "已保存到 ${saved.location}", Toast.LENGTH_SHORT).show()
+            }.onFailure { err ->
+                Toast.makeText(context, err.message ?: "保存失败", Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
+
     Dialog(
         onDismissRequest = onDismiss,
         properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false),
     ) {
+        // 浅色幕布要深色状态栏图标，深色幕布反之，否则顶部气泡旁的系统栏会看不见。
+        val dialogView = LocalView.current
+        SideEffect {
+            val dialogWindow = runCatching { (dialogView.parent as DialogWindowProvider).window }.getOrNull()
+            if (dialogWindow != null) {
+                WindowCompat.getInsetsController(dialogWindow, dialogView).apply {
+                    isAppearanceLightStatusBars = light
+                    isAppearanceLightNavigationBars = light
+                }
+            }
+        }
         Box(
             modifier = Modifier
                 .fillMaxSize()
-                .background(Color.Black.copy(alpha = 0.94f))
+                .background(backdrop)
                 .clickable(onClick = onDismiss),
         ) {
+            // 图片卡片：尺寸贴合图片比例（小图不再一大片留白），顶部让出气泡高度。
             val b = bmp
-            if (b != null) {
-                Image(
-                    bitmap = b.asImageBitmap(),
-                    contentDescription = payload.name,
-                    contentScale = ContentScale.Fit,
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .padding(horizontal = 8.dp, vertical = 56.dp),
-                )
-            }
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(start = 18.dp, end = 10.dp, top = 14.dp),
-            ) {
-                Text(
-                    text = payload.name.ifBlank { "图片" },
-                    color = Color.White,
-                    fontSize = 14.sp,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f),
-                )
+            if (b == null) {
                 Box(
                     contentAlignment = Alignment.Center,
                     modifier = Modifier
-                        .size(36.dp)
-                        .clip(RoundedCornerShape(50))
-                        .background(Color.White.copy(alpha = 0.14f))
-                        .clickable(onClick = onDismiss),
+                        .fillMaxSize()
+                        .padding(top = topInset + 74.dp),
                 ) {
-                    Icon(Icons.Filled.Close, contentDescription = "关闭预览", tint = Color.White, modifier = Modifier.size(18.dp))
+                    CircularProgressIndicator(color = LinkBlue, strokeWidth = 2.dp, modifier = Modifier.size(24.dp))
+                }
+            } else {
+                BoxWithConstraints(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(start = 14.dp, end = 14.dp, top = topInset + 74.dp, bottom = 26.dp),
+                ) {
+                    val ratio = b.width.toFloat() / b.height.coerceAtLeast(1)
+                    var cardW = maxWidth
+                    var cardH = maxWidth / ratio
+                    if (cardH > maxHeight) {
+                        cardH = maxHeight
+                        cardW = maxHeight * ratio
+                    }
+                    Box(
+                        contentAlignment = Alignment.Center,
+                        modifier = Modifier
+                            .width(cardW)
+                            .height(cardH)
+                            .shadow(14.dp, RoundedCornerShape(26.dp))
+                            .clip(RoundedCornerShape(26.dp))
+                            .background(cardBg)
+                            .clickable(
+                                interactionSource = remember { MutableInteractionSource() },
+                                indication = null,
+                            ) {},
+                    ) {
+                        Image(
+                            bitmap = b.asImageBitmap(),
+                            contentDescription = payload.name,
+                            contentScale = ContentScale.Fit,
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .graphicsLayer(
+                                    scaleX = scale,
+                                    scaleY = scale,
+                                    translationX = pan.x,
+                                    translationY = pan.y,
+                                )
+                                .pointerInput(payload.imageBytes) {
+                                    detectTransformGestures { _, move, zoom, _ ->
+                                        val next = (scale * zoom).coerceIn(1f, 4f)
+                                        scale = next
+                                        pan = if (next <= 1.001f) Offset.Zero else pan + move
+                                    }
+                                }
+                                .pointerInput(payload.imageBytes) {
+                                    detectTapGestures(
+                                        onDoubleTap = {
+                                            if (scale > 1.001f) {
+                                                scale = 1f
+                                                pan = Offset.Zero
+                                            } else {
+                                                scale = 2.2f
+                                            }
+                                        },
+                                    )
+                                },
+                        )
+                    }
+                }
+            }
+
+            /*
+             * 顶部气泡层：与图片卡片同级、不参与缩放手势，展开时坐标恒定（参考稿「位置不变」）。
+             * 左：关闭；右：下载 + 更多，两条放在同一个胶囊里。
+             */
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .fillMaxWidth()
+                    .padding(start = 18.dp, end = 18.dp)
+                    .padding(top = topInset + 8.dp),
+            ) {
+                PreviewPill(bg = pillBg, border = pillBorder, shadowDp = pillShadow) {
+                    Box(
+                        contentAlignment = Alignment.Center,
+                        modifier = Modifier
+                            .size(PILL_SIZE)
+                            .clip(CircleShape)
+                            .clickable(onClick = onDismiss),
+                    ) {
+                        Icon(
+                            Icons.Filled.Close,
+                            contentDescription = "关闭预览",
+                            tint = pillTint,
+                            modifier = Modifier.size(22.dp),
+                        )
+                    }
+                }
+                Spacer(Modifier.weight(1f))
+                PreviewPill(bg = pillBg, border = pillBorder, shadowDp = pillShadow) {
+                    Box(
+                        contentAlignment = Alignment.Center,
+                        modifier = Modifier
+                            .size(PILL_SIZE)
+                            .clip(CircleShape)
+                            .clickable(enabled = !saving) { save(true) },
+                    ) {
+                        if (saving) {
+                            CircularProgressIndicator(color = pillTint, strokeWidth = 2.dp, modifier = Modifier.size(18.dp))
+                        } else {
+                            Icon(
+                                Icons.Filled.Download,
+                                contentDescription = "下载图片",
+                                tint = pillTint,
+                                modifier = Modifier.size(22.dp),
+                            )
+                        }
+                    }
+                    Box(Modifier.width(1.dp).height(22.dp).background(pillBorder))
+                    Box {
+                        Box(
+                            contentAlignment = Alignment.Center,
+                            modifier = Modifier
+                                .size(PILL_SIZE)
+                                .clip(CircleShape)
+                                .clickable { moreOpen = true },
+                        ) {
+                            Icon(
+                                Icons.Filled.MoreHoriz,
+                                contentDescription = "更多图片操作",
+                                tint = pillTint,
+                                modifier = Modifier.size(22.dp),
+                            )
+                        }
+                        DropdownMenu(expanded = moreOpen, onDismissRequest = { moreOpen = false }) {
+                            DropdownMenuItem(
+                                text = { Text("保存到相册") },
+                                onClick = {
+                                    moreOpen = false
+                                    save(true)
+                                },
+                            )
+                            DropdownMenuItem(
+                                text = { Text("保存到下载目录") },
+                                onClick = {
+                                    moreOpen = false
+                                    save(false)
+                                },
+                            )
+                        }
+                    }
                 }
             }
         }
     }
 }
+
+private val PILL_SIZE = 52.dp
+
+/** 顶部气泡外壳：白胶囊（暗色主题给深灰胶囊）+ 细描边 + 投影，内部只放可点区域。 */
+@Composable
+private fun PreviewPill(
+    bg: Color,
+    border: Color,
+    shadowDp: Dp,
+    content: @Composable () -> Unit,
+) {
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        modifier = Modifier
+            .height(PILL_SIZE)
+            .shadow(shadowDp, CircleShape)
+            .clip(CircleShape)
+            .background(bg)
+            .border(0.8.dp, border, CircleShape),
+    ) {
+        content()
+    }
+}
+
 
 /**
  * 附件预览弹层：图片走全屏预览，文件给信息卡（可选「用其他应用打开」，

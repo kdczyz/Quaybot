@@ -26,15 +26,15 @@ private data class DisplayModeOption(
 )
 
 private val displayModeOptions = listOf(
-    DisplayModeOption("compact", "简洁", "最近 1 步，其余点开查看"),
-    DisplayModeOption("standard", "标准", "最近 3 步，保留实时摘要"),
-    DisplayModeOption("detailed", "详细", "全部步骤，隐藏思考和详情"),
-    DisplayModeOption("verbose", "完全展开", "步骤、思考与详情全部展开"),
+    DisplayModeOption("compact", "简洁", "折叠时只留最新 1 步，其余点开查看"),
+    DisplayModeOption("standard", "标准", "折叠时留最新 3 步，保留实时摘要"),
+    DisplayModeOption("detailed", "详细", "运行中全部步骤，隐藏思考和详情"),
+    DisplayModeOption("hidden", "不展示工具调用", "整组过程不出现，也不留折叠摘要"),
 )
 
 /**
  * 工作步骤设置的唯一页面。三个字段各自只负责一件事：
- * transcriptView=展示密度；collapseTiming=流程何时收起；foldedReplies=保留哪些回复。
+ * transcriptView=折叠态铺几步 / 是否展示工具调用；collapseTiming=流程何时收起；foldedReplies=保留哪些回复。
  */
 @Composable
 internal fun WorkStepsSettings(
@@ -46,11 +46,11 @@ internal fun WorkStepsSettings(
     onFoldedRepliesChange: (String) -> Unit,
 ) {
     val normalizedMode = DshChatModel.TranscriptViewMode.normalize(transcriptView)
-    val alwaysExpanded = DshChatModel.TranscriptViewMode.alwaysOpen(normalizedMode)
+    val hidesToolCalls = DshChatModel.TranscriptViewMode.hidesToolCalls(normalizedMode)
     Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
         SettingsCard(title = "工作步骤显示") {
             Text(
-                "选择运行中展示多少工具调用细节",
+                "折叠时只铺最新几步，点开标题看全部；最后一档完全不出现工具调用。",
                 color = TextGray,
                 fontSize = 12.5.sp,
                 lineHeight = 18.sp,
@@ -93,51 +93,22 @@ internal fun WorkStepsSettings(
                     secondId = "next-input",
                     secondTitle = "下次有新消息时",
                     selectedId = collapseTiming,
-                    enabled = !alwaysExpanded,
-                    disabledHint = "完全展开模式始终展示全部流程",
+                    enabled = !hidesToolCalls,
+                    disabledHint = "这一档不展示工具调用，没有流程可收起",
                     onSelect = onCollapseTimingChange,
                 )
                 ChoicePair(
                     title = "收起后保留的回复",
-                    subtitle = "只保留最终回答；本轮全部工具记录合并收成一条，点开看全部步骤",
+                    subtitle = "只保留最终回答；本轮全部工具记录合并收成一条",
                     firstId = "all",
                     firstTitle = "全部回复",
                     secondId = "final",
                     secondTitle = "仅最终回答",
                     selectedId = foldedReplies,
-                    enabled = !alwaysExpanded,
-                    disabledHint = "完全展开模式保留全部回复",
                     onSelect = onFoldedRepliesChange,
                 )
             }
         }
-    }
-}
-
-/** 性能偏好的独立页面；不再与工作步骤页重复渲染同一个设置项。 */
-@Composable
-internal fun PerformanceUsageSettings(
-    selectedMode: String,
-    onSelect: (String) -> Unit,
-) {
-    SettingsCard(title = "性能与用量") {
-        Text(
-            "控制右侧轨迹底部的统计信息。简洁模式保留速度、缓存与上下文；详细模式还显示轮次、步骤、调用次数、失败数和 Token 总量。",
-            color = TextGray,
-            fontSize = 12.5.sp,
-            lineHeight = 18.sp,
-        )
-        ChoicePair(
-            title = "统计详细程度",
-            firstId = "compact",
-            firstTitle = "简洁",
-            secondId = "detailed",
-            secondTitle = "详细",
-            selectedId = selectedMode,
-            enabled = true,
-            onSelect = onSelect,
-            modifier = Modifier.padding(top = 14.dp),
-        )
     }
 }
 
@@ -149,9 +120,9 @@ private fun ChoicePair(
     secondId: String,
     secondTitle: String,
     selectedId: String,
-    enabled: Boolean,
     onSelect: (String) -> Unit,
     subtitle: String = "",
+    enabled: Boolean = true,
     disabledHint: String = "",
     modifier: Modifier = Modifier,
 ) {

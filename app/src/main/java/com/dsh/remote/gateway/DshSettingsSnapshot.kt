@@ -90,7 +90,7 @@ object DshSettingsSnapshot {
         val codeFontSize: Int = 12,                 // 10..16
         val terminalFontSize: Int = 13,             // 10..20
         val textFontFamily: String = "",
-        val transcriptView: String = "detailed",    // compact / standard / detailed / verbose
+        val transcriptView: String = "compact",     // compact / standard / detailed / hidden（verbose 已下线，读入时归一到 detailed）
         val collapseTiming: String = "completion",  // completion / next-input
         val foldedReplies: String = "all",          // all / final
         val performanceUsage: String = "detailed",  // compact / detailed
@@ -101,6 +101,22 @@ object DshSettingsSnapshot {
         val uploadSessionLog: Boolean = false,
         val defaultPreset: String = "standard",
     )
+
+    /**
+     * 工作步骤显示档位：`compact` / `standard` / `detailed` / `hidden`。
+     *
+     * 「完全展开 `verbose`」已下线，读入归到 `detailed`；旧别名 `normal` / `expanded` 同理；
+     * 未知值按默认档 `compact`（折叠态只留最新 1 步）。
+     * 读 Host 快照、读本地缓存、写回设置三处共用同一口径，避免界面上出现一个选不中的档位。
+     */
+    fun normalizeTranscriptView(raw: String?): String = when (raw) {
+        "compact" -> "compact"
+        "standard" -> "standard"
+        "detailed" -> "detailed"
+        "hidden" -> "hidden"
+        "verbose", "expanded", "normal" -> "detailed"
+        else -> "compact"
+    }
 
     fun extractUiPreferences(settings: Value?): UiPreferences {
         if (settings == null) return UiPreferences()
@@ -115,11 +131,7 @@ object DshSettingsSnapshot {
 
         val appearance = normalizeAppearance(theme.str("preference"))
         val rawTranscript = chat.str("transcriptView")
-        val transcriptView = when (rawTranscript) {
-            "compact", "standard", "detailed", "verbose" -> rawTranscript
-            "normal", "expanded" -> "detailed"
-            else -> "detailed"
-        }
+        val transcriptView = normalizeTranscriptView(rawTranscript)
         val collapseTiming = chat.str("collapseTiming")?.takeIf { it == "completion" || it == "next-input" } ?: "completion"
         val foldedReplies = chat.str("foldedReplies")?.takeIf { it == "all" || it == "final" } ?: "all"
         val perfUsage = chat.str("performanceUsage")?.takeIf { it == "compact" || it == "detailed" } ?: "detailed"
@@ -450,7 +462,8 @@ object DshSettingsSnapshot {
         "compact" -> "简洁"
         "standard" -> "标准"
         "detailed" -> "详细"
-        "verbose" -> "完全展开"
+        "hidden" -> "不展示工具调用"
+        "verbose" -> "详细"
         "completion" -> "回答结束后"
         "next-input" -> "下次有新消息时"
         "all" -> "全部回复"

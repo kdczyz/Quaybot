@@ -957,7 +957,11 @@ internal fun ReplicaInputBar(
                         isLight = isLight,
                         onRemove = onRemoveAttachment,
                         onRetry = onRetryAttachment,
-                        onPreview = { previewAttachment = it },
+                        onPreview = { att ->
+                            // 预览是全屏层：先收键盘，避免输入法把预览顶成半屏。
+                            focusManager.clearFocus()
+                            previewAttachment = att
+                        },
                     )
                 }
 
@@ -1241,6 +1245,15 @@ internal fun ReplicaInputBar(
                 }
             }
         }
+    }
+
+    // 待发送附件预览：未点发送也能直接打开，样式与已发送图片完全同一套（左上关闭 / 右上下载）。
+    previewAttachment?.let { att ->
+        AttachmentPreviewDialog(
+            payload = att.toPreviewPayload(),
+            onDismiss = { previewAttachment = null },
+            onOpenExternal = if (att.isImage) null else ({ onOpenAttachmentExternal(att.id) }),
+        )
     }
 }
 

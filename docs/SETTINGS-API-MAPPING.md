@@ -12,7 +12,7 @@
 | 账号与余额 | `account/getState`、`account/getProfile`、`account/getBalance` | `LiveSession.fetchAccountState` / `fetchAccountDetails`；`DshAccountSnapshot` |
 | 通用设置 | `settings/describe`（`hasDocument`/`writable`）+ App 本地缓存偏好 | `LiveSession.fetchDshSettings`；`SessionCache` |
 | 模型 | 当前会话 `session/modelCatalog` + `settings/describe` 里 llm* 命名空间 | `GatewayViewModel.modelCatalog` / `currentModel` |
-| 内置插件 | `settings/describe` 里 plugin/mcp 命名空间 | `DshSettingsSnapshot` 过滤 |
+| 插件 | `pluginManager/listBundles`（仅用户自装插件，内置/实验性分组已移除） | `LiveSession.fetchUserPlugins` |
 | Agent 预设 | `settings/describe` 里 agent/preset/permission 命名空间 | 同上 |
 | DSH 网关 | 当前 `GatewayEntry` + `LiveSession.status` | 原有连接信息 |
 

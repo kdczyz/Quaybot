@@ -62,11 +62,12 @@ import java.net.URI
 /**
  * DSH 过程组：参考 agent_svg.html 的 SVG 节点 + 垂直连线轨迹卡片，采用蓝（运行态）/ 绿（完成态）/ 红（报错）三色语义。
  *
- * 「工作步骤展示」四档在这里落地（策略见 [DshChatModel.TranscriptViewMode]）：
- * - 简单：折叠态只剩标题 1 行，点标题才铺开全部步骤；
+ * 「工作步骤展示」三档在这里落地（策略见 [DshChatModel.TranscriptViewMode]）：
+ * - 简洁：折叠态只剩最新 1 条步骤，点标题才铺开全部；
  * - 标准：折叠态最多铺 3 条步骤行，点标题补上其余；
- * - 详细：运行中铺开全部步骤，隐藏思考与工具详情；历史流程可点标题展开；
- * - 完全展开：步骤行全部常显，工具详情与思考全文自动展开。
+ * - 详细：运行中铺开全部步骤，隐藏思考与工具详情；历史流程可点标题展开。
+ *
+ * 第四档「不展示工具调用」在 [DshChatModel.buildFlowEntries] 里就把整组去掉，这个组件不会被调用。
  */
 @Composable
 internal fun DshProcessGroupRow(
@@ -75,7 +76,7 @@ internal fun DshProcessGroupRow(
     onToggle: () -> Unit,
     expandedTools: MutableMap<String, Boolean>,
     light: Boolean,
-    view: String = DshChatModel.TranscriptViewMode.DETAILED,
+    view: String = DshChatModel.TranscriptViewMode.COMPACT,
     /**
      * 本轮已结束、且当前是收起态：整组收成**一行摘要**（标题 + 工具调用次数），
      * 一条步骤行都不铺；点开才按 [view] 档位铺行。见
@@ -84,18 +85,17 @@ internal fun DshProcessGroupRow(
     collapseToSummary: Boolean = false,
 ) {
     val policy = DshChatModel.TranscriptViewMode.normalize(view)
-    val alwaysOpen = DshChatModel.TranscriptViewMode.alwaysOpen(policy)
     val autoExpandTool = DshChatModel.TranscriptViewMode.autoExpandsToolDetail(policy)
     // 收起为一行摘要：会话结束后只看结果，过程不占位（对齐 dsh-Go 的 TurnProcessRow）。
-    val summaryOnly = collapseToSummary && !alwaysOpen && !expanded
-    // 详细档按要求不渲染思考行；简单/标准/完全展开保留（简单档折叠态看不到，展开后可见）。
+    val summaryOnly = collapseToSummary && !expanded
+    // 详细档按要求不渲染思考行；简洁 / 标准保留（简洁档折叠态看不到，展开后可见）。
     val visibleMembers = remember(group.members, policy) {
         if (DshChatModel.TranscriptViewMode.showsThinkingRows(policy)) group.members
         else group.members.filterNot { it is GroupMember.Thinking }
     }
-    // 折叠态只铺「最新的 N 条」窗口（简单 1 / 标准 3），实时轨迹永远贴最新；
+    // 折叠态只铺「最新的 N 条」窗口（简洁 1 / 标准 3），实时轨迹永远贴最新；
     // 展开后更早的步骤在窗口上方补出来，最新窗口位置不动。
-    // 详细/完全展开 limit 为 MAX，窗口即全部、earlierRows 为空。
+    // 详细 limit 为 MAX，窗口即全部、earlierRows 为空。
     val windowRows = if (group.closed) {
         DshChatModel.TranscriptViewMode.latestWindow(visibleMembers, policy)
     } else {
@@ -104,7 +104,7 @@ internal fun DshProcessGroupRow(
         DshChatModel.TranscriptViewMode.liveWindow(visibleMembers, policy)
     }
     val earlierRows = visibleMembers.dropLast(windowRows.size)
-    val showAll = alwaysOpen || expanded
+    val showAll = expanded
     // 摘要行上的计数只在收起态出现：展开后步骤行自己说明了有多少次调用。
     val summarySuffix = remember(group.members) { DshChatModel.toolCallSummarySuffix(group.members) }
 
@@ -128,7 +128,7 @@ internal fun DshProcessGroupRow(
             modifier = Modifier
                 .fillMaxWidth()
                 .clip(RoundedCornerShape(8.dp))
-                .then(if (alwaysOpen) Modifier else Modifier.clickable { onToggle() }),
+                .clickable { onToggle() },
         ) {
             Row(
                 verticalAlignment = Alignment.CenterVertically,
@@ -184,16 +184,14 @@ internal fun DshProcessGroupRow(
                     )
                     Spacer(Modifier.width(4.dp))
                 }
-                if (!alwaysOpen) {
-                    Icon(
-                        imageVector = Icons.Filled.KeyboardArrowDown,
-                        contentDescription = if (expanded) "收起" else "展开",
-                        tint = mutedText,
-                        modifier = Modifier
-                            .size(16.dp)
-                            .graphicsLayer { rotationZ = arrowRot },
-                    )
-                }
+                Icon(
+                    imageVector = Icons.Filled.KeyboardArrowDown,
+                    contentDescription = if (expanded) "收起" else "展开",
+                    tint = mutedText,
+                    modifier = Modifier
+                        .size(16.dp)
+                        .graphicsLayer { rotationZ = arrowRot },
+                )
             }
         }
 

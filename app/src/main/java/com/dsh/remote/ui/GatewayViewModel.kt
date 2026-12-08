@@ -1668,7 +1668,7 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
             codeFontSize = prefs.getInt("ui_code_font_size", 12).coerceIn(10, 20),
             terminalFontSize = prefs.getInt("ui_terminal_font_size", 13).coerceIn(10, 20),
             textFontFamily = prefs.getString("ui_text_font_family", "").orEmpty(),
-            transcriptView = prefs.getString("ui_transcript_view", "detailed") ?: "detailed",
+            transcriptView = DshSettingsSnapshot.normalizeTranscriptView(prefs.getString("ui_transcript_view", "compact")),
             collapseTiming = prefs.getString("ui_collapse_timing", "completion") ?: "completion",
             foldedReplies = prefs.getString("ui_folded_replies", "all") ?: "all",
             performanceUsage = prefs.getString("ui_perf_usage", "detailed") ?: "detailed",
@@ -1766,7 +1766,7 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
                 else -> p
             }
             "ui-chat" -> when (key) {
-                "transcriptView" -> strVal?.let { p.copy(transcriptView = it) } ?: p
+                "transcriptView" -> strVal?.let { p.copy(transcriptView = DshSettingsSnapshot.normalizeTranscriptView(it)) } ?: p
                 "collapseTiming" -> strVal?.let { p.copy(collapseTiming = it) } ?: p
                 "foldedReplies" -> strVal?.let { p.copy(foldedReplies = it) } ?: p
                 "performanceUsage" -> strVal?.let { p.copy(performanceUsage = it) } ?: p
@@ -3834,6 +3834,11 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
     }
     private var botModePollJob: Job? = null
     private var botPluginProbeJob: Job? = null
+    /** 切换 BOT 时等待 Host 回填 `sessionId` 的短轮询；新一次选择/已切到别的 BOT 时作废。 */
+    private var botSessionWaitJob: Job? = null
+    /** 空窗等待参数：16 × 400ms ≈ 6.4s，足够覆盖 Host 惰性建会话与多进程写 state 的窗口。 */
+    private val BOT_SESSION_WAIT_ATTEMPTS = 16
+    private val BOT_SESSION_WAIT_INTERVAL_MS = 400L
     /** 上次从 `/botmode/api/avatar` 同步形象的时间戳（ms），轮询里按分钟级节流。 */
     private var lastBotAvatarSyncAt = 0L
     private var lastHarnessSessionId: String? = null
@@ -3855,6 +3860,8 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
     private fun resetBotModeState() {
         botModePollJob?.cancel()
         botModePollJob = null
+        botSessionWaitJob?.cancel()
+        botSessionWaitJob = null
         botModelSyncJob?.cancel()
         botModelSyncJob = null
         botPluginProbeJob?.cancel()
@@ -4089,6 +4096,14 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
                                     target.sessionId.isNotBlank()
                                 ) {
                                     openBotSession(target)
+                                } else if (target.sessionId.isBlank() &&
+                                    (changed || autoOpenFirstBot || activeLive?.sessionId != target.sessionId) &&
+                                    activeLive?.sessionId?.isNotBlank() == true
+                                ) {
+                                    // 该 BOT 还没有会话（Host 惰性创建前的空窗）：先把画布清空，
+                                    // 否则 BOT 页会继续显示上一个 BOT / 普通模式的会话内容。
+                                    botSessionWaitJob?.cancel()
+                                    activeLive?.resetToEmptySession()
                                 }
                             } else {
                                 activeBotId = null
@@ -4547,11 +4562,60 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
         activeLive?.let { prefs.edit().putString("lastBotId_${it.entryId}", bot.id).apply() }
         syncLiveModelProjectionForBot(bot)
         if (bot.sessionId.isNotBlank()) {
+            botSessionWaitJob?.cancel()
+            botSessionWaitJob = null
             openBotSession(bot)
         } else {
-            refreshBotMode(autoOpenFirstBot = false)
-            actionMessage = "正在同步「${bot.name}」会话…"
+            // 服务端快照里该 BOT 还没有 sessionId（Host 只会在首次 dispatch 时惰性创建，
+            // 多进程写 state 的窗口期也可能把它写成空）。此前这里只弹一条提示就结束：
+            // 画布停留在上一个 BOT 的会话、提示语反复出现，看起来就是「一直正在加载」。
+            // 现在先就地清屏（绝不把上一个 BOT 的记录挂在新 BOT 名下），再短轮回状态。
+            activeLive?.resetToEmptySession()
+            awaitBotSessionThenOpen(bot)
+        }
+    }
+
+    /**
+     * Host 尚未给 BOT 绑定会话时的救场：短轮询 `state`，一旦 `sessionId` 回填就立即切入。
+     * 轮询期间用加载胶囊给出可见进度；仍然拿不到会话时给一句可执行的提示
+     * （发送首条消息会由 Host 惰性创建会话，见 `sendBotMessage` 里同样的回填逻辑）。
+     */
+    private fun awaitBotSessionThenOpen(bot: BotModeModels.BotInfo) {
+        val client = botClient() ?: run {
+            actionMessage = "请先连接 DSH 网关"
             actionUndo = null
+            return
+        }
+        botSessionWaitJob?.cancel()
+        val token = beginPendingAction("正在同步「${bot.name}」会话…")
+        botSessionWaitJob = viewModelScope.launch(Dispatchers.IO) {
+            try {
+                var opened = false
+                for (attempt in 0 until BOT_SESSION_WAIT_ATTEMPTS) {
+                    if (!isActive || activeBotId != bot.id || selectedMode != ChatMode.BOT) break
+                    val fresh = client.fetchState().getOrNull()
+                    val freshBot = fresh?.bots?.firstOrNull { it.id == bot.id }
+                    if (fresh != null) {
+                        withContext(Dispatchers.Main) { applyBotModeSnapshot(fresh) }
+                    }
+                    if (freshBot != null && freshBot.sessionId.isNotBlank()) {
+                        withContext(Dispatchers.Main) {
+                            if (activeBotId == bot.id) openBotSession(freshBot)
+                        }
+                        opened = true
+                        break
+                    }
+                    if (attempt < BOT_SESSION_WAIT_ATTEMPTS - 1) delay(BOT_SESSION_WAIT_INTERVAL_MS)
+                }
+                if (!opened && isActive && activeBotId == bot.id) {
+                    withContext(Dispatchers.Main) {
+                        actionMessage = "「${bot.name}」还没有会话，发送一条消息会自动创建"
+                        actionUndo = null
+                    }
+                }
+            } finally {
+                endPendingAction(token)
+            }
         }
     }
 
@@ -4701,6 +4765,9 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
         val live = activeLive ?: return
         val sid = bot.sessionId
         if (sid.isBlank()) return
+        // 明确切入某个 BOT 时，空窗等待轮询就该让位给这次真正的打开动作。
+        botSessionWaitJob?.cancel()
+        botSessionWaitJob = null
         val hasCached = live.hasCachedSession(sid)
         switchJob?.cancel()
         val gen = ++switchGeneration
@@ -4723,6 +4790,14 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
                         withContext(Dispatchers.Main) {
                             val latest = botModeState?.bots?.firstOrNull { it.id == bot.id } ?: bot
                             syncLiveModelProjectionForBot(latest)
+                        }
+                    } else {
+                        // 打开失败/超时：屏幕上绝不能继续挂着上一个 BOT 的记录
+                        //（这正是「切了 BOT 但页面不刷新」的观感），清成空白页并给可执行提示。
+                        withContext(Dispatchers.Main) {
+                            if (activeLive?.sessionId != sid) activeLive?.resetToEmptySession()
+                            actionMessage = "「${bot.name}」会话加载超时，已切到空白对话；可重试或直接发送消息"
+                            actionUndo = null
                         }
                     }
                 }

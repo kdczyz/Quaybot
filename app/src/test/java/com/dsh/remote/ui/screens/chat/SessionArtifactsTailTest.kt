@@ -111,9 +111,9 @@ class SessionArtifactsTailTest {
         // 全部回复只控制 Assistant 文本；工具流程仍按时机收起
         assertTrue(mode.collapsesToSummary("standard", "all", "completion", groupClosed = true, isLatestTurn = true, running = false, expanded = false))
         assertTrue(mode.collapsesToSummary("compact", "all", "next-input", groupClosed = true, isLatestTurn = false, running = false, expanded = false))
-        // 详细档的历史流程可收起；完全展开档始终不折叠
+        // 详细档的历史流程可收起；已下线的「完全展开」读入归到详细，同样可收起
         assertTrue(mode.collapsesToSummary("detailed", "final", "completion", groupClosed = true, isLatestTurn = true, running = false, expanded = false))
-        assertFalse(mode.collapsesToSummary("verbose", "final", "completion", groupClosed = true, isLatestTurn = true, running = false, expanded = false))
+        assertTrue(mode.collapsesToSummary("verbose", "final", "completion", groupClosed = true, isLatestTurn = true, running = false, expanded = false))
     }
 
     @Test

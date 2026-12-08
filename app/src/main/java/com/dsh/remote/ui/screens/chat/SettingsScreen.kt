@@ -183,10 +183,8 @@ private enum class SettingsPage(val title: String) {
     PERMISSIONS("权限"),
     PERSONALIZATION("个性化"),
     CHAT_DISPLAY("工作步骤与展示"),
-    PERFORMANCE("性能与用量"),
     CONVERSATION("发送行为"),
     USER_PLUGINS("插件"),
-    PLUGINS("内置插件"),
     PRESETS("Agent 预设"),
     NOTIFICATIONS("手机通知"),
     SYSTEM("系统与存储"),
@@ -217,7 +215,7 @@ private data class SearchSettingEntry(
 /**
  * 移动端原生分级设置中心（排版对齐参考图二，纯简体中文无代码，全量对接 DSH 服务端配置）：
  * - 首页：圆形返回键 + 大号「设置」标题 + 「搜索设置」胶囊框 + 账号与引擎卡片 + AI / 能力 / 对话与展示 / 系统 分组卡片
- * - 二级子页：模型（简约：已添加提供商 + 添加模型提供商）、权限、个性化、工作步骤与展示、发送行为、内置插件、Agent 预设、账号、引擎与存储
+ * - 二级子页：模型（简约：已添加提供商 + 添加模型提供商）、权限、个性化、工作步骤与展示、发送行为、插件、Agent 预设、账号、引擎与存储
  */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -303,9 +301,7 @@ internal fun SettingsScreen(
     }
     var currentPage by remember { mutableStateOf(SettingsPage.HOME) }
     var searchQuery by remember { mutableStateOf("") }
-    var pluginSearch by remember { mutableStateOf("") }
     var userPluginSearch by remember { mutableStateOf("") }
-    var selectedPresetFilter by remember { mutableStateOf("default") }
     var showMoreFonts by remember { mutableStateOf(false) }
     var confirmDisconnect by remember { mutableStateOf(false) }
     var confirmSignOut by remember { mutableStateOf(false) }
@@ -313,8 +309,6 @@ internal fun SettingsScreen(
     var installPluginInput by remember { mutableStateOf("") }
     var selectedMarketRegistry by remember { mutableStateOf<String?>(null) }
     var confirmUninstallPluginId by remember { mutableStateOf<String?>(null) }
-    var showAllExperimental by remember { mutableStateOf(false) }
-    val expandedPluginConfigs = remember { mutableStateMapOf<String, Boolean>() }
 
     var editingTextField by remember { mutableStateOf<Triple<DshSettingsSnapshot.Namespace, SchemaField, String>?>(null) }
     var editingProviderKey by remember { mutableStateOf<String?>(null) }
@@ -738,7 +732,6 @@ internal fun SettingsScreen(
     val appearanceDisplay = DshSettingsSnapshot.localizedOptionLabel(uiPrefs.appearance)
     val transcriptDisplay = DshSettingsSnapshot.localizedOptionLabel(uiPrefs.transcriptView)
     val busyDisplay = DshSettingsSnapshot.localizedOptionLabel(dsh.promptMode.ifBlank { uiPrefs.busyEnter })
-    val perfDisplay = DshSettingsSnapshot.localizedOptionLabel(uiPrefs.performanceUsage)
     val presetDisplay = localizedPresetTitle(uiPrefs.defaultPreset, "")
     val langDisplay = if (uiPrefs.language.startsWith("en", true)) "英文" else "简体中文"
 
@@ -919,20 +912,14 @@ internal fun SettingsScreen(
                             SearchSettingEntry("个性化", "浅色、深色、跟随系统与字号字体", Icons.Filled.Palette, iconBlueBg, iconBlueTint, "个性化 外观 主题 深色 浅色 系统 字号 字体") {
                                 currentPage = SettingsPage.PERSONALIZATION
                             },
-                            SearchSettingEntry("工作步骤展示与回复", "过程细节、收起时机与回复保留", Icons.Filled.Tune, iconAmberBg, iconAmberTint, "工作步骤 展开 收起 简洁 标准 详细 回复") {
+                            SearchSettingEntry("工作步骤展示与回复", "默认折叠、点开的细节、收起时机与回复保留", Icons.Filled.Tune, iconAmberBg, iconAmberTint, "工作步骤 折叠 展开 收起 摘要 简洁 标准 详细 回复") {
                                 currentPage = SettingsPage.CHAT_DISPLAY
-                            },
-                            SearchSettingEntry("性能与用量", "轨迹统计、Token、缓存与上下文用量", Icons.Filled.Speed, iconPurpleBg, iconPurpleTint, "性能 用量 统计 token 缓存 上下文") {
-                                currentPage = SettingsPage.PERFORMANCE
                             },
                             SearchSettingEntry("繁忙时发送行为", "排队发送或立即插话", Icons.Filled.SwapHoriz, iconBlueBg, iconBlueTint, "发送 排队 插话 繁忙 投递") {
                                 currentPage = SettingsPage.CONVERSATION
                             },
                             SearchSettingEntry("插件", "插件启停用开关、下载安装与删除管理", Icons.Filled.Widgets, iconAmberBg, iconAmberTint, "插件 扩展 下载 安装 删除 启停 开关") {
                                 currentPage = SettingsPage.USER_PLUGINS
-                            },
-                            SearchSettingEntry("内置插件", "查看内置部署插件列表与参数", Icons.Filled.Extension, iconAmberBg, iconAmberTint, "内置插件 扩展 工具 mcp 角色") {
-                                currentPage = SettingsPage.PLUGINS
                             },
                             SearchSettingEntry("Agent 预设", "标准模式、PTC 模式、极简模式、创造模式", Icons.Filled.Hub, iconAmberBg, iconAmberTint, "agent 预设 模式 标准 ptc 极简 创造") {
                                 currentPage = SettingsPage.PRESETS
@@ -1091,7 +1078,7 @@ internal fun SettingsScreen(
                             }
                         }
 
-                        // 3. 「能力」分组（内置插件 / Agent 预设 / 工作步骤展示 / 发送行为）
+                        // 3. 「能力」分组（插件 / Agent 预设 / 工作步骤展示 / 发送行为）
                         item(key = "home-group-cap") {
                             SettingsGroupHeader("能力")
                             Spacer(Modifier.height(6.dp))
@@ -1107,29 +1094,14 @@ internal fun SettingsScreen(
                                     onClick = { currentPage = SettingsPage.USER_PLUGINS },
                                 )
                                 SettingsRowDivider()
-                                val pluginCount = dsh.pluginInventory?.let { inv ->
-                                    if (inv.agentPresets.isNotEmpty()) inv.agentPresets.firstOrNull { it.isDefault }?.rows?.size ?: inv.entries.size
-                                    else inv.entries.size
-                                } ?: 0
                                 SettingsNavRow(
-                                    icon = Icons.Filled.Extension,
+                                    icon = Icons.Filled.Hub,
                                     iconBg = iconAmberBg,
                                     iconTint = iconAmberTint,
-                                    title = "内置插件",
-                                    trailingText = if (pluginCount > 0) "$pluginCount 个" else "",
-                                    onClick = { currentPage = SettingsPage.PLUGINS },
+                                    title = "Agent 预设",
+                                    trailingText = presetDisplay,
+                                    onClick = { currentPage = SettingsPage.PRESETS },
                                 )
-                                if (uiPrefs.showCodeView) {
-                                    SettingsRowDivider()
-                                    SettingsNavRow(
-                                        icon = Icons.Filled.Hub,
-                                        iconBg = iconAmberBg,
-                                        iconTint = iconAmberTint,
-                                        title = "Agent 预设",
-                                        trailingText = presetDisplay,
-                                        onClick = { currentPage = SettingsPage.PRESETS },
-                                    )
-                                }
                                 SettingsRowDivider()
                                 SettingsNavRow(
                                     icon = Icons.Filled.Tune,
@@ -1151,47 +1123,11 @@ internal fun SettingsScreen(
                             }
                         }
 
-                        // 4. 「通用与系统」分组（代码工作视图 / 语言 / 性能与用量 / 日志与缓存）
+                        // 4. 「通用与系统」分组（手机通知 / 语言与存储）
                         item(key = "home-group-system") {
                             SettingsGroupHeader("系统")
                             Spacer(Modifier.height(6.dp))
                             SettingsGroupCard {
-                                Row(
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .padding(horizontal = 16.dp, vertical = 10.dp),
-                                ) {
-                                    IconBadge(Icons.AutoMirrored.Filled.ViewQuilt, iconPurpleBg, iconPurpleTint)
-                                    Spacer(Modifier.width(12.dp))
-                                    Column(Modifier.weight(1f)) {
-                                        Text("显示代码工作视图", fontSize = 15.5.sp, color = TextWhite)
-                                        Text("显示轨迹面板与完整模式切换", fontSize = 12.sp, color = TextGray)
-                                    }
-                                    Switch(
-                                        checked = uiPrefs.showCodeView,
-                                        onCheckedChange = { checked ->
-                                            val targetNs = if (settings?.find("ui-settings") != null) "ui-settings" else "developer-tools"
-                                            onMutateSetting(targetNs, listOf("enabled"), JsonPrimitive(checked), false)
-                                        },
-                                        colors = SwitchDefaults.colors(
-                                            checkedThumbColor = Color.White,
-                                            checkedTrackColor = LinkBlue,
-                                            uncheckedThumbColor = Color.White,
-                                            uncheckedTrackColor = BorderLight,
-                                        ),
-                                    )
-                                }
-                                SettingsRowDivider()
-                                SettingsNavRow(
-                                    icon = Icons.Filled.Speed,
-                                    iconBg = iconPurpleBg,
-                                    iconTint = iconPurpleTint,
-                                    title = "性能与用量",
-                                    trailingText = perfDisplay,
-                                    onClick = { currentPage = SettingsPage.PERFORMANCE },
-                                )
-                                SettingsRowDivider()
                                 SettingsNavRow(
                                     icon = Icons.Filled.Notifications,
                                     iconBg = iconAmberBg,
@@ -1349,26 +1285,6 @@ internal fun SettingsScreen(
                                     if (dsh.sessionId.isNotBlank()) onSetPermission(preset)
                                 },
                             )
-                        }
-                    }
-                    if (dsh.sessionId.isNotBlank()) {
-                        item(key = "sub-perm-cur") {
-                            val presets = if (dsh.permissionCatalog.isNotEmpty()) dsh.permissionCatalog else listOf(
-                                LiveSession.PermissionOption("read-only", "只读访问", ""),
-                                LiveSession.PermissionOption("workspace-write", "工作区内修改", ""),
-                                LiveSession.PermissionOption("danger-full-access", "完全权限", ""),
-                                LiveSession.PermissionOption("auto", "自动审批", ""),
-                            )
-                            SettingsCard {
-                                SettingChipPickerRow(
-                                    title = "当前会话权限",
-                                    subtitle = "仅对当前正在进行的会话立即生效",
-                                    options = presets.map { it.value to DshSettingsSnapshot.localizedOptionLabel(it.value).ifBlank { it.name } },
-                                    selectedId = dsh.permission,
-                                    enabled = dsh.connected,
-                                    onSelect = onSetPermission,
-                                )
-                            }
                         }
                     }
                 }
@@ -1542,18 +1458,6 @@ internal fun SettingsScreen(
                     }
                 }
 
-                // ==================== 二级页：性能与用量 ====================
-                SettingsPage.PERFORMANCE -> {
-                    item(key = "sub-performance") {
-                        PerformanceUsageSettings(
-                            selectedMode = uiPrefs.performanceUsage,
-                            onSelect = {
-                                onMutateSetting("ui-chat", listOf("performanceUsage"), JsonPrimitive(it), false)
-                            },
-                        )
-                    }
-                }
-
                 // ==================== 二级页：繁忙时发送行为 ====================
                 SettingsPage.CONVERSATION -> {
                     item(key = "sub-conv") {
@@ -1570,7 +1474,7 @@ internal fun SettingsScreen(
                     }
                 }
 
-                // ==================== 二级页：插件（对齐官方：内置插件配置 / 实验性插件 / 已安装插件） ====================
+                // ==================== 二级页：插件（只保留已安装插件：内置插件配置与实验性插件分组已移除） ====================
                 SettingsPage.USER_PLUGINS -> {
                     item(key = "sub-up-header") {
                         Row(
@@ -1652,134 +1556,9 @@ internal fun SettingsScreen(
                         }
                     }
 
-                    // 1) 内置插件配置（1:1 对齐 DSH `plugins.item` 四张官方配置卡：子智能体 / 网页搜索与获取 / Agent 循环 / 终端）
+                    // 1) 已安装插件所需的命名空间与清单（内置插件配置与实验性插件分组已移除）
                     val allPluginNamespaces = settings?.namespaces.orEmpty()
                         .filter { it.section == TabSection.PLUGINS }
-                    data class BuiltInConfigGroup(
-                        val id: String,
-                        val title: String,
-                        val description: String,
-                        val icon: ImageVector,
-                        val iconBg: Color,
-                        val iconTint: Color,
-                        val namespaces: List<DshSettingsSnapshot.Namespace>,
-                    )
-                    val nsById = allPluginNamespaces.associateBy { it.ns }
-                    val officialGroups = listOf(
-                        BuiltInConfigGroup(
-                            id = "subagent",
-                            title = "子智能体",
-                            description = "设置子智能体的递归层级、数量和模型。",
-                            icon = Icons.Filled.Hub,
-                            iconBg = iconBlueBg,
-                            iconTint = iconBlueTint,
-                            namespaces = listOfNotNull(nsById["subagent"], nsById["subagent-model-selection"]),
-                        ),
-                        BuiltInConfigGroup(
-                            id = "web-search",
-                            title = "网页搜索与获取",
-                            description = "选择网页搜索与网页获取使用的提供方。",
-                            icon = Icons.Filled.Search,
-                            iconBg = iconBlueBg,
-                            iconTint = iconBlueTint,
-                            namespaces = listOfNotNull(
-                                nsById["web"],
-                                nsById["web-deepseek-api"],
-                                nsById["web-search-deepseek"],
-                                nsById["web-search"],
-                                nsById["web-fetch"],
-                            ),
-                        ),
-                        BuiltInConfigGroup(
-                            id = "agent-loop",
-                            title = "Agent 循环",
-                            description = "控制 Agent 派发工具调用的方式。",
-                            icon = Icons.Filled.AutoAwesome,
-                            iconBg = iconPurpleBg,
-                            iconTint = iconPurpleTint,
-                            namespaces = listOfNotNull(nsById["agent-loop"]),
-                        ),
-                        BuiltInConfigGroup(
-                            id = "shell",
-                            title = "终端",
-                            description = "限制每条命令最多能跑多久、最多输出多少内容。",
-                            icon = Icons.Filled.Storage,
-                            iconBg = iconSlateBg,
-                            iconTint = iconSlateTint,
-                            namespaces = listOfNotNull(nsById["bash"], nsById["pwsh"], nsById["shell"]),
-                        ),
-                    ).filter { it.namespaces.isNotEmpty() }
-                        .filter { grp ->
-                            userPluginSearch.isBlank() ||
-                                grp.title.contains(userPluginSearch, true) ||
-                                grp.description.contains(userPluginSearch, true) ||
-                                grp.id.contains(userPluginSearch, true)
-                        }
-                    if (officialGroups.isNotEmpty()) {
-                        item(key = "sub-up-builtin-cfg-hdr") {
-                            SettingsGroupHeader("内置插件配置")
-                        }
-                        item(key = "sub-up-builtin-cfg-list") {
-                            SettingsGroupCard {
-                                officialGroups.forEachIndexed { idx, grp ->
-                                    if (idx > 0) SettingsRowDivider()
-                                    val expanded = expandedPluginConfigs[grp.id] ?: false
-                                    Column(
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .clickable { expandedPluginConfigs[grp.id] = !expanded }
-                                            .padding(horizontal = 14.dp, vertical = 12.dp),
-                                    ) {
-                                        Row(verticalAlignment = Alignment.CenterVertically) {
-                                            IconBadge(grp.icon, grp.iconBg, grp.iconTint)
-                                            Spacer(Modifier.width(12.dp))
-                                            Column(Modifier.weight(1f)) {
-                                                Text(grp.title, fontSize = 15.sp, fontWeight = FontWeight.SemiBold, color = TextWhite)
-                                                Spacer(Modifier.height(2.dp))
-                                                Text(grp.description, fontSize = 12.5.sp, color = TextGray, maxLines = 2, overflow = TextOverflow.Ellipsis)
-                                            }
-                                            Icon(
-                                                if (expanded) Icons.Filled.KeyboardArrowUp else Icons.Filled.KeyboardArrowDown,
-                                                contentDescription = null,
-                                                tint = TextGray,
-                                                modifier = Modifier.size(18.dp),
-                                            )
-                                        }
-                                        if (expanded) {
-                                            grp.namespaces.forEachIndexed { nsIdx, ns ->
-                                                HorizontalDivider(Modifier.padding(vertical = 10.dp), color = BorderLight.copy(alpha = 0.6f))
-                                                if (grp.namespaces.size > 1) {
-                                                    val subTitle = when (ns.ns) {
-                                                        "subagent" -> "运行限制"
-                                                        "subagent-model-selection" -> "可用模型范围"
-                                                        "web" -> "默认提供方"
-                                                        "web-deepseek-api" -> "DeepSeek Search API"
-                                                        "web-search-deepseek" -> "DeepSeek（旧版）"
-                                                        else -> DshSettingsSnapshot.localizedPluginTitle(ns.ns, ns.displayName)
-                                                    }
-                                                    Text(
-                                                        text = subTitle,
-                                                        fontSize = 12.5.sp,
-                                                        fontWeight = FontWeight.SemiBold,
-                                                        color = LinkBlue,
-                                                        modifier = Modifier.padding(bottom = 6.dp),
-                                                    )
-                                                }
-                                                SchemaNamespaceFields(
-                                                    ns = ns,
-                                                    writable = writable,
-                                                    onMutate = onMutateSetting,
-                                                    onEditText = { f, cur -> editingTextField = Triple(ns, f, cur) },
-                                                )
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-
-                    // 2) 实验性插件（对齐 DSH PluginManagerPage.tsx：优先使用 pluginManager/listBundles 的 officialBundles，缺失时回退到 pluginInventory）
                     val allInventoryRows = buildList {
                         val inv = dsh.pluginInventory
                         if (inv != null) {
@@ -1787,226 +1566,8 @@ internal fun SettingsScreen(
                             inv.agentPresets.forEach { addAll(it.rows) }
                         }
                     }.distinctBy { it.moduleName }
-                    val rawOfficialBundles: List<LiveSession.UserPluginItem> = if (dsh.officialBundles.isNotEmpty()) {
-                        dsh.officialBundles
-                    } else {
-                        allInventoryRows
-                            .filter { it.experimental }
-                            .map { item ->
-                                LiveSession.UserPluginItem(
-                                    id = item.moduleName,
-                                    name = DshSettingsSnapshot.localizedPluginTitle(item.moduleName, item.title),
-                                    version = item.version,
-                                    description = localizedPluginDescription(item.moduleName, item.description),
-                                    enabled = item.enabled,
-                                    source = "inventory-fallback:${item.entryId}",
-                                    official = true,
-                                    installed = true,
-                                    removable = false,
-                                    listedByDefault = true,
-                                    errorDiagnostic = item.diagnostic,
-                                    moduleNames = listOf(item.moduleName),
-                                )
-                            }
-                    }
-                    val experimentalPlugins = rawOfficialBundles.filter { bundle ->
-                        val title = DshSettingsSnapshot.localizedPluginTitle(bundle.id, bundle.name)
-                        val desc = localizedPluginDescription(bundle.id, bundle.description)
-                        userPluginSearch.isBlank() ||
-                            title.contains(userPluginSearch, true) ||
-                            desc.contains(userPluginSearch, true) ||
-                            bundle.id.contains(userPluginSearch, true)
-                    }
-                    val defaultVisibleExp = experimentalPlugins
-                        .filter { it.listedByDefault || it.enabled }
-                        .ifEmpty { experimentalPlugins.take(3) }
-                    val hasMoreExperimental = experimentalPlugins.size > defaultVisibleExp.size
-                    if (experimentalPlugins.isNotEmpty()) {
-                        item(key = "sub-up-exp-hdr") {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                modifier = Modifier.fillMaxWidth().padding(top = 4.dp),
-                            ) {
-                                Text(
-                                    text = "实验性插件",
-                                    fontSize = 13.5.sp,
-                                    fontWeight = FontWeight.Medium,
-                                    color = TextGray,
-                                    modifier = Modifier.weight(1f).padding(start = 6.dp),
-                                )
-                                if (hasMoreExperimental) {
-                                    Text(
-                                        text = if (showAllExperimental) "收起" else "更多 >",
-                                        fontSize = 12.5.sp,
-                                        color = TextGray,
-                                        modifier = Modifier
-                                            .clip(RoundedCornerShape(8.dp))
-                                            .clickable { showAllExperimental = !showAllExperimental }
-                                            .padding(horizontal = 6.dp, vertical = 2.dp),
-                                    )
-                                }
-                            }
-                        }
-                        val visibleExp = if (showAllExperimental || userPluginSearch.isNotBlank()) {
-                            experimentalPlugins
-                        } else {
-                            defaultVisibleExp
-                        }
-                        items(visibleExp, key = { "exp-plugin#${it.id}" }) { item ->
-                            val zhTitle = DshSettingsSnapshot.localizedPluginTitle(item.id, item.name)
-                            val zhDesc = localizedPluginDescription(item.id, item.description)
-                            val matchingNs = (listOf(item.id) + item.moduleNames).firstNotNullOfOrNull { mod ->
-                                findMatchingNamespaceForPlugin(mod, allPluginNamespaces)
-                            }
-                            val expanded = expandedPlugins[item.id] ?: false
-                            Surface(
-                                shape = RoundedCornerShape(16.dp),
-                                color = SurfaceWhite,
-                                border = BorderStroke(1.dp, BorderLight.copy(alpha = 0.85f)),
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .clip(RoundedCornerShape(16.dp))
-                                    .clickable {
-                                        viewingPluginDetail = PluginDetailTarget(
-                                            id = item.id,
-                                            title = zhTitle,
-                                            version = item.version,
-                                            description = zhDesc,
-                                            enabled = item.enabled,
-                                            experimental = true,
-                                            removable = false,
-                                            installed = item.installed,
-                                            source = item.source,
-                                            errorDiagnostic = item.errorDiagnostic,
-                                            moduleNames = item.moduleNames,
-                                        )
-                                    },
-                            ) {
-                                Column(
-                                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
-                                    verticalArrangement = Arrangement.spacedBy(8.dp),
-                                ) {
-                                    Row(verticalAlignment = Alignment.CenterVertically) {
-                                        IconBadge(Icons.Filled.Extension, iconBlueBg, iconBlueTint)
-                                        Spacer(Modifier.width(10.dp))
-                                        Row(
-                                            verticalAlignment = Alignment.CenterVertically,
-                                            horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                            modifier = Modifier.weight(1f),
-                                        ) {
-                                            Text(
-                                                text = zhTitle,
-                                                fontSize = 15.sp,
-                                                fontWeight = FontWeight.SemiBold,
-                                                color = TextWhite,
-                                                maxLines = 1,
-                                                overflow = TextOverflow.Ellipsis,
-                                                modifier = Modifier.weight(1f, fill = false),
-                                            )
-                                            Surface(
-                                                shape = RoundedCornerShape(6.dp),
-                                                color = LinkBlue.copy(alpha = 0.14f),
-                                            ) {
-                                                Text(
-                                                    text = "实验性",
-                                                    fontSize = 10.5.sp,
-                                                    fontWeight = FontWeight.Medium,
-                                                    color = LinkBlue,
-                                                    maxLines = 1,
-                                                    softWrap = false,
-                                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
-                                                )
-                                            }
-                                        }
-                                        Spacer(Modifier.width(8.dp))
-                                        Switch(
-                                            checked = item.enabled,
-                                            enabled = dsh.connected && !dsh.userPluginsBusy,
-                                            onCheckedChange = { nextEnabled ->
-                                                if (item.source.startsWith("inventory-fallback:")) {
-                                                    val entryId = item.source.removePrefix("inventory-fallback:")
-                                                    onToggleInventoryPlugin(entryId, item.id, nextEnabled)
-                                                } else {
-                                                    onToggleUserPlugin(item.id, nextEnabled)
-                                                }
-                                            },
-                                            colors = SwitchDefaults.colors(
-                                                checkedThumbColor = Color.White,
-                                                checkedTrackColor = LinkBlue,
-                                            ),
-                                        )
-                                    }
-                                    if (zhDesc.isNotBlank()) {
-                                        Text(
-                                            text = zhDesc,
-                                            fontSize = 12.5.sp,
-                                            lineHeight = 18.sp,
-                                            color = TextGray,
-                                            maxLines = 2,
-                                            overflow = TextOverflow.Ellipsis,
-                                        )
-                                    }
-                                    if (item.errorDiagnostic.isNotBlank()) {
-                                        Text(
-                                            text = item.errorDiagnostic,
-                                            fontSize = 11.5.sp,
-                                            color = Color(0xFFDC2626),
-                                            maxLines = 2,
-                                            overflow = TextOverflow.Ellipsis,
-                                        )
-                                    }
-                                    Row(
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        modifier = Modifier.fillMaxWidth(),
-                                    ) {
-                                        Text(
-                                            text = "点击查看插件介绍",
-                                            fontSize = 11.5.sp,
-                                            color = LinkBlue,
-                                            maxLines = 1,
-                                            softWrap = false,
-                                        )
-                                        Icon(
-                                            imageVector = Icons.AutoMirrored.Filled.KeyboardArrowRight,
-                                            contentDescription = null,
-                                            tint = LinkBlue,
-                                            modifier = Modifier.size(15.dp),
-                                        )
-                                        Spacer(Modifier.weight(1f))
-                                        if (matchingNs != null) {
-                                            Surface(
-                                                shape = RoundedCornerShape(8.dp),
-                                                color = ChipBg,
-                                                modifier = Modifier
-                                                    .clip(RoundedCornerShape(8.dp))
-                                                    .clickable { expandedPlugins[item.id] = !expanded },
-                                            ) {
-                                                Text(
-                                                    text = if (expanded) "收起配置" else "配置",
-                                                    fontSize = 11.5.sp,
-                                                    color = TextGray,
-                                                    maxLines = 1,
-                                                    softWrap = false,
-                                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
-                                                )
-                                            }
-                                        }
-                                    }
-                                    if (expanded && matchingNs != null) {
-                                        HorizontalDivider(Modifier.padding(vertical = 4.dp), color = BorderLight.copy(alpha = 0.6f))
-                                        SchemaNamespaceFields(
-                                            ns = matchingNs,
-                                            writable = writable,
-                                            onMutate = onMutateSetting,
-                                            onEditText = { f, cur -> editingTextField = Triple(matchingNs, f, cur) },
-                                        )
-                                    }
-                                }
-                            }
-                        }
-                    }
 
-                    // 3) 已安装插件（对齐 DSH PluginManagerPage.tsx 的 mine 分组：来自 pluginManager/listBundles 的非官方已安装插件包）
+                    // 2) 已安装插件（对齐 DSH PluginManagerPage.tsx 的 mine 分组：来自 pluginManager/listBundles 的非官方已安装插件包）
                     val coveredUserModules = dsh.userPlugins
                         .flatMap { listOf(it.id) + it.moduleNames }
                         .toHashSet()
@@ -2223,160 +1784,6 @@ internal fun SettingsScreen(
                                     }
                                     if (expanded && matchingNs != null) {
                                         HorizontalDivider(Modifier.padding(vertical = 4.dp), color = BorderLight.copy(alpha = 0.6f))
-                                        SchemaNamespaceFields(
-                                            ns = matchingNs,
-                                            writable = writable,
-                                            onMutate = onMutateSetting,
-                                            onEditText = { f, cur -> editingTextField = Triple(matchingNs, f, cur) },
-                                        )
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-
-                // ==================== 二级页：内置插件 ====================
-                SettingsPage.PLUGINS -> {
-                    item(key = "sub-plg-search") {
-                        Surface(
-                            shape = RoundedCornerShape(22.dp),
-                            color = SurfaceWhite,
-                            border = BorderStroke(1.dp, BorderLight),
-                            modifier = Modifier.fillMaxWidth(),
-                        ) {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
-                            ) {
-                                Icon(Icons.Filled.Search, contentDescription = null, tint = TextGray, modifier = Modifier.size(17.dp))
-                                Spacer(Modifier.width(8.dp))
-                                BasicTextField(
-                                    value = pluginSearch,
-                                    onValueChange = { pluginSearch = it },
-                                    singleLine = true,
-                                    cursorBrush = SolidColor(LinkBlue),
-                                    textStyle = TextStyle(color = TextWhite, fontSize = 14.sp),
-                                    modifier = Modifier.weight(1f),
-                                    decorationBox = { inner ->
-                                        if (pluginSearch.isEmpty()) Text("搜索插件", color = TextGray, fontSize = 14.sp)
-                                        inner()
-                                    },
-                                )
-                                if (pluginSearch.isNotEmpty()) {
-                                    Icon(Icons.Filled.Close, contentDescription = "清除", tint = TextGray, modifier = Modifier.size(16.dp).clickable { pluginSearch = "" })
-                                }
-                            }
-                        }
-                    }
-
-                    val inv = dsh.pluginInventory
-                    val presetGroups = inv?.agentPresets.orEmpty()
-                    if (presetGroups.isNotEmpty()) {
-                        item(key = "sub-plg-preset-filter") {
-                            val activeGroup = when (selectedPresetFilter) {
-                                "default" -> presetGroups.firstOrNull { it.isDefault } ?: presetGroups.first()
-                                "global" -> null
-                                else -> presetGroups.firstOrNull { it.id == selectedPresetFilter } ?: presetGroups.firstOrNull()
-                            }
-                            Row(
-                                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
-                            ) {
-                                presetGroups.forEach { pg ->
-                                    val isSel = activeGroup?.id == pg.id && selectedPresetFilter != "global"
-                                    val pName = localizedPresetTitle(pg.id, pg.name.orEmpty()) + if (pg.isDefault) "（默认）" else ""
-                                    Surface(
-                                        shape = RoundedCornerShape(10.dp),
-                                        color = if (isSel) LinkBlue.copy(alpha = 0.14f) else SurfaceWhite,
-                                        border = BorderStroke(1.dp, if (isSel) LinkBlue else BorderLight),
-                                        modifier = Modifier.clip(RoundedCornerShape(10.dp)).clickable { selectedPresetFilter = pg.id },
-                                    ) {
-                                        Text(pName, fontSize = 12.5.sp, color = if (isSel) LinkBlue else TextWhite, modifier = Modifier.padding(horizontal = 11.dp, vertical = 6.dp))
-                                    }
-                                }
-                                val isGlobalSel = selectedPresetFilter == "global"
-                                Surface(
-                                    shape = RoundedCornerShape(10.dp),
-                                    color = if (isGlobalSel) LinkBlue.copy(alpha = 0.14f) else SurfaceWhite,
-                                    border = BorderStroke(1.dp, if (isGlobalSel) LinkBlue else BorderLight),
-                                    modifier = Modifier.clip(RoundedCornerShape(10.dp)).clickable { selectedPresetFilter = "global" },
-                                ) {
-                                    Text("全局内置组件", fontSize = 12.5.sp, color = if (isGlobalSel) LinkBlue else TextWhite, modifier = Modifier.padding(horizontal = 11.dp, vertical = 6.dp))
-                                }
-                            }
-                        }
-                    }
-
-                    val rawRows: List<LiveSession.PluginInventoryItem> = when {
-                        inv == null -> emptyList()
-                        selectedPresetFilter == "global" || presetGroups.isEmpty() -> inv.entries
-                        else -> {
-                            val g = when (selectedPresetFilter) {
-                                "default" -> presetGroups.firstOrNull { it.isDefault } ?: presetGroups.first()
-                                else -> presetGroups.firstOrNull { it.id == selectedPresetFilter } ?: presetGroups.first()
-                            }
-                            g.rows
-                        }
-                    }
-                    val pluginNamespaces = settings?.namespaces.orEmpty().filter { it.section == TabSection.PLUGINS }
-                    val filteredPlugins = rawRows.filter { item ->
-                        val title = DshSettingsSnapshot.localizedPluginTitle(item.moduleName, item.title)
-                        val desc = sanitizeChineseHint(item.description)
-                        pluginSearch.isBlank() || title.contains(pluginSearch, true) || desc.contains(pluginSearch, true)
-                    }
-
-                    if (filteredPlugins.isEmpty() && pluginNamespaces.isEmpty()) {
-                        item(key = "sub-plg-empty") {
-                            EmptySectionHint(if (dsh.connected) "未找到匹配的内置插件" else "连接网关后可查看已加载的内置插件")
-                        }
-                    } else {
-                        items(filteredPlugins, key = { "inv#${it.entryId}#${it.moduleName}" }) { item ->
-                            val zhTitle = DshSettingsSnapshot.localizedPluginTitle(item.moduleName, item.title)
-                            val zhDesc = localizedPluginDescription(item.moduleName, item.description)
-                            val matchingNs = findMatchingNamespaceForPlugin(item.moduleName, pluginNamespaces)
-                            val expanded = expandedPlugins[item.moduleName] ?: false
-
-                            Surface(
-                                shape = RoundedCornerShape(16.dp),
-                                color = SurfaceWhite,
-                                border = BorderStroke(1.dp, BorderLight.copy(alpha = 0.85f)),
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .clip(RoundedCornerShape(16.dp))
-                                    .clickable(enabled = matchingNs != null) { expandedPlugins[item.moduleName] = !expanded },
-                            ) {
-                                Column(Modifier.padding(14.dp)) {
-                                    Row(verticalAlignment = Alignment.CenterVertically) {
-                                        Text(zhTitle, fontSize = 15.sp, fontWeight = FontWeight.SemiBold, color = TextWhite, modifier = Modifier.weight(1f))
-                                        val statusLabel = when {
-                                            item.fiberPhase == "failed" -> "异常"
-                                            !item.enabled -> "已停用"
-                                            item.conditional -> "按需启用"
-                                            else -> "已启用"
-                                        }
-                                        val statusColor = when {
-                                            item.fiberPhase == "failed" -> Color(0xFFDC2626)
-                                            !item.enabled -> TextGray
-                                            else -> Color(0xFF10B981)
-                                        }
-                                        Text(statusLabel, fontSize = 11.5.sp, color = statusColor, fontWeight = FontWeight.Medium)
-                                        if (matchingNs != null) {
-                                            Spacer(Modifier.width(4.dp))
-                                            Icon(
-                                                if (expanded) Icons.Filled.KeyboardArrowUp else Icons.Filled.KeyboardArrowDown,
-                                                contentDescription = null,
-                                                tint = TextGray,
-                                                modifier = Modifier.size(18.dp),
-                                            )
-                                        }
-                                    }
-                                    if (zhDesc.isNotBlank()) {
-                                        Spacer(Modifier.height(4.dp))
-                                        Text(zhDesc, fontSize = 12.5.sp, lineHeight = 18.sp, color = TextGray)
-                                    }
-                                    if (expanded && matchingNs != null) {
-                                        HorizontalDivider(Modifier.padding(vertical = 10.dp), color = BorderLight.copy(alpha = 0.6f))
                                         SchemaNamespaceFields(
                                             ns = matchingNs,
                                             writable = writable,

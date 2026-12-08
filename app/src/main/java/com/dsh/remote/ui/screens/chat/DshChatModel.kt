@@ -29,29 +29,42 @@ object DshChatModel {
     /**
      * 「工作步骤展示」四档的渲染策略（Settings → 工作步骤与展示，键 `ui-chat.transcriptView`）。
      *
-     * 四档只决定**折叠态可见多少步、详情是否常驻**，不改变同轮内过程分组的行为：
-     * - [COMPACT] 简洁：工作轨迹折叠态只留「最新 1 条」步骤，点标题展开才看到其余（更早的步骤补在上方）。
-     * - [STANDARD] 标准：折叠态只铺「最新 3 条」步骤，点标题展开看全部。
+     * 四档只决定**折叠态可见多少步、工具调用是否出现**，不改变同轮内过程分组的行为：
+     * - [COMPACT] 简洁（默认）：折叠态只留「最新 1 条」步骤，点标题展开才看到其余（更早的步骤补在上方）。
+     * - [STANDARD] 标准：折叠态铺「最新 3 条」步骤，点标题展开看全部。
      * - [DETAILED] 详细：运行中铺开全部步骤，隐藏思考与工具详情；历史流程可收起。
-     * - [VERBOSE] 完全展开：全部步骤行常显，工具详情与思考全文一并自动展开。
+     * - [HIDDEN] 不展示工具调用：整组过程既不铺步骤，也不留折叠摘要——只读回复本身。
      *
      * 折叠窗口取的是**尾部**（`takeLast`）——正在跑的轨迹永远显示最新那几步，而不是这组最早的那几步。
      *
      * 思考行自身的「运行时三行最新内容滚动 + 点开全文」是独立行为，这里只决定它是否出现：
-     * 详细档按要求隐藏思考，其余三档保留。
+     * 详细档按要求隐藏思考，简洁 / 标准保留。
+     *
+     * 历史值兼容：已下线的「完全展开 `verbose`」读入归到详细（步骤全显、思考与详情隐藏），
+     * 旧别名 `normal` / `expanded` 同样落到详细；未知值按默认档简洁。
      */
     object TranscriptViewMode {
         const val COMPACT = "compact"
         const val STANDARD = "standard"
         const val DETAILED = "detailed"
-        const val VERBOSE = "verbose"
 
-        val ALL: List<String> = listOf(COMPACT, STANDARD, DETAILED, VERBOSE)
+        /** 不展示工具调用：过程组整组不进时间线（无摘要行、无步骤行）。 */
+        const val HIDDEN = "hidden"
 
-        /** 未知 / 缺省一律按「详细」渲染，与 DshSettingsSnapshot 的默认值保持一致。 */
-        fun normalize(view: String?): String = if (view in ALL) view!! else DETAILED
+        val ALL: List<String> = listOf(COMPACT, STANDARD, DETAILED, HIDDEN)
 
-        /** 折叠态最多显示几条步骤行：简洁 1、标准 3（都取最新那几条），详细/完全展开不限。 */
+        /** 未知 / 缺省一律按「简洁」渲染，与 DshSettingsSnapshot 的默认值保持一致（默认折叠，只留一行）。 */
+        fun normalize(view: String?): String = when (view) {
+            COMPACT -> COMPACT
+            STANDARD -> STANDARD
+            DETAILED -> DETAILED
+            HIDDEN -> HIDDEN
+            // 已下线：完全展开 → 详细；旧别名同理。
+            "verbose", "expanded", "normal" -> DETAILED
+            else -> COMPACT
+        }
+
+        /** 折叠态最多显示几条步骤行：简洁 1、标准 3（都取最新那几条），详细 / 不展示不限。 */
         fun collapsedStepLimit(view: String): Int = when (normalize(view)) {
             COMPACT -> 1
             STANDARD -> 3
@@ -72,35 +85,39 @@ object DshChatModel {
          *
          * 一个过程组是 LazyColumn 里的**一个条目**，条目内部的步骤行不走虚拟化：
          * 200 步的工具循环如果整组铺开，就是一次 200 个子组件的测量 + 排版。
-         * 折叠态本来就一行摘要，运行态这里只做「尾部窗口」，剩下的在用户点开后铺。
+         * 折叠态本来就只铺几行，运行态这里只做「尾部窗口」，剩下的在用户点开后铺。
          */
         const val RUNNING_STEP_WINDOW = 12
 
         /**
          * 运行中（未结束）的过程组实际铺的行：档位窗口与 [RUNNING_STEP_WINDOW] 取小。
-         * 详细 / 完全展开档在运行态也不整组铺开 —— 长轨迹的流畅优先，点开仍可看全部。
+         * 详细档在运行态也不整组铺开 —— 长轨迹的流畅优先，点开仍可看全部。
          */
         fun <T> liveWindow(items: List<T>, view: String): List<T> {
             val limit = minOf(collapsedStepLimit(view), RUNNING_STEP_WINDOW)
             return if (items.size <= limit) items else items.takeLast(limit)
         }
 
-        /** 只有完全展开档强制常开；详细档的历史流程仍可按时机收成摘要。 */
-        fun alwaysOpen(view: String): Boolean = normalize(view) == VERBOSE
-
-        /** 是否渲染思考行：详细档「思考不可见」，其余三档保留（简单/标准随步骤行一起显示）。 */
+        /** 是否渲染思考行：详细档「思考不可见」，其余档位保留。 */
         fun showsThinkingRows(view: String): Boolean = normalize(view) != DETAILED
 
-        /** 工具详情是否默认展开：只有完全展开档。 */
-        fun autoExpandsToolDetail(view: String): Boolean = normalize(view) == VERBOSE
+        /** 工具详情是否默认展开：四档都不自动铺开全文，都要单条点开。 */
+        fun autoExpandsToolDetail(view: String): Boolean = false
+
+        /**
+         * 是否整组隐藏工具调用（[HIDDEN]）：既不留折叠摘要，也不铺任何步骤行。
+         *
+         * 在 [buildFlowEntries] 里直接不产出过程组，列表少一整条 —— 只想看回复时用这一档。
+         */
+        fun hidesToolCalls(view: String): Boolean = normalize(view) == HIDDEN
 
         /**
          * 某个过程组的默认展开态（纯函数，便于单测）。
          *
-         * - 完全展开档恒展开；其余档位由 collapseTiming 独立决定；
-         * - `completion`：回答结束后收起；`next-input`：下一次新消息进入后收起；
-         * - foldedReplies 只控制 Assistant 回复保留，不参与流程开关；
-         * - 回答未结束前一律展示实时流程，超长运行组仍受尾部窗口保护。
+         * - 只有「这一轮还在跑、且这一组属于最新轮」时才默认展开，折叠窗口跟着最新步骤走；
+         * - `completion`：整轮回答结束后收起成一行摘要；
+         * - `next-input`：最新一轮保持展开，下一次新消息进入后才收起；
+         * - foldedReplies 只控制 Assistant 回复保留，不参与流程开关。
          *
          * [groupClosed] = 本轮是否已结束；[isLatestTurn] = 该组是否属于最新一轮；[running] = 会话是否正在流式。
          */
@@ -117,8 +134,6 @@ object DshChatModel {
              */
             memberCount: Int = 0,
         ): Boolean {
-            // 完全展开档是「一律常开」的承诺，这里不拦；它的长轨迹由 [liveWindow] 兜底。
-            if (normalize(view) == VERBOSE) return true
             // 「这一轮回答还没结束」= 会话仍在流式 且 这一组属于最新轮。只要还有回答在产出，
             // 中途刷出来的组（closed=true）也必须继续展示流程，不能提前收起。
             val turnStillRunning = running && isLatestTurn
@@ -133,7 +148,7 @@ object DshChatModel {
         /**
          * 何时要清掉用户/默认存下的手动展开态，好让收起真正发生。
          *
-         * - 完全展开或组尚未结束：不清手动状态；
+         * - 组尚未结束：不清手动状态；
          * - `completion`：整轮回答结束后清，避免旧展开态盖过摘要；
          * - `next-input`：该轮不再是最新轮时清。
          * foldedReplies 不影响流程收起。清理后用户仍可手动点开。
@@ -144,21 +159,16 @@ object DshChatModel {
             groupClosed: Boolean,
             isLatestTurn: Boolean,
             running: Boolean,
-            view: String = STANDARD,
         ): Boolean {
-            if (alwaysOpen(view) || !groupClosed) return false
+            if (!groupClosed) return false
             val turnStillRunning = running && isLatestTurn
             return if (collapseTiming == "next-input") !isLatestTurn else !turnStillRunning
         }
 
         /**
-         * 这一组现在是否已经「收起成一行摘要」——本轮结束、用户没点开时，过程不再铺任何步骤行，
+         * 这一组现在是否已经「收起成一行摘要」——本轮结束、用户没点开时，过程不再铺步骤行，
          * 只留标题 + 计数（`执行了命令并修改了文件 · 5 次工具调用`）。点开才按档位铺行。
          *
-         * 对齐 dsh-Go 的 `TurnProcessRow`（foldCompletedTurns）：一轮结束后整段工作过程收成
-         * 一行，最终回答留在外面。这里的过程组就是那一行，只是按档位决定点开后铺多少行。
-         *
-         * - 完全展开档恒 false；详细档的历史流程允许收起；
          * - `completion`：整轮回答结束且用户未展开时为 true；
          * - `next-input`：下一次新消息进入、该轮不再是最新轮时为 true；
          * - foldedReplies 只控制回复保留，不改变这里的结果。
@@ -172,7 +182,6 @@ object DshChatModel {
             running: Boolean,
             expanded: Boolean,
         ): Boolean {
-            if (alwaysOpen(view)) return false
             if (!groupClosed || expanded) return false
             val turnStillRunning = running && isLatestTurn
             return when (collapseTiming) {
@@ -185,10 +194,10 @@ object DshChatModel {
 
         /** 设置页脚注：把四档的实际渲染规则写清楚，避免只靠名字猜。 */
         fun hint(view: String): String = when (normalize(view)) {
-            COMPACT -> "结束后收起为一行摘要（标题 + 工具调用次数）；点标题展开，铺最新 1 条步骤、更早的在其上方补出；工具详情再点单条展开。"
-            STANDARD -> "结束后收起为一行摘要（标题 + 工具调用次数）；点标题展开，铺最新 3 条步骤、更早的在其上方补出；工具详情仍需单条点开。"
+            COMPACT -> "折叠态只铺最新 1 条步骤；结束后收成一行摘要（标题 + 工具调用次数），点标题展开看全部。"
+            STANDARD -> "折叠态铺最新 3 条步骤；结束后收成一行摘要（标题 + 工具调用次数），点标题展开看全部。"
             DETAILED -> "运行中显示全部步骤，隐藏思考内容与工具详情；历史流程按收起时机收成摘要，点开查看完整步骤。"
-            else -> "全部步骤常显，工具调用的详情内容与思考全文一并展开，适合排查问题。"
+            else -> "整组过程不出现：不铺步骤行，也不留折叠摘要，只读助手回复，适合只想看结果时。"
         }
     }
 
@@ -379,7 +388,7 @@ object DshChatModel {
     fun buildFlowEntries(
         items: List<ChatItem>,
         sessionRunning: Boolean,
-        transcriptView: String = "detailed",
+        transcriptView: String = "compact",
         foldedReplies: String = "all",
         collapseTiming: String = "completion",
     ): List<FlowEntry> {
@@ -390,6 +399,12 @@ object DshChatModel {
         fun flush(closed: Boolean) {
             if (pending.isEmpty()) return
             val view = TranscriptViewMode.normalize(transcriptView)
+            // 「不展示工具调用」：这一组（工具 / 思考 / 上下文）整组不进时间线 ——
+            // 既不留折叠摘要，也不留任何步骤行，列表里就是少一条。
+            if (TranscriptViewMode.hidesToolCalls(view)) {
+                pending.clear()
+                return
+            }
             val members = if (view == TranscriptViewMode.COMPACT) {
                 pending.filter { it !is GroupMember.Context }
             } else {
@@ -399,6 +414,7 @@ object DshChatModel {
                 val first = members.first().item
                 val key = "grp:${first.key.ifBlank { "${first.seq}" }}"
                 val (title, rawDetail, lead) = summarizeGroup(members, closed)
+                // 简洁档只留标题与计数；标准档保留实时摘要；详细档照旧。
                 val detail = when (view) {
                     TranscriptViewMode.COMPACT -> ""
                     TranscriptViewMode.STANDARD -> if (lead == ActivityKind.THINKING) "" else rawDetail
@@ -506,12 +522,12 @@ object DshChatModel {
         }
         flush(closed = !sessionRunning)
 
-        // 若设为「仅最终回答」（且非完全展开）：已结束轮次只保留最后一个 AssistantRow
+        // 若设为「仅最终回答」：已结束轮次只保留最后一个 AssistantRow
         // （中间过程性回复折叠掉）。**过程组不删除**——它由 collapsesToSummary 在渲染时收成
         // 一行摘要，这样「收起会话流程」才是「收起来」而不是「整段消失」。
         // 中间回复隐去后，同一轮被它们隔开的过程组会首尾相接，这里再把它们并成**一条**记录，
         // 否则整轮几十次工具调用仍会摊成一屏「修改了文件 · N 次工具调用」。
-        if (foldedReplies == "final" && TranscriptViewMode.normalize(transcriptView) != TranscriptViewMode.VERBOSE) {
+        if (foldedReplies == "final") {
             val latestTurn = latestFlowTurn(out)
             val lastAssistantIdxByTurn = HashMap<Int, Int>()
             out.forEachIndexed { idx, entry ->
@@ -552,7 +568,7 @@ object DshChatModel {
      */
     fun mergeTurnProcessGroups(
         entries: List<FlowEntry>,
-        transcriptView: String = TranscriptViewMode.DETAILED,
+        transcriptView: String = TranscriptViewMode.COMPACT,
     ): List<FlowEntry> {
         if (entries.size < 2) return entries
         val view = TranscriptViewMode.normalize(transcriptView)

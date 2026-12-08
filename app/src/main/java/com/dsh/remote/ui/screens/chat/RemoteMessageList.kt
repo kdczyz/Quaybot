@@ -9,6 +9,7 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.scrollBy
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.DragInteraction
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -278,7 +279,7 @@ private fun RemoteMessageListContent(
     modifier: Modifier = Modifier,
     contentPadding: PaddingValues = PaddingValues(0.dp),
     light: Boolean = false,
-    transcriptView: String = "detailed",
+    transcriptView: String = DshChatModel.TranscriptViewMode.COMPACT,
     collapseTiming: String = "completion",
     foldedReplies: String = "all",
     cards: List<DshCards.Card> = emptyList(),
@@ -902,7 +903,7 @@ private fun RemoteMessageListContent(
                     // 「收起后显示的回复」= 仅最终回答 且 时机=回答结束后：组刚结束就清掉流式期间
                     // 的手动展开态，让它回到摘要；其它组合（全部回复 / next-input）保持不动。
                     LaunchedEffect(entry.key, entry.closed, collapseTiming, transcriptView, isLatestTurn, running) {
-                        if (DshChatModel.TranscriptViewMode.shouldClearManualExpansionOnClose(foldedReplies, collapseTiming, entry.closed, isLatestTurn, running, transcriptView)) {
+                        if (DshChatModel.TranscriptViewMode.shouldClearManualExpansionOnClose(foldedReplies, collapseTiming, entry.closed, isLatestTurn, running)) {
                             expandedGroups.remove(entry.key)
                         }
                     }
@@ -1460,10 +1461,10 @@ private fun UserBubble(
 }
 
 /**
- * 已发送消息的附件区：图片铺缩略图（最多一行两张），文件铺卡片（名称 + 类型 · 大小）。
+ * 已发送消息的附件区：图片只铺一排缩略图，超出气泡宽度就左右滑动查看；
+ * 文件仍逐张铺卡片（名称 + 类型 · 大小）。
  * 点击任意附件打开预览；图片字节按需从 `session/attachment` 取，失败给占位而不是空白。
  */
-@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun UserAttachmentPanel(
     attachments: List<MessageAttachment>,
@@ -1473,18 +1474,21 @@ private fun UserAttachmentPanel(
     var preview by remember { mutableStateOf<AttachmentPreviewPayload?>(null) }
     val imageList = remember(attachments) { attachments.filter { it.isImage } }
     val fileList = remember(attachments) { attachments.filterNot { it.isImage } }
+    val imageScroll = rememberScrollState()
     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
         if (imageList.isNotEmpty()) {
-            FlowRow(
+            // 单排横向滑动：图片再多也不折行，气泡高度恒定。
+            Row(
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
-                verticalArrangement = Arrangement.spacedBy(6.dp),
-                maxItemsInEachRow = 2,
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.horizontalScroll(imageScroll),
             ) {
                 imageList.forEach { att ->
                     UserAttachmentThumb(
                         attachment = att,
                         light = light,
                         widthDp = if (imageList.size == 1) 200 else 136,
+                        square = imageList.size > 1,
                         loadAttachmentBytes = loadAttachmentBytes,
                         onOpen = { bytes -> preview = att.toPreviewPayload(bytes) },
                     )
@@ -1511,6 +1515,7 @@ private fun UserAttachmentThumb(
     attachment: MessageAttachment,
     light: Boolean,
     widthDp: Int,
+    square: Boolean = false,
     loadAttachmentBytes: suspend (MessageAttachment) -> ByteArray?,
     onOpen: (ByteArray?) -> Unit,
 ) {
@@ -1519,7 +1524,10 @@ private fun UserAttachmentThumb(
     LaunchedEffect(key) {
         bytes = runCatching { loadAttachmentBytes(attachment) }.getOrNull()
     }
-    val ratio = if (attachment.width > 0 && attachment.height > 0) {
+    // 单排里统一正方形裁切，行高不随每张图的原始比例跳；单图时保留原始比例。
+    val ratio = if (square) {
+        1f
+    } else if (attachment.width > 0 && attachment.height > 0) {
         attachment.width.toFloat() / attachment.height.toFloat()
     } else {
         1f

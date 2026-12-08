@@ -564,6 +564,26 @@ S0–S4 不依赖 OPPO 审批，可先上；S5 是增益。
    - 计划态也跟随实时工具：turn/end 清空 activity 后回落为计划清单图标。
    单测 `IslandIconsTest` 6 条覆盖图标多样性与计划态优先级。
 
+### 根因四：release 包灵动岛不显示（资源压缩删图标，已修复）
+
+现象：0.1.40 升级后 release/上架包灵动岛完全不显示，debug 包正常。
+排查证据（systematic-debugging Phase 1）：
+
+- `aapt2 dump resources <release.apk>`：13 个 `ic_stat_*` 只剩资源 ID 行，没有 `type=XML` 文件行；
+  `unzip -l <release.apk> | grep ic_stat` 返回 0 个文件，而 debug APK 里 13 个 XML 全在。
+- 0.1.40 把 `setSmallIcon(R.drawable.ic_stat_dsh)` 改成 `IslandIcons.resolve()` 的
+  `context.resources.getIdentifier()` 动态查找。图标从此没有静态 `R.drawable.*` 引用，
+  release 的 `isShrinkResources=true` 判定它们「未使用」全部删除。`getIdentifier()` 仍能拿到
+  ID（ID 表保留以稳定索引），但对应文件已是空壳 → `setSmallIcon` 发出无效通知 →
+  ColorOS 拒绝提升/显示 → 灵动岛消失。
+
+修复：新增 `res/raw/keep.xml`，用 `tools:keep` 显式列出全部 13 个 `ic_stat_*` drawable。
+验证：`aapt2 dump resources` 现在每个图标都有 `type=XML` 文件行（混淆成 `res/zO.xml` 等属正常），
+13/13 全部保住；`getIdentifier()` 路径无需改动。
+
+**通用规则**：凡是只通过 `getIdentifier()` / 反射 / 字符串名引用的资源，在开启
+`isShrinkResources` 的 release 构建里必须写进 `keep.xml`，否则一定被删。
+
 ---
 
 ## 参考
