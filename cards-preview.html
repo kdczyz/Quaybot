@@ -1,0 +1,257 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<title>DSH Agent 卡片样式预览</title>
+<style>
+  :root{
+    --page-bg:#EEF0F3; --card-bg:#FFFFFF; --option-bg:#F3F5F8; --header-bg:#FFFFFF;
+    --tile-bg:#F2F4F7; --border:#E2E5EE; --border2:#E3E6ED; --title:#1F2937;
+    --body:#4B5563; --muted:#6B7280; --accent:#0A7CFF; --accent-soft:rgba(10,124,255,.12);
+    --green:#16A34A; --red:#DC2626; --orange:#D97706; --purple:#8B5CF6;
+    --sel-bg:rgba(10,124,255,.12); --warn-bg:#FFFBEB; --blue-bg:#EFF6FF; --purple-bg:#F5F3FF;
+    --term-bg:#0F1115; --term-fg:#8BE9A0;
+    --sec:#3B5BA5;
+  }
+  body.dark{
+    --page-bg:#0E0F12; --card-bg:#1E1F27; --option-bg:#262932; --header-bg:#23262F;
+    --tile-bg:#2B2F3B; --border:#303440; --border2:#323644; --title:#ECEEF4;
+    --body:#A0A6B6; --muted:#9AA0AE; --accent:#4C9AFF; --accent-soft:rgba(76,154,255,.16);
+    --green:#34D399; --red:#F87171; --orange:#FBBF24; --purple:#A78BFA;
+    --sel-bg:rgba(76,154,255,.18); --warn-bg:rgba(245,158,11,.12); --blue-bg:rgba(74,140,255,.12); --purple-bg:rgba(139,92,246,.12);
+    --term-bg:#08090C; --term-fg:#7EEAA0;
+    --sec:#7FA8FF;
+  }
+  *{box-sizing:border-box;margin:0;padding:0}
+  body{background:var(--page-bg);font-family:'Noto Sans CJK SC','Noto Sans SC',sans-serif;color:var(--title);padding:26px 20px 60px;-webkit-font-smoothing:antialiased}
+  .wrap{max-width:560px;margin:0 auto}
+  h1{font-size:19px;font-weight:700;letter-spacing:.3px;margin-bottom:4px}
+  .sub{font-size:12px;color:var(--muted);margin-bottom:26px}
+  .sec{font-size:13px;font-weight:700;color:var(--sec);letter-spacing:1px;margin:30px 0 12px;padding-left:9px;border-left:3px solid var(--accent)}
+  .cap{font-size:11px;color:var(--muted);margin:2px 0 7px 2px}
+
+  .card{background:var(--card-bg);border:1px solid var(--border);border-radius:14px;padding:14px;margin:0 10px 12px;box-shadow:0 1px 2px rgba(0,0,0,.03)}
+  .row{display:flex;align-items:center}
+  .ttl{font-size:15px;font-weight:600;color:var(--title)}
+  .bodytxt{font-size:13.5px;color:var(--body);line-height:21px}
+  .q{font-size:14px;color:var(--title);line-height:20px}
+  .detail{font-size:12.5px;color:var(--body);line-height:19px}
+  .ico{width:18px;height:18px;flex:0 0 18px}
+  .opt{display:flex;align-items:center;gap:10px;background:var(--option-bg);border:1px solid var(--border);border-radius:10px;padding:9px 10px;margin-top:6px}
+  .opt.sel{background:var(--sel-bg);border-color:var(--accent)}
+  .radio{width:19px;height:19px;flex:0 0 19px;border-radius:50%;border:1.6px solid var(--muted)}
+  .radio.on{border:5.5px solid var(--accent);background:var(--card-bg)}
+  .opt-label{font-size:14px;color:var(--title)}
+  .opt.sel .opt-label{font-weight:600;color:var(--accent)}
+  .opt-desc{font-size:12px;color:var(--body);line-height:18px;margin-top:1px}
+  .input{border:1px solid var(--border);border-radius:8px;padding:8px 11px;font-size:13px;color:var(--muted);margin-top:8px}
+  .btn{border:0;border-radius:9px;padding:9px 16px;font-size:14px;font-weight:500;color:#fff;background:var(--accent);cursor:pointer}
+  .tb{border:0;background:none;font-size:14px;color:var(--muted);padding:9px 6px}
+  .end{display:flex;justify-content:flex-end;align-items:center;gap:8px;margin-top:12px}
+  .pill{font-size:11px;color:var(--muted);border:1px solid var(--border);border-radius:999px;padding:2px 9px}
+  .md{font-size:13px;color:var(--body);line-height:20px;background:var(--option-bg);border-radius:8px;padding:10px 12px;margin-top:8px}
+  .md b{color:var(--title)}
+  .md .li{padding-left:12px;position:relative;margin-top:3px}
+  .md .li:before{content:'•';position:absolute;left:2px}
+
+  /* todo */
+  .todo-card{background:var(--card-bg);border:1px solid var(--border2);border-radius:12px;padding:10px 12px;margin:0 10px 12px}
+  .todo-h{font-size:12.5px;font-weight:600;color:var(--muted);margin-bottom:6px}
+  .todo-i{font-size:13px;line-height:19px;padding:2px 0;color:var(--title)}
+  .todo-i.done{color:var(--muted);text-decoration:line-through}
+  .todo-i .sym{display:inline-block;width:16px;font-size:12px;color:var(--muted)}
+  .todo-i .sym.on{color:var(--accent)}
+
+  /* deliverable */
+  .filecard{border:1px solid var(--border2);border-radius:14px;background:var(--card-bg);margin:0 10px 10px;overflow:hidden}
+  .filehead{display:flex;align-items:center;gap:10px;background:var(--header-bg);padding:10px}
+  .badge{width:40px;height:40px;flex:0 0 40px;border-radius:10px;background:var(--tile-bg);display:flex;align-items:center;justify-content:center;font-size:17px;color:var(--accent)}
+  .fname{font-size:13.5px;font-weight:500;color:var(--title);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .fmeta{font-size:11px;color:var(--muted);margin-top:2px}
+  .pos{color:var(--green);font-family:ui-monospace,monospace}
+  .neg{color:var(--red);font-family:ui-monospace,monospace}
+  .grow{flex:1;min-width:0}
+  .mini-btn{font-size:11.5px;font-weight:500;color:var(--accent);background:var(--accent-soft);border-radius:9px;padding:5px 8px}
+  .mini-btn.ok{background:var(--green);color:#fff}
+  .divider{height:1px;background:var(--border2)}
+
+  /* stacked image */
+  .stack{position:relative;border-radius:14px;overflow:hidden;margin:0 10px 12px;height:150px;border:1px solid var(--border2)}
+  .s0{position:absolute;inset:0;background:linear-gradient(135deg,#1b2a4a,#3a5a8c 45%,#c98b5a)}
+  .s1{position:absolute;left:16px;top:14px;width:58%;height:78%;border-radius:10px;border:2px solid rgba(255,255,255,.7);background:linear-gradient(160deg,#4a6fa5,#89b0d8);box-shadow:0 6px 18px rgba(0,0,0,.35)}
+  .s2{position:absolute;right:14px;top:30px;width:42%;height:62%;border-radius:10px;border:2px solid rgba(255,255,255,.7);background:linear-gradient(160deg,#d98f5a,#f0c48a);box-shadow:0 6px 18px rgba(0,0,0,.35)}
+  .snap{position:absolute;left:10px;bottom:9px;background:rgba(0,0,0,.55);color:#fff;font-size:11px;border-radius:999px;padding:3px 9px}
+
+  /* tool cards */
+  .tool{background:var(--card-bg);border:1px solid var(--border2);border-radius:13px;padding:11px 12px;margin:0 10px 10px}
+  .tool-h{display:flex;align-items:center;gap:8px;font-size:13px;font-weight:600;color:var(--title);margin-bottom:8px}
+  .chip{font-size:11px;background:var(--option-bg);color:var(--muted);border-radius:999px;padding:2px 9px;font-weight:400}
+  .src{font-size:12px;color:var(--accent);line-height:18px;margin-top:5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .term{background:var(--term-bg);border-radius:8px;padding:10px 12px;font-family:ui-monospace,monospace;font-size:12px;line-height:18px;color:var(--term-fg);white-space:pre-wrap}
+  .term .cur{color:#fff}
+
+  /* bot cards */
+  .bot-card{border-radius:16px;padding:14px;margin:0 10px 12px}
+  .bot-help{background:var(--warn-bg);border:1px solid rgba(245,158,11,.45)}
+  .bot-appr{background:var(--blue-bg);border:1px solid var(--accent-soft)}
+  .bot-q{background:var(--purple-bg);border:1px solid rgba(139,92,246,.45)}
+  .bot-err{background:rgba(239,68,68,.14);border:1px solid rgba(239,68,68,.45)}
+  .tag{font-size:11px;font-weight:600;color:var(--orange);background:rgba(245,158,11,.18);border-radius:999px;padding:3px 9px}
+  .tag.b{color:#fff;background:var(--accent)}
+  .tag.p{color:var(--purple);background:rgba(139,92,246,.18)}
+  .act{display:inline-flex;align-items:center;font-size:12.5px;font-weight:600;border-radius:10px;padding:8px 12px;margin-right:8px;margin-top:10px}
+  .act.blue{background:var(--accent);color:#fff}
+  .act.green{background:rgba(16,185,129,.18);color:var(--green);border:1px solid rgba(16,185,129,.5)}
+  .act.gray{background:var(--tile-bg);color:var(--muted);border:1px solid var(--border)}
+  .act.red{background:rgba(239,68,68,.15);color:var(--red);border:1px solid rgba(239,68,68,.5)}
+  .warn-title{color:var(--orange)}
+  .err-title{color:var(--red)}
+  svg{display:block}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>DSH Agent 回复卡片 · 样式预览</h1>
+  <div class="sub" id="modeTip">标准模式（浅色主题） · 依据项目真实色值与圆角还原</div>
+
+  <div class="sec">① 交互卡 · 提问卡 QUESTION</div>
+  <div class="cap">ask_user_question · 单选/多选 + 自定义输入</div>
+  <div class="card">
+    <div class="row">
+      <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="var(--accent)" stroke-width="1.9"><circle cx="12" cy="12" r="9"/><path d="M12 8.5v.01M11 12h1v4h1"/></svg>
+      <div style="width:8px"></div><div class="ttl">选择导出格式</div>
+    </div>
+    <div class="q" style="margin-top:12px">你要把这份报告导出成什么格式？</div>
+    <div class="opt sel"><div class="radio on"></div><div class="grow"><div class="opt-label">PDF 文档</div><div class="opt-desc">适合打印与分享，保留完整排版</div></div></div>
+    <div class="opt"><div class="radio"></div><div class="grow"><div class="opt-label">Word 文档</div><div class="opt-desc">方便后续继续编辑</div></div></div>
+    <div class="opt"><div class="radio"></div><div class="grow"><div class="opt-label">Markdown</div><div class="opt-desc">纯文本，便于版本管理</div></div></div>
+    <div class="input">其他（自定义回答）</div>
+    <div class="end"><button class="btn">发送回答</button></div>
+  </div>
+
+  <div class="sec">② 交互卡 · 计划审查 PLAN_REVIEW</div>
+  <div class="cap">intent.kind = plan-review · 计划 markdown + 提交意见</div>
+  <div class="card">
+    <div class="row">
+      <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="var(--accent)" stroke-width="1.9"><circle cx="12" cy="12" r="9"/><path d="M8 12.5l2.6 2.6L16 9.8"/></svg>
+      <div style="width:8px"></div><div class="ttl">计划审查</div>
+    </div>
+    <div class="md"><b>实现步骤</b><div class="li">读取现有配置并解析依赖</div><div class="li">重构数据层，保持接口不变</div><div class="li">补充单元测试与回归验证</div></div>
+    <div class="input">输入你的意见（可选）</div>
+    <div class="end"><button class="btn">提交</button></div>
+  </div>
+
+  <div class="sec">③ 交互卡 · 审批卡 APPROVAL</div>
+  <div class="cap">工具越权 approval/request · 允许一次 / 拒绝</div>
+  <div class="card">
+    <div class="row">
+      <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="var(--orange)" stroke-width="1.9"><circle cx="12" cy="12" r="9"/><path d="M12 8.5v.01M11 12h1v4h1"/></svg>
+      <div style="width:8px"></div><div class="ttl">等待审批 · bash</div>
+    </div>
+    <div class="detail" style="margin-top:8px">Agent 请求执行终端命令 <b>rm -rf build/cache</b>，需要你确认。</div>
+    <div class="end"><button class="tb">拒绝</button><button class="btn">允许一次</button></div>
+  </div>
+
+  <div class="sec">④ 交互卡 · 行动卡 ACTION_CARD</div>
+  <div class="cap">propose_action · brief + 接受 / 忽略</div>
+  <div class="card">
+    <div class="row">
+      <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="var(--accent)" stroke-width="1.9"><circle cx="12" cy="12" r="9"/><path d="M12 8.5v.01M11 12h1v4h1"/></svg>
+      <div style="width:8px"></div><div class="ttl">安装「网页搜索」插件</div>
+    </div>
+    <div class="detail" style="margin-top:8px">该插件为当前工作区补充联网检索能力，安装后需重启生效。</div>
+    <div class="end"><button class="tb">忽略</button><button class="btn">接受</button></div>
+  </div>
+
+  <div class="sec">⑤ 交互卡 · 任务清单 TODO</div>
+  <div class="cap">todos 投影 · 只读三态</div>
+  <div class="todo-card">
+    <div class="todo-h">任务清单 · 1/3</div>
+    <div class="todo-i done"><span class="sym">✓</span>解析项目结构</div>
+    <div class="todo-i"><span class="sym on">◐</span>重构数据层</div>
+    <div class="todo-i"><span class="sym">○</span>补充单元测试</div>
+  </div>
+
+  <div class="sec">⑥ 交付卡 · 已编辑文件汇总</div>
+  <div class="cap">workspace/changes · 单文件 +x -y</div>
+  <div class="filecard">
+    <div class="filehead">
+      <div class="badge">{ }</div>
+      <div class="grow"><div class="fname">已编辑 DshCards.kt</div><div class="fmeta"><span class="pos">+42</span> &nbsp; <span class="neg">-7</span> &nbsp; 点击预览改动</div></div>
+    </div>
+  </div>
+
+  <div class="sec">⑦ 交付卡 · 最终产物文件</div>
+  <div class="cap">present · 文件名 + 描述 + 下载/预览</div>
+  <div class="filecard">
+    <div class="filehead">
+      <div class="badge" style="color:#F59E0B">▤</div>
+      <div class="grow"><div class="fname">季度分析报告.pdf</div><div class="fmeta">PDF · 已保存 · Download</div></div>
+      <div class="mini-btn ok">✓ 打开</div>
+    </div>
+  </div>
+
+  <div class="sec">⑧ 交付卡 · 堆叠图片卡</div>
+  <div class="cap">图片单独展示，支持全屏与下载</div>
+  <div class="stack"><div class="s0"></div><div class="s1"></div><div class="s2"></div><div class="snap">3 张图片 · 点击展开</div></div>
+
+  <div class="sec">⑨ 工具结果卡 · 网页搜索</div>
+  <div class="cap">tool/result.meta · WebSearchCard</div>
+  <div class="tool">
+    <div class="tool-h"><span>🔍</span>网页搜索 <span class="chip">已搜索网页</span></div>
+    <div class="detail">DSH 卡片投影协议说明</div>
+    <div class="src">1. docs.deepseek.com · 交互卡片</div>
+    <div class="src">2. github.com/deepseek-ai · session projections</div>
+  </div>
+
+  <div class="sec">⑩ 工具结果卡 · 终端</div>
+  <div class="cap">TerminalCard</div>
+  <div class="tool">
+    <div class="tool-h"><span>▸</span>执行了命令 <span class="chip">exit 0</span></div>
+    <div class="term">$ gradle build<br>BUILD SUCCESSFUL in 12s<br><span class="cur">$</span></div>
+  </div>
+
+  <div class="sec" style="color:var(--purple)">⑪ BOT 专属 · 人工接管请求</div>
+  <div class="cap">BotScreenHelpSessionCard · 验证码/登录/MFA/支付</div>
+  <div class="bot-card bot-help">
+    <div class="row"><span class="tag">验证码验证</span><div style="width:8px"></div><div class="ttl warn-title" style="font-size:14px">订单助手 请求人工介入</div></div>
+    <div class="detail" style="margin-top:8px;color:var(--body)">页面出现图形验证码，需要你看一眼并手动通过。</div>
+    <div class="input">可选：交还时附带说明（如已登录/已完成验证）</div>
+    <div><span class="act blue">打开虚拟屏接管</span><span class="act green">已完成交还</span><span class="act gray">取消</span></div>
+  </div>
+
+  <div class="sec" style="color:var(--purple)">⑫ BOT 专属 · 工具审批</div>
+  <div class="cap">BotApprovalSessionCard · 四档权限</div>
+  <div class="bot-card bot-appr">
+    <div class="ttl" style="font-size:14px">工具审批 · click</div>
+    <div class="detail" style="margin-top:6px;color:var(--muted)">BOT 请求点击「提交订单」按钮。</div>
+    <div><span class="act blue">允许一次</span><span class="act gray">本会话允许</span><span class="act gray">始终允许</span><span class="act red">拒绝</span></div>
+  </div>
+
+  <div class="sec" style="color:var(--purple)">⑬ BOT 专属 · BOT 提问</div>
+  <div class="cap">BotQuestionSessionCard · 单选/多选确认</div>
+  <div class="bot-card bot-q">
+    <div class="ttl" style="font-size:14px">订单助手 需要你确认</div>
+    <div class="q" style="margin-top:8px;font-size:13px;color:var(--accent);font-weight:600">收货地址</div>
+    <div class="detail" style="margin-top:4px;color:var(--body)">使用默认地址还是新地址？</div>
+    <div class="opt sel"><div class="radio on"></div><div class="grow"><div class="opt-label">默认地址</div></div></div>
+    <div class="opt"><div class="radio"></div><div class="grow"><div class="opt-label">新地址</div></div></div>
+    <div class="end"><button class="btn" style="background:var(--purple)">提交确认</button></div>
+  </div>
+
+  <div class="sec" style="color:var(--red)">⑭ BOT 专属 · 运行错误卡</div>
+  <div class="cap">bot-last-error · 最近运行出错</div>
+  <div class="bot-card bot-err">
+    <div class="ttl err-title" style="font-size:14px">订单助手 最近运行出错</div>
+    <div class="detail" style="margin-top:6px;color:var(--body)">连接超时：目标页面 30 秒未响应，本次运行已停止。</div>
+  </div>
+
+</div>
+<script>
+  if(location.hash.indexOf('dark')>=0){
+    document.body.classList.add('dark');
+    document.getElementById('modeTip').textContent='BOT 模式（深色主题） · 含 BOT 专属卡片 · 依据项目真实色值还原';
+  }
+</script>
+</body>
+</html>

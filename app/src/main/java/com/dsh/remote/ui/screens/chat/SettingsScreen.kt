@@ -151,6 +151,8 @@ data class DshSettingsUiState(
     val marketPlugins: List<LiveSession.MarketPluginItem> = emptyList(),
     val marketPluginsLoading: Boolean = false,
     val agentPresets: List<LiveSession.AgentPresetItem> = emptyList(),
+    /** 预设目录是否已成功同步过网关：已同步后即使为空也不再展示内置占位。 */
+    val agentPresetsSynced: Boolean = false,
     val accountAuthBusy: Boolean = false,
     val accountAuthStatus: String? = null,
     val gatewayRestarting: Boolean = false,
@@ -1807,15 +1809,20 @@ internal fun SettingsScreen(
                             color = TextGray,
                         )
                     }
-                    val presetsList = if (dsh.agentPresets.isNotEmpty()) {
-                        dsh.agentPresets
-                    } else {
-                        listOf(
-                            LiveSession.AgentPresetItem("standard", "标准模式", "", uiPrefs.defaultPreset == "standard", true),
-                            LiveSession.AgentPresetItem("ptc", "PTC 模式", "", uiPrefs.defaultPreset == "ptc", true),
-                            LiveSession.AgentPresetItem("minimal", "极简模式", "", uiPrefs.defaultPreset == "minimal", true),
-                            LiveSession.AgentPresetItem("cordis", "创造模式", "", uiPrefs.defaultPreset == "cordis", true),
-                        )
+                    // 网关真值优先：已同步过就照网关展示（含空），只有从未同步成功时才用内置占位
+                    val presetsList = when {
+                        dsh.agentPresets.isNotEmpty() -> dsh.agentPresets
+                        dsh.agentPresetsSynced -> emptyList()
+                        else -> fallbackAgentPresets(uiPrefs.defaultPreset)
+                    }
+                    if (presetsList.isEmpty()) {
+                        item(key = "sub-preset-empty") {
+                            Text(
+                                "网关没有返回任何 Agent 预设，请检查 DSH 的预设注册表配置。",
+                                fontSize = 12.5.sp,
+                                color = TextGray,
+                            )
+                        }
                     }
                     items(presetsList, key = { "preset#${it.id}" }) { preset ->
                         val isDefault = preset.isDefault || uiPrefs.defaultPreset == preset.id

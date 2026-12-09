@@ -1,0 +1,217 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<title>BOT 传输卡片 · 重设计 Demo</title>
+<style>
+  :root{
+    --page:#EDF0F4;
+    --card:#FFFFFF;
+    --ink:#141922;
+    --ink2:#3C4554;
+    --muted:#7A8497;
+    --line:#E4E8EF;
+    --soft:#F4F6FA;
+    --blue:#0A7CFF;
+    --blue-soft:#E8F2FF;
+    --amber:#F59E0B;
+    --amber-soft:#FFF6E6;
+    --violet:#8B5CF6;
+    --violet-soft:#F2EDFF;
+    --red:#E5484D;
+    --red-soft:#FDEDEE;
+    --green:#12A150;
+    --shadow:0 6px 24px rgba(24,39,75,.07),0 1px 3px rgba(24,39,75,.05);
+  }
+  body.dark{
+    --page:#0D0F14;
+    --card:#1C1F27;
+    --ink:#EFF1F6;
+    --ink2:#C3CAD8;
+    --muted:#8B94A7;
+    --line:#303542;
+    --soft:#242833;
+    --blue:#5AA6FF;
+    --blue-soft:rgba(90,166,255,.16);
+    --amber:#F2B040;
+    --amber-soft:rgba(242,176,64,.14);
+    --violet:#A98BFF;
+    --violet-soft:rgba(169,139,255,.16);
+    --red:#FF6B70;
+    --red-soft:rgba(255,107,112,.14);
+    --green:#3BD187;
+    --shadow:0 8px 28px rgba(0,0,0,.35);
+  }
+  *{box-sizing:border-box;margin:0;padding:0}
+  body{background:var(--page);font-family:'Noto Sans CJK SC','Noto Sans SC',sans-serif;color:var(--ink);padding:30px 24px 56px;-webkit-font-smoothing:antialiased}
+  .wrap{max-width:568px;margin:0 auto}
+  .top{display:flex;align-items:baseline;gap:10px;margin-bottom:6px}
+  h1{font-size:21px;font-weight:800;letter-spacing:-.4px}
+  .badge{font-size:10.5px;font-weight:700;color:var(--blue);background:var(--blue-soft);border-radius:999px;padding:3px 9px;letter-spacing:.5px}
+  .sub{font-size:12px;color:var(--muted);margin-bottom:30px;line-height:18px}
+  .lbl{font-size:11px;font-weight:700;letter-spacing:1.2px;color:var(--muted);margin:26px 0 9px 4px;text-transform:uppercase}
+  .lbl span{color:var(--ink2)}
+
+  .card{background:var(--card);border:1px solid var(--line);border-radius:20px;box-shadow:var(--shadow);overflow:hidden;margin-bottom:6px}
+  .stripe{height:4px;width:100%}
+  .stripe.amber{background:linear-gradient(90deg,#FBBF24,#F59E0B)}
+  .stripe.blue{background:linear-gradient(90deg,#5AA6FF,#0A7CFF)}
+  .stripe.violet{background:linear-gradient(90deg,#B79CFF,#8B5CF6)}
+  .pad{padding:18px 18px 17px}
+
+  .head{display:flex;align-items:flex-start;gap:12px}
+  .mark{width:42px;height:42px;flex:0 0 42px;border-radius:13px;display:flex;align-items:center;justify-content:center}
+  .mark.amber{background:var(--amber-soft);color:var(--amber)}
+  .mark.blue{background:var(--blue-soft);color:var(--blue)}
+  .mark.violet{background:var(--violet-soft);color:var(--violet)}
+  .mark svg{width:22px;height:22px}
+  .htext{flex:1;min-width:0;padding-top:1px}
+  .hrow{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+  .tag{font-size:10.5px;font-weight:700;border-radius:999px;padding:3px 9px;letter-spacing:.2px}
+  .tag.amber{color:var(--amber);background:var(--amber-soft)}
+  .tag.blue{color:var(--blue);background:var(--blue-soft)}
+  .tag.violet{color:var(--violet);background:var(--violet-soft)}
+  .name{font-size:16px;font-weight:750;letter-spacing:-.2px;margin-top:7px;line-height:22px}
+  .desc{font-size:12.5px;color:var(--muted);line-height:19px;margin-top:3px}
+
+  .info{margin-top:14px;background:var(--soft);border:1px solid var(--line);border-radius:12px;padding:11px 13px}
+  .info-row{display:flex;align-items:flex-start;gap:9px}
+  .info-row+.info-row{margin-top:8px;padding-top:8px;border-top:1px dashed var(--line)}
+  .ik{font-size:11px;color:var(--muted);min-width:44px;font-weight:600}
+  .iv{font-size:12.5px;color:var(--ink2);line-height:18px;flex:1;word-break:break-all}
+  .iv code{font-family:ui-monospace,monospace;font-size:12px;background:var(--card);border:1px solid var(--line);border-radius:5px;padding:1px 5px}
+  .warn{color:var(--amber);font-weight:600}
+
+  .field{margin-top:13px;border:1px solid var(--line);border-radius:11px;padding:10px 13px;font-size:12.5px;color:var(--muted);background:var(--card)}
+
+  .qu{font-size:11px;font-weight:700;color:var(--violet);letter-spacing:.3px;margin-top:16px}
+  .qtext{font-size:14px;font-weight:600;color:var(--ink);line-height:20px;margin-top:6px}
+  .opts{display:flex;flex-direction:column;gap:8px;margin-top:10px}
+  .opt{display:flex;align-items:center;gap:11px;border:1px solid var(--line);border-radius:11px;padding:10px 12px;background:var(--card)}
+  .opt.on{border-color:var(--violet);background:var(--violet-soft)}
+  .ctl{width:18px;height:18px;flex:0 0 18px;border-radius:50%;border:1.7px solid var(--muted)}
+  .ctl.on{border:5px solid var(--violet);background:var(--card)}
+  .ctl.sq{border-radius:5px}
+  .ctl.sq.on{border:none;background:var(--violet);position:relative}
+  .ctl.sq.on:after{content:'✓';position:absolute;inset:0;color:#fff;font-size:12px;font-weight:800;display:flex;align-items:center;justify-content:center}
+  .ot{font-size:13px;font-weight:600;color:var(--ink)}
+  .od{font-size:11.5px;color:var(--muted);margin-top:1px;line-height:16px}
+
+  .acts{display:flex;gap:9px;margin-top:16px;align-items:center}
+  .btn{font-family:inherit;font-size:13px;font-weight:650;border-radius:11px;padding:10px 15px;border:1px solid transparent;cursor:pointer;white-space:nowrap}
+  .btn.primary{background:var(--blue);color:#fff}
+  .btn.amber{background:var(--amber);color:#fff}
+  .btn.violet{background:var(--violet);color:#fff}
+  .btn.ghost{background:var(--soft);color:var(--ink2);border-color:var(--line)}
+  .btn.softok{background:var(--green);color:var(--card);border-color:var(--green)}
+  .btn.danger{background:var(--red-soft);color:var(--red);border-color:var(--red)}
+  .btn.sm{padding:9px 12px;font-size:12px}
+  .spacer{flex:1}
+  .seg{display:flex;background:var(--soft);border:1px solid var(--line);border-radius:11px;padding:3px;gap:3px}
+  .seg .btn{border-radius:8px;padding:8px 11px;font-size:12px;font-weight:600;background:transparent;color:var(--ink2)}
+  .seg .btn.on{background:var(--blue);color:#fff;box-shadow:0 2px 6px rgba(10,124,255,.28)}
+
+  .note{font-size:11px;color:var(--muted);margin-top:9px;line-height:17px;display:flex;gap:6px;align-items:flex-start}
+  .note b{color:var(--ink2);font-weight:700}
+  .dot{width:5px;height:5px;border-radius:50%;background:var(--muted);margin-top:6px;flex:0 0 5px}
+  svg{display:block}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="top"><h1>BOT 传输卡片 · 重设计</h1><span class="badge">DESIGN PROPOSAL</span></div>
+  <div class="sub" id="sub">三张核心交互卡 · 浅色版 · 统一视觉语言：色条 + 图标徽标 + 分层信息 + 明确操作区</div>
+
+  <!-- 1 人工接管 -->
+  <div class="lbl">01 <span>人工接管请求</span> · BotScreenHelpSessionCard</div>
+  <div class="card">
+    <div class="stripe amber"></div>
+    <div class="pad">
+      <div class="head">
+        <div class="mark amber">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M9 11V6.5a1.5 1.5 0 0 1 3 0V11"/><path d="M12 11V5a1.5 1.5 0 0 1 3 0v6"/><path d="M15 11V6.5a1.5 1.5 0 0 1 3 0V13c0 4-2.5 7-6.5 7-3 0-4.5-1.6-6-4L3.8 13a1.6 1.6 0 0 1 2.6-1.8L9 14"/></svg>
+        </div>
+        <div class="htext">
+          <div class="hrow"><span class="tag amber">验证码验证</span><span style="font-size:11px;color:var(--muted)">需要人工介入</span></div>
+          <div class="name">订单助手请求你看一眼</div>
+          <div class="desc">页面出现图形验证码，BOT 已暂停，等你接管。</div>
+        </div>
+      </div>
+      <div class="info">
+        <div class="info-row"><div class="ik">原因</div><div class="iv">登录页弹出滑块验证码，自动识别失败 2 次</div></div>
+        <div class="info-row"><div class="ik">当前页</div><div class="iv"><code>checkout.example.com/verify</code></div></div>
+      </div>
+      <div class="field">交还说明（可选）：如「已通过验证，可继续」</div>
+      <div class="acts">
+        <button class="btn amber">打开虚拟屏接管</button>
+        <button class="btn softok sm">已完成交还</button>
+        <div class="spacer"></div>
+        <button class="btn ghost sm">取消</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 2 工具审批 -->
+  <div class="lbl">02 <span>工具审批</span> · BotApprovalSessionCard</div>
+  <div class="card">
+    <div class="stripe blue"></div>
+    <div class="pad">
+      <div class="head">
+        <div class="mark blue">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l7 3v5c0 4.5-3 8-7 10-4-2-7-5.5-7-10V6l7-3z"/><path d="M9.5 12l1.8 1.8L15 10"/></svg>
+        </div>
+        <div class="htext">
+          <div class="hrow"><span class="tag blue">工具审批</span><span style="font-size:11px;color:var(--muted)">BOT 等待授权</span></div>
+          <div class="name">订单助手想执行 click</div>
+          <div class="desc">这是一次页面点击操作，请确认是否放行。</div>
+        </div>
+      </div>
+      <div class="info">
+        <div class="info-row"><div class="ik">动作</div><div class="iv">点击「提交订单」按钮</div></div>
+        <div class="info-row"><div class="ik">目标</div><div class="iv"><code>button#submit-order</code></div></div>
+        <div class="info-row"><div class="ik">评估</div><div class="iv warn">涉及订单提交，建议逐次确认</div></div>
+      </div>
+      <div class="qu">授权范围</div>
+      <div class="acts" style="margin-top:8px">
+        <div class="seg"><button class="btn on">允许一次</button><button class="btn">本会话允许</button><button class="btn">始终允许</button></div>
+        <div class="spacer"></div>
+        <button class="btn danger sm">拒绝</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 3 BOT 提问 -->
+  <div class="lbl">03 <span>BOT 提问</span> · BotQuestionSessionCard</div>
+  <div class="card">
+    <div class="stripe violet"></div>
+    <div class="pad">
+      <div class="head">
+        <div class="mark violet">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M20 15a3 3 0 0 1-3 3H9l-5 3V6a3 3 0 0 1 3-3h10a3 3 0 0 1 3 3v9z"/><path d="M9.5 9.5a2.5 2.5 0 1 1 3.4 2.3c-.6.3-.9.8-.9 1.4v.3"/><path d="M12 16.5v.01"/></svg>
+        </div>
+        <div class="htext">
+          <div class="hrow"><span class="tag violet">需要你确认</span></div>
+          <div class="name">订单助手问你一个问题</div>
+          <div class="desc">回答后 BOT 会继续往下执行。</div>
+        </div>
+      </div>
+      <div class="qu">收货地址</div>
+      <div class="qtext">使用默认地址还是填写新地址？</div>
+      <div class="opts">
+        <div class="opt on"><div class="ctl on"></div><div><div class="ot">默认地址</div><div class="od">北京市朝阳区建国路 88 号 · 138****6621</div></div></div>
+        <div class="opt"><div class="ctl"></div><div><div class="ot">填写新地址</div><div class="od">在下方输入收货信息</div></div></div>
+      </div>
+      <div class="acts"><div class="spacer"></div><button class="btn violet">提交确认</button></div>
+    </div>
+  </div>
+
+  <div class="note"><span class="dot"></span><div><b>设计要点：</b>三张卡共用 4px 顶部色条 + 圆角图标徽标 + 标签 + 信息块 + 底部操作区；主题色区分意图（琥珀=人工、蓝=授权、紫=问答），深色模式同构。</div></div>
+</div>
+<script>
+  if(location.hash.indexOf('dark')>=0){
+    document.body.classList.add('dark');
+    document.getElementById('sub').textContent='三张核心交互卡 · 深色版 · 统一视觉语言：色条 + 图标徽标 + 分层信息 + 明确操作区';
+  }
+</script>
+</body>
+</html>

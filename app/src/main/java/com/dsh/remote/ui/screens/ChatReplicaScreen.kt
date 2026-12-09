@@ -82,6 +82,7 @@ import kotlin.math.roundToInt
 import com.dsh.remote.ui.screens.chat.BgBlack
 import com.dsh.remote.ui.screens.chat.BorderLight
 import com.dsh.remote.ui.screens.chat.BotAvatarModule
+import com.dsh.remote.ui.screens.chat.BotAvatarSizeState
 import com.dsh.remote.ui.screens.chat.chatContentTopPadding
 import com.dsh.remote.ui.screens.chat.ChatTopFadeHeightDp
 import com.dsh.remote.ui.screens.chat.chatBottomContentPaddingPx
@@ -191,6 +192,8 @@ fun ChatReplicaScreen(
     state: ChatReplicaUiState,
     actions: ChatReplicaActions,
     dataSource: ChatReplicaDataSource,
+    /** 顶部悬浮形象档位状态（无/小/中/大）；由 GatewayApp 创建并共享。 */
+    sizeState: BotAvatarSizeState? = null,
     onMenuClick: () -> Unit = {},
     onInviteClick: () -> Unit = {},
     leftSidebarSettingsContent: (@Composable (onClose: () -> Unit) -> Unit)? = null,
@@ -535,6 +538,7 @@ fun ChatReplicaScreen(
                 selectedMode = state.selectedMode,
                 onModeToggle = { actions.onModeToggle() },
                 onSelectMode = { actions.onSelectMode(it) },
+                sessionListLoading = state.sessionListLoading,
                 botModeState = state.botModeState,
                 botModeLoading = state.botModeLoading,
                 botModeError = state.botModeError,
@@ -612,6 +616,11 @@ fun ChatReplicaScreen(
                 agentPresets = state.agentPresets,
                 activePresetId = state.activePresetId,
                 onSelectAgentPreset = { actions.onSelectAgentPreset(it) },
+                presetSyncing = state.agentPresetsSyncing,
+                presetSyncedAtMillis = state.agentPresetsSyncedAt,
+                presetSyncError = state.agentPresetsSyncError,
+                presetSwitchingId = state.presetSwitchingId,
+                onRefreshAgentPresets = { actions.onRefreshAgentPresets() },
                 onNewSessionInWorkspace = { cwd, workspaceId ->
                     actions.onNewSessionInWorkspace(cwd, workspaceId)
                     showSidebar = false
@@ -949,6 +958,7 @@ fun ChatReplicaScreen(
                 signals = roomSignals ?: state.botAvatarSignals,
                 activityText = roomActivityText ?: botActivityText,
                 prefsState = botAvatarPrefs,
+                sizeState = sizeState,
                 isBotMode = isBotMode,
                 connectionText = state.connectionBannerText,
                 connectionBusy = state.connectionBannerBusy,
@@ -1147,7 +1157,7 @@ fun ChatReplicaScreen(
         traceItems = emptyList(),
         rightSidebarTab = rightSidebarTab,
     )
-    ChatReplicaScreen(state, actions, dataSource, onMenuClick, onInviteClick)
+    ChatReplicaScreen(state, actions, dataSource, onMenuClick = onMenuClick, onInviteClick = onInviteClick)
 }
 
 // 独立运行的内存数据源：send 只追加用户消息，没有后端，不编造 AI 回复。

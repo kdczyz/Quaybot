@@ -61,11 +61,13 @@ import com.dsh.remote.ui.qr.QrScannerDialog
 import com.dsh.remote.ui.screens.chat.BgBlack
 import com.dsh.remote.ui.screens.chat.BorderLight
 import com.dsh.remote.ui.screens.chat.BotAvatarPrefs
+import com.dsh.remote.ui.screens.chat.rememberBotAvatarSizeState
 import com.dsh.remote.ui.screens.chat.effectiveAvatarPrefs
 import com.dsh.remote.ui.screens.chat.chatContentTopPadding
 import com.dsh.remote.ui.screens.chat.BotAvatarSignals
 import com.dsh.remote.ui.screens.chat.BotSettingsScreen
 import com.dsh.remote.ui.screens.chat.BotVirtualScreenSidebar
+import com.dsh.remote.ui.screens.chat.ChatLoadingSkeleton
 import com.dsh.remote.ui.screens.chat.ChatMode
 import com.dsh.remote.ui.screens.chat.ChatReplicaActions
 import com.dsh.remote.ui.screens.chat.ChatReplicaUiState
@@ -101,6 +103,8 @@ import java.util.Locale
 @OptIn(androidx.compose.material3.ExperimentalMaterial3Api::class)
 @Composable
 fun GatewayApp(vm: GatewayViewModel = viewModel()) {
+    // 顶部悬浮 Bot 形象档位（无/小/中/大）：全局共享，面板改档即时生效并持久化
+    val botAvatarSizeState = rememberBotAvatarSizeState()
     var showAddSsh by remember { mutableStateOf(false) }
     var showAddGateway by remember { mutableStateOf(false) }
     // 「添加主机」先行二级菜单：SSH 链接 / 网关连接 / 扫码链接
@@ -331,6 +335,10 @@ fun GatewayApp(vm: GatewayViewModel = viewModel()) {
         val botModeState = vm.botModeState
         val activeBot = vm.activeBot()
         val activeRoom = vm.activeRoom()
+        // 「加载段」统一信号：切会话（含 BOT ↔ 标准切回来重开会话）+ 进 BOT 模式刚拉列表。
+        // 这几段都铺扫光骨架，而不是摆着上一份内容或一句空文案。
+        val transcriptLoading = vm.switchingSessionId != null ||
+            (selectedMode == ChatMode.BOT && vm.botModeLoading && activeBot == null)
         var selectedAccount by remember(live) {
             mutableStateOf(
                 vm.registry.entries.indexOfFirst { it.name == vm.activeEntryName }.coerceAtLeast(0)
@@ -780,6 +788,9 @@ fun GatewayApp(vm: GatewayViewModel = viewModel()) {
                 override fun onSelectAgentPreset(presetId: String) {
                     vm.selectNewSessionPreset(presetId)
                 }
+                override fun onRefreshAgentPresets() {
+                    vm.refreshAgentPresets(announce = true)
+                }
                 override fun onNewSessionInWorkspace(cwd: String, workspaceId: String) {
                     accountPanelExpanded = false
                     showSettings = false
@@ -875,6 +886,9 @@ fun GatewayApp(vm: GatewayViewModel = viewModel()) {
                 ?: botModeState?.visibleBots?.firstOrNull()
             defaultBot?.effectiveAvatarPrefs() ?: blackNekoAvatarPrefs()
         }
+        // 侧栏会话列表还在路上：刚连上主机（banner busy）或切换会话正在拉列表。
+        // 只在列表真的空着时才铺骨架，已有列表绝不因一次切换被抹成灰块。
+        val sessionListLoading = summaries.isEmpty() && (vm.connectionBannerBusy || vm.switchingSessionId != null)
         val state = ChatReplicaUiState(
             input = input,
             selectedMode = selectedMode,
@@ -895,6 +909,7 @@ fun GatewayApp(vm: GatewayViewModel = viewModel()) {
             permissionLabel = displayedPermissionLabel,
             currentSessionId = sessionId,
             switchingSessionId = vm.switchingSessionId,
+            sessionListLoading = sessionListLoading,
             isRunning = running || (selectedMode == ChatMode.BOT && (activeBot?.running == true || activeRoom?.running == true)),
             connectionBannerText = vm.connectionBannerText,
             connectionBannerBusy = vm.connectionBannerBusy,
@@ -910,6 +925,10 @@ fun GatewayApp(vm: GatewayViewModel = viewModel()) {
             queuedItems = if (selectedMode == ChatMode.BOT && activeRoom != null) emptyList() else queuedItems,
             agentPresets = vm.agentPresets,
             activePresetId = effectivePresetId,
+            agentPresetsSyncing = vm.agentPresetsSyncing,
+            agentPresetsSyncedAt = vm.agentPresetsSyncedAt,
+            agentPresetsSyncError = vm.agentPresetsSyncError,
+            presetSwitchingId = vm.presetSwitchingId,
             hostHome = live.hostHome,
             hostRemoteUrl = live.remoteBaseUrl ?: live.hostHeader,
             hostIsGatewayOnly = !live.hasSshHost,
@@ -941,6 +960,7 @@ fun GatewayApp(vm: GatewayViewModel = viewModel()) {
             state = state,
             actions = actions,
             dataSource = dataSource,
+            sizeState = botAvatarSizeState,
             leftSidebarSettingsContent = { onClose ->
                 EmbeddedSidebarSettings(
                     vm = vm,
@@ -1162,7 +1182,7 @@ fun GatewayApp(vm: GatewayViewModel = viewModel()) {
                 live = live,
                 listState = listState,
                 modifier = Modifier.fillMaxSize(),
-                contentPadding = PaddingValues(top = chatContentTopPadding(selectedMode == ChatMode.BOT), bottom = bottomPadding),
+                contentPadding = PaddingValues(top = chatContentTopPadding(selectedMode == ChatMode.BOT, botAvatarSizeState.level), bottom = bottomPadding),
                 light = com.dsh.remote.ui.screens.chat.DshTheme.isLight,
                 cards = cards,
                 todos = todos,
@@ -1176,15 +1196,18 @@ fun GatewayApp(vm: GatewayViewModel = viewModel()) {
                 },
                 workspaces = workspaceChoices,
                 agentPresets = vm.agentPresets,
+                presetsSynced = vm.agentPresetsSyncedAt != null,
                 selectedPresetId = effectivePresetId,
                 onSelectWorkspace = { cwd -> vm.selectNewSessionWorkspace(cwd) },
                 onSelectPreset = { pid -> vm.selectNewSessionPreset(pid) },
+                onRefreshPresets = { vm.refreshAgentPresets() },
                 hostDirectoryListing = vm.hostDirectoryListing,
                 hostDirectoryLoading = vm.hostDirectoryLoading,
                 hostDirectoryError = vm.hostDirectoryError,
                 onBrowseHostDirectory = { vm.loadHostDirectories(it) },
                 onCreateHostDirectory = { p, n -> vm.createHostDirectoryAndEnter(p, n) },
                 isBotMode = selectedMode == ChatMode.BOT,
+                transcriptLoading = transcriptLoading,
                 activeBot = activeBot,
                 activeRoom = activeRoom,
                 roomBots = botModeState?.bots.orEmpty(),
@@ -1461,6 +1484,7 @@ fun GatewayApp(vm: GatewayViewModel = viewModel()) {
         connectionBannerBusy = vm.connectionBannerBusy,
         connectionBannerSuccess = vm.connectionBannerSuccess,
         connectionBannerError = vm.connectionBannerError,
+        sessionListLoading = vm.connectionBannerBusy,
         leftSidebarSettingsOpen = showListSettings,
         pendingAttachments = vm.pendingAttachments,
         botAvatarSignals = BotAvatarSignals(
@@ -1475,6 +1499,7 @@ fun GatewayApp(vm: GatewayViewModel = viewModel()) {
         state = offlineState,
         actions = offlineActions,
         dataSource = offlineDataSource,
+        sizeState = botAvatarSizeState,
         leftSidebarSettingsContent = { onClose ->
             EmbeddedSidebarSettings(
                 vm = vm,
@@ -1533,45 +1558,55 @@ fun GatewayApp(vm: GatewayViewModel = viewModel()) {
             }
         } else null,
     ) { _, bottomPadding ->
+        // 链接主机就是「加载」：正在连接中 / 正在准备会话，一律铺扫光骨架屏 ——
+        // 灰块按真实会话摆位（助手回复的左侧头像 + 多行正文、工具行、右侧用户气泡），
+        // 上面整块盖一条半透明的光，1500ms 匀速从左到右扫过、循环不止。
+        // 只有真需要用户动手的两态（连接失败、还没添加主机）才保留文字与按钮。
+        val linkingHost = !vm.connectionBannerError && vm.registry.entries.isNotEmpty()
         Box(
             contentAlignment = Alignment.Center,
             modifier = Modifier
                 .fillMaxSize()
-                .padding(top = 88.dp, bottom = bottomPadding, start = 24.dp, end = 24.dp),
+                .padding(top = 88.dp, bottom = bottomPadding)
+                .padding(horizontal = if (linkingHost) 0.dp else 24.dp),
         ) {
-            Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                Text(
-                    text = "探索未至之境",
-                    fontSize = 20.sp,
-                    fontWeight = androidx.compose.ui.text.font.FontWeight.SemiBold,
-                    color = TextWhite,
-                )
-                Spacer(Modifier.height(8.dp))
-                Text(
-                    text = when {
-                        vm.connectionBannerBusy -> "正在连接 ${vm.activeEntryName}…"
-                        vm.registry.entries.isEmpty() -> "请点击左上角菜单添加你的主机设备"
-                        vm.connectionBannerError -> "连接失败，点击重试或切换主机"
-                        else -> "正在准备会话…"
-                    },
-                    fontSize = 13.5.sp,
-                    color = TextGray,
-                )
-                if (vm.connectionBannerError) {
-                    Spacer(Modifier.height(14.dp))
-                    Button(
-                        onClick = { vm.retryConnection() },
-                        colors = ButtonDefaults.buttonColors(containerColor = LinkBlue),
-                    ) {
-                        Text("重新连接", color = androidx.compose.ui.graphics.Color.White)
-                    }
-                } else if (vm.registry.entries.isEmpty()) {
-                    Spacer(Modifier.height(14.dp))
-                    Button(
-                        onClick = { showAddHostMenu = true },
-                        colors = ButtonDefaults.buttonColors(containerColor = LinkBlue),
-                    ) {
-                        Text("添加主机连接", color = androidx.compose.ui.graphics.Color.White)
+            if (linkingHost) {
+                ChatLoadingSkeleton(modifier = Modifier.fillMaxSize())
+            } else {
+                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                    Text(
+                        text = "探索未至之境",
+                        fontSize = 20.sp,
+                        fontWeight = androidx.compose.ui.text.font.FontWeight.SemiBold,
+                        color = TextWhite,
+                    )
+                    Spacer(Modifier.height(8.dp))
+                    Text(
+                        text = when {
+                            vm.connectionBannerBusy -> "正在连接 ${vm.activeEntryName}…"
+                            vm.registry.entries.isEmpty() -> "请点击左上角菜单添加你的主机设备"
+                            vm.connectionBannerError -> "连接失败，点击重试或切换主机"
+                            else -> "正在准备会话…"
+                        },
+                        fontSize = 13.5.sp,
+                        color = TextGray,
+                    )
+                    if (vm.connectionBannerError) {
+                        Spacer(Modifier.height(14.dp))
+                        Button(
+                            onClick = { vm.retryConnection() },
+                            colors = ButtonDefaults.buttonColors(containerColor = LinkBlue),
+                        ) {
+                            Text("重新连接", color = androidx.compose.ui.graphics.Color.White)
+                        }
+                    } else if (vm.registry.entries.isEmpty()) {
+                        Spacer(Modifier.height(14.dp))
+                        Button(
+                            onClick = { showAddHostMenu = true },
+                            colors = ButtonDefaults.buttonColors(containerColor = LinkBlue),
+                        ) {
+                            Text("添加主机连接", color = androidx.compose.ui.graphics.Color.White)
+                        }
                     }
                 }
             }
@@ -2967,6 +3002,7 @@ private fun dshUi(
     marketPlugins = vm.marketPlugins,
     marketPluginsLoading = vm.marketPluginsLoading,
     agentPresets = vm.agentPresets,
+    agentPresetsSynced = vm.agentPresetsSyncedAt != null,
     accountAuthBusy = vm.accountAuthBusy,
     accountAuthStatus = vm.accountAuthStatus,
     gatewayRestarting = vm.gatewayRestarting,

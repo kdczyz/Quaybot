@@ -1991,6 +1991,16 @@ class LiveSession(
                             if (name == "permission-presets/catalog-changed") {
                                 scope.launch { runCatching { fetchPermissionCatalog() } }
                             }
+                            if (name == "agent-preset/selected") {
+                                // 别处（桌面端/其它客户端）切换了当前会话的预设：本地胶囊立即跟上，
+                                // 不需要重开会话；目录本身由 watchAgentPresetChanges 触发刷新。
+                                val args = ev["args"] as? JsonArray
+                                val sid = args?.getOrNull(0)?.let { runCatching { it.jsonPrimitive.content }.getOrNull() }
+                                val preset = args?.getOrNull(1)?.let { runCatching { it.jsonPrimitive.content }.getOrNull() }
+                                if (!preset.isNullOrBlank() && (sid == null || sid == sessionId)) {
+                                    _agentPresetFlow.value = preset
+                                }
+                            }
                             if (name == "api-session/status") {
                                 val args = ev["args"] as? JsonArray
                                 val sid = args?.getOrNull(0)?.let { runCatching { it.jsonPrimitive.content }.getOrNull() }
@@ -3540,12 +3550,21 @@ class LiveSession(
     }
 
     /** 拉取 Agent 预设列表（优先 `agentPresets/list`，兼容 `agentPresetRegistry/list`）。 */
-    suspend fun fetchAgentPresets(): List<AgentPresetItem> {
-        if (!::rpc.isInitialized) return emptyList()
+    suspend fun fetchAgentPresets(): List<AgentPresetItem> = fetchAgentPresetsResult().getOrDefault(emptyList())
+
+    /**
+     * 拉取 Agent 预设目录，**区分「失败」与「网关就是空的」**。
+     *
+     * 侧栏/空会话的选择器必须与网关真值一致：网关删掉自定义预设后要能清空本地缓存，
+     * 网络失败则保留上一份可用列表，所以这里返回 Result 而不是用空列表兜底。
+     */
+    suspend fun fetchAgentPresetsResult(): Result<List<AgentPresetItem>> {
+        if (!::rpc.isInitialized) return Result.failure(IllegalStateException("RPC 通道尚未初始化"))
         return runCatching {
             val raw = runCatching { rpc.call("agentPresets/list", buildJsonObject {}) }.getOrNull()
                 ?: rpc.call("agentPresetRegistry/list", buildJsonObject {})
-            val arr = (raw["presets"] as? JsonArray) ?: (raw["items"] as? JsonArray) ?: return emptyList()
+            val arr = (raw["presets"] as? JsonArray) ?: (raw["items"] as? JsonArray)
+                ?: throw IllegalStateException("预设目录格式不符")
             arr.mapNotNull { el ->
                 val o = el as? JsonObject ?: return@mapNotNull null
                 val id = o.str("id") ?: return@mapNotNull null
@@ -3554,11 +3573,41 @@ class LiveSession(
                     name = o.str("name") ?: id,
                     description = o.str("description") ?: "",
                     isDefault = o.str("isDefault") == "true",
-                    builtIn = id in setOf("standard", "ptc", "minimal", "cordis"),
+                    builtIn = id in BUILT_IN_AGENT_PRESET_IDS,
                     broken = o.str("broken") ?: "",
                 )
             }
-        }.getOrDefault(emptyList())
+        }
+    }
+
+    /**
+     * 订阅 Agent 预设目录变更：网关新增/删除预设、插件启停、别处切换默认预设都会回调。
+     * 与 `watchSettingsChanges` 相比只关心预设相关事件，用于常驻的轻量同步。
+     */
+    fun watchAgentPresetChanges(onChanged: () -> Unit): () -> Unit {
+        if (!::mux.isInitialized) return {}
+        val job = scope.launch {
+            mux.events.collect { ev ->
+                if (ev.str("type") != "emit") return@collect
+                when (ev.str("event")) {
+                    "agent-preset/selected",
+                    "plugin-manager/changed",
+                    "plugin-market/changed",
+                    "permission-presets/catalog-changed" -> onChanged()
+                    "settings/document-updated" -> {
+                        val ns = (ev["args"] as? JsonArray)?.firstOrNull()
+                            ?.let { runCatching { it.jsonPrimitive.content }.getOrNull() }
+                        if (ns.isNullOrBlank() || ns == "agent-preset-registry") onChanged()
+                    }
+                }
+            }
+        }
+        // 断线窗口里的事件不会重放，重连即视为可能变过
+        val reconnectJob = scope.launch { mux.onReconnected.collect { onChanged() } }
+        return {
+            job.cancel()
+            reconnectJob.cancel()
+        }
     }
 
     /** 切换指定会话（默认当前会话）的 Agent 预设，对齐 DSH `agentPresets/select`。 */
@@ -6715,6 +6764,12 @@ class LiveSession(
     }
 
     companion object {
+        /**
+         * DSH 内置预设 id。网关 `agentPresets/list` 不区分内置/自定义，
+         * 这里只用于选择器上的「自定义」徽标，不参与可用性判断。
+         */
+        internal val BUILT_IN_AGENT_PRESET_IDS = setOf("standard", "ptc", "minimal", "cordis")
+
         /**
          * 构造本地乐观发送行（用户气泡或失败提示）。
          *

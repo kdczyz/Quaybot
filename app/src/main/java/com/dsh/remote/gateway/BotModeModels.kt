@@ -394,13 +394,23 @@ object BotModeModels {
         val updatedAt: String,
         val lastUsedAt: String,
         val useCount: Int,
+        val loginMethod: String = VaultLoginMethod.PASSWORD.id,
+        val loginMethodCustom: String = "",
+        val loginMethodLabel: String = VaultLoginMethod.formatLabel(loginMethod, loginMethodCustom),
+        val hasPassword: Boolean = VaultLoginMethod.fromId(loginMethod)?.requiresPassword ?: true,
+        val loginPrompt: String = "",
     )
 
-    /** vault `status`：这个来源是否已在库里、对应哪个账号。永远不含密码。 */
+    /** vault `status`：这个来源是否已在库里、对应哪个账号与登录方式。永远不含密码。 */
     data class VaultPresence(
         val present: Boolean = false,
         val username: String = "",
         val scope: String = "all_bots",
+        val loginMethod: String = "",
+        val loginMethodCustom: String = "",
+        val loginMethodLabel: String = "",
+        val hasPassword: Boolean = true,
+        val loginPrompt: String = "",
     )
 
     /** vault `fill`：只回状态与指纹，明文只在 vault 进程内合成按键。 */

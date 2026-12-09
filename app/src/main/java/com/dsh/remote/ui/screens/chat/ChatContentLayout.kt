@@ -15,10 +15,14 @@ internal val ChatTopFadeHeightDp: Dp = 78.dp
  * 顶部雾化带高 [ChatTopFadeHeightDp]（78dp），最早消息必须能完整落在雾化带下方才不被遮挡。
  *
  * 标准模式（HARNESS）顶部形象模块已移除：只保留顶栏 88dp + 24dp 阅读间距；
- * BOT 模式仍额外预留居中的 bot 形象模块高度 [BotAvatarModuleReservedHeight]。
+ * BOT 模式仍额外预留居中的 bot 形象模块高度，随档位（小/中/大）变化，无档不预留。
  */
+internal fun chatContentTopPadding(isBotMode: Boolean, sizeLevel: BotAvatarSizeLevel): Dp =
+    88.dp + (if (isBotMode) sizeLevel.moduleReservedHeightDp().dp else 0.dp) + 24.dp
+
+/** 兼容旧调用的纯函数重载：默认小档。 */
 internal fun chatContentTopPadding(isBotMode: Boolean): Dp =
-    88.dp + (if (isBotMode) BotAvatarModuleReservedHeight else 0.dp) + 24.dp
+    chatContentTopPadding(isBotMode, BotAvatarSizeLevel.SMALL)
 
 /**
  * LazyColumn(reverseLayout = true) 只反转条目顺序，不反转 PaddingValues 的物理边缘。

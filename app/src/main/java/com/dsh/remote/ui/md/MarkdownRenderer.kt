@@ -17,6 +17,8 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.text.InlineTextContent
+import androidx.compose.foundation.text.appendInlineContent
 import androidx.compose.foundation.text.selection.DisableSelection
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.material3.HorizontalDivider
@@ -30,6 +32,8 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.Placeholder
+import androidx.compose.ui.text.PlaceholderVerticalAlign
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontFamily
@@ -353,6 +357,28 @@ val LocalDshLineHeightMult = compositionLocalOf { 1.62f }
 /** 自定义回复链接使用普通字符串注解，由 ClickableText 直接命中，不创建额外覆盖层。 */
 const val MARKDOWN_LINK_TAG = "dsh_reply_link"
 
+/** @提及的字符串注解 tag，item 为被 @ 的名字（不含 @），用于让渲染层注入 bot 形象。 */
+const val MARKDOWN_MENTION_TAG = "dsh_mention"
+
+/** 行内矢量图标的字符串注解 tag，item 为图标短码名（如 wave）。 */
+const val MARKDOWN_ICON_TAG = "dsh_icon"
+
+/** appendInlineContent 的 id 前缀；id 直接编码名字，同名提及可共用一份胶囊内容。 */
+private const val MENTION_CONTENT_PREFIX = "mention:"
+
+/**
+ * @提及胶囊里「@ 前面」的 bot 形象插槽：按被 @ 的名字渲染头像。
+ * 用 CompositionLocal 注入，保持 md 层不依赖 chat 层；聊天层传入 BotAvatarView，其余场景默认空（只显示 @名字）。
+ */
+val LocalMentionAvatarSlot = compositionLocalOf<(@Composable (name: String) -> Unit)?> { null }
+
+/** @提及胶囊的荧光基色；聊天层按主题注入，默认青蓝。 */
+val LocalMentionTint = compositionLocalOf<Color> { Color(0xFF22D3EE) }
+
+/** 判断一个字符能否作为 @提及名字的一部分（中英文/数字/下划线/连字符）。 */
+private fun isMentionNameChar(c: Char): Boolean =
+    c == '_' || c == '-' || Character.isLetterOrDigit(c)
+
 /** 行内 Markdown → AnnotatedString。 */
 fun inlineMarkdown(
     src: String,
@@ -482,9 +508,61 @@ fun inlineMarkdown(
                 }
             }
         }
+        // 行内矢量图标短码 :icon(name): —— bot 用它代替 emoji，App 画成 SVG 风格矢量图标。
+        if (text[i] == ':' && text.startsWith(":icon(", i)) {
+            val end = text.indexOf("):", i + 6)
+            if (end > i + 6) {
+                val name = text.substring(i + 6, end)
+                if (EmojiSvgIcons.has(name)) {
+                    flush()
+                    val code = name.lowercase()
+                    val start = length
+                    appendInlineContent(emojiSvgContentId(code), ":$name:")
+                    addStringAnnotation(MARKDOWN_ICON_TAG, code, start, length)
+                    i = end + 2; continue
+                }
+            }
+        }
+        // @提及：@名字（中英文/数字/下划线/连字符）整体作为一个内联胶囊渲染。
+        // 胶囊内含 bot 形象 + @名字 + 荧光底色，由渲染层的 inlineContent 实现，保证圆角/内边距可控。
+        // 邮箱（a@b.com）不命中：要求 @ 前一字符不是字母/数字。
+        if (text[i] == '@' && i + 1 < text.length && isMentionNameChar(text[i + 1])) {
+            val prevIsWord = i > 0 && isMentionNameChar(text[i - 1])
+            if (!prevIsWord) {
+                var j = i + 1
+                while (j < text.length && isMentionNameChar(text[j])) j++
+                val name = text.substring(i + 1, j)
+                if (name.isNotBlank()) {
+                    flush()
+                    val start = length
+                    appendInlineContent(MENTION_CONTENT_PREFIX + name, "@$name")
+                    addStringAnnotation(MARKDOWN_MENTION_TAG, name, start, length)
+                    i = j; continue
+                }
+            }
+        }
         plain.append(text[i]); i++
     }
     flush()
+}
+
+/** 取出一段文本里所有 @提及名字（去重、保持顺序），供渲染层判断是否需要注入头像插槽。 */
+fun mentionNamesIn(text: String): List<String> {
+    val out = LinkedHashSet<String>()
+    var i = 0
+    while (i < text.length) {
+        if (text[i] == '@' && i + 1 < text.length && isMentionNameChar(text[i + 1])) {
+            val prevIsWord = i > 0 && isMentionNameChar(text[i - 1])
+            if (!prevIsWord) {
+                var j = i + 1
+                while (j < text.length && isMentionNameChar(text[j])) j++
+                out += text.substring(i + 1, j)
+                i = j; continue
+            }
+        }
+        i++
+    }
+    return out.toList()
 }
 
 /** ClickableText 把实际命中的字符下标传到这里，再分派给文件或外部浏览器流程。 */
@@ -595,6 +673,32 @@ private fun MarkdownInlineText(
             }
         }
     } else Modifier
+
+    // @提及胶囊：把每个 mention 的 placeholder 映射成「bot 形象 + @名字 + 荧光底」的圆角胶囊。
+    // 只在本文本含 @占位时才构建，零提及场景无任何额外开销。
+    val avatarSlot = LocalMentionAvatarSlot.current
+    val mentionTint = LocalMentionTint.current
+    val mentionNames = remember(text) {
+        text.getStringAnnotations(MARKDOWN_MENTION_TAG, 0, text.length).map { it.item }.distinct()
+    }
+    val iconCodes = remember(text) {
+        text.getStringAnnotations(MARKDOWN_ICON_TAG, 0, text.length).map { it.item }.distinct()
+    }
+    val inlineContents = remember(text, avatarSlot, mentionTint, style.fontSize, iconCodes) {
+        val map = mutableMapOf<String, InlineTextContent>()
+        mentionNames.forEach { name ->
+            map[MENTION_CONTENT_PREFIX + name] = MentionCapsuleInlineContent(
+                name = name,
+                avatarSlot = avatarSlot,
+                tint = mentionTint,
+                fontSize = style.fontSize,
+            )
+        }
+        iconCodes.forEach { code ->
+            map[emojiSvgContentId(code)] = EmojiSvgInlineContent(code, style.fontSize)
+        }
+        map
+    }
     androidx.compose.foundation.text.BasicText(
         text = text,
         modifier = modifier.then(linkModifier),
@@ -602,6 +706,90 @@ private fun MarkdownInlineText(
         onTextLayout = { layoutResult = it },
         maxLines = maxLines,
         overflow = overflow,
+        inlineContent = inlineContents,
+    )
+}
+
+/**
+ * 单个 @提及胶囊：[@ 前的 bot 形象] + @名字，荧光底色圆角胶囊。
+ * 用 InlineTextContent 嵌入文字基线，随正文一起换行/选中，不额外占用消息布局。
+ */
+private fun MentionCapsuleInlineContent(
+    name: String,
+    avatarSlot: (@Composable (String) -> Unit)?,
+    tint: Color,
+    fontSize: androidx.compose.ui.unit.TextUnit,
+): InlineTextContent {
+    val sizeSp = if (fontSize.isSp) fontSize.value else 14f
+    // 胶囊字号与正文完全一致（fontSize 即正文 bodySp），这里只负责把占位盒撑到足够大，
+    // 避免 @名字 被裁。按偏宽的字体度量估算：CJK 1.15em、ASCII 0.68em、其它 1.0em，
+    // 再留 8sp 边距；宁可略宽也不能裁字。
+    val label = "@$name"
+    val textWidthSp = label.sumOf { c ->
+        val per = when {
+            c.code < 128 && Character.isLetterOrDigit(c) -> 0.68
+            c.code < 128 -> 0.62
+            else -> 1.15
+        }
+        per * sizeSp
+    }.toFloat()
+    val hasAvatar = avatarSlot != null
+    val avatarWidthSp = if (hasAvatar) 14f else 0f
+    val gapSp = if (hasAvatar) 3f else 0f
+    val padSp = 8f
+    val capsuleWidthSp = textWidthSp + avatarWidthSp + gapSp + padSp * 2
+    // 高度按正文行高给足（1.9em），保证头像 + 同号字不被上下裁切。
+    val capsuleHeightSp = sizeSp * 1.9f
+    return InlineTextContent(
+        placeholder = Placeholder(
+            width = capsuleWidthSp.sp,
+            height = capsuleHeightSp.sp,
+            placeholderVerticalAlign = PlaceholderVerticalAlign.Center,
+        ),
+        children = {
+            Row(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .clip(RoundedCornerShape(50))
+                    .background(tint.copy(alpha = 0.22f))
+                    .padding(horizontal = 7.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.Center,
+            ) {
+                if (hasAvatar) {
+                    Box(contentAlignment = Alignment.Center, modifier = Modifier.size(14.dp)) {
+                        avatarSlot!!(name)
+                    }
+                    Spacer(Modifier.width(3.dp))
+                }
+                Text(
+                    text = label,
+                    color = tint,
+                    fontSize = fontSize,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    softWrap = false,
+                )
+            }
+        },
+    )
+}
+
+/** 单个行内矢量图标占位：随正文基线缩放，替代 emoji 显示。 */
+private fun EmojiSvgInlineContent(
+    code: String,
+    fontSize: androidx.compose.ui.unit.TextUnit,
+): InlineTextContent {
+    val sizeSp = (if (fontSize.isSp) fontSize.value else 14f) * 1.15f
+    return InlineTextContent(
+        placeholder = Placeholder(
+            width = sizeSp.sp,
+            height = sizeSp.sp,
+            placeholderVerticalAlign = PlaceholderVerticalAlign.Center,
+        ),
+        children = {
+            EmojiSvgInlineIcon(code, fontSize)
+        },
     )
 }
 
@@ -612,6 +800,12 @@ fun MarkdownBody(
     maxBlocks: Int = 200,
     streaming: Boolean = false,
     onLinkClick: ((String) -> Unit)? = null,
+    /**
+     * 宽度策略：默认 false（根 Column fillMaxWidth，铺满父容器，用于回复正文等场景）。
+     * true 时根 Column 按内容宽度包裹（wrapContentWidth），用于发送气泡这类「气泡长度随内容变化」的场景。
+     * 块级元素（代码块 / 表格 / 分割线）内部仍按自身需要占宽，气泡还有 widthIn(max=) 上限兜底。
+     */
+    wrapWidth: Boolean = false,
 ) {
     // 流式文本每帧都变，走缓存会持续 churn（每次新 key）→ 直接解析
     // streaming=true 时表格解析容忍缺失的分隔行，边收边渲染成表格
@@ -633,7 +827,8 @@ fun MarkdownBody(
     val bodyLineSp = (bodySp * LocalDshLineHeightMult.current).coerceAtLeast(bodySp + 6f)
     val fontFam = LocalDshFontFamily.current
 
-    Column(modifier.fillMaxWidth()) {
+    val rootWidthModifier = if (wrapWidth) Modifier.wrapContentWidth() else Modifier.fillMaxWidth()
+    Column(rootWidthModifier.then(modifier)) {
         blocks.forEachIndexed { idx, b ->
             when (b.kind) {
                 MdBlocks.Kind.Heading -> {

@@ -4,11 +4,14 @@ import android.app.Activity
 import android.content.Context
 import android.content.ContextWrapper
 import android.view.WindowManager
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -45,6 +48,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.font.FontWeight
@@ -56,6 +60,7 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import com.dsh.remote.gateway.BotModeClient
 import com.dsh.remote.gateway.VaultClient
+import com.dsh.remote.gateway.VaultLoginMethod
 import com.dsh.remote.net.DshRpc
 import kotlinx.coroutines.launch
 
@@ -76,13 +81,83 @@ private object VaultCardTokens {
 }
 
 /**
+ * 通用的登录方式选择器：7 种方式（验证码登录 / 邮箱登录 / 账号密码登录 / Google登录 /
+ * iCloud登录 / GitHub登录 / 其他登录），选「其他登录」时展示手动输入登录方式框。
+ */
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+internal fun VaultLoginMethodSelector(
+    selected: VaultLoginMethod?,
+    customText: String,
+    enabled: Boolean = true,
+    label: String = "选择登录方式",
+    onSelect: (VaultLoginMethod) -> Unit,
+    onCustomChange: (String) -> Unit,
+) {
+    Column(Modifier.fillMaxWidth()) {
+        Text(
+            text = label,
+            fontSize = 12.5.sp,
+            fontWeight = FontWeight.SemiBold,
+            color = MaterialTheme.colorScheme.onSurface,
+        )
+        Spacer(Modifier.height(4.dp))
+        Text(
+            text = "所选登录方式将以提示词形式自动输入给 Agent",
+            fontSize = 11.sp,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        Spacer(Modifier.height(8.dp))
+        FlowRow(
+            horizontalArrangement = Arrangement.spacedBy(7.dp),
+            verticalArrangement = Arrangement.spacedBy(7.dp),
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            VaultLoginMethod.entries.forEach { method ->
+                val active = selected == method
+                val accent = VaultCardTokens.green
+                Surface(
+                    shape = RoundedCornerShape(999.dp),
+                    color = if (active) accent.copy(alpha = 0.16f) else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
+                    border = BorderStroke(
+                        width = if (active) 1.2.dp else 0.8.dp,
+                        color = if (active) accent else MaterialTheme.colorScheme.outlineVariant,
+                    ),
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(999.dp))
+                        .clickable(enabled = enabled) { onSelect(method) },
+                ) {
+                    Text(
+                        text = method.label,
+                        fontSize = 12.sp,
+                        fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal,
+                        color = if (active) accent else MaterialTheme.colorScheme.onSurface,
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
+                    )
+                }
+            }
+        }
+        if (selected == VaultLoginMethod.OTHER) {
+            Spacer(Modifier.height(10.dp))
+            OutlinedTextField(
+                value = customText,
+                onValueChange = onCustomChange,
+                label = { Text("手动输入登录方式") },
+                placeholder = { Text("例如：微信登录、企业 SSO、手机号密码") },
+                singleLine = true,
+                enabled = enabled,
+                modifier = Modifier.fillMaxWidth(),
+            )
+        }
+    }
+}
+
+/**
  * 密码箱卡片（bot 发出的登录授权卡）。
  *
  * bot 只在消息里留一个 `[vault-card:vc_xxx]` 标记，卡片的来源链接、标题和公钥
- * 都由 App 直连网关拉取，不经过模型上下文；用户填完账号密码后本地加密提交，
- * 明文既不进聊天记录也不进模型。
- *
- * 样式：紧凑会话卡（绿勾 + 标题 + 「用于 {站点}」 + 状态按钮），点卡片进入全屏详情页。
+ * 都由 App 直连网关拉取，不经过模型上下文；用户先选择登录方式，再填账号（及密码），
+ * 本地加密提交后，明文既不进聊天记录也不进模型，登录方式会以提示词形式通知 Agent。
  */
 @Composable
 internal fun VaultCardView(
@@ -96,7 +171,7 @@ internal fun VaultCardView(
     var openDetail by remember(cardId) { mutableStateOf(false) }
     var openEntry by remember(cardId) { mutableStateOf(false) }
 
-    // 卡片统一入口：未填直接进录入弹窗（图二）；已填进详情页（图一，页内可内联编辑）。
+    // 卡片统一入口：未填直接进录入弹窗；已填进详情页（页内可内联编辑）。
     fun openCardSheet() {
         if (stored != null) openDetail = true else openEntry = true
     }
@@ -109,7 +184,7 @@ internal fun VaultCardView(
         VaultClient.fetchCard(client, cardId)
             .onSuccess { fetched ->
                 card = fetched
-                // 跨会话回填「已登录」态：按来源匹配密码箱里已有的记录，拿到 entryId 供详情页删除。
+                // 跨会话回填「已登录」态：按来源匹配密码箱里已有的记录，拿到 entryId 与登录方式。
                 BotModeClient(client).fetchVaultEntries().getOrNull()
                     ?.firstOrNull { sameVaultOrigin(it.origin, fetched.origin) }
                     ?.let { entry ->
@@ -117,6 +192,11 @@ internal fun VaultCardView(
                             entryId = entry.entryId,
                             fingerprint = "",
                             username = entry.username,
+                            loginMethod = entry.loginMethod,
+                            loginMethodCustom = entry.loginMethodCustom,
+                            loginMethodLabel = entry.loginMethodLabel,
+                            hasPassword = entry.hasPassword,
+                            loginPrompt = entry.loginPrompt,
                         )
                     }
             }
@@ -155,7 +235,7 @@ internal fun VaultCardView(
                 Spacer(Modifier.width(11.dp))
                 Column(Modifier.weight(1f)) {
                     Text(
-                        text = "添加密码",
+                        text = "添加登录信息",
                         fontSize = 15.sp,
                         fontWeight = FontWeight.SemiBold,
                         color = titleColor,
@@ -194,6 +274,7 @@ internal fun VaultCardView(
                     }
                 }
                 else -> {
+                    val savedLabel = stored?.loginMethodLabel?.takeIf { it.isNotBlank() }
                     Surface(
                         shape = RoundedCornerShape(999.dp),
                         color = VaultCardTokens.innerBg(light),
@@ -204,7 +285,11 @@ internal fun VaultCardView(
                     ) {
                         Box(contentAlignment = Alignment.Center) {
                             Text(
-                                text = if (stored != null) "已登录" else "填写账号密码",
+                                text = when {
+                                    stored != null && savedLabel != null -> "已保存 · $savedLabel"
+                                    stored != null -> "已登录"
+                                    else -> "选择登录方式并填写"
+                                },
                                 fontSize = 14.sp,
                                 fontWeight = FontWeight.Medium,
                                 color = if (stored != null) VaultCardTokens.green else titleColor,
@@ -244,10 +329,9 @@ internal fun VaultCardView(
 }
 
 /**
- * 卡片点进后的全屏详情：站点 / 账号 / 使用权限 / 删除，样式对齐参考图。
- * 编辑走页内内联：点右上角铅笔进入编辑态（账号框 + 新密码框），同一按钮变保存，
- * 不再弹新页面。密码不可读，留空表示保留旧密码，填入则本地加密后覆盖。
- * 与录入窗口一样加 FLAG_SECURE，截屏、录屏和最近任务缩略图都拿不到这一屏。
+ * 卡片点进后的全屏详情：站点 / 登录方式 / 账号 / 使用权限 / 删除。
+ * 编辑走页内内联：点右上角铅笔进入编辑态（登录方式 + 账号 + 新密码），同一按钮变保存。
+ * 验证码登录不保存密码；切为需要密码的方式时要求填入新密码。
  */
 @Composable
 private fun VaultDetailScreen(
@@ -269,7 +353,17 @@ private fun VaultDetailScreen(
 
     val host = remember(card.origin) { vaultSiteHost(card.origin) }
     val originalUsername = stored?.username?.takeIf { it.isNotBlank() } ?: card.usernamePrefill
+    val originalMethod = remember(stored?.loginMethod, card.loginMethodPrefill) {
+        VaultLoginMethod.fromId(stored?.loginMethod)
+            ?: VaultLoginMethod.fromId(card.loginMethodPrefill)
+            ?: VaultLoginMethod.PASSWORD
+    }
+    val originalCustom = stored?.loginMethodCustom ?: card.loginMethodCustomPrefill
+    val originalHasPassword = stored?.hasPassword ?: originalMethod.requiresPassword
+
     var editing by remember { mutableStateOf(false) }
+    var editMethod by remember(originalMethod) { mutableStateOf<VaultLoginMethod?>(originalMethod) }
+    var editCustom by remember(originalCustom) { mutableStateOf(originalCustom) }
     var editUsername by remember(originalUsername) { mutableStateOf(originalUsername) }
     var editPassword by remember(card.cardId) { mutableStateOf("") }
     var autoUse by remember(card.cardId) { mutableStateOf(true) }
@@ -285,11 +379,20 @@ private fun VaultDetailScreen(
     val dividerColor = VaultCardTokens.divider(light)
     val pageBg = VaultCardTokens.pageBg(light)
 
-    /** 保存：账号走明文元数据更新；密码填了才 mint 一次性卡并重存覆盖。 */
+    /** 保存：根据登录方式与是否填入新密码决定走元数据更新或加密重存。 */
     fun saveEdit() {
         val entryId = stored?.entryId
         if (entryId.isNullOrBlank()) {
             editError = "记录不存在，请重新存卡"
+            return
+        }
+        val method = editMethod ?: run {
+            editError = "请先选择登录方式"
+            return
+        }
+        val cleanCustom = if (method.requiresCustom) editCustom.trim() else ""
+        if (method.requiresCustom && cleanCustom.isEmpty()) {
+            editError = "请手动输入登录方式"
             return
         }
         val cleanUser = editUsername.trim()
@@ -298,16 +401,29 @@ private fun VaultDetailScreen(
             return
         }
         val newPass = editPassword
+        val needsNewPassword = method.requiresPassword && !originalHasPassword
+        if (needsNewPassword && newPass.isEmpty()) {
+            editError = "原记录为验证码登录（无密码），切换为此登录方式需要输入密码"
+            return
+        }
         busy = true
         editError = null
         scope.launch {
             val client = BotModeClient(rpc)
-            // 1) 账号有变化或没填新密码：只更新账号元数据
-            // 2) 填了新密码：先 mint 钉住这条记录的一次性卡，再加密重存覆盖账号+密码
-            if (newPass.isEmpty()) {
-                client.updateVaultUsername(entryId, cleanUser)
+            if (!method.requiresPassword || newPass.isEmpty()) {
+                client.updateVaultUsername(entryId, cleanUser, method.id, cleanCustom)
                     .onSuccess {
-                        onUpdated(VaultClient.Stored(entryId, "", cleanUser))
+                        onUpdated(
+                            VaultClient.Stored(
+                                entryId = entryId,
+                                fingerprint = "",
+                                username = cleanUser,
+                                loginMethod = method.id,
+                                loginMethodCustom = cleanCustom,
+                                loginMethodLabel = VaultLoginMethod.formatLabel(method.id, cleanCustom),
+                                hasPassword = method.requiresPassword && originalHasPassword,
+                            )
+                        )
                         editPassword = ""
                         editing = false
                         busy = false
@@ -323,6 +439,8 @@ private fun VaultDetailScreen(
                     originKind = card.originKind,
                     usernamePrefill = cleanUser,
                     targetEntryId = entryId,
+                    loginMethodPrefill = method.id,
+                    loginMethodCustomPrefill = cleanCustom,
                 )
                 if (minted.isFailure) {
                     editError = minted.exceptionOrNull()?.message ?: "生成存卡失败"
@@ -330,7 +448,7 @@ private fun VaultDetailScreen(
                     busy = false
                     return@launch
                 }
-                VaultClient.storeSecret(rpc, minted.getOrThrow(), cleanUser, chars)
+                VaultClient.storeSecret(rpc, minted.getOrThrow(), cleanUser, chars, method.id, cleanCustom)
                     .onSuccess {
                         onUpdated(it)
                         editPassword = ""
@@ -392,34 +510,77 @@ private fun VaultDetailScreen(
                     // ---- 站点 ----
                     VaultDetailField(text = card.origin.ifBlank { host }, light = light)
                     Spacer(Modifier.height(12.dp))
-                    // ---- 账号 + 密码：编辑态为输入框，浏览态为只读 ----
+                    // ---- 登录方式 + 账号 + 密码：编辑态为输入框，浏览态为只读 ----
                     Surface(shape = RoundedCornerShape(14.dp), color = innerBg) {
                         Column {
                             if (editing) {
+                                Box(Modifier.padding(horizontal = 12.dp, vertical = 10.dp)) {
+                                    VaultLoginMethodSelector(
+                                        selected = editMethod,
+                                        customText = editCustom,
+                                        enabled = !busy,
+                                        label = "登录方式",
+                                        onSelect = { next ->
+                                            editMethod = next
+                                            if (!next.requiresPassword) editPassword = ""
+                                            editError = null
+                                        },
+                                        onCustomChange = { editCustom = it; editError = null },
+                                    )
+                                }
                                 OutlinedTextField(
                                     value = editUsername,
                                     onValueChange = { editUsername = it },
                                     label = { Text("账号") },
+                                    placeholder = { Text(editMethod?.accountPlaceholder ?: "账号 / 邮箱") },
                                     singleLine = true,
                                     enabled = !busy,
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .padding(horizontal = 12.dp, vertical = 10.dp),
-                                )
-                                Spacer(Modifier.height(4.dp))
-                                OutlinedTextField(
-                                    value = editPassword,
-                                    onValueChange = { editPassword = it },
-                                    label = { Text("新密码（留空保留旧密码）") },
-                                    singleLine = true,
-                                    enabled = !busy,
-                                    visualTransformation = PasswordVisualTransformation(),
-                                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
                                     modifier = Modifier
                                         .fillMaxWidth()
                                         .padding(horizontal = 12.dp, vertical = 6.dp),
                                 )
+                                val chosenNeedsPass = editMethod?.requiresPassword ?: true
+                                if (chosenNeedsPass) {
+                                    val mustEnterPass = !originalHasPassword
+                                    Spacer(Modifier.height(4.dp))
+                                    OutlinedTextField(
+                                        value = editPassword,
+                                        onValueChange = { editPassword = it },
+                                        label = {
+                                            Text(if (mustEnterPass) "密码（必填）" else "新密码（留空保留旧密码）")
+                                        },
+                                        singleLine = true,
+                                        enabled = !busy,
+                                        visualTransformation = PasswordVisualTransformation(),
+                                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(horizontal = 12.dp, vertical = 6.dp),
+                                    )
+                                } else {
+                                    Text(
+                                        text = "验证码登录只需要输入账号，无需输入密码。",
+                                        fontSize = 11.5.sp,
+                                        color = VaultCardTokens.green,
+                                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
+                                    )
+                                }
+                                Spacer(Modifier.height(6.dp))
                             } else {
+                                Text(
+                                    text = "登录方式：${VaultLoginMethod.formatLabel(originalMethod.id, originalCustom)}",
+                                    fontSize = 14.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    color = VaultCardTokens.green,
+                                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 14.dp),
+                                    maxLines = 2,
+                                )
+                                Box(
+                                    Modifier
+                                        .fillMaxWidth()
+                                        .height(1.dp)
+                                        .background(dividerColor),
+                                )
                                 Text(
                                     text = originalUsername.ifBlank { "未填写账号" },
                                     fontSize = 15.sp,
@@ -434,9 +595,9 @@ private fun VaultDetailScreen(
                                         .background(dividerColor),
                                 )
                                 Text(
-                                    text = "••••••••••",
-                                    fontSize = 15.sp,
-                                    color = titleColor,
+                                    text = if (originalHasPassword) "••••••••••" else "无需密码（验证码登录）",
+                                    fontSize = if (originalHasPassword) 15.sp else 13.5.sp,
+                                    color = if (originalHasPassword) titleColor else bodyColor,
                                     modifier = Modifier.padding(horizontal = 16.dp, vertical = 16.dp),
                                 )
                             }
@@ -608,6 +769,7 @@ private fun VaultPermissionRow(
 
 /**
  * 独立窗口录入 + FLAG_SECURE：截图、屏幕录制和最近任务缩略图都拿不到这张图。
+ * 填入密码前必须先选择登录方式；验证码登录只需输入账号，无需输入密码。
  */
 @Composable
 private fun SecureEntryDialog(
@@ -624,39 +786,98 @@ private fun SecureEntryDialog(
         onDispose { window?.clearFlags(WindowManager.LayoutParams.FLAG_SECURE) }
     }
 
+    var selectedMethod by remember(card.cardId) {
+        mutableStateOf(VaultLoginMethod.fromId(card.loginMethodPrefill))
+    }
+    var customMethod by remember(card.cardId) { mutableStateOf(card.loginMethodCustomPrefill) }
     var username by remember(card.cardId) { mutableStateOf(card.usernamePrefill) }
     var password by remember(card.cardId) { mutableStateOf("") }
     var busy by remember(card.cardId) { mutableStateOf(false) }
     var error by remember(card.cardId) { mutableStateOf<String?>(null) }
     val scope = rememberCoroutineScope()
 
+    val needsPassword = selectedMethod?.requiresPassword ?: false
+    val canSubmit = !busy
+        && selectedMethod != null
+        && (selectedMethod != VaultLoginMethod.OTHER || customMethod.isNotBlank())
+        && (if (needsPassword) password.isNotEmpty() else username.isNotBlank())
+
     Dialog(onDismissRequest = { if (!busy) onDismiss() }) {
         Surface(shape = RoundedCornerShape(18.dp), tonalElevation = 3.dp) {
-            Column(Modifier.padding(18.dp)) {
+            Column(
+                Modifier
+                    .padding(18.dp)
+                    .verticalScroll(rememberScrollState()),
+            ) {
                 Text("存入密码箱", fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
                 Spacer(Modifier.height(2.dp))
                 Text(card.title, fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 Text(card.origin, fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 Spacer(Modifier.height(12.dp))
-                OutlinedTextField(
-                    value = username,
-                    onValueChange = { username = it },
-                    label = { Text("账号") },
-                    singleLine = true,
+                VaultLoginMethodSelector(
+                    selected = selectedMethod,
+                    customText = customMethod,
                     enabled = !busy,
-                    modifier = Modifier.fillMaxWidth(),
+                    label = "第一步：选择登录方式",
+                    onSelect = { next ->
+                        selectedMethod = next
+                        if (!next.requiresPassword) password = ""
+                        error = null
+                    },
+                    onCustomChange = { customMethod = it; error = null },
                 )
-                Spacer(Modifier.height(8.dp))
-                OutlinedTextField(
-                    value = password,
-                    onValueChange = { password = it },
-                    label = { Text("密码") },
-                    singleLine = true,
-                    enabled = !busy,
-                    visualTransformation = PasswordVisualTransformation(),
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
-                    modifier = Modifier.fillMaxWidth(),
-                )
+                Spacer(Modifier.height(12.dp))
+                if (selectedMethod == null) {
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text(
+                            text = "请先在上方选择登录方式，再填写账号与密码。",
+                            fontSize = 12.sp,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                        )
+                    }
+                } else {
+                    OutlinedTextField(
+                        value = username,
+                        onValueChange = { username = it; error = null },
+                        label = { Text("账号") },
+                        placeholder = { Text(selectedMethod!!.accountPlaceholder) },
+                        singleLine = true,
+                        enabled = !busy,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    if (needsPassword) {
+                        Spacer(Modifier.height(8.dp))
+                        OutlinedTextField(
+                            value = password,
+                            onValueChange = { password = it; error = null },
+                            label = { Text("密码") },
+                            singleLine = true,
+                            enabled = !busy,
+                            visualTransformation = PasswordVisualTransformation(),
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                    } else {
+                        Spacer(Modifier.height(8.dp))
+                        Surface(
+                            shape = RoundedCornerShape(10.dp),
+                            color = VaultCardTokens.green.copy(alpha = 0.12f),
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Text(
+                                text = "验证码登录只需要输入账号，无需输入密码。",
+                                fontSize = 11.5.sp,
+                                color = VaultCardTokens.green,
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                            )
+                        }
+                    }
+                }
                 error?.let {
                     Spacer(Modifier.height(6.dp))
                     Text(it, fontSize = 12.sp, color = MaterialTheme.colorScheme.error)
@@ -666,13 +887,22 @@ private fun SecureEntryDialog(
                     TextButton(onClick = { if (!busy) onDismiss() }, enabled = !busy) { Text("取消") }
                     Spacer(Modifier.width(6.dp))
                     Button(
-                        enabled = !busy && password.isNotEmpty(),
+                        enabled = canSubmit,
                         onClick = {
+                            val method = selectedMethod ?: return@Button
                             busy = true
                             error = null
-                            val chars = password.toCharArray()
+                            val chars = if (method.requiresPassword) password.toCharArray() else CharArray(0)
+                            val cleanCustom = if (method.requiresCustom) customMethod.trim() else ""
                             scope.launch {
-                                VaultClient.storeSecret(rpc, card, username, chars)
+                                VaultClient.storeSecret(
+                                    rpc = rpc,
+                                    card = card,
+                                    username = username.trim(),
+                                    password = chars,
+                                    loginMethod = method.id,
+                                    loginMethodCustom = cleanCustom,
+                                )
                                     .onSuccess {
                                         password = ""
                                         onStored(it)
@@ -687,7 +917,7 @@ private fun SecureEntryDialog(
                         if (busy) {
                             CircularProgressIndicator(Modifier.size(14.dp), strokeWidth = 2.dp)
                         } else {
-                            Text("加密存入")
+                            Text(if (needsPassword) "加密存入" else "保存登录信息")
                         }
                     }
                 }
@@ -711,9 +941,8 @@ private tailrec fun Context.findActivity(): Activity? = when (this) {
 }
 
 /**
- * 设置页「改密码」入口：钉住已有记录的自助补卡（App 先向网关要一张一次性卡片，
- * 重存即覆盖这条记录的密码）。与聊天卡片同一条端到端加密通路，密码不经过
- * 日志与对话；独立窗口 + FLAG_SECURE，截图与最近任务缩略图都拿不到。
+ * 设置页「改密码 / 修改凭据」入口：钉住已有记录的自助补卡。
+ * 支持重新选择登录方式；选「验证码登录」时无需密码，仅保存账号与登录方式。
  */
 @Composable
 internal fun VaultRelockDialog(
@@ -721,7 +950,9 @@ internal fun VaultRelockDialog(
     origin: String,
     originKind: String,
     usernamePrefill: String,
-    onMint: suspend (username: String) -> Result<VaultClient.Card>,
+    loginMethodPrefill: String = "",
+    loginMethodCustomPrefill: String = "",
+    onMint: suspend (username: String, loginMethod: String, loginMethodCustom: String) -> Result<VaultClient.Card>,
     onStored: (stored: VaultClient.Stored, username: String) -> Unit,
     onDismiss: () -> Unit,
 ) {
@@ -733,44 +964,103 @@ internal fun VaultRelockDialog(
         onDispose { window?.clearFlags(WindowManager.LayoutParams.FLAG_SECURE) }
     }
 
+    var selectedMethod by remember { mutableStateOf(VaultLoginMethod.fromId(loginMethodPrefill)) }
+    var customMethod by remember { mutableStateOf(loginMethodCustomPrefill) }
     var username by remember { mutableStateOf(usernamePrefill) }
     var password by remember { mutableStateOf("") }
     var busy by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
     val scope = rememberCoroutineScope()
 
+    val needsPassword = selectedMethod?.requiresPassword ?: false
+    val canSubmit = !busy
+        && rpc != null
+        && selectedMethod != null
+        && (selectedMethod != VaultLoginMethod.OTHER || customMethod.isNotBlank())
+        && username.isNotBlank()
+        && (!needsPassword || password.isNotEmpty())
+
     Dialog(onDismissRequest = { if (!busy) onDismiss() }) {
         Surface(shape = RoundedCornerShape(18.dp), tonalElevation = 3.dp) {
-            Column(Modifier.padding(18.dp)) {
-                Text("修改密码", fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
+            Column(
+                Modifier
+                    .padding(18.dp)
+                    .verticalScroll(rememberScrollState()),
+            ) {
+                Text("修改登录凭据", fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
                 Spacer(Modifier.height(2.dp))
                 Text(origin.ifBlank { "来源未知" }, fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 Spacer(Modifier.height(12.dp))
-                OutlinedTextField(
-                    value = username,
-                    onValueChange = { username = it },
-                    label = { Text("账号") },
-                    singleLine = true,
+                VaultLoginMethodSelector(
+                    selected = selectedMethod,
+                    customText = customMethod,
                     enabled = !busy,
-                    modifier = Modifier.fillMaxWidth(),
+                    label = "第一步：选择登录方式",
+                    onSelect = { next ->
+                        selectedMethod = next
+                        if (!next.requiresPassword) password = ""
+                        error = null
+                    },
+                    onCustomChange = { customMethod = it; error = null },
                 )
-                Spacer(Modifier.height(8.dp))
-                OutlinedTextField(
-                    value = password,
-                    onValueChange = { password = it },
-                    label = { Text("新密码") },
-                    singleLine = true,
-                    enabled = !busy,
-                    visualTransformation = PasswordVisualTransformation(),
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
-                    modifier = Modifier.fillMaxWidth(),
-                )
-                Spacer(Modifier.height(6.dp))
-                Text(
-                    "密码在手机本地加密后才提交，App、网关和对话里都拿不到明文。",
-                    fontSize = 11.sp,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
+                Spacer(Modifier.height(12.dp))
+                if (selectedMethod == null) {
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text(
+                            text = "请先在上方选择登录方式，再填写账号与密码。",
+                            fontSize = 12.sp,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                        )
+                    }
+                } else {
+                    OutlinedTextField(
+                        value = username,
+                        onValueChange = { username = it; error = null },
+                        label = { Text("账号") },
+                        placeholder = { Text(selectedMethod!!.accountPlaceholder) },
+                        singleLine = true,
+                        enabled = !busy,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    if (needsPassword) {
+                        Spacer(Modifier.height(8.dp))
+                        OutlinedTextField(
+                            value = password,
+                            onValueChange = { password = it; error = null },
+                            label = { Text("新密码") },
+                            singleLine = true,
+                            enabled = !busy,
+                            visualTransformation = PasswordVisualTransformation(),
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                        Spacer(Modifier.height(6.dp))
+                        Text(
+                            "密码在手机本地加密后才提交，App、网关和对话里都拿不到明文。",
+                            fontSize = 11.sp,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    } else {
+                        Spacer(Modifier.height(8.dp))
+                        Surface(
+                            shape = RoundedCornerShape(10.dp),
+                            color = VaultCardTokens.green.copy(alpha = 0.12f),
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Text(
+                                text = "验证码登录只需要输入账号，无需输入密码。",
+                                fontSize = 11.5.sp,
+                                color = VaultCardTokens.green,
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                            )
+                        }
+                    }
+                }
                 error?.let {
                     Spacer(Modifier.height(6.dp))
                     Text(it, fontSize = 12.sp, color = MaterialTheme.colorScheme.error)
@@ -780,18 +1070,28 @@ internal fun VaultRelockDialog(
                     TextButton(onClick = { if (!busy) onDismiss() }, enabled = !busy) { Text("取消") }
                     Spacer(Modifier.width(6.dp))
                     Button(
-                        enabled = !busy && password.isNotEmpty() && rpc != null && username.isNotBlank(),
+                        enabled = canSubmit,
                         onClick = {
+                            val method = selectedMethod ?: return@Button
                             busy = true
                             error = null
-                            val chars = password.toCharArray()
+                            val chars = if (method.requiresPassword) password.toCharArray() else CharArray(0)
+                            val cleanCustom = if (method.requiresCustom) customMethod.trim() else ""
                             scope.launch {
-                                val card = onMint(username.trim()).getOrElse { failure ->
+                                val card = onMint(username.trim(), method.id, cleanCustom).getOrElse { failure ->
+                                    chars.fill('\u0000')
                                     error = failure.message ?: "生成存卡失败"
                                     busy = false
                                     return@launch
                                 }
-                                VaultClient.storeSecret(rpc!!, card, username.trim(), chars)
+                                VaultClient.storeSecret(
+                                    rpc = rpc!!,
+                                    card = card,
+                                    username = username.trim(),
+                                    password = chars,
+                                    loginMethod = method.id,
+                                    loginMethodCustom = cleanCustom,
+                                )
                                     .onSuccess {
                                         password = ""
                                         onStored(it, username.trim())
@@ -806,7 +1106,236 @@ internal fun VaultRelockDialog(
                         if (busy) {
                             CircularProgressIndicator(Modifier.size(14.dp), strokeWidth = 2.dp)
                         } else {
-                            Text("加密存入")
+                            Text(if (needsPassword) "加密存入" else "保存设置")
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/**
+ * 设置页「新增登录」弹窗：先填站点地址并选择登录方式（默认未选），
+ * 选定登录方式后再填写账号（验证码登录无需密码，其余方式需填写密码）。
+ */
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+internal fun VaultAddDialog(
+    rpc: DshRpc?,
+    originPrefill: String = "",
+    originKindPrefill: String = "web",
+    onMint: suspend (
+        origin: String,
+        originKind: String,
+        title: String,
+        username: String,
+        loginMethod: String,
+        loginMethodCustom: String,
+    ) -> Result<VaultClient.Card>,
+    onStored: (VaultClient.Stored) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val view = LocalView.current
+    DisposableEffect(Unit) {
+        val activity = view.context.findActivity()
+        val window = activity?.window
+        window?.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        onDispose { window?.clearFlags(WindowManager.LayoutParams.FLAG_SECURE) }
+    }
+
+    var origin by remember { mutableStateOf(originPrefill) }
+    var originKind by remember { mutableStateOf(originKindPrefill.ifBlank { "web" }) }
+    var selectedMethod by remember { mutableStateOf<VaultLoginMethod?>(null) }
+    var customMethod by remember { mutableStateOf("") }
+    var username by remember { mutableStateOf("") }
+    var password by remember { mutableStateOf("") }
+    var busy by remember { mutableStateOf(false) }
+    var error by remember { mutableStateOf<String?>(null) }
+    val scope = rememberCoroutineScope()
+
+    val needsPassword = selectedMethod?.requiresPassword ?: false
+    val canSubmit = !busy
+        && rpc != null
+        && origin.isNotBlank()
+        && selectedMethod != null
+        && (selectedMethod != VaultLoginMethod.OTHER || customMethod.isNotBlank())
+        && username.isNotBlank()
+        && (!needsPassword || password.isNotEmpty())
+
+    Dialog(onDismissRequest = { if (!busy) onDismiss() }) {
+        Surface(shape = RoundedCornerShape(18.dp), tonalElevation = 3.dp) {
+            Column(
+                Modifier
+                    .padding(18.dp)
+                    .verticalScroll(rememberScrollState()),
+            ) {
+                Text("新增登录", fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    "站点地址需与登录页 URL 一致；先选择登录方式，再填写账号与密码。",
+                    fontSize = 11.5.sp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                Spacer(Modifier.height(10.dp))
+                OutlinedTextField(
+                    value = origin,
+                    onValueChange = { origin = it; error = null },
+                    label = { Text("站点 / 应用地址") },
+                    placeholder = { Text("https://example.com/login") },
+                    singleLine = true,
+                    enabled = !busy,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                Spacer(Modifier.height(8.dp))
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    listOf("web" to "网页", "app" to "应用", "desktop" to "桌面").forEach { (kind, label) ->
+                        val active = originKind == kind
+                        val accent = VaultCardTokens.green
+                        Surface(
+                            shape = RoundedCornerShape(999.dp),
+                            color = if (active) accent.copy(alpha = 0.16f) else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f),
+                            border = BorderStroke(
+                                width = if (active) 1.dp else 0.8.dp,
+                                color = if (active) accent else MaterialTheme.colorScheme.outlineVariant,
+                            ),
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(999.dp))
+                                .clickable(enabled = !busy) { originKind = kind },
+                        ) {
+                            Text(
+                                text = label,
+                                fontSize = 11.5.sp,
+                                color = if (active) accent else MaterialTheme.colorScheme.onSurface,
+                                modifier = Modifier.padding(horizontal = 11.dp, vertical = 5.dp),
+                            )
+                        }
+                    }
+                }
+                Spacer(Modifier.height(12.dp))
+                VaultLoginMethodSelector(
+                    selected = selectedMethod,
+                    customText = customMethod,
+                    enabled = !busy,
+                    label = "选择登录方式",
+                    onSelect = { next ->
+                        selectedMethod = next
+                        if (!next.requiresPassword) password = ""
+                        error = null
+                    },
+                    onCustomChange = { customMethod = it; error = null },
+                )
+                Spacer(Modifier.height(12.dp))
+                if (selectedMethod == null) {
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text(
+                            text = "请先在上方选择登录方式，再填写账号与密码。",
+                            fontSize = 12.sp,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                        )
+                    }
+                } else {
+                    OutlinedTextField(
+                        value = username,
+                        onValueChange = { username = it; error = null },
+                        label = { Text("账号") },
+                        placeholder = { Text(selectedMethod!!.accountPlaceholder) },
+                        singleLine = true,
+                        enabled = !busy,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    if (needsPassword) {
+                        Spacer(Modifier.height(8.dp))
+                        OutlinedTextField(
+                            value = password,
+                            onValueChange = { password = it; error = null },
+                            label = { Text("密码") },
+                            singleLine = true,
+                            enabled = !busy,
+                            visualTransformation = PasswordVisualTransformation(),
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                    } else {
+                        Spacer(Modifier.height(8.dp))
+                        Surface(
+                            shape = RoundedCornerShape(10.dp),
+                            color = VaultCardTokens.green.copy(alpha = 0.12f),
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Text(
+                                text = "验证码登录只需要输入账号，无需输入密码。",
+                                fontSize = 11.5.sp,
+                                color = VaultCardTokens.green,
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                            )
+                        }
+                    }
+                }
+                error?.let {
+                    Spacer(Modifier.height(6.dp))
+                    Text(it, fontSize = 12.sp, color = MaterialTheme.colorScheme.error)
+                }
+                Spacer(Modifier.height(14.dp))
+                Row(horizontalArrangement = Arrangement.End, modifier = Modifier.fillMaxWidth()) {
+                    TextButton(onClick = { if (!busy) onDismiss() }, enabled = !busy) { Text("取消") }
+                    Spacer(Modifier.width(6.dp))
+                    Button(
+                        enabled = canSubmit,
+                        onClick = {
+                            val method = selectedMethod ?: return@Button
+                            busy = true
+                            error = null
+                            val chars = if (method.requiresPassword) password.toCharArray() else CharArray(0)
+                            val cleanCustom = if (method.requiresCustom) customMethod.trim() else ""
+                            val cleanOrigin = origin.trim()
+                            val cleanUser = username.trim()
+                            scope.launch {
+                                val card = onMint(
+                                    cleanOrigin,
+                                    originKind,
+                                    cleanOrigin,
+                                    cleanUser,
+                                    method.id,
+                                    cleanCustom,
+                                ).getOrElse { failure ->
+                                    chars.fill('\u0000')
+                                    error = failure.message ?: "生成存卡失败"
+                                    busy = false
+                                    return@launch
+                                }
+                                VaultClient.storeSecret(
+                                    rpc = rpc!!,
+                                    card = card,
+                                    username = cleanUser,
+                                    password = chars,
+                                    loginMethod = method.id,
+                                    loginMethodCustom = cleanCustom,
+                                    mode = "new",
+                                )
+                                    .onSuccess {
+                                        password = ""
+                                        onStored(it)
+                                    }
+                                    .onFailure {
+                                        error = it.message ?: "存入失败"
+                                        busy = false
+                                    }
+                            }
+                        },
+                    ) {
+                        if (busy) {
+                            CircularProgressIndicator(Modifier.size(14.dp), strokeWidth = 2.dp)
+                        } else {
+                            Text(if (needsPassword) "加密存入" else "保存登录信息")
                         }
                     }
                 }

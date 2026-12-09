@@ -27,6 +27,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.wrapContentWidth
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.itemsIndexed
@@ -91,6 +92,8 @@ import com.dsh.remote.gateway.LiveSession
 import com.dsh.remote.gateway.MessageAttachment
 import com.dsh.remote.gateway.VaultClient
 import com.dsh.remote.ui.md.InjectedContext
+import com.dsh.remote.ui.md.LocalMentionAvatarSlot
+import com.dsh.remote.ui.md.LocalMentionTint
 import com.dsh.remote.ui.md.MarkdownBody
 import com.dsh.remote.ui.md.StreamingMarkdownBody
 import kotlinx.coroutines.CancellationException
@@ -121,9 +124,13 @@ internal fun RemoteMessageList(
     onVisibleAnchorChanged: (turn: Int, seq: Int) -> Unit = { _, _ -> },
     workspaces: List<Pair<String, String>> = emptyList(),
     agentPresets: List<LiveSession.AgentPresetItem> = emptyList(),
+    /** 预设目录是否已成功同步过网关（已同步后即使为空也不再展示内置占位）。 */
+    presetsSynced: Boolean = false,
     selectedPresetId: String = "standard",
     onSelectWorkspace: ((String) -> Unit)? = null,
     onSelectPreset: ((String) -> Unit)? = null,
+    /** 打开预设选择器时向网关重新拉目录（三处签名共用，默认不刷新）。 */
+    onRefreshPresets: (() -> Unit)? = null,
     hostDirectoryListing: LiveSession.HostDirectoryListing? = null,
     hostDirectoryLoading: Boolean = false,
     hostDirectoryError: String? = null,
@@ -131,6 +138,8 @@ internal fun RemoteMessageList(
     onCreateHostDirectory: (parentPath: String, name: String) -> Unit = { _, _ -> },
     sidebarMoving: Boolean = com.dsh.remote.ui.screens.LocalSidebarMoving.current,
     isBotMode: Boolean = false,
+    /** 会话 / 模式切换后的刷新段：屏蔽上一份内容，先铺扫光骨架，加载完再换成真内容。 */
+    transcriptLoading: Boolean = false,
     /** 密码箱卡片用的网关句柄；群聊与 1:1 两条渲染路径共用。 */
     vaultRpc: com.dsh.remote.net.DshRpc? = null,
     activeBot: com.dsh.remote.gateway.BotModeModels.BotInfo? = null,
@@ -208,6 +217,7 @@ internal fun RemoteMessageList(
             LocalDshFontFamily provides fontFam,
             LocalDshLetterSpacingSp provides letterSp,
             LocalDshLineHeightMult provides lineMult,
+            LocalMentionTint provides (if (light) Color(0xFF0A7CFF) else Color(0xFF22D3EE)),
         ) {
             RemoteMessageListContent(
                 live = live,
@@ -227,9 +237,11 @@ internal fun RemoteMessageList(
                 onVisibleAnchorChanged = onVisibleAnchorChanged,
                 workspaces = workspaces,
                 agentPresets = agentPresets,
+                presetsSynced = presetsSynced,
                 selectedPresetId = selectedPresetId,
                 onSelectWorkspace = onSelectWorkspace,
                 onSelectPreset = onSelectPreset,
+                onRefreshPresets = onRefreshPresets,
                 hostDirectoryListing = hostDirectoryListing,
                 hostDirectoryLoading = hostDirectoryLoading,
                 hostDirectoryError = hostDirectoryError,
@@ -237,6 +249,7 @@ internal fun RemoteMessageList(
                 onCreateHostDirectory = onCreateHostDirectory,
                 sidebarMoving = sidebarMoving,
                 isBotMode = isBotMode,
+                transcriptLoading = transcriptLoading,
                 vaultRpc = live.rpc,
                 activeBot = activeBot,
                 activeRoom = activeRoom,
@@ -291,9 +304,13 @@ private fun RemoteMessageListContent(
     onVisibleAnchorChanged: (turn: Int, seq: Int) -> Unit = { _, _ -> },
     workspaces: List<Pair<String, String>> = emptyList(),
     agentPresets: List<LiveSession.AgentPresetItem> = emptyList(),
+    /** 预设目录是否已成功同步过网关（已同步后即使为空也不再展示内置占位）。 */
+    presetsSynced: Boolean = false,
     selectedPresetId: String = "standard",
     onSelectWorkspace: ((String) -> Unit)? = null,
     onSelectPreset: ((String) -> Unit)? = null,
+    /** 打开预设选择器时向网关重新拉目录（三处签名共用，默认不刷新）。 */
+    onRefreshPresets: (() -> Unit)? = null,
     hostDirectoryListing: LiveSession.HostDirectoryListing? = null,
     hostDirectoryLoading: Boolean = false,
     hostDirectoryError: String? = null,
@@ -301,6 +318,7 @@ private fun RemoteMessageListContent(
     onCreateHostDirectory: (parentPath: String, name: String) -> Unit = { _, _ -> },
     sidebarMoving: Boolean = com.dsh.remote.ui.screens.LocalSidebarMoving.current,
     isBotMode: Boolean = false,
+    transcriptLoading: Boolean = false,
     /** 密码箱卡片用的网关句柄；群聊与 1:1 两条渲染路径共用。 */
     vaultRpc: com.dsh.remote.net.DshRpc? = null,
     activeBot: com.dsh.remote.gateway.BotModeModels.BotInfo? = null,
@@ -412,6 +430,14 @@ private fun RemoteMessageListContent(
                 ).show()
             }
         }
+    }
+
+    // 切会话 / 切模式（含 BOT ↔ 标准）正在加载：不摆上一份内容、也不摆空态文案，
+    // 直接铺扫光骨架 —— 每个占位块各扫一条光，加载完一次性换成真内容，避免中途跳变。
+    // 140ms 防闪：有本地缓存的会话切换是瞬间完成的，不延迟就会闪过一帧白块。
+    if (rememberSkeletonGate(transcriptLoading)) {
+        ChatLoadingSkeleton(modifier = modifier.padding(contentPadding))
+        return
     }
 
     if (isBotMode && activeRoom != null) {
@@ -680,16 +706,22 @@ private fun RemoteMessageListContent(
                 bot = activeBot,
                 modifier = modifier.padding(contentPadding),
             )
+        } else if (activeSessionId.isBlank()) {
+            // 会话还没建起来 = 「链接主机」的加载段：按真实消息摆灰块 + 扫光，不再只留一句
+            // 「正在连接网关…」的空文案；连上后直接换成真内容，布局不跳。
+            ChatLoadingSkeleton(modifier = modifier.padding(contentPadding))
         } else {
             DshEmptyHero(
-                sessionReady = activeSessionId.isNotBlank(),
+                sessionReady = true,
                 cwd = live.sessionCwd,
                 light = light,
                 workspaces = workspaces,
                 agentPresets = agentPresets,
+                presetsSynced = presetsSynced,
                 selectedPresetId = selectedPresetId,
                 onSelectWorkspace = onSelectWorkspace,
                 onSelectPreset = onSelectPreset,
+                onRefreshPresets = onRefreshPresets,
                 hostDirectoryListing = hostDirectoryListing,
                 hostDirectoryLoading = hostDirectoryLoading,
                 hostDirectoryError = hostDirectoryError,
@@ -1118,9 +1150,13 @@ private fun DshEmptyHero(
     light: Boolean,
     workspaces: List<Pair<String, String>> = emptyList(),
     agentPresets: List<LiveSession.AgentPresetItem> = emptyList(),
+    /** 预设目录是否已成功同步过网关（已同步后即使为空也不再展示内置占位）。 */
+    presetsSynced: Boolean = false,
     selectedPresetId: String = "standard",
     onSelectWorkspace: ((String) -> Unit)? = null,
     onSelectPreset: ((String) -> Unit)? = null,
+    /** 打开预设选择器时向网关重新拉目录（三处签名共用，默认不刷新）。 */
+    onRefreshPresets: (() -> Unit)? = null,
     hostDirectoryListing: LiveSession.HostDirectoryListing? = null,
     hostDirectoryLoading: Boolean = false,
     hostDirectoryError: String? = null,
@@ -1136,22 +1172,14 @@ private fun DshEmptyHero(
     var showWorkspacePicker by remember { mutableStateOf(false) }
     var showPresetPicker by remember { mutableStateOf(false) }
 
-    val presets = agentPresets.ifEmpty {
-        listOf(
-            LiveSession.AgentPresetItem("standard", "标准模式", "通用工具与平衡策略", selectedPresetId == "standard", true),
-            LiveSession.AgentPresetItem("ptc", "PTC 模式", "适合复杂编程与代码任务", selectedPresetId == "ptc", true),
-            LiveSession.AgentPresetItem("minimal", "极简模式", "精简工具集，响应更快", selectedPresetId == "minimal", true),
-            LiveSession.AgentPresetItem("cordis", "创造模式", "完整扩展与自主探索", selectedPresetId == "cordis", true),
-        )
+    // 网关目录优先：已同步过就照网关展示（含空），只有从未同步成功时才用内置占位
+    val presets = when {
+        agentPresets.isNotEmpty() -> agentPresets
+        presetsSynced -> emptyList()
+        else -> fallbackAgentPresets(selectedPresetId)
     }
     val activePreset = presets.firstOrNull { it.id == selectedPresetId } ?: presets.firstOrNull()
-    val presetDisplayName = when (activePreset?.id) {
-        "standard" -> "标准模式"
-        "ptc" -> "PTC 模式"
-        "minimal" -> "极简模式"
-        "cordis" -> "创造模式"
-        else -> activePreset?.name?.ifBlank { selectedPresetId } ?: selectedPresetId
-    }
+    val presetLabel = presetDisplayName(activePreset, selectedPresetId)
 
     if (showWorkspacePicker && onSelectWorkspace != null) {
         HostDirectoryBrowserDialog(
@@ -1173,59 +1201,17 @@ private fun DshEmptyHero(
     }
 
     if (showPresetPicker && onSelectPreset != null) {
-        AlertDialog(
-            onDismissRequest = { showPresetPicker = false },
-            containerColor = SurfaceWhite,
-            titleContentColor = TextWhite,
-            textContentColor = TextWhite,
-            title = { Text("选择工作模式（Agent 预设）", color = TextWhite, fontSize = 16.sp, fontWeight = FontWeight.SemiBold) },
-            text = {
-                Column(
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
-                    modifier = Modifier.fillMaxWidth().verticalScroll(rememberScrollState()),
-                ) {
-                    presets.forEach { preset ->
-                        val isSel = preset.id == selectedPresetId
-                        val label = when (preset.id) {
-                            "standard" -> "标准模式"
-                            "ptc" -> "PTC 模式"
-                            "minimal" -> "极简模式"
-                            "cordis" -> "创造模式"
-                            else -> preset.name.ifBlank { preset.id }
-                        }
-                        Surface(
-                            shape = RoundedCornerShape(10.dp),
-                            color = if (isSel) LinkBlue.copy(alpha = 0.14f) else ChipBg,
-                            border = BorderStroke(1.dp, if (isSel) LinkBlue else BorderLight),
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clip(RoundedCornerShape(10.dp))
-                                .clickable(enabled = preset.broken.isBlank()) {
-                                    showPresetPicker = false
-                                    onSelectPreset(preset.id)
-                                },
-                        ) {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
-                            ) {
-                                Column(Modifier.weight(1f)) {
-                                    Text(label, fontSize = 13.5.sp, fontWeight = FontWeight.Medium, color = TextWhite)
-                                    if (preset.description.isNotBlank()) {
-                                        Text(preset.description, fontSize = 11.5.sp, color = TextGray, maxLines = 2, overflow = TextOverflow.Ellipsis)
-                                    }
-                                }
-                                if (isSel) {
-                                    Icon(Icons.Filled.Check, contentDescription = null, tint = LinkBlue, modifier = Modifier.size(16.dp))
-                                }
-                            }
-                        }
-                    }
-                }
+        // 与侧栏同一套底部抽屉：空会话页的模式切换也直接读网关目录
+        AgentPresetPickerSheet(
+            presets = presets,
+            activePresetId = selectedPresetId,
+            title = "选择工作模式（Agent 预设）",
+            onSelect = { presetId ->
+                showPresetPicker = false
+                onSelectPreset(presetId)
             },
-            confirmButton = {
-                TextButton(onClick = { showPresetPicker = false }) { Text("关闭", color = LinkBlue) }
-            },
+            onDismiss = { showPresetPicker = false },
+            onRefresh = { onRefreshPresets?.invoke() },
         )
     }
 
@@ -1286,7 +1272,10 @@ private fun DshEmptyHero(
                             border = BorderStroke(1.dp, pillBorder),
                             modifier = Modifier
                                 .clip(RoundedCornerShape(999.dp))
-                                .clickable { showPresetPicker = true },
+                                .clickable {
+                                    showPresetPicker = true
+                                    onRefreshPresets?.invoke()
+                                },
                         ) {
                             Row(
                                 verticalAlignment = Alignment.CenterVertically,
@@ -1295,7 +1284,7 @@ private fun DshEmptyHero(
                                 Icon(Icons.Filled.Hub, contentDescription = null, tint = LinkBlue, modifier = Modifier.size(15.dp))
                                 Spacer(Modifier.width(6.dp))
                                 Text(
-                                    text = "模式：$presetDisplayName",
+                                    text = "模式：$presetLabel",
                                     fontSize = 12.5.sp,
                                     color = titleColor,
                                     maxLines = 1,
@@ -1388,6 +1377,20 @@ private fun AssistantReplyView(
     }
 }
 
+/**
+ * 发送气泡配色契约（浅色浅蓝 / 深色亮蓝）。
+ * 集中成纯函数便于单测与跨入口复用，避免各处再写死色值。
+ */
+internal object UserBubbleColors {
+    val lightBubble = Color(0xFFCBE5FE)
+    val darkBubble = Color(0xFF0174E9)
+    val lightText = Color(0xFF1F2329)
+    val darkText = Color(0xFFF5FAFF)
+
+    fun bubble(light: Boolean): Color = if (light) lightBubble else darkBubble
+    fun text(light: Boolean): Color = if (light) lightText else darkText
+}
+
 @Composable
 private fun UserBubble(
     text: String,
@@ -1398,22 +1401,26 @@ private fun UserBubble(
     loadAttachmentBytes: suspend (MessageAttachment) -> ByteArray? = { null },
 ) {
     val visibleText = remember(text) { InjectedContext.strip(text) }
+    // 发送气泡配色：浅色模式浅蓝 #CBE5FE，深色模式亮蓝 #0174E9（文字取高对比色）。
+    val bubbleColor = UserBubbleColors.bubble(light)
+    val userTextColor = UserBubbleColors.text(light)
     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
         Surface(
-            color = if (light) BubbleBlue else MaterialTheme.colorScheme.primaryContainer,
+            color = bubbleColor,
             shape = RoundedCornerShape(topStart = 18.dp, topEnd = 6.dp, bottomStart = 18.dp, bottomEnd = 18.dp),
-            modifier = Modifier.widthIn(max = 310.dp),
+            // wrapContentWidth + widthIn(max) 让气泡长度随内容变化，长文本才折行、上限 310dp
+            modifier = Modifier.widthIn(max = 310.dp).wrapContentWidth(),
         ) {
-            Column(Modifier.padding(horizontal = 14.dp, vertical = 10.dp)) {
+            Column(Modifier.padding(horizontal = 14.dp, vertical = 6.dp)) {
                 if (visibleText.isNotBlank()) {
                     // 用户发送的内容也走同一个 Markdown 组件：与回复一致地渲染标题/列表/代码块/链接，
-                    // 并让链接色在气泡底色上保持可读（浅色气泡用深蓝，深色气泡用亮蓝）。
-                    val userTextColor = if (light) Color(0xFF1F2329) else Color(0xFFECEEF4)
+                    // wrapWidth=true 让正文按内容宽度包裹，气泡不会撑满 310dp 上限。
                     SelectionContainer {
                         CompositionLocalProvider(LocalContentColor provides userTextColor) {
                             MarkdownBody(
                                 md = visibleText,
                                 onLinkClick = null,
+                                wrapWidth = true,
                                 modifier = Modifier.padding(vertical = 1.dp),
                             )
                         }
@@ -2014,6 +2021,27 @@ private fun BotRoomTranscriptView(
     val roomArtifactCount = remember(artifacts, room.id) { artifacts.count { it.roomId == room.id } }
     // 倒置列表：索引 0 = 最新，LazyListState 初值就在底部，进群聊不再需要 scrollToItem(totalCount)。
 
+    // @提及胶囊：名字→该 BOT 形象的本地解析器；用户发送与 BOT 回复共用同一套胶囊样式。
+    val mentionAvatarSlot: @Composable (String) -> Unit = { mentionName ->
+        val prefs = resolveMentionAvatarPrefs(mentionName, bots, room)
+        if (prefs != null) {
+            Box(
+                contentAlignment = Alignment.Center,
+                modifier = Modifier
+                    .size(15.dp)
+                    .clip(CircleShape)
+                    .background(Color.White.copy(alpha = 0.85f)),
+            ) {
+                BotAvatarView(prefs = prefs, stateKey = "idle", animated = false, modifier = Modifier.size(13.dp))
+            }
+        }
+    }
+    val mentionTint = if (light) Color(0xFF0A7CFF) else Color(0xFF22D3EE)
+
+    CompositionLocalProvider(
+        LocalMentionAvatarSlot provides mentionAvatarSlot,
+        LocalMentionTint provides mentionTint,
+    ) {
     LazyColumn(
         state = listState,
         reverseLayout = true,
@@ -2064,25 +2092,9 @@ private fun BotRoomTranscriptView(
             itemsIndexed(transcriptDesc, key = { _, m -> "rmsg-${m.id}" }) { _, msg ->
                 when (msg.kind) {
                     "user" -> {
-                        Row(
-                            horizontalArrangement = Arrangement.End,
-                            modifier = Modifier.fillMaxWidth(),
-                        ) {
-                            Surface(
-                                shape = RoundedCornerShape(16.dp),
-                                color = LinkBlue.copy(alpha = if (light) 0.14f else 0.24f),
-                                border = BorderStroke(1.dp, LinkBlue.copy(alpha = 0.35f)),
-                                modifier = Modifier.widthIn(max = 310.dp),
-                            ) {
-                                Text(
-                                    text = InjectedContext.strip(msg.text),
-                                    color = TextWhite,
-                                    fontSize = 14.sp,
-                                    lineHeight = 20.sp,
-                                    modifier = Modifier.padding(horizontal = 13.dp, vertical = 9.dp),
-                                )
-                            }
-                        }
+                        // 与标准模式完全一致：右侧气泡、不显示头像与名称；正文走同一套 UserBubble。
+                        UserBubble(text = InjectedContext.strip(msg.text), light = light)
+                        Spacer(Modifier.height(10.dp))
                     }
                     "system" -> {
                         Box(
@@ -2215,6 +2227,7 @@ private fun BotRoomTranscriptView(
         }
 
     }
+    } // CompositionLocalProvider（@提及胶囊形象注入）
 
     if (roomArtifactsOpen) {
         val uploadBotId = room.leadBotId.ifBlank { room.members.firstOrNull()?.id.orEmpty() }

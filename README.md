@@ -8,7 +8,7 @@
 面向远端 AI Agent 编排的开源原生 Android 客户端——集零暴露 SSH 隧道、Remote Gateway 多路复用、多 BOT 团队协作、远端虚拟屏与宿主机实时监控于一身。</p>
 
 <p>
-  <a href="https://github.com/kdczyz/Quaybot/releases"><img src="https://img.shields.io/badge/version-0.1.41-2563EB?style=flat-square" alt="Version" /></a>
+  <a href="https://github.com/kdczyz/Quaybot/releases"><img src="https://img.shields.io/badge/version-0.1.44-2563EB?style=flat-square" alt="Version" /></a>
   <img src="https://img.shields.io/badge/platform-Android%208.0%2B-3DDC84?style=flat-square&logo=android&logoColor=white" alt="Platform" />
   <img src="https://img.shields.io/badge/Kotlin-2.0.20-7F52FF?style=flat-square&logo=kotlin&logoColor=white" alt="Kotlin" />
   <img src="https://img.shields.io/badge/Jetpack%20Compose-Material%203-4285F4?style=flat-square&logo=jetpackcompose&logoColor=white" alt="Jetpack Compose" />

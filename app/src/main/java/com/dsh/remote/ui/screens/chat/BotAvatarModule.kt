@@ -107,6 +107,8 @@ internal fun BotAvatarModule(
     prefsState: BotAvatarPrefsState,
     modifier: Modifier = Modifier,
     isBotMode: Boolean = false,
+    /** 悬浮形象档位状态：无/小/中/大，由设置面板控制。 */
+    sizeState: BotAvatarSizeState? = null,
     connectionText: String? = null,
     connectionBusy: Boolean = false,
     connectionError: Boolean = false,
@@ -125,6 +127,13 @@ internal fun BotAvatarModule(
     onRandomizeRemote: (() -> Unit)? = null,
 ) {
     val avatarScopeKey = if (isBotMode) "bot:${remoteBotId ?: "empty"}" else "standard"
+    // 悬浮形象档位：无档隐藏形象本体，小/中/大分别 1x / 1.5x / 2x。
+    // 未显式传入时读上层 CompositionLocal 共享状态，保证全 App 档位一致。
+    val resolvedSizeState = sizeState ?: LocalBotAvatarSizeState.current
+    val sizeLevel = resolvedSizeState?.level ?: BotAvatarSizeLevel.SMALL
+    val avatarSizeDp = sizeLevel.sizeDp()           // Float，dp 数值
+    val capsuleOverlapDp = 14f * sizeLevel.scale    // Float，dp 数值
+    // 「无」档隐藏形象本体，但保留胶囊作为重新打开设置的入口（胶囊文案存在时可见）。
     var displayState by remember(avatarScopeKey) { mutableStateOf(deriveAvatarState(signals)) }
     var wasRunning by remember(avatarScopeKey) { mutableStateOf(signals.running) }
 
@@ -187,13 +196,15 @@ internal fun BotAvatarModule(
         contentAlignment = Alignment.TopCenter,
     ) {
         // 形象下方胶囊：实时轨迹 + 连接/重试通知（先声明，位于下层）。
+        // 「无」档且无轨迹文案时，显示一枚极小的设置入口，保证用户能重新打开面板调回档位。
+        val showSettingsHandle = sizeLevel == BotAvatarSizeLevel.OFF && capsuleText == null && canCustomize
         AnimatedVisibility(
-            visible = capsuleText != null,
+            visible = capsuleText != null || showSettingsHandle,
             enter = fadeIn(tween(440, easing = CapsuleEase)),
             exit = fadeOut(tween(360, easing = CapsuleEase)),
             modifier = Modifier
                 .align(Alignment.TopCenter)
-                .offset(y = BotAvatarSize - CapsuleOverlapDp),
+                .offset(y = avatarSizeDp.dp - capsuleOverlapDp.dp),
         ) {
             Surface(
                 shape = RoundedCornerShape(999.dp),
@@ -210,9 +221,25 @@ internal fun BotAvatarModule(
                     .animateContentSize(tween(480, easing = CapsuleEase), alignment = Alignment.TopCenter)
                     .clip(RoundedCornerShape(999.dp))
                     .clickable {
-                        if (capsuleRetryable) onRetry() else bubbleExpanded = !bubbleExpanded
+                        if (showSettingsHandle) showCustomizer = true
+                        else if (capsuleRetryable) onRetry() else bubbleExpanded = !bubbleExpanded
                     },
             ) {
+                if (showSettingsHandle) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.Tune,
+                            contentDescription = "形象设置",
+                            tint = LinkBlue,
+                            modifier = Modifier.size(13.dp),
+                        )
+                        Spacer(Modifier.width(4.dp))
+                        Text("形象已隐藏 · 点此设置", fontSize = 11.sp, color = TextGray)
+                    }
+                } else {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
                     modifier = Modifier.padding(horizontal = 14.dp, vertical = 7.dp),
@@ -250,24 +277,28 @@ internal fun BotAvatarModule(
                         overflow = TextOverflow.Ellipsis,
                     )
                 }
+                }
             }
         }
 
         // 形象本身：无边框、无文字、无背板，完全透明悬浮（后声明 → 压在胶囊上层）。
-        Box(
-            modifier = Modifier
-                .zIndex(1f)
-                .size(BotAvatarSize)
-                .clickable(enabled = canCustomize) { showCustomizer = true },
-            contentAlignment = Alignment.Center,
-        ) {
-            key(avatarScopeKey) {
-                BotAvatarView(
-                    prefs = prefs,
-                    stateKey = displayState.key,
-                    lockedMood = null,
-                    modifier = Modifier.fillMaxSize(),
-                )
+        // 「无」档完全隐藏形象本体。
+        if (sizeLevel != BotAvatarSizeLevel.OFF) {
+            Box(
+                modifier = Modifier
+                    .zIndex(1f)
+                    .size(avatarSizeDp.dp)
+                    .clickable(enabled = canCustomize) { showCustomizer = true },
+                contentAlignment = Alignment.Center,
+            ) {
+                key(avatarScopeKey) {
+                    BotAvatarView(
+                        prefs = prefs,
+                        stateKey = displayState.key,
+                        lockedMood = null,
+                        modifier = Modifier.fillMaxSize(),
+                    )
+                }
             }
         }
     }
@@ -288,6 +319,7 @@ internal fun BotAvatarModule(
             if (isBotMode && onSaveRemotePrefs != null) {
                 BotAvatarCustomizerDialog(
                     initialPrefs = prefs,
+                    sizeState = resolvedSizeState,
                     title = if (!remoteBotName.isNullOrBlank()) "Bot 形象 · $remoteBotName" else "Bot 形象",
                     subtitle = "独立形象 · 同步至本机 BOT 与虚拟屏",
                     syncing = remoteSyncing,
@@ -303,6 +335,7 @@ internal fun BotAvatarModule(
             } else if (!isBotMode) {
                 BotAvatarCustomizerDialog(
                     initialPrefs = prefsState.prefs,
+                    sizeState = resolvedSizeState,
                     title = "Bot 形象",
                     subtitle = "普通模式独立形象（与 BOT 模式互不影响）",
                     syncing = false,
@@ -388,6 +421,11 @@ private val JsonPrimitive.contentOrNull: String?
 @Composable
 internal fun BotAvatarCustomizerDialog(
     initialPrefs: BotAvatarPrefs,
+    /**
+     * 悬浮形象档位状态（无/小/中/大）；传入后面板内出现档位选择器。
+     * 不传时读取 [LocalBotAvatarSizeState]（若上层提供），否则不显示档位选择器。
+     */
+    sizeState: BotAvatarSizeState? = null,
     title: String = "Bot 形象",
     subtitle: String? = null,
     syncing: Boolean = false,
@@ -397,6 +435,11 @@ internal fun BotAvatarCustomizerDialog(
     onRandomize: (() -> Unit)? = null,
     onDismiss: () -> Unit,
 ) {
+    // 未显式传入时，优先读上层 CompositionLocal；没有提供者则建一个本地持久化状态，
+    // 保证任何入口（顶部形象 / 侧栏 BOT 编辑）都能看到并修改同一份档位。
+    val localSizeState = LocalBotAvatarSizeState.current
+    val ownSizeState = rememberBotAvatarSizeState()
+    val effectiveSizeState = sizeState ?: localSizeState ?: ownSizeState
     var prefs by remember { mutableStateOf(initialPrefs) }
     var lastCommitted by remember { mutableStateOf(initialPrefs) }
     var dragYaw by remember { mutableStateOf(initialPrefs.yaw) }
@@ -617,6 +660,32 @@ internal fun BotAvatarCustomizerDialog(
                     color = TextGray,
                     modifier = Modifier.align(Alignment.CenterHorizontally),
                 )
+
+                // 悬浮形象档位：无 / 小 / 中 / 大（小=1x、中=1.5x、大=2x）
+                if (effectiveSizeState != null) {
+                    Spacer(Modifier.height(14.dp))
+                    SectionLabel("顶部悬浮形象大小")
+                    Spacer(Modifier.height(8.dp))
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        BotAvatarSizeLevel.entries.forEach { level ->
+                            ChoiceChip(
+                                label = level.label,
+                                selected = effectiveSizeState.level == level,
+                            ) { effectiveSizeState.set(level) }
+                        }
+                    }
+                    Text(
+                        text = when (effectiveSizeState.level) {
+                            BotAvatarSizeLevel.OFF -> "已隐藏顶部悬浮形象"
+                            BotAvatarSizeLevel.SMALL -> "当前为基准大小"
+                            BotAvatarSizeLevel.MEDIUM -> "当前为基准的 1.5 倍"
+                            BotAvatarSizeLevel.LARGE -> "当前为基准的 2 倍"
+                        },
+                        fontSize = 11.sp,
+                        color = TextGray,
+                        modifier = Modifier.padding(top = 6.dp),
+                    )
+                }
 
                 Spacer(Modifier.height(14.dp))
                 SectionLabel("选择内置形象")

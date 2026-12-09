@@ -2,7 +2,9 @@ package com.dsh.remote.ui.screens.chat
 
 import android.content.Context
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.Stable
+import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -129,6 +131,87 @@ data class BotAvatarPrefs(
         get() = if (customJson.isNotBlank()) "自定义形象" else BotAvatarCatalog.nameOf(avatarId)
 
     val isCustom: Boolean get() = customJson.isNotBlank()
+}
+
+/**
+ * 顶部悬浮 Bot 形象的显示档位。
+ * - [OFF]   无：隐藏悬浮形象本体（保留一枚设置入口胶囊，方便调回其它档位）
+ * - [SMALL] 小：基准尺寸，约为原卡片头像的 2/3（56dp）
+ * - [MEDIUM]中：1.5 倍（84dp）
+ * - [LARGE] 大：2 倍（112dp）
+ *
+ * 该偏好与形象外观（avatarId/颜色等）彼此独立，单独存于 SharedPreferences，
+ * 普通模式与 BOT 模式共用同一个全局档位（切换模式不重置）。
+ */
+enum class BotAvatarSizeLevel(val key: String, val label: String, val scale: Float) {
+    OFF("off", "无", 0f),
+    SMALL("small", "小", 1f),
+    MEDIUM("medium", "中", 1.5f),
+    LARGE("large", "大", 2f),
+    ;
+
+    companion object {
+        fun fromKey(key: String?): BotAvatarSizeLevel =
+            entries.firstOrNull { it.key.equals(key, ignoreCase = true) } ?: SMALL
+    }
+}
+
+/** 基准悬浮形象尺寸（小档）；中=1.5 倍，大=2 倍。 */
+private val BotAvatarBaseSizeDp = 56f
+
+/** 档位 -> 悬浮形象物理尺寸（dp）。无档返回 0。 */
+fun BotAvatarSizeLevel.sizeDp(): Float = BotAvatarBaseSizeDp * scale
+
+/** 档位 -> 形象附加的轨迹胶囊预留高度（dp）：形象越大，胶囊整体下移越多。 */
+private val BotAvatarCapsuleGapDp = 32f
+
+/** 档位 -> 整个形象模块占用的高度（dp），用于消息列表顶部内边距计算，避免遮挡首条消息。
+ *  无档返回 0；小档维持历史 88dp（56 + 32），中/大随形象增大。 */
+fun BotAvatarSizeLevel.moduleReservedHeightDp(): Float =
+    if (this == BotAvatarSizeLevel.OFF) 0f else sizeDp() + BotAvatarCapsuleGapDp
+
+/** 顶部悬浮形象档位的持久化（SharedPreferences `dsh_bot_avatar_size`）。 */
+class BotAvatarSizeStore(context: Context) {
+    private val sp = context.applicationContext
+        .getSharedPreferences("dsh_bot_avatar_size", Context.MODE_PRIVATE)
+
+    fun load(): BotAvatarSizeLevel = BotAvatarSizeLevel.fromKey(sp.getString("level", BotAvatarSizeLevel.SMALL.key))
+
+    fun save(level: BotAvatarSizeLevel) {
+        sp.edit().putString("level", level.key).apply()
+    }
+}
+
+/** 可观察的档位持有者：改值即落盘，所有读取方自动重组。 */
+@Stable
+class BotAvatarSizeState internal constructor(
+    private val store: BotAvatarSizeStore,
+    initial: BotAvatarSizeLevel,
+) {
+    var level by mutableStateOf(initial)
+        private set
+
+    fun set(level: BotAvatarSizeLevel) {
+        if (level == this.level) return
+        this.level = level
+        store.save(level)
+    }
+}
+
+@Composable
+fun rememberBotAvatarSizeState(): BotAvatarSizeState {
+    val ctx = LocalContext.current
+    val store = remember(ctx) { BotAvatarSizeStore(ctx) }
+    return remember(store) { BotAvatarSizeState(store, store.load()) }
+}
+
+/** 悬浮档位状态的 CompositionLocal：由 GatewayApp 提供，模块/布局/面板可共享同一实例。 */
+val LocalBotAvatarSizeState = staticCompositionLocalOf<BotAvatarSizeState?> { null }
+
+/** 把档位状态提供给整棵子树。 */
+@Composable
+fun ProvideBotAvatarSize(state: BotAvatarSizeState, content: @Composable () -> Unit) {
+    CompositionLocalProvider(LocalBotAvatarSizeState provides state) { content() }
 }
 
 /** SharedPreferences 读写。prefs 名称固定，随应用卸载清除。 */
@@ -369,6 +452,25 @@ internal fun BotModeModels.BotRoomInfo.avatarSignals(): BotAvatarSignals = BotAv
  * （成员缺头像或改过名时兜底）→ 消息自带 botName/color → 按 botId 确定性生成独立形象。
  * 保证每条 BOT 回复都能显示头像和名字，不会退化成纯字母圆点。
  */
+/**
+ * 按正文里被 @ 的名字解析 bot 形象：先匹配全局 BOT 名单（名字 / id），再匹配群成员快照，
+ * 命中返回其形象偏好用于 @胶囊里内嵌头像；未命中返回 null（胶囊只显示 @名字）。
+ */
+internal fun resolveMentionAvatarPrefs(
+    name: String,
+    bots: List<BotModeModels.BotInfo>,
+    room: BotModeModels.BotRoomInfo?,
+): BotAvatarPrefs? {
+    val key = name.trim()
+    if (key.isEmpty()) return null
+    val bot = bots.firstOrNull { it.name.equals(key, ignoreCase = true) || it.id.equals(key, ignoreCase = true) }
+    if (bot != null) return bot.effectiveAvatarPrefs()
+    val member = room?.members?.firstOrNull {
+        it.name.equals(key, ignoreCase = true) || it.id.equals(key, ignoreCase = true)
+    }
+    return member?.effectiveAvatarPrefs()
+}
+
 internal data class RoomMessageAuthor(
     val name: String,
     val prefs: BotAvatarPrefs,

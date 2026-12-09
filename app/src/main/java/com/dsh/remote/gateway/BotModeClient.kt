@@ -33,6 +33,25 @@ internal fun normalizeRoomMessageKind(raw: String?): String = when (raw?.trim()?
     else -> "bot"
 }
 
+/** 用户身份别名（botId / botName / kind 里出现即视为「我发的」）。 */
+private val ROOM_USER_ALIASES = setOf("user", "human", "me", "self", "operator", "owner", "you")
+
+/**
+ * 综合判定一条群聊消息是否由本地用户发出：
+ * 除了 kind 归一化为 user，还兼容网关把 user 消息塞进 bot 字段、以 user 别名当 sender 的情况。
+ * 只有 bot 回复才显示头像；这一判定直接决定走右侧 UserBubble 还是左侧带头像的 BOT 行。
+ */
+internal fun isRoomUserMessage(
+    kind: String,
+    botId: String,
+    botName: String,
+): Boolean {
+    if (normalizeRoomMessageKind(kind) == "user") return true
+    val id = botId.trim().lowercase()
+    val name = botName.trim().lowercase()
+    return id in ROOM_USER_ALIASES || name in ROOM_USER_ALIASES
+}
+
 /**
  * 通过 DSH 网关 `/botmode/api/...` 同源通道转发 BOT 模式全部控制面、消息派发与虚拟屏能力。
  */
@@ -1339,6 +1358,12 @@ class BotModeClient(private val rpc: DshRpc) {
         val root = json.parseToJsonElement(text).jsonObject
         (root["entries"] as? JsonArray)?.mapNotNull { item ->
             val obj = item as? JsonObject ?: return@mapNotNull null
+            val method = obj.str("loginMethod").orEmpty().ifBlank { VaultLoginMethod.PASSWORD.id }
+            val custom = obj.str("loginMethodCustom").orEmpty()
+            val label = obj.str("loginMethodLabel").orEmpty()
+                .ifBlank { VaultLoginMethod.formatLabel(method, custom) }
+            val hasPass = obj.boolAny("hasPassword")
+                ?: (VaultLoginMethod.fromId(method)?.requiresPassword ?: true)
             BotModeModels.VaultEntrySummary(
                 entryId = obj.str("entryId").orEmpty(),
                 origin = obj.str("origin").orEmpty(),
@@ -1349,6 +1374,11 @@ class BotModeClient(private val rpc: DshRpc) {
                 updatedAt = obj.str("updatedAt").orEmpty(),
                 lastUsedAt = obj.str("lastUsedAt").orEmpty(),
                 useCount = obj.intAny("useCount") ?: 0,
+                loginMethod = method,
+                loginMethodCustom = custom,
+                loginMethodLabel = label,
+                hasPassword = hasPass,
+                loginPrompt = obj.str("loginPrompt").orEmpty(),
             )
         }?.filter { it.entryId.isNotBlank() }.orEmpty()
     }
@@ -1367,8 +1397,13 @@ class BotModeClient(private val rpc: DshRpc) {
         }
     }
 
-    /** 修改这条记录的账号（用户名是明文展示元数据；密码不经过这里）。 */
-    suspend fun updateVaultUsername(entryId: String, username: String): Result<Unit> = runCatching {
+    /** 修改这条记录的账号及可选登录方式（元数据更新；密码不经过这里）。 */
+    suspend fun updateVaultUsername(
+        entryId: String,
+        username: String,
+        loginMethod: String? = null,
+        loginMethodCustom: String? = null,
+    ): Result<Unit> = runCatching {
         val res = rpc.httpCall(
             method = "POST",
             path = "/botmode/api/vault/update",
@@ -1376,12 +1411,25 @@ class BotModeClient(private val rpc: DshRpc) {
             body = buildJsonObject {
                 put("entryId", entryId)
                 put("username", username.trim())
+                if (!loginMethod.isNullOrBlank()) {
+                    put("loginMethod", loginMethod.trim())
+                    put("loginMethodCustom", loginMethodCustom?.trim().orEmpty())
+                }
             }.toString().toByteArray(Charsets.UTF_8),
             timeoutMs = 8_000,
         )
         val text = res.bodyString()
         if (!res.isSuccessful) {
-            throw IllegalStateException(extractApiError(text) ?: "修改账号失败 (HTTP ${res.code})")
+            val code = runCatching {
+                json.parseToJsonElement(text).jsonObject.str("error").orEmpty()
+            }.getOrNull().orEmpty()
+            val friendly = when (code) {
+                "password_required_for_login_method" -> "该记录原为验证码登录（无密码），切换为此登录方式请点击「修改凭据」并输入密码"
+                "login_method_custom_required" -> "请手动输入登录方式"
+                "invalid_login_method" -> "登录方式无效"
+                else -> extractApiError(text)
+            }
+            throw IllegalStateException(friendly ?: "修改账号失败 (HTTP ${res.code})")
         }
     }
 
@@ -1420,6 +1468,9 @@ class BotModeClient(private val rpc: DshRpc) {
         originKind: String,
         usernamePrefill: String,
         targetEntryId: String,
+        title: String = "",
+        loginMethodPrefill: String = "",
+        loginMethodCustomPrefill: String = "",
     ): Result<VaultClient.Card> = runCatching {
         val res = rpc.httpCall(
             method = "POST",
@@ -1428,8 +1479,10 @@ class BotModeClient(private val rpc: DshRpc) {
             body = buildJsonObject {
                 put("origin", origin)
                 put("originKind", originKind.ifBlank { "web" })
-                put("title", origin)
+                put("title", title.ifBlank { origin })
                 put("usernamePrefill", usernamePrefill)
+                if (loginMethodPrefill.isNotBlank()) put("loginMethodPrefill", loginMethodPrefill)
+                if (loginMethodCustomPrefill.isNotBlank()) put("loginMethodCustomPrefill", loginMethodCustomPrefill)
                 if (targetEntryId.isNotBlank()) put("targetEntryId", targetEntryId)
             }.toString().toByteArray(Charsets.UTF_8),
             timeoutMs = 20_000,
@@ -1443,10 +1496,12 @@ class BotModeClient(private val rpc: DshRpc) {
             cardId = root.str("cardId").orEmpty(),
             origin = root.str("origin").orEmpty().ifBlank { origin },
             originKind = root.str("originKind").orEmpty().ifBlank { originKind.ifBlank { "web" } },
-            title = root.str("title").orEmpty().ifBlank { origin },
+            title = root.str("title").orEmpty().ifBlank { title.ifBlank { origin } },
             usernamePrefill = root.str("usernamePrefill").orEmpty().ifBlank { usernamePrefill },
             publicKeyPem = root.str("publicKey").orEmpty(),
             expiresAt = root.str("expiresAt")?.toLongOrNull() ?: 0L,
+            loginMethodPrefill = root.str("loginMethodPrefill").orEmpty().ifBlank { loginMethodPrefill },
+            loginMethodCustomPrefill = root.str("loginMethodCustomPrefill").orEmpty().ifBlank { loginMethodCustomPrefill },
         ).also { require(it.cardId.isNotBlank() && it.publicKeyPem.isNotBlank()) { "卡片信息不完整" } }
     }
 
@@ -1472,10 +1527,19 @@ class BotModeClient(private val rpc: DshRpc) {
             throw IllegalStateException(friendly ?: "查询密码箱失败 (HTTP ${res.code})")
         }
         val root = json.parseToJsonElement(text).jsonObject
+        val method = root.str("loginMethod").orEmpty()
+        val custom = root.str("loginMethodCustom").orEmpty()
         BotModeModels.VaultPresence(
             present = root.boolAny("present") ?: false,
             username = root.str("username").orEmpty(),
             scope = root.str("scope").orEmpty().ifBlank { "all_bots" },
+            loginMethod = method,
+            loginMethodCustom = custom,
+            loginMethodLabel = root.str("loginMethodLabel").orEmpty()
+                .ifBlank { if (method.isNotBlank()) VaultLoginMethod.formatLabel(method, custom) else "" },
+            hasPassword = root.boolAny("hasPassword")
+                ?: (VaultLoginMethod.fromId(method)?.requiresPassword ?: true),
+            loginPrompt = root.str("loginPrompt").orEmpty(),
         )
     }
 
@@ -1508,6 +1572,7 @@ class BotModeClient(private val rpc: DshRpc) {
             }.getOrNull().orEmpty()
             val friendly = when (code) {
                 "no_entry" -> "密码箱里没有这个来源的记录（可能已在别处删除）"
+                "no_password_for_login_method" -> "该记录为验证码登录（未保存密码），无需填入密码"
                 "inject_rejected" -> "虚拟屏拒绝了这次填入：先点一下密码框，或人工接管后再试"
                 "botscreen_unreachable" -> "虚拟屏未运行或不可达，先启动虚拟屏"
                 "decrypt_failed" -> "vault 解密失败，这条记录可能已损坏"
@@ -1821,9 +1886,14 @@ class BotModeClient(private val rpc: DshRpc) {
                 ?: authorObj?.objAny("avatar", "avatarConfig", "avatar_config", "profile"),
             fallbackColor = color,
         )
+        val normalizedKind = if (isRoomUserMessage(normalizeRoomMessageKind(kindRaw), botId, botName)) {
+            "user"
+        } else {
+            normalizeRoomMessageKind(kindRaw)
+        }
         return BotModeModels.BotRoomMessage(
             id = tid,
-            kind = normalizeRoomMessageKind(kindRaw),
+            kind = normalizedKind,
             botId = botId,
             botName = botName,
             color = color,

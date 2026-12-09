@@ -529,6 +529,19 @@ class BotModeClientTest {
     }
 
     @Test
+    fun `user messages disguised as bot sender are recognized`() {
+        // 网关有时把用户消息塞进 bot 字段、kind 缺省：靠 botId/botName 别名识别为 user。
+        assertTrue(isRoomUserMessage("bot", "user", ""))
+        assertTrue(isRoomUserMessage("", "", "user"))
+        assertTrue(isRoomUserMessage("bot", "me", "我"))
+        assertTrue(isRoomUserMessage("user", "some-bot", "测试Bot"))
+        // 真实 bot 回复不能被误判为 user。
+        assertFalse(isRoomUserMessage("bot", "bot-aaa", "aaa"))
+        assertFalse(isRoomUserMessage("bot", "bot-test", "测试Bot"))
+        assertFalse(isRoomUserMessage("system", "", "系统"))
+    }
+
+    @Test
     fun `avatar endpoints parse normalize save randomize and catalog via botmode gateway`() = runBlocking {
         val stateWithAvatars = """
             {
@@ -1080,6 +1093,78 @@ class BotModeClientTest {
             assertEquals("queue", secondPayload["mode"]?.jsonPrimitive?.content)
             assertEquals("bot-req-queue-2", secondPayload["requestId"]?.jsonPrimitive?.content)
             assertEquals("chat-sub-2", secondPayload["chatId"]?.jsonPrimitive?.content)
+        }
+    }
+
+    @Test
+    fun `vault login methods parse list status and update with custom method`() = runBlocking {
+        assertEquals(
+            listOf("verification_code", "email", "password", "google", "icloud", "github", "other"),
+            VaultLoginMethod.entries.map { it.id },
+        )
+        assertFalse(VaultLoginMethod.VERIFICATION_CODE.requiresPassword)
+        assertTrue(VaultLoginMethod.GOOGLE.requiresPassword)
+        assertTrue(VaultLoginMethod.OTHER.requiresCustom)
+        assertEquals("其他登录（企业微信）", VaultLoginMethod.formatLabel("other", "企业微信"))
+
+        var lastUpdateBody = ""
+        val (server, rpc) = startFakeGateway { method, path, _query, _headers, body ->
+            when {
+                path == "/botmode/api/vault/list" && method == "GET" -> {
+                    val reply = """
+                        {"ok":true,"scope":"all_bots","entries":[
+                          {"entryId":"ve_sms","origin":"https://sms.example.com/login","originAvailable":true,
+                           "username":"13800138000","originKind":"web","loginMethod":"verification_code",
+                           "loginMethodCustom":"","loginMethodLabel":"验证码登录","hasPassword":false,
+                           "loginPrompt":"登录方式提示：验证码登录","createdAt":"2026-12-08T10:00:00.000Z",
+                           "updatedAt":"","lastUsedAt":"","useCount":0},
+                          {"entryId":"ve_other","origin":"https://sso.example.com/login","originAvailable":true,
+                           "username":"alice@corp.com","originKind":"web","loginMethod":"other",
+                           "loginMethodCustom":"企业SSO","loginMethodLabel":"其他登录（企业SSO）","hasPassword":true,
+                           "loginPrompt":"登录方式提示：企业SSO","createdAt":"2026-12-08T10:00:00.000Z",
+                           "updatedAt":"","lastUsedAt":"","useCount":2}
+                        ]}
+                    """.trimIndent()
+                    Triple(200, mapOf("Content-Type" to "application/json"), reply.toByteArray())
+                }
+                path == "/botmode/api/vault/status" && method == "GET" -> {
+                    val reply = """
+                        {"ok":true,"present":true,"username":"13800138000","loginMethod":"verification_code",
+                         "loginMethodCustom":"","loginMethodLabel":"验证码登录","hasPassword":false,
+                         "loginPrompt":"登录方式提示：用户选择了「验证码登录」（无需密码）。","scope":"all_bots"}
+                    """.trimIndent()
+                    Triple(200, mapOf("Content-Type" to "application/json"), reply.toByteArray())
+                }
+                path == "/botmode/api/vault/update" && method == "POST" -> {
+                    lastUpdateBody = body.toString(Charsets.UTF_8)
+                    val reply = """{"ok":true,"entryId":"ve_other","username":"alice@corp.com","loginMethod":"other","loginMethodCustom":"钉钉登录"}"""
+                    Triple(200, mapOf("Content-Type" to "application/json"), reply.toByteArray())
+                }
+                else -> Triple(404, emptyMap(), """{"ok":false,"error":"not found"}""".toByteArray())
+            }
+        }
+        server.use {
+            val client = BotModeClient(rpc)
+            val entries = client.fetchVaultEntries().getOrThrow()
+            assertEquals(2, entries.size)
+            assertEquals("verification_code", entries[0].loginMethod)
+            assertFalse(entries[0].hasPassword)
+            assertEquals("验证码登录", entries[0].loginMethodLabel)
+            assertTrue(entries[0].loginPrompt.contains("验证码登录"))
+            assertEquals("other", entries[1].loginMethod)
+            assertEquals("企业SSO", entries[1].loginMethodCustom)
+            assertTrue(entries[1].hasPassword)
+
+            val presence = client.vaultStatus("https://sms.example.com/login").getOrThrow()
+            assertTrue(presence.present)
+            assertEquals("verification_code", presence.loginMethod)
+            assertFalse(presence.hasPassword)
+            assertTrue(presence.loginPrompt.contains("无需密码"))
+
+            client.updateVaultUsername("ve_other", "alice@corp.com", "other", "钉钉登录").getOrThrow()
+            val parsed = Json.parseToJsonElement(lastUpdateBody).jsonObject
+            assertEquals("other", parsed["loginMethod"]?.jsonPrimitive?.content)
+            assertEquals("钉钉登录", parsed["loginMethodCustom"]?.jsonPrimitive?.content)
         }
     }
 }

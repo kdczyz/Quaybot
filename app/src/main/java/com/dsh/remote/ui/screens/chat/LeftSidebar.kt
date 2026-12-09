@@ -508,29 +508,6 @@ internal fun formatRelativeTimeZh(timestampMs: Long, nowMs: Long = System.curren
     }
 }
 
-private fun presetDisplayName(preset: com.dsh.remote.gateway.LiveSession.AgentPresetItem?, fallbackId: String): String {
-    val id = preset?.id ?: fallbackId
-    return when (id) {
-        "standard" -> "标准模式"
-        "ptc" -> "PTC 模式"
-        "minimal" -> "极简模式"
-        "cordis" -> "创造模式"
-        else -> preset?.name?.takeIf { it.isNotBlank() } ?: id.ifBlank { "标准模式" }
-    }
-}
-
-private fun presetShortLabel(preset: com.dsh.remote.gateway.LiveSession.AgentPresetItem?, fallbackId: String): String {
-    val id = preset?.id ?: fallbackId
-    return when (id) {
-        "standard" -> "标准"
-        "ptc" -> "PTC"
-        "minimal" -> "极简"
-        "cordis" -> "创造"
-        else -> preset?.name?.takeIf { it.isNotBlank() }?.removeSuffix("模式")?.trim()?.ifBlank { "标准" }
-            ?: id.ifBlank { "标准" }
-    }
-}
-
 /**
  * 左侧边栏：顶栏（搜索圆钮 + 居中模式切换胶囊 + 新建圆钮，三者等高）→ 会话/BOT 列表 → 底部液态融合胶囊 Dock。
  * 搜索框不再常驻：点击左上角搜索按钮才展开，收起时清空查询。
@@ -569,6 +546,8 @@ internal fun ReplicaLeftSidebar(
     folders: List<ReplicaFolder>,
     currentSessionId: String,
     switchingSessionId: String? = null,
+    /** 会话列表正在加载（刚连上主机 / BOT 切回标准重拉）：此时铺扫光骨架行，而不是空白列表。 */
+    sessionListLoading: Boolean = false,
     onFolderToggle: (String) -> Unit,
     accountPanelExpanded: Boolean,
     onAccountToggle: () -> Unit,
@@ -607,6 +586,12 @@ internal fun ReplicaLeftSidebar(
     onRenameWorkspace: (workspaceId: String, title: String) -> Unit = { _, _ -> },
     onDeleteWorkspace: (workspaceId: String) -> Unit = {},
     onArchiveWorkspace: (workspaceId: String, workspaceTitle: String, sessionIds: List<String>) -> Unit = { _, _, _ -> },
+    /** 预设目录同步状态（来自网关 `agentPresets/list` 的常驻同步）。 */
+    presetSyncing: Boolean = false,
+    presetSyncedAtMillis: Long? = null,
+    presetSyncError: String? = null,
+    presetSwitchingId: String? = null,
+    onRefreshAgentPresets: () -> Unit = {},
 ) {
     var searchOpen by remember { mutableStateOf(false) }
     var searchQuery by remember { mutableStateOf("") }
@@ -651,18 +636,16 @@ internal fun ReplicaLeftSidebar(
         }
     }
 
-    val effectivePresets = remember(agentPresets, activePresetId) {
-        agentPresets.ifEmpty {
-            listOf(
-                com.dsh.remote.gateway.LiveSession.AgentPresetItem("standard", "标准模式", "通用工具与平衡策略", activePresetId == "standard", true),
-                com.dsh.remote.gateway.LiveSession.AgentPresetItem("ptc", "PTC 模式", "适合复杂编程与代码任务", activePresetId == "ptc", true),
-                com.dsh.remote.gateway.LiveSession.AgentPresetItem("minimal", "极简模式", "精简工具集，响应更快", activePresetId == "minimal", true),
-                com.dsh.remote.gateway.LiveSession.AgentPresetItem("cordis", "创造模式", "完整扩展与自主探索", activePresetId == "cordis", true),
-            )
+    // 网关目录优先：已同步过就完全以网关为准（网关为空就显示空，不编造预设）；
+    // 只有「还没同步过」（离线/首连）时才用内置占位让胶囊有字可显示。
+    val effectivePresets = remember(agentPresets, activePresetId, presetSyncedAtMillis) {
+        when {
+            agentPresets.isNotEmpty() -> agentPresets
+            presetSyncedAtMillis != null -> emptyList()
+            else -> fallbackAgentPresets(activePresetId)
         }
     }
     val currentPresetItem = effectivePresets.firstOrNull { it.id == activePresetId }
-    val activePresetLabel = presetDisplayName(currentPresetItem, activePresetId)
     val activePresetShortLabel = presetShortLabel(currentPresetItem, activePresetId)
     val haptic = LocalHapticFeedback.current
 
@@ -761,7 +744,9 @@ internal fun ReplicaLeftSidebar(
                                 haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                 onSelectMode(ChatMode.HARNESS)
                             } else {
+                                // 打开抽屉即向网关要一次最新目录：别处新增/删除的预设立刻可见
                                 showPresetPicker = true
+                                onRefreshAgentPresets()
                             }
                         },
                         onSelectBot = {
@@ -881,19 +866,12 @@ internal fun ReplicaLeftSidebar(
                         ) { pullProgress ->
                             when {
                                 botModeLoading && botModeState == null -> {
-                                    Column(
-                                        horizontalAlignment = Alignment.CenterHorizontally,
-                                        verticalArrangement = Arrangement.Center,
-                                        modifier = Modifier.fillMaxSize().padding(16.dp),
-                                    ) {
-                                        CircularProgressIndicator(
-                                            modifier = Modifier.size(24.dp),
-                                            strokeWidth = 2.2.dp,
-                                            color = LinkBlue,
-                                        )
-                                        Spacer(Modifier.height(10.dp))
-                                        Text("正在通过 DSH 网关加载 BOT…", color = TextGray, fontSize = 12.5.sp)
-                                    }
+                                    // 进入 BOT 模式拉列表：形状照抄 BOT 列表（头像方块 + 名字条 + 右端状态条），
+                                    // 每个占位块各自扫一条光，比一个转圈更能说明「正在长出列表」。
+                                    SidebarSkeletonRows(
+                                        modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 12.dp),
+                                        rowCount = 8,
+                                    )
                                 }
                                 botModeState?.supported == false || !botModeError.isNullOrBlank() -> {
                                     val pluginMissing = botModeState?.supported == false
@@ -1100,6 +1078,13 @@ internal fun ReplicaLeftSidebar(
                                 }
                             }
                         }
+                    } else if (sessionListLoading) {
+                        // 会话列表还在路上（刚连上主机 / 从 BOT 切回标准正在重拉）：
+                        // 先铺扫光骨架行，形状照抄真实列表（文件夹头 + 会话标题条 + 右端时间条）。
+                        SidebarSkeletonRows(
+                            modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 14.dp),
+                            rowCount = 8,
+                        )
                     } else {
                         // 会话分组列表（搜索框按需从顶部展开，展开时由 AnimatedVisibility 推入，不必常驻预留）
                         LazyColumn(
@@ -1241,93 +1226,21 @@ internal fun ReplicaLeftSidebar(
         )
     }
 
-    // ---- 动态 Agent 预设选择器弹窗 ----
+    // ---- 动态 Agent 预设选择器（底部抽屉，数据源 = 网关 agentPresets/list） ----
     if (showPresetPicker) {
-        AlertDialog(
-            onDismissRequest = { showPresetPicker = false },
-            containerColor = SurfaceWhite,
-            titleContentColor = TextWhite,
-            textContentColor = TextWhite,
-            title = { Text("切换工作模式（Agent 预设）", color = TextWhite, fontSize = 15.5.sp, fontWeight = FontWeight.SemiBold) },
-            text = {
-                Column(
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .heightIn(max = 360.dp)
-                        .verticalScroll(rememberScrollState()),
-                ) {
-                    effectivePresets.forEach { preset ->
-                        val isSel = preset.id == activePresetId
-                        val label = presetDisplayName(preset, preset.id)
-                        Surface(
-                            shape = RoundedCornerShape(12.dp),
-                            color = if (isSel) LinkBlue.copy(alpha = 0.14f) else ChipBg,
-                            border = BorderStroke(1.dp, if (isSel) LinkBlue.copy(alpha = 0.65f) else BorderLight.copy(alpha = 0.6f)),
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clip(RoundedCornerShape(12.dp))
-                                .clickable(enabled = preset.broken.isBlank()) {
-                                    showPresetPicker = false
-                                    onSelectAgentPreset(preset.id)
-                                },
-                        ) {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
-                            ) {
-                                Column(Modifier.weight(1f)) {
-                                    Row(verticalAlignment = Alignment.CenterVertically) {
-                                        Text(
-                                            text = label,
-                                            fontSize = 13.5.sp,
-                                            fontWeight = FontWeight.SemiBold,
-                                            color = if (preset.broken.isNotBlank()) TextGray else TextWhite,
-                                        )
-                                        if (!preset.builtIn) {
-                                            Spacer(Modifier.width(6.dp))
-                                            Surface(
-                                                shape = RoundedCornerShape(6.dp),
-                                                color = LinkBlue.copy(alpha = 0.14f),
-                                            ) {
-                                                Text(
-                                                    text = "自定义",
-                                                    fontSize = 10.sp,
-                                                    color = LinkBlue,
-                                                    modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp),
-                                                )
-                                            }
-                                        }
-                                    }
-                                    if (preset.description.isNotBlank()) {
-                                        Spacer(Modifier.height(2.dp))
-                                        Text(
-                                            text = preset.description,
-                                            fontSize = 11.5.sp,
-                                            color = TextGray,
-                                            maxLines = 2,
-                                            overflow = TextOverflow.Ellipsis,
-                                        )
-                                    }
-                                    if (preset.broken.isNotBlank()) {
-                                        Text(
-                                            text = "不可用：${preset.broken}",
-                                            fontSize = 11.sp,
-                                            color = Color(0xFFEF4444),
-                                        )
-                                    }
-                                }
-                                if (isSel) {
-                                    Icon(Icons.Filled.Check, contentDescription = null, tint = LinkBlue, modifier = Modifier.size(17.dp))
-                                }
-                            }
-                        }
-                    }
-                }
+        AgentPresetPickerSheet(
+            presets = effectivePresets,
+            activePresetId = activePresetId,
+            onSelect = { presetId ->
+                showPresetPicker = false
+                onSelectAgentPreset(presetId)
             },
-            confirmButton = {
-                TextButton(onClick = { showPresetPicker = false }) { Text("关闭", color = LinkBlue) }
-            },
+            onDismiss = { showPresetPicker = false },
+            onRefresh = onRefreshAgentPresets,
+            syncing = presetSyncing,
+            syncedAtMillis = presetSyncedAtMillis,
+            syncError = presetSyncError,
+            switchingId = presetSwitchingId,
         )
     }
 

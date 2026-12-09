@@ -122,6 +122,8 @@ data class ChatReplicaUiState(
     val accountPanelExpanded: Boolean = false,
     val currentSessionId: String = "",
     val switchingSessionId: String? = null,
+    /** 侧边栏会话列表正在加载：列表区改铺扫光骨架行（不再是空白/转圈）。 */
+    val sessionListLoading: Boolean = false,
     val folders: List<ReplicaFolder> = listOf(
         ReplicaFolder(
             id = "project",
@@ -173,6 +175,12 @@ data class ChatReplicaUiState(
     val queuedItems: List<com.dsh.remote.gateway.LiveSession.QueuedMessageItem> = emptyList(),
     val agentPresets: List<com.dsh.remote.gateway.LiveSession.AgentPresetItem> = emptyList(),
     val activePresetId: String = "standard",
+    /** 预设目录与网关的同步状态（选择器抽屉头部展示）。 */
+    val agentPresetsSyncing: Boolean = false,
+    val agentPresetsSyncedAt: Long? = null,
+    val agentPresetsSyncError: String? = null,
+    /** 正在切换的预设 id（抽屉里该行显示进度）。 */
+    val presetSwitchingId: String? = null,
     val hostHome: String = "",
     val hostRemoteUrl: String? = null,
     val hostIsGatewayOnly: Boolean = false,
@@ -285,6 +293,8 @@ interface ChatReplicaActions {
     fun onBannerClick() {}
     fun onRightSidebarTabSelect(tab: String) {}
     fun onSelectAgentPreset(presetId: String) {}
+    /** 打开预设抽屉/手动刷新：向网关重新拉取 `agentPresets/list`。 */
+    fun onRefreshAgentPresets() {}
     fun onNewSessionInWorkspace(cwd: String, workspaceId: String = "") {}
     fun onBrowseHostDirectory(path: String? = null) {}
     fun onCreateHostDirectory(parentPath: String, name: String) {}

@@ -816,6 +816,8 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
                 activeLive = live
                 bindLiveNotifications(live, entry.name)
                 bindIsland(live, entry.name)
+                // 预设目录常驻同步：不依赖设置页是否打开（选择器打开时要看到网关最新状态）
+                startAgentPresetSync()
                 prefs.edit().putString("lastEntryId", entry.id).apply()
                 _lastEntry = entry
                 showPicker = false
@@ -907,9 +909,7 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
                         currentModel.value = live.currentModel.value
                     }
                     runCatching { live.fetchPermissionCatalog() }
-                    runCatching { live.fetchAgentPresets() }.getOrNull()?.let {
-                        if (it.isNotEmpty()) agentPresets = it
-                    }
+                    // 预设目录由 startAgentPresetSync 统一负责（连接成功即拉一次 + 常驻订阅变更），此处不重复拉
                     val parsed = live.fetchDshSettings()?.let { DshSettingsSnapshot.parse(it) }
                     if (parsed != null) {
                         applyServerSettingsPreservingSyncing(parsed)
@@ -943,6 +943,7 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
         gatewayRestarting = true
         connectJob?.cancel()
         resetBotModeState()
+        stopAgentPresetSync()
         activeLive?.close()
         activeLive = null
         showConnectingBanner("正在重启 DSH 网关…")
@@ -1247,6 +1248,7 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
         accountAuthBusy = false
         accountAuthStatus = null
         val prev = activeLive
+        stopAgentPresetSync()
         activeLive = null
         notificationCollectJob?.cancel()
         notificationCollectJob = null
@@ -1625,6 +1627,81 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
         settingsWatchDispose = null
     }
 
+    // ---- Agent 预设：常驻实时同步网关目录 ----
+    /**
+     * 连接建立后常驻订阅网关的预设目录变更（新增/删除自定义预设、插件启停、别处切换默认预设）。
+     * 与设置页的 `startSettingsSync` 相互独立：用户不打开设置页时预设也必须保持同步。
+     */
+    fun startAgentPresetSync() {
+        val live = activeLive ?: return
+        presetWatchDispose?.invoke()
+        presetWatchDispose = live.watchAgentPresetChanges {
+            presetWatchDebounceJob?.cancel()
+            presetWatchDebounceJob = viewModelScope.launch(kotlinx.coroutines.Dispatchers.IO) {
+                // 网关常常连发多条（selected + plugin-manager/changed），合并成一次拉取
+                kotlinx.coroutines.delay(120)
+                refreshAgentPresets()
+            }
+        }
+        refreshAgentPresets()
+    }
+
+    fun stopAgentPresetSync() {
+        presetWatchDebounceJob?.cancel()
+        presetWatchDebounceJob = null
+        presetWatchDispose?.invoke()
+        presetWatchDispose = null
+        presetFetchJob?.cancel()
+        presetFetchJob = null
+        agentPresetsSyncing = false
+    }
+
+    /**
+     * 从网关拉一次预设目录并覆盖本地缓存（`agentPresets/list` 真值优先）。
+     *
+     * 成功时连空列表也接受：网关删掉全部自定义预设后选择器必须跟着清空；
+     * 失败保留上一份可用列表，只在用户主动刷新时报错，避免侧栏抖动。
+     */
+    fun refreshAgentPresets(announce: Boolean = false) {
+        val live = activeLive ?: run {
+            if (announce) {
+                actionMessage = "未连接网关，无法同步预设"
+                actionUndo = null
+            }
+            return
+        }
+        val gen = ++presetFetchGeneration
+        presetFetchJob?.cancel()
+        presetFetchJob = viewModelScope.launch(kotlinx.coroutines.Dispatchers.IO) {
+            agentPresetsSyncing = true
+            val res = live.fetchAgentPresetsResult()
+            if (gen != presetFetchGeneration) return@launch
+            agentPresetsSyncing = false
+            res.onSuccess { list ->
+                agentPresets = list
+                agentPresetsSyncedAt = System.currentTimeMillis()
+                agentPresetsSyncError = null
+                // 网关的 selectedDefault 是新会话的默认预设：同步到本地偏好，胶囊文案才不会过期。
+                // 本地刚点过切换、写入还在防抖队列里时不要被旧值盖回去。
+                val pendingLocalWrite = synchronized(pendingDebounceLock) {
+                    syncingSettingMap.keys.any { it.ns == "agent-preset-registry" }
+                }
+                val gatewayDefault = list.firstOrNull { it.isDefault }?.id
+                if (!pendingLocalWrite && !gatewayDefault.isNullOrBlank() && uiPrefs.defaultPreset != gatewayDefault) {
+                    uiPrefs = uiPrefs.copy(defaultPreset = gatewayDefault)
+                    saveUiPrefsLocal(uiPrefs)
+                }
+            }.onFailure { e ->
+                val msg = e.message ?: e.javaClass.simpleName
+                agentPresetsSyncError = msg
+                if (announce) {
+                    actionMessage = "同步预设失败：$msg"
+                    actionUndo = null
+                }
+            }
+        }
+    }
+
     var providerDirectory by mutableStateOf<List<LiveSession.ProviderDirectoryItem>>(emptyList())
         private set
     var pluginInventory by mutableStateOf<LiveSession.PluginInventoryData?>(null)
@@ -1641,6 +1718,22 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
         private set
     var agentPresets by mutableStateOf<List<LiveSession.AgentPresetItem>>(emptyList())
         private set
+    /** 预设目录是否正在从网关同步（选择器头部显示「同步中」）。 */
+    var agentPresetsSyncing by mutableStateOf(false)
+        private set
+    /** 最近一次成功同步网关预设目录的时间（毫秒）；null 表示还没同步过。 */
+    var agentPresetsSyncedAt by mutableStateOf<Long?>(null)
+        private set
+    /** 最近一次同步失败的原始信息；成功后清空。 */
+    var agentPresetsSyncError by mutableStateOf<String?>(null)
+        private set
+    /** 正在切换的预设 id：选择器里该行显示进度，并挡住重复点击。 */
+    var presetSwitchingId by mutableStateOf<String?>(null)
+        private set
+    private var presetWatchDispose: (() -> Unit)? = null
+    private var presetWatchDebounceJob: Job? = null
+    private var presetFetchJob: Job? = null
+    @Volatile private var presetFetchGeneration = 0
     var accountAuthBusy by mutableStateOf(false)
         private set
     var accountAuthStatus by mutableStateOf<String?>(null)
@@ -1890,7 +1983,7 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
                 val dirDef = async { withTimeoutOrNull(6_000) { live.fetchProviderDirectory() } }
                 val invDef = async { withTimeoutOrNull(6_000) { live.fetchPluginInventory() } }
                 val bundlesDef = async { withTimeoutOrNull(10_000) { live.fetchPluginBundles() } }
-                val preDef = async { withTimeoutOrNull(6_000) { live.fetchAgentPresets() } ?: emptyList() }
+                val preDef = async { withTimeoutOrNull(6_000) { live.fetchAgentPresetsResult() } }
 
                 val dir = dirDef.await()
                 val inv = invDef.await()
@@ -1905,7 +1998,13 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
                     }
                     userPlugins = mergeUserPluginsPreservingSyncing(bundles.userPlugins)
                 }
-                if (presets.isNotEmpty()) agentPresets = presets
+                presets?.onSuccess { list ->
+                    agentPresets = list
+                    agentPresetsSyncedAt = System.currentTimeMillis()
+                    agentPresetsSyncError = null
+                }?.onFailure { e ->
+                    agentPresetsSyncError = e.message ?: e.javaClass.simpleName
+                }
 
                 val extraRefs = buildList {
                     dir.orEmpty().forEach { p ->
@@ -2998,35 +3097,96 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    /** 切换工作模式（动态支持全部 DSH Agent 预设，含用户自定义预设）：优先直调 `agentPresets/select` 或带 `agentPreset` 新建会话。 */
+    /**
+     * 切换工作模式（Agent 预设），完全对齐网关语义：
+     *
+     * 1. 先把 `agent-preset-registry.selectedDefault` 写回网关 —— 新任务默认预设，与桌面端设置同源；
+     * 2. 当前打开的会话还没开始第一轮（blank）时，直调 `agentPresets/select`，原地换组合，不打断工作区；
+     * 3. 会话已经跑过一轮（网关会回 `agent-preset/locked`）或当前没有会话时，用该预设新建会话，
+     *    并沿用当前会话所属工作区，避免会话掉进「未分组」；
+     * 4. 成功/失败都给用户明确反馈，成功后刷新预设目录（`isDefault` 徽标与胶囊文案一起更新）。
+     */
     fun selectNewSessionPreset(presetId: String) {
-        val live = activeLive ?: return
-        val presetName = agentPresets.firstOrNull { it.id == presetId }?.name ?: presetId
+        val live = activeLive ?: run {
+            actionMessage = "未连接网关，无法切换模式"
+            actionUndo = null
+            return
+        }
+        val target = presetId.trim()
+        if (target.isBlank()) return
+        val preset = agentPresets.firstOrNull { it.id == target }
+        val presetName = preset?.name?.takeIf { it.isNotBlank() } ?: target
+        if (preset != null && preset.broken.isNotBlank()) {
+            actionMessage = "「$presetName」不可用：${preset.broken}"
+            actionUndo = null
+            return
+        }
+        if (presetSwitchingId != null) return
+        presetSwitchingId = target
         val token = beginPendingAction("正在切换模式「$presetName」…")
         viewModelScope.launch(kotlinx.coroutines.Dispatchers.IO) {
             try {
-                mutateDshSetting("agent-preset-registry", listOf("selectedDefault"), kotlinx.serialization.json.JsonPrimitive(presetId))
-                val curCwd = live.sessionCwd.takeIf { it.isNotBlank() }
-                if (live.sessionId.isNotBlank()) {
-                    val res = live.selectAgentPreset(presetId, live.sessionId)
-                    if (res.isSuccess) {
-                        refreshPermission()
-                        actionMessage = "已切换为「$presetName」"
-                        actionUndo = null
-                        return@launch
-                    }
+                // ① 网关侧默认预设：失败不致命（后续新建会话仍会显式带 preset）
+                mutateDshSetting(
+                    "agent-preset-registry",
+                    listOf("selectedDefault"),
+                    kotlinx.serialization.json.JsonPrimitive(target),
+                )
+
+                val sid = live.sessionId
+                val summary = live.sessionsFlow.value.firstOrNull { it.sessionId == sid }
+                val isBlank = sid.isNotBlank() &&
+                    (summary?.blank ?: live.itemsFlow.value.isEmpty())
+
+                var applied = false
+                var reason = ""
+                if (isBlank) {
+                    val res = live.selectAgentPreset(target, sid)
+                    applied = res.isSuccess
+                    if (!applied) reason = res.exceptionOrNull()?.message.orEmpty()
                 }
-                if (live.itemsFlow.value.isEmpty()) {
-                    val ok = live.openSession(null, cwd = curCwd, agentPreset = presetId)
-                    if (ok && live.sessionId.isNotBlank()) {
+
+                if (!applied) {
+                    // 已开始的会话：select 会被网关拒绝（agent-preset/locked），按官方语义改为新任务
+                    val state = live.workspaceState.value
+                    val workspace = state.workspaces.firstOrNull { sid.isNotBlank() && it.sessionIds.contains(sid) }
+                        ?: state.workspaces.firstOrNull {
+                            live.sessionCwd.isNotBlank() && it.path.trimEnd('/') == live.sessionCwd.trimEnd('/')
+                        }
+                    val cwd = workspace?.path ?: live.sessionCwd.takeIf { it.isNotBlank() }
+                    val ok = withTimeoutOrNull(45_000) {
+                        live.openSession(
+                            sid = null,
+                            cwd = cwd,
+                            workspaceId = workspace?.workspaceId,
+                            agentPreset = target,
+                        )
+                    } ?: false
+                    applied = ok && live.sessionId.isNotBlank()
+                    if (applied) {
                         prefs.edit().putString("lastSessionId_${live.entryId}", live.sessionId).apply()
-                        refreshPermission()
+                    } else {
+                        reason = reason.ifBlank { live.status.value }
                     }
                 }
-                actionMessage = "已切换为「$presetName」"
+
+                if (applied) {
+                    refreshPermission()
+                    actionMessage = "已切换为「$presetName」"
+                    actionUndo = null
+                } else {
+                    actionMessage = "切换「$presetName」失败：${reason.ifBlank { "网关未接受该预设" }}"
+                    actionUndo = null
+                }
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                actionMessage = "切换「$presetName」失败：${e.message ?: e.javaClass.simpleName}"
                 actionUndo = null
             } finally {
+                presetSwitchingId = null
                 endPendingAction(token)
+                refreshAgentPresets()
             }
         }
     }
@@ -5581,24 +5741,45 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    /** 修改账号（用户名是明文展示元数据；这条通路碰不到密码）。 */
-    fun updateVaultUsername(entryId: String, username: String, onDone: (String?) -> Unit) {
+    /** 修改账号与可选登录方式（用户名与登录方式是明文展示元数据；密码不经过这里）。 */
+    fun updateVaultUsername(
+        entryId: String,
+        username: String,
+        loginMethod: String? = null,
+        loginMethodCustom: String? = null,
+        onDone: (String?) -> Unit,
+    ) {
         val client = botClient()
         val clean = username.trim()
         if (client == null) { onDone("未连接网关"); return }
         if (clean.isEmpty()) { onDone("账号不能为空"); return }
         viewModelScope.launch(Dispatchers.IO) {
-            client.updateVaultUsername(entryId, clean).onSuccess {
+            client.updateVaultUsername(entryId, clean, loginMethod, loginMethodCustom).onSuccess {
                 withContext(Dispatchers.Main) {
+                    val cleanMethod = loginMethod?.trim().orEmpty()
+                    val cleanCustom = if (cleanMethod == "other") loginMethodCustom?.trim().orEmpty() else ""
                     vaultEntries = vaultEntries.map {
                         if (it.entryId == entryId) {
-                            it.copy(username = clean, updatedAt = java.time.Instant.now().toString())
+                            val nextMethod = cleanMethod.ifBlank { it.loginMethod }
+                            val nextCustom = if (cleanMethod.isNotBlank()) cleanCustom else it.loginMethodCustom
+                            val nextHasPass = if (nextMethod == "verification_code") false else it.hasPassword
+                            it.copy(
+                                username = clean,
+                                loginMethod = nextMethod,
+                                loginMethodCustom = nextCustom,
+                                loginMethodLabel = com.dsh.remote.gateway.VaultLoginMethod.formatLabel(nextMethod, nextCustom),
+                                hasPassword = nextHasPass,
+                                updatedAt = java.time.Instant.now().toString(),
+                            )
                         } else it
                     }
                     vaultFillNoticeOk = true
-                    vaultFillNotice = "账号已更新"
+                    vaultFillNotice = "账号与登录方式已更新"
                     loadVaultAudit(entryId, force = true)
                     onDone(null)
+                }
+                client.fetchVaultEntries().onSuccess { refreshed ->
+                    withContext(Dispatchers.Main) { vaultEntries = refreshed }
                 }
             }.onFailure { err ->
                 withContext(Dispatchers.Main) { onDone(err.message ?: "修改账号失败") }
@@ -5609,10 +5790,12 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
     /** 密码卡片加密提交用的 RPC 通道（与聊天里的存卡卡片同一条）。 */
     fun vaultRpc(): DshRpc? = activeLive?.rpc
 
-    /** App 自助补卡：卡片钉住这条记录，重新存入即覆盖这条的密码。 */
+    /** App 自助补卡：卡片钉住这条记录，重新存入即覆盖这条的密码与登录方式。 */
     suspend fun mintVaultEditCard(
         entry: BotModeModels.VaultEntrySummary,
         usernamePrefill: String,
+        loginMethodPrefill: String = entry.loginMethod,
+        loginMethodCustomPrefill: String = entry.loginMethodCustom,
     ): Result<VaultClient.Card> {
         val client = botClient() ?: return Result.failure(IllegalStateException("未连接网关"))
         return client.mintVaultCard(
@@ -5620,19 +5803,58 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
             originKind = entry.originKind,
             usernamePrefill = usernamePrefill,
             targetEntryId = entry.entryId,
+            loginMethodPrefill = loginMethodPrefill,
+            loginMethodCustomPrefill = loginMethodCustomPrefill,
+        )
+    }
+
+    /** App 设置页新增登录：mint 一张不钉住旧记录的新存卡。 */
+    suspend fun mintVaultNewCard(
+        origin: String,
+        originKind: String,
+        title: String,
+        usernamePrefill: String,
+        loginMethodPrefill: String,
+        loginMethodCustomPrefill: String,
+    ): Result<VaultClient.Card> {
+        val client = botClient() ?: return Result.failure(IllegalStateException("未连接网关"))
+        return client.mintVaultCard(
+            origin = origin,
+            originKind = originKind,
+            usernamePrefill = usernamePrefill,
+            targetEntryId = "",
+            title = title,
+            loginMethodPrefill = loginMethodPrefill,
+            loginMethodCustomPrefill = loginMethodCustomPrefill,
         )
     }
 
     /** 重新存入成功后：刷新列表与这条记录的调用轨迹。 */
-    fun onVaultSecretStored(entryId: String, username: String) {
+    fun onVaultSecretStored(entryId: String, stored: VaultClient.Stored, username: String) {
         vaultFillNoticeOk = true
-        vaultFillNotice = "密码已更新"
+        vaultFillNotice = if (stored.hasPassword) "凭据已更新" else "已更新为验证码登录（无需密码）"
         vaultEntries = vaultEntries.map {
             if (it.entryId == entryId) {
-                it.copy(username = username.ifBlank { it.username }, updatedAt = java.time.Instant.now().toString())
+                it.copy(
+                    username = username.ifBlank { stored.username.ifBlank { it.username } },
+                    loginMethod = stored.loginMethod.ifBlank { it.loginMethod },
+                    loginMethodCustom = stored.loginMethodCustom,
+                    loginMethodLabel = stored.loginMethodLabel.ifBlank { it.loginMethodLabel },
+                    hasPassword = stored.hasPassword,
+                    loginPrompt = stored.loginPrompt.ifBlank { it.loginPrompt },
+                    updatedAt = java.time.Instant.now().toString(),
+                )
             } else it
         }
         loadVaultAudit(entryId, force = true)
+        refreshVaultEntries()
+    }
+
+    /** 设置页新增登录成功后：提示并刷新密码箱列表。 */
+    fun onVaultEntryAdded(stored: VaultClient.Stored) {
+        vaultFillNoticeOk = true
+        vaultFillNotice = "已保存到密码箱（${stored.loginMethodLabel}）"
+        refreshVaultEntries()
     }
 
     /** 正在手动填入的条目（按钮转圈）与上一次填入结果。 */

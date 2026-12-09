@@ -9,6 +9,7 @@ import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.UploadFile
 import com.dsh.remote.gateway.BotModeModelSync
+import com.dsh.remote.gateway.VaultLoginMethod
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.LinearEasing
@@ -1204,6 +1205,9 @@ private fun VaultSettings(vm: GatewayViewModel) {
     var pendingFill by remember { mutableStateOf<BotModeModels.VaultEntrySummary?>(null) }
     var editingEntry by remember { mutableStateOf<BotModeModels.VaultEntrySummary?>(null) }
     var relockingEntry by remember { mutableStateOf<BotModeModels.VaultEntrySummary?>(null) }
+    var showAddDialog by remember { mutableStateOf(false) }
+    var addOriginPrefill by remember { mutableStateOf("") }
+    var addOriginKindPrefill by remember { mutableStateOf("web") }
 
     val entries = vm.vaultEntries
     val groups = remember(entries) { buildVaultSiteGroups(entries) }
@@ -1231,17 +1235,53 @@ private fun VaultSettings(vm: GatewayViewModel) {
                 BotErrorNote(vm.vaultEntriesError.orEmpty())
                 OutlinedButton(onClick = { vm.refreshVaultEntries() }) { Text("重新读取", color = LinkBlue) }
             }
-            entries.isEmpty() -> VaultEmptyCard(
-                title = "密码箱还没有记录",
-                body = "让任意 BOT 在任务里发一张密码卡片，你在卡片里只填账号和密码；存好后就会出现在这里，所有 BOT 共用。",
-            )
-            selected == null -> {
-                Text(
-                    text = "${groups.size} 个站点 · ${entries.size} 条账号",
-                    color = TextGray,
-                    fontSize = 10.5.sp,
-                    modifier = Modifier.padding(start = 6.dp),
+            entries.isEmpty() -> {
+                VaultEmptyCard(
+                    title = "密码箱还没有记录",
+                    body = "可点击下方新增登录，或让任意 BOT 在对话中发送密码箱卡片；填入前会先选择登录方式，并以提示词形式通知 Agent。",
                 )
+                Button(
+                    onClick = {
+                        addOriginPrefill = ""
+                        addOriginKindPrefill = "web"
+                        showAddDialog = true
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = LinkBlue),
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Icon(Icons.Filled.Add, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("新增登录")
+                }
+            }
+            selected == null -> {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = "${groups.size} 个站点 · ${entries.size} 条账号",
+                        color = TextGray,
+                        fontSize = 10.5.sp,
+                        modifier = Modifier.weight(1f),
+                    )
+                    VaultActionChip(
+                        text = "新增登录",
+                        enabled = vm.vaultRpc() != null,
+                        primary = true,
+                        leading = {
+                            Icon(Icons.Filled.Add, contentDescription = null, tint = LinkBlue, modifier = Modifier.size(14.dp))
+                        },
+                        onClick = {
+                            addOriginPrefill = ""
+                            addOriginKindPrefill = "web"
+                            showAddDialog = true
+                        },
+                    )
+                }
                 groups.forEach { group ->
                     VaultSiteCard(
                         group = group,
@@ -1258,6 +1298,11 @@ private fun VaultSettings(vm: GatewayViewModel) {
                     onBack = {
                         selectedSiteKey = null
                         expandedEntryId = null
+                    },
+                    onAddAccount = {
+                        addOriginPrefill = selected.origin
+                        addOriginKindPrefill = selected.originKind
+                        showAddDialog = true
                     },
                 )
                 selected.entries.forEach { entry ->
@@ -1343,10 +1388,14 @@ private fun VaultSettings(vm: GatewayViewModel) {
     editingEntry?.let { entry ->
         VaultEditUsernameDialog(
             entry = entry,
-            onSave = { value ->
-                vm.updateVaultUsername(entry.entryId, value) { error ->
-                    if (error == null) editingEntry = null
+            onSave = { username, loginMethod, loginMethodCustom ->
+                vm.updateVaultUsername(entry.entryId, username, loginMethod, loginMethodCustom) { error ->
+                    if (error == null) editingEntry = null else vm.showToast(error)
                 }
+            },
+            onSwitchToRelock = {
+                editingEntry = null
+                relockingEntry = entry
             },
             onDismiss = { editingEntry = null },
         )
@@ -1357,12 +1406,31 @@ private fun VaultSettings(vm: GatewayViewModel) {
             origin = entry.origin,
             originKind = entry.originKind,
             usernamePrefill = entry.username,
-            onMint = { username -> vm.mintVaultEditCard(entry, username) },
-            onStored = { _stored, username ->
-                vm.onVaultSecretStored(entry.entryId, username)
+            loginMethodPrefill = entry.loginMethod,
+            loginMethodCustomPrefill = entry.loginMethodCustom,
+            onMint = { username, loginMethod, loginMethodCustom ->
+                vm.mintVaultEditCard(entry, username, loginMethod, loginMethodCustom)
+            },
+            onStored = { stored, username ->
+                vm.onVaultSecretStored(entry.entryId, stored, username)
                 relockingEntry = null
             },
             onDismiss = { relockingEntry = null },
+        )
+    }
+    if (showAddDialog) {
+        VaultAddDialog(
+            rpc = vm.vaultRpc(),
+            originPrefill = addOriginPrefill,
+            originKindPrefill = addOriginKindPrefill,
+            onMint = { origin, originKind, title, username, loginMethod, loginMethodCustom ->
+                vm.mintVaultNewCard(origin, originKind, title, username, loginMethod, loginMethodCustom)
+            },
+            onStored = { stored ->
+                vm.onVaultEntryAdded(stored)
+                showAddDialog = false
+            },
+            onDismiss = { showAddDialog = false },
         )
     }
 }
@@ -1437,7 +1505,11 @@ private fun VaultSiteCard(group: VaultSiteGroup, onClick: () -> Unit) {
 // ── 第二层页头：面包屑返回 + 站点头像与完整链接 + 账号摘要 ──
 
 @Composable
-private fun VaultSiteHeader(group: VaultSiteGroup, onBack: () -> Unit) {
+private fun VaultSiteHeader(
+    group: VaultSiteGroup,
+    onBack: () -> Unit,
+    onAddAccount: () -> Unit = {},
+) {
     Surface(
         color = SurfaceWhite,
         shape = RoundedCornerShape(18.dp),
@@ -1446,20 +1518,38 @@ private fun VaultSiteHeader(group: VaultSiteGroup, onBack: () -> Unit) {
     ) {
         Column(Modifier.padding(start = 13.dp, end = 13.dp, top = 8.dp, bottom = 13.dp)) {
             Row(
-                modifier = Modifier
-                    .clip(RoundedCornerShape(10.dp))
-                    .clickable(onClick = onBack)
-                    .padding(horizontal = 4.dp, vertical = 3.dp),
+                modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Icon(
-                    Icons.AutoMirrored.Rounded.KeyboardArrowLeft,
-                    contentDescription = "返回站点列表",
-                    tint = LinkBlue,
-                    modifier = Modifier.size(16.dp),
-                )
-                Spacer(Modifier.width(2.dp))
-                Text("站点列表", color = LinkBlue, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                Row(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(10.dp))
+                        .clickable(onClick = onBack)
+                        .padding(horizontal = 4.dp, vertical = 3.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Icon(
+                        Icons.AutoMirrored.Rounded.KeyboardArrowLeft,
+                        contentDescription = "返回站点列表",
+                        tint = LinkBlue,
+                        modifier = Modifier.size(16.dp),
+                    )
+                    Spacer(Modifier.width(2.dp))
+                    Text("站点列表", color = LinkBlue, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                }
+                Spacer(Modifier.weight(1f))
+                if (group.originAvailable) {
+                    Text(
+                        text = "+ 新增账号",
+                        color = LinkBlue,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(8.dp))
+                            .clickable(onClick = onAddAccount)
+                            .padding(horizontal = 6.dp, vertical = 3.dp),
+                    )
+                }
             }
             Spacer(Modifier.height(10.dp))
             Row(verticalAlignment = Alignment.CenterVertically) {
@@ -1524,8 +1614,12 @@ private fun VaultAccountRow(
     onDelete: () -> Unit,
     onCopy: () -> Unit,
 ) {
-    val canFill = bot != null && entry.originAvailable && !fillBusy
+    val canFill = bot != null && entry.originAvailable && entry.hasPassword && !fillBusy
     val canRelock = entry.originAvailable
+    val methodBadge = remember(entry.loginMethod, entry.loginMethodCustom, entry.loginMethodLabel, entry.hasPassword) {
+        val base = entry.loginMethodLabel.ifBlank { VaultLoginMethod.formatLabel(entry.loginMethod, entry.loginMethodCustom) }
+        if (!entry.hasPassword) "$base · 无需密码" else base
+    }
     Surface(
         color = SurfaceWhite,
         shape = RoundedCornerShape(18.dp),
@@ -1552,6 +1646,15 @@ private fun VaultAccountRow(
                         color = TextWhite,
                         fontSize = 13.5.sp,
                         fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Spacer(Modifier.height(3.dp))
+                    Text(
+                        text = methodBadge,
+                        color = if (!entry.hasPassword) StatusGreen else LinkBlue,
+                        fontSize = 10.5.sp,
+                        fontWeight = FontWeight.Medium,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
@@ -1636,32 +1739,34 @@ private fun VaultAccountRow(
                         horizontalArrangement = Arrangement.spacedBy(7.dp),
                         verticalArrangement = Arrangement.spacedBy(7.dp),
                     ) {
+                        if (entry.hasPassword) {
+                            VaultActionChip(
+                                text = when {
+                                    filling -> "填入中…"
+                                    bot == null -> "填入当前 BOT"
+                                    else -> "填入 ${bot.name}"
+                                },
+                                enabled = canFill,
+                                primary = true,
+                                leading = {
+                                    if (filling) {
+                                        CircularProgressIndicator(modifier = Modifier.size(13.dp), strokeWidth = 2.dp, color = LinkBlue)
+                                    } else {
+                                        Icon(Icons.Rounded.Computer, contentDescription = null, tint = LinkBlue, modifier = Modifier.size(14.dp))
+                                    }
+                                },
+                                onClick = onFill,
+                            )
+                        }
                         VaultActionChip(
-                            text = when {
-                                filling -> "填入中…"
-                                bot == null -> "填入当前 BOT"
-                                else -> "填入 ${bot.name}"
-                            },
-                            enabled = canFill,
-                            primary = true,
-                            leading = {
-                                if (filling) {
-                                    CircularProgressIndicator(modifier = Modifier.size(13.dp), strokeWidth = 2.dp, color = LinkBlue)
-                                } else {
-                                    Icon(Icons.Rounded.Computer, contentDescription = null, tint = LinkBlue, modifier = Modifier.size(14.dp))
-                                }
-                            },
-                            onClick = onFill,
-                        )
-                        VaultActionChip(
-                            text = "编辑账号",
+                            text = "编辑账号 / 登录方式",
                             enabled = true,
                             leading = { Icon(Icons.Filled.Edit, contentDescription = null, tint = LinkBlue, modifier = Modifier.size(14.dp)) },
                             onClick = onEdit,
                         )
                         if (canRelock) {
                             VaultActionChip(
-                                text = "改密码",
+                                text = if (entry.hasPassword) "修改密码 / 凭据" else "设置密码 / 修改凭据",
                                 enabled = true,
                                 leading = { Icon(Icons.Rounded.Lock, contentDescription = null, tint = LinkBlue, modifier = Modifier.size(14.dp)) },
                                 onClick = onRelock,
@@ -1684,6 +1789,7 @@ private fun VaultAccountRow(
                         )
                     }
                     val hint = when {
+                        !entry.hasPassword -> "该记录为验证码登录（无需密码），Agent 登录时会自动收到登录方式提示词并仅填入账号。"
                         bot == null -> "先在 BOT 模式选一个 BOT，才能把密码填进它的虚拟屏。"
                         !entry.originAvailable -> "旧记录缺少来源，让 BOT 重新发一次卡片即可补齐。"
                         screenKnown && !screenRunning -> "该 BOT 的虚拟屏未启动，填入前请先启动虚拟屏。"
@@ -1812,16 +1918,27 @@ private fun VaultActionChip(
 @Composable
 private fun VaultEditUsernameDialog(
     entry: BotModeModels.VaultEntrySummary,
-    onSave: (String) -> Unit,
+    onSave: (username: String, loginMethod: String, loginMethodCustom: String) -> Unit,
+    onSwitchToRelock: () -> Unit,
     onDismiss: () -> Unit,
 ) {
     var value by remember { mutableStateOf(entry.username) }
+    var selectedMethod by remember {
+        mutableStateOf<VaultLoginMethod?>(VaultLoginMethod.fromId(entry.loginMethod) ?: VaultLoginMethod.PASSWORD)
+    }
+    var customMethod by remember { mutableStateOf(entry.loginMethodCustom) }
+    val needPasswordForSwitch = !entry.hasPassword && (selectedMethod?.requiresPassword == true)
+    val customInvalid = selectedMethod == VaultLoginMethod.OTHER && customMethod.isBlank()
+    val changed = value.trim() != entry.username
+        || (selectedMethod?.id != entry.loginMethod)
+        || (selectedMethod == VaultLoginMethod.OTHER && customMethod.trim() != entry.loginMethodCustom)
+
     AlertDialog(
         onDismissRequest = onDismiss,
         containerColor = SurfaceWhite,
-        title = { Text("修改账号", color = TextWhite) },
+        title = { Text("编辑账号与登录方式", color = TextWhite) },
         text = {
-            Column {
+            Column(Modifier.verticalScroll(rememberScrollState())) {
                 Text(
                     entry.origin.ifBlank { "来源未知" },
                     color = TextGray,
@@ -1830,10 +1947,19 @@ private fun VaultEditUsernameDialog(
                     overflow = TextOverflow.Ellipsis,
                 )
                 Spacer(Modifier.height(10.dp))
+                VaultLoginMethodSelector(
+                    selected = selectedMethod,
+                    customText = customMethod,
+                    label = "登录方式",
+                    onSelect = { selectedMethod = it },
+                    onCustomChange = { customMethod = it },
+                )
+                Spacer(Modifier.height(10.dp))
                 OutlinedTextField(
                     value = value,
                     onValueChange = { value = it },
                     label = { Text("账号") },
+                    placeholder = { Text(selectedMethod?.accountPlaceholder ?: "账号 / 邮箱") },
                     singleLine = true,
                     colors = OutlinedTextFieldDefaults.colors(
                         focusedTextColor = TextWhite,
@@ -1846,19 +1972,40 @@ private fun VaultEditUsernameDialog(
                     modifier = Modifier.fillMaxWidth(),
                 )
                 Spacer(Modifier.height(8.dp))
-                Text(
-                    "只改账号本身；密码保持不变，也不会显示。",
-                    color = TextGray,
-                    fontSize = 11.sp,
-                    lineHeight = 15.sp,
-                )
+                if (needPasswordForSwitch) {
+                    Text(
+                        "原记录为验证码登录（无密码），切换为此登录方式需要设置密码。",
+                        color = StatusDanger,
+                        fontSize = 11.sp,
+                        lineHeight = 15.sp,
+                    )
+                } else {
+                    Text(
+                        if (selectedMethod == VaultLoginMethod.VERIFICATION_CODE) {
+                            "切换为验证码登录后将不保存密码，仅保留账号与登录方式提示给 Agent。"
+                        } else {
+                            "只修改账号和登录方式；密码保持不变，也不会显示。"
+                        },
+                        color = TextGray,
+                        fontSize = 11.sp,
+                        lineHeight = 15.sp,
+                    )
+                }
             }
         },
         confirmButton = {
-            TextButton(
-                enabled = value.isNotBlank() && value.trim() != entry.username,
-                onClick = { onSave(value.trim()) },
-            ) { Text("保存", color = LinkBlue) }
+            if (needPasswordForSwitch) {
+                TextButton(onClick = onSwitchToRelock) { Text("去设置密码", color = LinkBlue) }
+            } else {
+                TextButton(
+                    enabled = value.isNotBlank() && selectedMethod != null && !customInvalid && changed,
+                    onClick = {
+                        val method = selectedMethod ?: return@TextButton
+                        val cleanCustom = if (method == VaultLoginMethod.OTHER) customMethod.trim() else ""
+                        onSave(value.trim(), method.id, cleanCustom)
+                    },
+                ) { Text("保存", color = LinkBlue) }
+            }
         },
         dismissButton = { TextButton(onClick = onDismiss) { Text("取消", color = TextGray) } },
     )
