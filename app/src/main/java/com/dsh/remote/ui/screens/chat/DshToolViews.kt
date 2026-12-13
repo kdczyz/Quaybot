@@ -123,7 +123,7 @@ internal fun DshProcessGroupRow(
     )
 
     Column(Modifier.fillMaxWidth()) {
-        // 轨迹第一行与所有子行均完全悬浮（无背板、无外框），SVG 图标同色无背景盒
+        // 折叠标签：无背板悬浮（仅文字 + 点阵思考动画），展开内容在下方 Column，保持不动。
         Box(
             modifier = Modifier
                 .fillMaxWidth()
@@ -134,12 +134,22 @@ internal fun DshProcessGroupRow(
                 verticalAlignment = Alignment.CenterVertically,
                 modifier = Modifier.padding(horizontal = 2.dp, vertical = 5.dp),
             ) {
-                Icon(
-                    imageVector = leadGlyph.imageVector,
-                    contentDescription = null,
-                    tint = headerIconTint,
-                    modifier = Modifier.size(16.dp),
-                )
+                // 胶囊左侧：运行/报错态用思考动效（跟随个性化选择）；完成态保留原语义 SVG 图标。
+                if (isRunning || hasError) {
+                    ThinkingEffectCanvas(
+                        presetId = ThinkingEffectPrefs.presetId.value,
+                        active = isRunning,
+                        modifier = Modifier.size(18.dp),
+                        colorOverride = if (hasError) TraceErrorRed else null,
+                    )
+                } else {
+                    Icon(
+                        imageVector = leadGlyph.imageVector,
+                        contentDescription = null,
+                        tint = headerIconTint,
+                        modifier = Modifier.size(16.dp),
+                    )
+                }
                 Spacer(Modifier.width(8.dp))
                 val headerText = buildString {
                     append(group.title)
@@ -187,7 +197,7 @@ internal fun DshProcessGroupRow(
                 Icon(
                     imageVector = Icons.Filled.KeyboardArrowDown,
                     contentDescription = if (expanded) "收起" else "展开",
-                    tint = mutedText,
+                    tint = mutedText.copy(alpha = 0.9f),
                     modifier = Modifier
                         .size(16.dp)
                         .graphicsLayer { rotationZ = arrowRot },

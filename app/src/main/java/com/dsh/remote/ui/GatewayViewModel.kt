@@ -54,7 +54,9 @@ import com.dsh.remote.net.E2eSession
 import com.dsh.remote.net.GatewayHttpClient
 import com.dsh.remote.net.MemoryCookieJar
 import com.dsh.remote.notify.DshKeepAliveService
+import com.dsh.remote.notify.DshNotificationEvent
 import com.dsh.remote.notify.DshNotificationManager
+import com.dsh.remote.notify.NotificationEventKind
 import com.dsh.remote.notify.NotificationPreferences
 import com.dsh.remote.ssh.KnownHostsStore
 import com.dsh.remote.ssh.SshTunnelConnector
@@ -89,6 +91,7 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 
 class GatewayViewModel(app: Application) : AndroidViewModel(app) {
     private val store = SecureGatewayStore(app)
@@ -114,7 +117,14 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
 
     private var notificationCollectJob: Job? = null
     private var sessionTrackJob: Job? = null
+    private var connectionStateJob: Job? = null
     @Volatile private var pendingNotificationSessionId: String? = null
+
+    // ── 系统网络状态监听（Wi-Fi ↔ 4G/5G 切换、断网恢复毫秒级感知） ──
+    private var connectivityManager: android.net.ConnectivityManager? = null
+    private var networkCallback: android.net.ConnectivityManager.NetworkCallback? = null
+    @Volatile private var lastNetworkHandle: Long = -1L
+    @Volatile private var networkWasLost: Boolean = false
 
     // ── 流体云/灵动岛 ──────────────────────────────────────────────
     private var islandPublisher: IslandPublisher? = null
@@ -130,6 +140,171 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
         IslandActionReceiver.liveProvider = { activeLive }
         IslandActionReceiver.openSession = { sid -> if (sid.isNotBlank()) openHistorical(sid) }
         IslandActionReceiver.onDismiss = { islandPublisher?.onDismissed() }
+        registerNetworkMonitor(app)
+    }
+
+    private fun registerNetworkMonitor(app: Application) {
+        runCatching {
+            val cm = app.getSystemService(android.content.Context.CONNECTIVITY_SERVICE) as? android.net.ConnectivityManager
+                ?: return
+            val cb = object : android.net.ConnectivityManager.NetworkCallback() {
+                override fun onAvailable(network: android.net.Network) {
+                    val handle = network.networkHandle
+                    val changed = networkWasLost || (lastNetworkHandle != -1L && lastNetworkHandle != handle)
+                    networkWasLost = false
+                    lastNetworkHandle = handle
+                    if (!changed) return
+                    android.util.Log.i("DshVM", "network available/switched (handle=$handle)")
+                    val live = activeLive
+                    if (live != null) {
+                        live.onNetworkChanged()
+                    } else if (!connectionBannerBusy && _lastEntry != null && inChat) {
+                        viewModelScope.launch(Dispatchers.Main) {
+                            if (activeLive == null && !connectionBannerBusy) {
+                                retryConnection()
+                            }
+                        }
+                    }
+                }
+
+                override fun onLost(network: android.net.Network) {
+                    val curActive = runCatching { cm.activeNetwork }.getOrNull()
+                    if (curActive == null || curActive.networkHandle == network.networkHandle) {
+                        networkWasLost = true
+                        android.util.Log.i("DshVM", "network lost")
+                        activeLive?.onNetworkLost()
+                        viewModelScope.launch(Dispatchers.Main) {
+                            if (inChat) {
+                                showErrorBanner("网络已断开，等待恢复…")
+                            }
+                        }
+                    }
+                }
+            }
+            cm.registerDefaultNetworkCallback(cb)
+            connectivityManager = cm
+            networkCallback = cb
+        }.onFailure { e ->
+            android.util.Log.w("DshVM", "registerNetworkMonitor skipped: ${e.message}")
+        }
+    }
+
+    /** 订阅活跃会话的真实 Mux 状态：网关断开立即在顶部展示重连状态，恢复后自动刷新会话与 BOT 状态。 */
+    private fun bindLiveConnectionState(live: LiveSession, hostName: String) {
+        connectionStateJob?.cancel()
+        connectionStateJob = viewModelScope.launch(Dispatchers.IO) {
+            var disconnectBannerJob: Job? = null
+            var escalateErrorJob: Job? = null
+            var showedDisconnect = false
+            live.muxState.collect { st ->
+                when (st) {
+                    com.dsh.remote.net.DshMux.State.CONNECTING,
+                    com.dsh.remote.net.DshMux.State.RECONNECTING -> {
+                        disconnectBannerJob?.cancel()
+                        escalateErrorJob?.cancel()
+                        disconnectBannerJob = launch {
+                            delay(1_500)
+                            val cur = live.muxState.value
+                            if (cur == com.dsh.remote.net.DshMux.State.RECONNECTING ||
+                                cur == com.dsh.remote.net.DshMux.State.CONNECTING
+                            ) {
+                                showedDisconnect = true
+                                withContext(Dispatchers.Main) {
+                                    showConnectingBanner("网关连接已断开，正在自动重连…")
+                                }
+                            }
+                        }
+                        escalateErrorJob = launch {
+                            delay(10_000)
+                            val cur = live.muxState.value
+                            if (cur == com.dsh.remote.net.DshMux.State.RECONNECTING ||
+                                cur == com.dsh.remote.net.DshMux.State.CONNECTING
+                            ) {
+                                showedDisconnect = true
+                                withContext(Dispatchers.Main) {
+                                    showErrorBanner("网关已断开，自动重连中（点击立即重试）")
+                                }
+                            }
+                        }
+                    }
+                    com.dsh.remote.net.DshMux.State.READY -> {
+                        disconnectBannerJob?.cancel()
+                        disconnectBannerJob = null
+                        escalateErrorJob?.cancel()
+                        escalateErrorJob = null
+                        if (showedDisconnect) {
+                            showedDisconnect = false
+                            withContext(Dispatchers.Main) {
+                                showConnectedBanner(if (hostName.isNotBlank()) "$hostName · 已恢复" else "已恢复")
+                            }
+                            if (selectedMode == ChatMode.BOT) {
+                                runCatching { refreshBotMode() }
+                            }
+                        }
+                    }
+                    com.dsh.remote.net.DshMux.State.CLOSED -> {
+                        disconnectBannerJob?.cancel()
+                        escalateErrorJob?.cancel()
+                    }
+                    else -> Unit
+                }
+            }
+        }
+    }
+
+    /**
+     * 为关联了 QuayRemote 账号的网关条目现场换取新的一次性免密票据（auth=account）。
+     * 用于首次连接、断线自动重连（refreshLink）以及 HTTP 401 透明换绑（E2eSession.credentialRefresher）。
+     */
+    private suspend fun renewAccountTicket(entry: GatewayEntry): String {
+        val latest = registry.find(entry.id) ?: entry
+        val isAccountEntry = latest.accountHostId.isNotBlank() ||
+            latest.url.contains("quaybot.cc.cd", ignoreCase = true)
+        if (!isAccountEntry) return ""
+        return runCatching {
+            val session = com.dsh.remote.quayremote.QuayRemoteAccountStore(getApplication()).load()
+            if (!session.isLoggedIn || session.sessionCookie.isBlank()) return@runCatching ""
+            val client = com.dsh.remote.quayremote.QuayRemoteClient(session.baseUrl)
+            var hostId = latest.accountHostId
+            if (hostId.isBlank()) {
+                val hostsRes = client.fetchHosts(session.sessionCookie)
+                hostId = hostsRes.hosts.firstOrNull { h ->
+                    h.entryUrl.equals(latest.url, ignoreCase = true) ||
+                        h.publicUrl.equals(latest.url, ignoreCase = true) ||
+                        latest.url.equals(
+                            "${com.dsh.remote.quayremote.QuayRemoteModels.normalizeBaseUrl(session.baseUrl)}${h.entryPath}",
+                            ignoreCase = true,
+                        ) ||
+                        latest.url.endsWith("/${h.hostId}", ignoreCase = true)
+                }?.hostId.orEmpty()
+            }
+            if (hostId.isBlank()) {
+                android.util.Log.w("DshVM", "account ticket renew: no hostId matched for ${latest.url}")
+                return@runCatching ""
+            }
+            val res = client.fetchTicket(session.sessionCookie, hostId)
+            if (res.ok) {
+                if (latest.accountHostId.isBlank()) {
+                    withContext(Dispatchers.Main) {
+                        upsert(latest.copy(accountHostId = hostId))
+                    }
+                }
+                res.ticket
+            } else {
+                val err = res.error ?: ""
+                if (err.contains("登录", true) || err.contains("会话", true) ||
+                    err.contains("session", true) || err.contains("401")
+                ) {
+                    android.util.Log.w("DshVM", "account session expired, need relogin: $err")
+                    withContext(Dispatchers.Main) {
+                        promptQuayRelogin("账号登录已过期，请重新登录以恢复连接")
+                    }
+                } else {
+                    android.util.Log.w("DshVM", "account ticket renew failed: $err")
+                }
+                ""
+            }
+        }.getOrDefault("")
     }
 
     fun refreshNotificationPermission() {
@@ -165,7 +340,47 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     /** 处理点击系统通知栏跳转回 App 的 Intent，直达对应会话并清理该会话通知。 */
+    /** GitHub OAuth 深链回调带来的临时票据，等待 QuayRemote 登录弹窗消费。 */
+    var pendingGithubTicket by mutableStateOf<String?>(null)
+        private set
+
+    fun consumeGithubTicket(): String? {
+        val t = pendingGithubTicket
+        pendingGithubTicket = null
+        return t
+    }
+
+    /** 账号会话失效需要重新登录的一次性事件：续票失败时发射，UI 收集后弹出 QuayRemote 登录框自愈。 */
+    private val _reLoginPrompt = kotlinx.coroutines.flow.MutableSharedFlow<String>(extraBufferCapacity = 1)
+    val reLoginPrompt: kotlinx.coroutines.flow.SharedFlow<String> get() = _reLoginPrompt
+
+    fun promptQuayRelogin(reason: String) {
+        _reLoginPrompt.tryEmit(reason)
+    }
+
+    /** 点击 BOT 通知后要落地的目标，等 botModeState 拉到手后再选中。 */
+    private var pendingBotNotificationTarget: Pair<String, String>? = null // botId to roomId
+
     fun handleNotificationIntent(intent: Intent?) {
+        // QuayRemote GitHub 授权回调：quaybot://auth/callback?ticket=...&email=...
+        val data = intent?.data
+        if (data?.scheme == "quaybot" && data.host == "auth" && data.path == "/callback") {
+            data.getQueryParameter("ticket")?.takeIf { it.isNotBlank() }?.let { pendingGithubTicket = it }
+            return
+        }
+        // BOT 专属通知：切到 BOT 模式并选中对应 BOT / 群聊。
+        val botId = intent?.getStringExtra(DshNotificationManager.EXTRA_BOT_ID).orEmpty()
+        val roomId = intent?.getStringExtra(DshNotificationManager.EXTRA_ROOM_ID).orEmpty()
+        if (botId.isNotBlank() || roomId.isNotBlank()) {
+            if (activeLive != null) {
+                setChatMode(ChatMode.BOT)
+                pendingBotNotificationTarget = botId to roomId
+                applyPendingBotNotificationTarget()
+            } else {
+                pendingBotNotificationTarget = botId to roomId
+            }
+            return
+        }
         val sid = intent?.getStringExtra(DshNotificationManager.EXTRA_SESSION_ID)
             ?.takeIf { it.isNotBlank() } ?: return
         DshNotificationManager.clearSessionNotifications(getApplication(), sid)
@@ -175,6 +390,28 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
             openHistorical(sid)
         } else {
             pendingNotificationSessionId = sid
+        }
+    }
+
+    /** 把通知指定的 BOT / 群聊落地到界面；state 尚未就绪时保存目标等待下次快照。 */
+    private fun applyPendingBotNotificationTarget() {
+        val target = pendingBotNotificationTarget ?: return
+        val state = botModeState
+        if (state == null || !state.supported) return
+        val (botId, roomId) = target
+        if (roomId.isNotBlank() && state.rooms.any { it.id == roomId }) {
+            selectRoom(roomId)
+            pendingBotNotificationTarget = null
+        } else if (botId.isNotBlank()) {
+            val bot = state.visibleBots.firstOrNull { it.id == botId }
+            if (bot != null) {
+                activeRoomId = null
+                activeBotId = bot.id
+                if (bot.sessionId.isNotBlank()) openBotSession(bot)
+                pendingBotNotificationTarget = null
+            }
+        } else if (roomId.isBlank() && botId.isBlank()) {
+            pendingBotNotificationTarget = null
         }
     }
 
@@ -295,6 +532,9 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
 
     var testing by mutableStateOf<String?>(null)   // 正在测试的 entryId
         private set
+
+    /** 账号免密绑定的一次性票据（仅本次连接使用，用后即清，不持久化）。 */
+    private var pendingAccountTicket: String = ""
 
     /** 聊天页的活跃会话（隧道/登录/ready 全部完成） */
     var activeLive by mutableStateOf<LiveSession?>(null)
@@ -446,6 +686,25 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
      * - http(s)://… / host:port/path       → GATEWAY（本地部署版）
      * - user@host[:port] / ssh://… / host  → SSH（客户端托管隧道版）
      */
+    /** 账号免密绑定：建 Gateway 条目并带一次性票据连接（票据不持久化；仅持久化非敏感的 hostId 供重连续票）。 */
+    fun addGatewayWithAccountTicket(name: String, url: String, ticket: String, accountHostId: String = ""): GatewayEntry {
+        val (cleanUrl, _) = normalizeGatewayUrlAndToken(url, "")
+        val entry = GatewayEntry(
+            id = UUID.randomUUID().toString(),
+            kind = ConnectionKind.GATEWAY,
+            name = name.trim().ifBlank { cleanUrl },
+            url = cleanUrl,
+            accountHostId = accountHostId.trim(),
+        )
+        upsert(entry)
+        if (activeLive == null) {
+            connectAndChat(entry, freshSession = startupSessionMode == "new", accountTicket = ticket)
+        } else {
+            switchHost(entry, accountTicket = ticket)
+        }
+        return entry
+    }
+
     fun addAuto(name: String, input: String, launchToken: String = "", adopt: Boolean = false): GatewayEntry {
         val raw = input.trim()
         val kind = detectConnectionKind(raw)
@@ -522,6 +781,8 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
         entry: GatewayEntry,
         freshSession: Boolean = startupSessionMode == "new",
         forceRestart: Boolean = false,
+        /** 账号免密绑定票据：一次性即时连接用，不持久化（过期作废）。 */
+        accountTicket: String = "",
     ) {
         // 已连上就不重复连；但只有「已就绪」才算，正在连/连接卡死时允许重入
         if (activeLive != null) return
@@ -529,10 +790,18 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
         showConnectingBanner("正在连接中…")
         activeEntryName = entry.name
         _lastEntry = entry
+        pendingAccountTicket = accountTicket
         prefs.edit().putString("lastEntryId", entry.id).apply()
         inChat = true
         connectJob = viewModelScope.launch(kotlinx.coroutines.Dispatchers.IO) {
             try {
+                // 账号免密重连续票：一次性 ticket 10 分钟后过期且不可复用。
+                // 未显式传 ticket 但条目关联了 QuayRemote 账号设备时，用加密保存的账号会话现场换票，
+                // 覆盖启动自动连接 / 重试 / 切换主机等所有入口。
+                if (pendingAccountTicket.isBlank()) {
+                    val renewed = renewAccountTicket(entry)
+                    if (renewed.isNotBlank()) pendingAccountTicket = renewed
+                }
                 var localPort = 0
                 var hostHeader = ""
                 var baseUrl: String? = null
@@ -588,12 +857,16 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
                         showConnectingBanner("正在连接中…")
                         var authed = false
 
-                        // 0) 端到端加密（E2EE v2）优先：支持 `#k=<psk>` 与零知识连接密码（明文密码永不上网）
-                        if (effectivePsk.isNotBlank() || currentEntry.connectPassword.isNotBlank()) {
-                            val cred = if (effectivePsk.isNotBlank()) {
-                                E2eSession.E2eCredential.Psk(effectivePsk)
-                            } else {
-                                E2eSession.E2eCredential.Password(currentEntry.connectPassword)
+                        // 0) 端到端加密（E2EE v2）优先：
+                        //    账号票据 > `#k=<psk>` > 零知识连接密码（明文密码永不上网）
+                        val ticketForBind = pendingAccountTicket
+                        pendingAccountTicket = "" // 一次性，用后即清
+                        val accountBind = ticketForBind.isNotBlank()
+                        if (accountBind || effectivePsk.isNotBlank() || currentEntry.connectPassword.isNotBlank()) {
+                            val cred = when {
+                                ticketForBind.isNotBlank() -> E2eSession.E2eCredential.Account(ticketForBind)
+                                effectivePsk.isNotBlank() -> E2eSession.E2eCredential.Psk(effectivePsk)
+                                else -> E2eSession.E2eCredential.Password(currentEntry.connectPassword)
                             }
                             val candidateE2e = E2eSession(
                                 rawBaseUrl = cleanUrl,
@@ -604,6 +877,15 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
                                     val latestNow = registry.find(entry.id) ?: return@E2eSession
                                     if (latestNow.e2ePsk != newPsk) {
                                         update(latestNow.copy(e2ePsk = newPsk))
+                                    }
+                                },
+                                credentialRefresher = {
+                                    val latestNow = registry.find(entry.id) ?: currentEntry
+                                    val freshTicket = kotlinx.coroutines.runBlocking { renewAccountTicket(latestNow) }
+                                    if (freshTicket.isNotBlank()) {
+                                        E2eSession.E2eCredential.Account(freshTicket)
+                                    } else {
+                                        null
                                     }
                                 },
                             )
@@ -619,7 +901,7 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
                                     return@launch
                                 }
                                 is E2eSession.BindResult.Failed -> {
-                                    if (effectivePsk.isNotBlank() || candidateE2e.serverStrictMode) {
+                                    if (accountBind || effectivePsk.isNotBlank() || candidateE2e.serverStrictMode) {
                                         showErrorBanner("连接失败，点击重试")
                                         actionMessage = bindRes.reason
                                         return@launch
@@ -627,9 +909,9 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
                                     android.util.Log.w("DshVM", "E2EE bind failed in compat mode, trying fallback: ${bindRes.reason}")
                                 }
                                 is E2eSession.BindResult.Unsupported -> {
-                                    if (effectivePsk.isNotBlank()) {
+                                    if (accountBind || effectivePsk.isNotBlank()) {
                                         showErrorBanner("连接失败，点击重试")
-                                        actionMessage = "目标网关未启用 E2EE，无法使用 #k= 加密链接"
+                                        actionMessage = if (accountBind) "目标设备未启用账号免密登录（宿主机插件版本过旧）" else "目标网关未启用 E2EE，无法使用 #k= 加密链接"
                                         return@launch
                                     }
                                     android.util.Log.i("DshVM", "gateway has no v2 E2EE password bind (${bindRes.reason}), falling back to legacy connect")
@@ -746,11 +1028,19 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
                                 if (live.hostHeader != auth) {
                                     live.hostHeader = auth
                                 }
-                                // E2EE 模式重连：直接重新握手/绑定（零知识密码或 PSK 均无感恢复）
+                                // E2EE 模式重连：直接重新握手/绑定（账号票据过期自动现场续票，零知识密码或 PSK 均无感恢复）
                                 val activeE2e = live.e2eSession
                                 if (activeE2e != null) {
                                     val latestPsk = latest.e2ePsk.ifBlank { extractFragmentPsk(latest.url) }
-                                    if (latestPsk.isNotBlank()) {
+                                    if (activeE2e.credential is E2eSession.E2eCredential.Account) {
+                                        val curTicket = (activeE2e.credential as E2eSession.E2eCredential.Account).ticket
+                                        if (E2eSession.isAccountTicketNearExpiry(curTicket)) {
+                                            val freshTicket = renewAccountTicket(latest)
+                                            if (freshTicket.isNotBlank()) {
+                                                activeE2e.credential = E2eSession.E2eCredential.Account(freshTicket)
+                                            }
+                                        }
+                                    } else if (latestPsk.isNotBlank()) {
                                         activeE2e.credential = E2eSession.E2eCredential.Psk(latestPsk)
                                     } else if (latest.connectPassword.isNotBlank()) {
                                         activeE2e.credential = E2eSession.E2eCredential.Password(latest.connectPassword)
@@ -815,6 +1105,7 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
                 }
                 activeLive = live
                 bindLiveNotifications(live, entry.name)
+                bindLiveConnectionState(live, entry.name)
                 bindIsland(live, entry.name)
                 // 预设目录常驻同步：不依赖设置页是否打开（选择器打开时要看到网关最新状态）
                 startAgentPresetSync()
@@ -822,6 +1113,11 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
                 _lastEntry = entry
                 showPicker = false
                 showConnectedBanner(entry.name)
+
+                // 冷启动由 BOT 通知拉起：连上后切到 BOT 模式，applyBotModeSnapshot 会落地目标。
+                if (pendingBotNotificationTarget != null) {
+                    setChatMode(ChatMode.BOT)
+                }
 
                 val notifSid = pendingNotificationSessionId?.takeIf { it.isNotBlank() }
                 if (notifSid != null) {
@@ -930,6 +1226,73 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
         private set
 
     val canRestartGateway: Boolean get() = _lastEntry?.kind == ConnectionKind.SSH
+
+    // ---- DSH 引擎版本检查（设置页「检查更新」按钮） ----
+
+    /** 检查更新进度：idle / checking / upToDate / available / error。 */
+    var dshUpdateState by mutableStateOf("idle")
+        private set
+    /** 检查到的最新版本号（available/upToDate 时有值）。 */
+    var dshLatestVersion by mutableStateOf<String?>(null)
+        private set
+    /** 检查失败的可读原因。 */
+    var dshUpdateError by mutableStateOf<String?>(null)
+        private set
+    private var dshUpdateJob: Job? = null
+
+    /** 当前引擎版本（设置页展示与版本比较基准）。 */
+    val dshCurrentVersion: String = "0.2.2-rc.1"
+
+    /**
+     * 通过网关的 `pluginManager/inspect` 查询宿主机上 DSH 引擎在注册表里的最新版本，与当前版本比较。
+     * 结果写入状态供设置页渲染；重复点击会取消上一次，避免旧结果覆盖。
+     */
+    fun checkDshUpdate() {
+        if (dshUpdateState == "checking") return
+        val live = activeLive
+        if (live == null) {
+            dshUpdateState = "error"
+            dshUpdateError = "请先连接 DSH 网关，再检查更新"
+            return
+        }
+        dshUpdateJob?.cancel()
+        dshUpdateState = "checking"
+        dshUpdateError = null
+        dshUpdateJob = viewModelScope.launch(Dispatchers.IO) {
+            val result = live.checkDshLatestVersion()
+            withContext(Dispatchers.Main) {
+                result.onSuccess { latest ->
+                    dshLatestVersion = latest
+                    dshUpdateState = if (isNewerVersion(latest, dshCurrentVersion)) "available" else "upToDate"
+                }.onFailure { err ->
+                    dshUpdateState = "error"
+                    dshUpdateError = err.message?.takeIf { it.isNotBlank() } ?: "检查更新失败"
+                }
+            }
+        }
+    }
+
+    /** 语义化版本比较：只比较数值段，rc/beta 等预发布视为低于同号的正式版。 */
+    private fun isNewerVersion(candidate: String, current: String): Boolean {
+        fun parse(v: String): Pair<List<Int>, Boolean> {
+            val trimmed = v.trim().trimStart('v', 'V')
+            val prerelease = trimmed.contains('-')
+            val core = trimmed.substringBefore('-')
+            val nums = core.split('.').mapNotNull { it.toIntOrNull() }
+            return nums to prerelease
+        }
+        val (aNums, aPre) = parse(candidate)
+        val (bNums, bPre) = parse(current)
+        val len = maxOf(aNums.size, bNums.size)
+        for (i in 0 until len) {
+            val a = aNums.getOrElse(i) { 0 }
+            val b = bNums.getOrElse(i) { 0 }
+            if (a != b) return a > b
+        }
+        // 数值相同：正式版 > 预发布版
+        if (aPre != bPre) return !aPre && bPre
+        return false
+    }
 
     /** 重启远端 DSH 网关（仅 SSH 连接支持），完成后自动重连并恢复当前会话。 */
     fun restartGateway() {
@@ -1254,6 +1617,8 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
         notificationCollectJob = null
         sessionTrackJob?.cancel()
         sessionTrackJob = null
+        connectionStateJob?.cancel()
+        connectionStateJob = null
         islandCollectJob?.cancel()
         islandCollectJob = null
         islandPublisher?.stop()
@@ -1269,10 +1634,10 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     /** 切换主机：不退回网关列表，直接重连目标主机并沿用启动会话策略。 */
-    fun switchHost(entry: GatewayEntry) {
+    fun switchHost(entry: GatewayEntry, accountTicket: String = "") {
         if (activeLive?.entryId == entry.id) return
         closeActiveOnly()
-        connectAndChat(entry, freshSession = startupSessionMode == "new")
+        connectAndChat(entry, freshSession = startupSessionMode == "new", accountTicket = accountTicket)
     }
 
     /** 点击失败状态胶囊时重试上次设备连接。 */
@@ -1283,6 +1648,17 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
         if (target != null) {
             closeActiveOnly()
             connectAndChat(target, freshSession = startupSessionMode == "new")
+        }
+    }
+
+    /** 点击断连/重连横幅时立刻强制重连当前活跃网关，若尚无活跃会话则走 retryConnection。 */
+    fun forceReconnectActive() {
+        val live = activeLive
+        if (live != null) {
+            showConnectingBanner("正在重新连接网关…")
+            live.forceReconnectNow()
+        } else {
+            retryConnection()
         }
     }
 
@@ -1340,7 +1716,14 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
         islandPublisher?.setForeground(true, activeLive?.sessionId.orEmpty())
         refreshNotificationPermission()
         DshKeepAliveService.stop(app)
-        val live = activeLive ?: return
+        val live = activeLive
+        if (live == null) {
+            // 此前因网络断开/超时导致未建连，回到前台时自动重试连接上次主机
+            if (connectionBannerError && !connectionBannerBusy && _lastEntry != null) {
+                retryConnection()
+            }
+            return
+        }
         if (live.sessionId.isNotBlank()) {
             DshNotificationManager.activeSessionId = live.sessionId
             DshNotificationManager.clearSessionNotifications(app, live.sessionId)
@@ -2855,8 +3238,15 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
 
     override fun onCleared() {
         stopSettingsSync()
+        runCatching {
+            val cb = networkCallback
+            if (cb != null) connectivityManager?.unregisterNetworkCallback(cb)
+        }
+        networkCallback = null
+        connectivityManager = null
         notificationCollectJob?.cancel()
         sessionTrackJob?.cancel()
+        connectionStateJob?.cancel()
         islandCollectJob?.cancel()
         // 退出 App：保留岛（前台服务常驻），仅停止内存收集
         islandPublisher?.detach()
@@ -3921,6 +4311,10 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
         botQuestionDismissIntent.clearAll()
         botScreenHelpDismissIntent.clearAll()
         dismissedBotErrors.clear()
+        seenBotApprovalIds.clear()
+        seenBotQuestionIds.clear()
+        seenBotTakeoverIds.clear()
+        botPendingSeeded = false
         lastRawBotModeSnapshot = null
         creatingBotInFlight = false
         creatingRoomInFlight = false
@@ -4003,6 +4397,153 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
     private var lastBotAvatarSyncAt = 0L
     private var lastHarnessSessionId: String? = null
     private var botClientCache: Pair<LiveSession, BotModeClient>? = null
+
+    /**
+     * BOT 三类待办（审批 / 提问 / 申请接管）的已通知去重集合。
+     * 首次进入 BOT 模式先播种当前 id，避免把历史积压一次性全弹出来；此后只对新出现的 id 发系统通知。
+     * 条目在处理掉（从 state 消失）后移除，下次再出现可再次提醒。
+     */
+    private val seenBotApprovalIds = ConcurrentHashMap.newKeySet<String>()
+    private val seenBotQuestionIds = ConcurrentHashMap.newKeySet<String>()
+    private val seenBotTakeoverIds = ConcurrentHashMap.newKeySet<String>()
+    private var botPendingSeeded = false
+
+    /** 首次进入 BOT 模式时把当前待办 id 记为已见，历史和刚处理的不再打扰。 */
+    private fun seedBotPendingIds(snap: BotModeModels.BotModeSnapshot) {
+        seenBotApprovalIds.clear(); seenBotApprovalIds.addAll(snap.approvals.map { it.id })
+        seenBotQuestionIds.clear(); seenBotQuestionIds.addAll(snap.questions.map { it.id })
+        seenBotTakeoverIds.clear()
+        seenBotTakeoverIds.addAll(snap.screenHelps.filter { isTakeoverRequest(it) }.map { it.id })
+        botPendingSeeded = true
+    }
+
+    /** 申请接管类求助：NEED_HUMAN（等待人工接管）/ HUMAN_TAKEOVER（已接管中）。已处理掉的其它 state 不再提醒。 */
+    private fun isTakeoverRequest(help: BotModeModels.BotScreenHelp): Boolean =
+        help.state == "NEED_HUMAN" || help.state == "HUMAN_TAKEOVER"
+
+    /** BOT 待办 Seen-set 差分：返回 (新出现的 id, 已消失的 id)。 */
+    private fun diffBotIds(seen: MutableSet<String>, current: List<String>): Pair<List<String>, List<String>> {
+        val currentSet = current.toSet()
+        val gone = seen.filter { it !in currentSet }
+        gone.forEach { seen.remove(it) }
+        val fresh = current.filter { seen.add(it) }
+        return fresh to gone
+    }
+
+    private fun hostNameForBotNotification(): String = _lastEntry?.name.orEmpty()
+
+    private fun postBotNotification(
+        kind: NotificationEventKind,
+        botId: String,
+        botName: String,
+        roomId: String,
+        roomName: String,
+        title: String,
+        body: String,
+        dedupKey: String,
+    ) {
+        val context = getApplication<Application>()
+        val target = if (roomId.isNotBlank()) roomName.ifBlank { "群聊" } else botName.ifBlank { "BOT" }
+        DshNotificationManager.postEvent(
+            context = context,
+            event = DshNotificationEvent(
+                kind = kind,
+                sessionId = "",
+                sessionTitle = "BOT · $target",
+                title = title,
+                body = body.trim().take(240),
+                dedupKey = dedupKey,
+                entryId = "",
+                hostName = hostNameForBotNotification(),
+                botId = botId,
+                roomId = roomId,
+            ),
+        )
+    }
+
+    /** 从 BOT 快照里比对出新增待办并逐条推送高优系统通知；已处理掉的待办顺带清除其通知。 */
+    private fun notifyNewBotPending(snap: BotModeModels.BotModeSnapshot) {
+        if (!botPendingSeeded) { seedBotPendingIds(snap); return }
+        val app = getApplication<Application>()
+        if (!DshNotificationManager.hasNotificationPermission(app)) return
+        val prefsNow = DshNotificationManager.loadPrefs(app)
+        fun clear(kind: NotificationEventKind, id: String) =
+            DshNotificationManager.clearBotPendingNotification(app, kind, id)
+
+        // 审批
+        run {
+            val (fresh, gone) = diffBotIds(seenBotApprovalIds, snap.approvals.map { it.id })
+            val byId = snap.approvals.associateBy { it.id }
+            gone.forEach { clear(NotificationEventKind.BOT_APPROVAL, it) }
+            if (!prefsNow.notifyBotApproval) return@run
+            fresh.forEach { id ->
+                val a = byId[id] ?: return@forEach
+                val where = a.roomId.ifBlank { a.botId }
+                val body = buildString {
+                    if (a.botName.isNotBlank()) append(a.botName)
+                    if (a.toolName.isNotBlank()) append(if (isNotEmpty()) " · " else "").append(a.toolName)
+                    if (a.reason.isNotBlank()) append(if (isNotEmpty()) " · " else "").append(a.reason.take(120))
+                    if (isBlank()) append("BOT 请求工具审批，点击前往处理")
+                }
+                postBotNotification(
+                    kind = NotificationEventKind.BOT_APPROVAL,
+                    botId = a.botId, botName = a.botName, roomId = a.roomId,
+                    roomName = "", title = "BOT 需要审批确认", body = body,
+                    dedupKey = "bot:approval:$where:$id",
+                )
+            }
+        }
+
+        // 提问
+        run {
+            val (fresh, gone) = diffBotIds(seenBotQuestionIds, snap.questions.map { it.id })
+            val byId = snap.questions.associateBy { it.id }
+            gone.forEach { clear(NotificationEventKind.BOT_QUESTION, it) }
+            if (!prefsNow.notifyBotQuestion) return@run
+            fresh.forEach { id ->
+                val q = byId[id] ?: return@forEach
+                val firstQ = q.questions.firstOrNull()
+                val question = firstQ?.question?.ifBlank { firstQ.header }.orEmpty()
+                    .ifBlank { q.questions.firstOrNull()?.detail }.orEmpty()
+                val body = buildString {
+                    if (q.botName.isNotBlank()) append(q.botName)
+                    if (question.isNotBlank()) append(if (isNotEmpty()) "：" else "").append(question.take(120))
+                    if (isBlank()) append("BOT 向你提出了问题，点击前往回复")
+                }
+                val where = q.roomId.ifBlank { q.botId }
+                postBotNotification(
+                    kind = NotificationEventKind.BOT_QUESTION,
+                    botId = q.botId, botName = q.botName, roomId = q.roomId,
+                    roomName = "", title = "BOT 向你提问", body = body,
+                    dedupKey = "bot:question:$where:$id",
+                )
+            }
+        }
+
+        // 申请人工接管
+        run {
+            val helpsNeedingHuman = snap.screenHelps.filter { isTakeoverRequest(it) }
+            val (fresh, gone) = diffBotIds(seenBotTakeoverIds, helpsNeedingHuman.map { it.id })
+            val byId = helpsNeedingHuman.associateBy { it.id }
+            gone.forEach { clear(NotificationEventKind.BOT_TAKEOVER, it) }
+            if (!prefsNow.notifyBotTakeover) return@run
+            fresh.forEach { id ->
+                val h = byId[id] ?: return@forEach
+                val body = buildString {
+                    if (h.botName.isNotBlank()) append(h.botName)
+                    if (h.reason.isNotBlank()) append(if (isNotEmpty()) " · " else "").append(h.reason.take(120))
+                    if (isBlank()) append("BOT 申请接管虚拟屏，点击前往处理")
+                }
+                val where = h.roomId.ifBlank { h.botId }
+                postBotNotification(
+                    kind = NotificationEventKind.BOT_TAKEOVER,
+                    botId = h.botId, botName = h.botName, roomId = h.roomId,
+                    roomName = "", title = "BOT 申请人工接管",
+                    body = body, dedupKey = "bot:takeover:$where:$id",
+                )
+            }
+        }
+    }
 
     private fun botClient(): BotModeClient? {
         val live = activeLive ?: return null
@@ -4118,7 +4659,11 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
         snap: BotModeModels.BotModeSnapshot,
         saveRaw: Boolean = true,
     ): BotModeModels.BotModeSnapshot {
-        if (saveRaw) lastRawBotModeSnapshot = snap
+        if (saveRaw) {
+            lastRawBotModeSnapshot = snap
+            // 每次拿到服务端原始快照都做一次待办对比；首次先播种，避免历史积压刷屏。
+            notifyNewBotPending(snap)
+        }
         val hydratedBots = applyBotSuppressWindows(snap.bots.map { b ->
             val av = b.avatar
             if (av != null) {
@@ -4164,6 +4709,7 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
         if (snap.artifacts.isNotEmpty()) {
             botArtifacts = snap.artifacts
         }
+        if (pendingBotNotificationTarget != null) applyPendingBotNotificationTarget()
         return effective
     }
 

@@ -620,6 +620,8 @@ internal fun ReplicaInputBar(
     onRemoveQueuedItem: (String) -> Unit = {},
     onSteerAllQueued: () -> Unit = {},
     modelName: String = "选择模型",
+    /** 群聊 @提及候选；非空且输入 @ 时向上弹出抽屉，点选把 @名字 填进输入框。 */
+    mentionCandidates: List<MentionCandidate> = emptyList(),
     permissionLabel: String = "权限",
     permissionValue: String = "",
     permissionOptions: List<LiveSession.PermissionOption> = emptyList(),
@@ -708,6 +710,20 @@ internal fun ReplicaInputBar(
         else buildSlashMenuEntries(slashCommands, slashSkills, slashTrigger.query, slashTrigger.isLeading)
     }
 
+    // 群聊 @提及抽屉：仅候选非空、聚焦、无斜杠/加号菜单时识别；与 `/` 互斥避免两个浮层打架。
+    val mentionTrigger = remember(tfv.text, tfv.selection, isFocused, ignoreIme, addMenuExpanded, slashTrigger, mentionCandidates) {
+        if (ignoreIme || addMenuExpanded || slashTrigger != null || !isFocused || mentionCandidates.isEmpty()) null
+        else detectMentionTrigger(tfv.text, tfv.selection.end)
+    }
+    val mentionEntries = remember(mentionTrigger, mentionCandidates) {
+        if (mentionTrigger == null) emptyList()
+        else {
+            val q = mentionTrigger.query.trim()
+            if (q.isEmpty()) mentionCandidates
+            else mentionCandidates.filter { it.name.contains(q, ignoreCase = true) || it.id.contains(q, ignoreCase = true) }
+        }
+    }
+
     // 浮层每次打开都让上层刷新一次目录（命令 + skills，1.2s 节流）：
     // 刚 /skills import 进来的 skill、刚启用的插件命令无需重连就能出现在这里。
     val slashMenuOpen = slashTrigger != null
@@ -723,6 +739,13 @@ internal fun ReplicaInputBar(
         val nextCaret = (before.length + replacement.length).coerceIn(0, nextText.length)
         tfv = TextFieldValue(nextText, TextRange(nextCaret))
         onInputChange(nextText)
+    }
+
+    fun replaceMentionTrigger(name: String) {
+        val trig = mentionTrigger ?: return
+        val result = applyMentionReplacement(tfv.text, trig, name)
+        tfv = TextFieldValue(result.text, TextRange(result.caret))
+        onInputChange(result.text)
     }
 
     // 弹簧动画参数
@@ -873,6 +896,17 @@ internal fun ReplicaInputBar(
                         }
                     }
                 }
+            },
+        )
+
+        // 群聊 @提及抽屉：锚定在输入卡片上方、向上展开，显示该群所有 BOT；点选填 @名字 到输入框。
+        MentionMemberPopup(
+            visible = mentionTrigger != null,
+            entries = mentionEntries,
+            isLight = isLight,
+            onSelect = { member ->
+                replaceMentionTrigger(member.name)
+                focusRequester.requestFocus()
             },
         )
 

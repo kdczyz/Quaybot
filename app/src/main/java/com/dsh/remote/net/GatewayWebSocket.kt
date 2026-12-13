@@ -64,6 +64,17 @@ class GatewayWebSocket(
     @Volatile var isOpen: Boolean = false
         private set
 
+    /** 若当前走端到端加密 WS，返回绑定的 E2EE sid；明文 WS 为 null。 */
+    val e2eSid: String?
+        get() = e2eSocket?.currentSid()
+
+    /** 主动探活：E2EE 模式下发加密 control ping 等待宿主机回 pong；非 E2EE 返回链路打开态。 */
+    suspend fun probeAlive(timeoutMs: Long = 4_000L): Boolean {
+        if (!isOpen) return false
+        val bridge = e2eSocket
+        return if (bridge != null) bridge.probeAlive(timeoutMs) else isOpen
+    }
+
     fun connect(): WebSocket? {
         val e2e = e2eSession
         val relPath = e2e?.wsRelativePath(url)
@@ -136,7 +147,7 @@ class GatewayWebSocket(
     companion object {
         fun httpClientWithCookies(base: GatewayHttpClient, cookieJar: MemoryCookieJar): OkHttpClient =
             base.client.newBuilder()
-                .pingInterval(25, TimeUnit.SECONDS)  // 兼容局域网 Wi-Fi 大帧传输抖动，仍低于 DSH Host ~30s 空闲断链阈值
+                .pingInterval(15, TimeUnit.SECONDS)
                 .build().also { /* cookieJar 与 base 共享同一实例 */ }
     }
 }

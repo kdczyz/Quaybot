@@ -1,7 +1,18 @@
 package com.dsh.remote.net
 
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonObject
@@ -17,6 +28,7 @@ import okio.ByteString.Companion.toByteString
 import java.io.ByteArrayInputStream
 import java.io.IOException
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 import java.util.zip.GZIPInputStream
 
 /**
@@ -43,8 +55,11 @@ class E2eWebSocket(
     }
 
     private val json = Json { ignoreUnknownKeys = true }
-    private val decoder = E2eCrypto.FrameDecoder(maxFrameBytes = 16 * 1024 * 1024)
+    private val decoder = E2eCrypto.FrameDecoder(maxFrameBytes = 64 * 1024 * 1024)
     private val closed = AtomicBoolean(false)
+    private val heartbeatScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private var heartbeatJob: Job? = null
+    private val pendingPong = AtomicReference<CompletableDeferred<Boolean>?>(null)
 
     @Volatile
     private var socket: WebSocket? = null
@@ -53,8 +68,96 @@ class E2eWebSocket(
     private var activeSession: E2eSession.ActiveSession? = null
 
     @Volatile
+    var lastActivityAt: Long = 0L
+        private set
+
+    @Volatile
     var isOpen: Boolean = false
         private set
+
+    fun currentSid(): String? = activeSession?.sid
+
+    private fun markActivity() {
+        lastActivityAt = System.currentTimeMillis()
+        pendingPong.getAndSet(null)?.complete(true)
+    }
+
+    private fun stopHeartbeat() {
+        heartbeatJob?.cancel()
+        heartbeatJob = null
+        pendingPong.getAndSet(null)?.complete(false)
+    }
+
+    private fun sendControl(obj: JsonObject): Boolean {
+        val ws = socket ?: return false
+        val session = activeSession ?: return false
+        if (!isOpen || closed.get()) return false
+        return try {
+            val sealed = session.sealC2s(E2eCrypto.FRAME_CONTROL, obj.toString().toByteArray(Charsets.UTF_8))
+            val wire = E2eCrypto.encodeLengthPrefixed(sealed)
+            ws.send(wire.toByteString())
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    private fun startHeartbeat(webSocket: WebSocket) {
+        stopHeartbeat()
+        heartbeatJob = heartbeatScope.launch {
+            while (isActive && !closed.get() && isOpen) {
+                delay(HEARTBEAT_INTERVAL_MS)
+                if (!isActive || closed.get() || !isOpen) break
+                val now = System.currentTimeMillis()
+                // 近期已有端到端下行帧到达（含业务帧或 pong）时跳过主动发包，避免无谓流量
+                if (now - lastActivityAt < HEARTBEAT_IDLE_THRESHOLD_MS) continue
+                val sentAt = System.currentTimeMillis()
+                val sent = sendControl(buildJsonObject {
+                    put("t", "ping")
+                    put("ts", sentAt)
+                })
+                if (!sent) {
+                    failAndClose(webSocket, IOException("E2EE heartbeat send failed"))
+                    break
+                }
+                delay(HEARTBEAT_PONG_TIMEOUT_MS)
+                if (!isActive || closed.get() || !isOpen) break
+                if (lastActivityAt < sentAt) {
+                    android.util.Log.w("DshWs", "E2EE end-to-end heartbeat timeout (no pong/data for ${System.currentTimeMillis() - sentAt}ms)")
+                    failAndClose(webSocket, IOException("E2EE end-to-end heartbeat timeout"))
+                    break
+                }
+            }
+        }
+    }
+
+    /**
+     * 主动端到端探活（用于回前台 / 切网络 / RPC 连续报错时快速识别假连接）。
+     * 发送加密 `{"t":"ping"}` 并等待宿主机 relay 返回 `{"t":"pong"}`（或任意 S2C 数据帧）。
+     */
+    suspend fun probeAlive(timeoutMs: Long = 4_000L): Boolean {
+        val ws = socket ?: return false
+        if (!isOpen || closed.get()) return false
+        val waiter = CompletableDeferred<Boolean>()
+        pendingPong.getAndSet(waiter)?.complete(false)
+        val sentAt = System.currentTimeMillis()
+        val sent = sendControl(buildJsonObject {
+            put("t", "ping")
+            put("ts", sentAt)
+        })
+        if (!sent) {
+            pendingPong.compareAndSet(waiter, null)
+            failAndClose(ws, IOException("E2EE probe send failed"))
+            return false
+        }
+        val ok = withTimeoutOrNull(timeoutMs.coerceAtLeast(1_000L)) { waiter.await() } == true ||
+            (lastActivityAt >= sentAt && isOpen && !closed.get())
+        pendingPong.compareAndSet(waiter, null)
+        if (!ok && isOpen && !closed.get()) {
+            android.util.Log.w("DshWs", "E2EE active probe timed out (${timeoutMs}ms), closing stale tunnel")
+            failAndClose(ws, IOException("E2EE active probe timeout"))
+        }
+        return ok
+    }
 
     fun connect(): WebSocket? {
         if (closed.get()) return null
@@ -108,6 +211,8 @@ class E2eWebSocket(
                         throw IOException("failed to send E2EE WS init frame")
                     }
                     isOpen = true
+                    lastActivityAt = System.currentTimeMillis()
+                    startHeartbeat(webSocket)
                     listener.onOpen(response)
                 } catch (e: Throwable) {
                     isOpen = false
@@ -135,12 +240,17 @@ class E2eWebSocket(
                     }
                     when (opened.type) {
                         E2eCrypto.FRAME_CONTROL -> handleControl(webSocket, opened.plaintext)
-                        E2eCrypto.FRAME_DATA -> handleData(opened.plaintext)
+                        E2eCrypto.FRAME_DATA -> {
+                            markActivity()
+                            handleData(opened.plaintext)
+                        }
                         E2eCrypto.FRAME_CLOSE -> {
                             isOpen = false
-                            closed.set(true)
-                            runCatching { webSocket.close(1000, "remote-close") }
-                            listener.onClosed(1000, "remote-close")
+                            stopHeartbeat()
+                            if (closed.compareAndSet(false, true)) {
+                                runCatching { webSocket.close(1000, "remote-close") }
+                                listener.onClosed(1000, "remote-close")
+                            }
                             return
                         }
                     }
@@ -153,6 +263,7 @@ class E2eWebSocket(
 
             override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
                 isOpen = false
+                stopHeartbeat()
                 if (closed.compareAndSet(false, true)) {
                     listener.onClosed(code, reason)
                 }
@@ -160,6 +271,7 @@ class E2eWebSocket(
 
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
                 isOpen = false
+                stopHeartbeat()
                 if (response?.code == 401) {
                     e2eSession.invalidate(bound.sid)
                 }
@@ -182,10 +294,19 @@ class E2eWebSocket(
             if (!psk.isNullOrBlank()) e2eSession.applyRenewal(psk, kid)
         }
         when (obj["t"]?.jsonPrimitive?.content) {
+            "pong" -> {
+                val upstreamAlive = obj["upstream"]?.jsonPrimitive?.booleanOrNull
+                if (upstreamAlive == false) {
+                    failAndClose(webSocket, IOException("E2EE upstream closed"))
+                } else {
+                    markActivity()
+                }
+            }
             "close" -> {
                 val code = obj["code"]?.jsonPrimitive?.intOrNull ?: 1000
                 val reason = obj["reason"]?.jsonPrimitive?.content.orEmpty()
                 isOpen = false
+                stopHeartbeat()
                 if (closed.compareAndSet(false, true)) {
                     runCatching { webSocket.close(1000, reason.take(80)) }
                     listener.onClosed(code, reason)
@@ -194,6 +315,9 @@ class E2eWebSocket(
             "error" -> {
                 val message = obj["message"]?.jsonPrimitive?.content ?: "relay error"
                 failAndClose(webSocket, IOException(message))
+            }
+            else -> {
+                markActivity()
             }
         }
     }
@@ -218,6 +342,7 @@ class E2eWebSocket(
 
     private fun failAndClose(webSocket: WebSocket, error: Throwable) {
         isOpen = false
+        stopHeartbeat()
         if (closed.compareAndSet(false, true)) {
             runCatching { webSocket.close(1002, "e2e-error") }
             listener.onFailure(error, null)
@@ -246,6 +371,7 @@ class E2eWebSocket(
 
     fun close(code: Int = 1000, reason: String = "client-close") {
         isOpen = false
+        stopHeartbeat()
         val ws = socket
         val session = activeSession
         if (closed.compareAndSet(false, true)) {
@@ -259,5 +385,12 @@ class E2eWebSocket(
             runCatching { ws?.close(code, reason) }
         }
         socket = null
+        heartbeatScope.cancel()
+    }
+
+    companion object {
+        private const val HEARTBEAT_INTERVAL_MS = 12_000L
+        private const val HEARTBEAT_IDLE_THRESHOLD_MS = 10_000L
+        private const val HEARTBEAT_PONG_TIMEOUT_MS = 10_000L
     }
 }

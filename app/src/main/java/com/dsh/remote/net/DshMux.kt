@@ -4,6 +4,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
@@ -98,6 +99,8 @@ class DshMux(
 
     private var ws: GatewayWebSocket? = null
     private var lanWs: LanMuxSocket? = null
+    @Volatile var lastRxAt: Long = 0L
+        private set
     private fun activeSocketOpen(): Boolean = ws?.isOpen == true || lanWs?.isOpen == true
     private fun sendFrame(text: String): Boolean = ws?.send(text) ?: lanWs?.send(text) ?: false
     private fun closeActiveSocket() {
@@ -121,7 +124,7 @@ class DshMux(
         .connectTimeout(10, TimeUnit.SECONDS)
         .readTimeout(20, TimeUnit.SECONDS)
         .followRedirects(false)
-        .pingInterval(25, TimeUnit.SECONDS) // 兼容局域网 Wi-Fi 大帧传输抖动，仍低于 DSH Host ~30s 空闲断链阈值
+        .pingInterval(15, TimeUnit.SECONDS) // 更及时发现首跳半开断连，同时兼容弱网大帧传输
         .apply {
             if (allowInsecureTls) {
                 val tm = TlsSupport.trustAllManager()
@@ -191,6 +194,70 @@ class DshMux(
         if (connectJob?.isActive != true) start()
     }
 
+    /**
+     * HTTP 401 或其他路径已将 E2eSession 换绑到新 sid 时通知 DshMux：
+     * 若当前 WS 仍挂在旧 sid 上（宿主机中继重启后旧会话已清空），立刻重连切到新 sid。
+     */
+    fun onE2eSessionRebound(newSid: String) {
+        if (closed || newSid.isBlank()) return
+        val curSid = ws?.e2eSid ?: return
+        if (curSid != newSid) {
+            android.util.Log.i("DshMux", "E2E session rebound ($curSid -> $newSid), reconnecting mux WS")
+            forceReconnect(refreshUnderlyingLink = false)
+        }
+    }
+
+    /**
+     * 主动端到端探活：识别「表面 READY、底层已半开断流」的假连接。
+     * E2EE 模式下发加密 control ping 等待宿主机回 pong；失败即自动触发 forceReconnect。
+     */
+    suspend fun verifyAlive(timeoutMs: Long = 4_000L): Boolean {
+        if (closed) return false
+        if (!isHealthy()) return false
+        val activeWs = ws
+        if (activeWs != null && e2eSession != null) {
+            val ok = activeWs.probeAlive(timeoutMs)
+            if (!ok) {
+                forceReconnect(refreshUnderlyingLink = true)
+            }
+            return ok
+        }
+        return isHealthy()
+    }
+
+    /** 系统网络丢失时立即切离假 READY，让 UI 与上层流第一时间感知断连并停止无效等待。 */
+    fun notifyNetworkLost() {
+        if (closed) return
+        android.util.Log.i("DshMux", "network lost (state=${_state.value})")
+        if (_state.value == State.READY || activeSocketOpen()) {
+            closeActiveSocket()
+            _state.value = State.RECONNECTING
+            _generation.value = null
+            abortPendingStreams("network lost")
+        }
+    }
+
+    /** 系统网络恢复或切换网卡（Wi-Fi ↔ 4G/5G）：立刻探活旧链路，假连接则秒级重连。 */
+    fun notifyNetworkAvailable() {
+        if (closed) return
+        android.util.Log.i("DshMux", "network available/changed (state=${_state.value})")
+        attempt = 0
+        if (!isHealthy()) {
+            forceLinkRefresh = true
+            wakeChannel.trySend(Unit)
+            if (connectJob?.isActive != true) start()
+            return
+        }
+        // 网络切换后旧 TCP 连接往往已半开：立刻做一次短超时端到端探活，不通则强切重连
+        scope.launch {
+            val alive = verifyAlive(timeoutMs = 3_000L)
+            if (!alive) {
+                android.util.Log.i("DshMux", "socket stale after network change, reconnecting")
+                forceReconnect(refreshUnderlyingLink = true)
+            }
+        }
+    }
+
     /** 断线自动重连：活跃断线首跳极速重连（80ms），连续失败按指数退避（0.3s→0.8→1.5→3→6→10s），支持随时唤醒。 */
     private suspend fun reconnectLoop() {
         while (!closed && !stopping) {
@@ -258,7 +325,9 @@ class DshMux(
         // collector 结束即代表链路断开（Closed/Failed/异常），用它打断等待而不是 join 永久挂起
         val collectorDone = CompletableDeferred<Unit>()
 
-        val collector = scope.launch {
+        // UNDISPATCHED 保证在 socket.connect() 同步触发 onFailure/onOpen 之前就完成 SharedFlow 订阅，
+        // 避免首帧或瞬时失败事件丢失导致 connectOnce 白白卡满 15s 超时。
+        val collector = scope.launch(start = CoroutineStart.UNDISPATCHED) {
             try {
                 // takeWhile：Closed/Failed 时返回 false 真正终止 collect，
                 // 否则 SharedFlow.collect 会永久挂起，collectorDone 永不 complete，
@@ -266,6 +335,7 @@ class DshMux(
                 eventsFlow.takeWhile { ev ->
                     when (ev) {
                         is GatewayWebSocket.WsEvent.Opened -> {
+                            lastRxAt = System.currentTimeMillis()
                             opened.complete(true)
                             val sid = UUID.randomUUID().toString()
                             eventsStreamId = sid
@@ -279,6 +349,7 @@ class DshMux(
                             true
                         }
                         is GatewayWebSocket.WsEvent.Text -> {
+                            lastRxAt = System.currentTimeMillis()
                             handleFrame(ev.text, eventsDone)
                             true
                         }
@@ -333,8 +404,8 @@ class DshMux(
             android.util.Log.i("DshMux", "READY gen=$genCounter home=${g.home}")
             _ready.emit(g)
             if (genCounter > 1) _reconnected.emit(Unit)   // 重连成功信号
-            // 保持长连：链路断开（collector 完成）即返回，交给 reconnectLoop 重连
-            withTimeoutOrNull(60 * 60 * 1000L) { collectorDone.await() }
+            // 保持长连：由底层 WS ping 与 E2EE 端到端心跳保活，链路断开（collector 完成）即返回交由 reconnectLoop 重连
+            collectorDone.await()
             if (_state.value == State.READY) _state.value = State.RECONNECTING
             _generation.value = null
             // 旧代际的 pending 流全部收尾，否则上层 await 会挂到各自超时
@@ -346,6 +417,9 @@ class DshMux(
             _state.value = State.RECONNECTING
             abortPendingStreams("connect failed: ${e.message}")
             return false
+        } finally {
+            runCatching { lanSocket?.close() ?: socket?.close() }
+            collector.cancel()
         }
     }
 

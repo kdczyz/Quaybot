@@ -115,6 +115,13 @@ class LiveSession(
     private val _status = MutableStateFlow("connecting")
     val status: StateFlow<String> = _status
 
+    private val _muxState = MutableStateFlow(DshMux.State.CONNECTING)
+    val muxState: StateFlow<DshMux.State> = _muxState
+
+    @Volatile private var lastFollowItemAt: Long = 0L
+    @Volatile private var consecutiveRpcFailures: Int = 0
+    private var followRecoveryJob: Job? = null
+
     /** 系统通知事件流：覆盖任务完成、任务中断、任务报错、需要审批、提问问题 5 类场景。 */
     private val _notificationEvents = MutableSharedFlow<DshNotificationEvent>(extraBufferCapacity = 64)
     val notificationEvents: SharedFlow<DshNotificationEvent> = _notificationEvents
@@ -1949,6 +1956,11 @@ class LiveSession(
                 allowInsecureTls = allowInsecureTls,
                 e2eSession = e2eSession,
             )
+            e2eSession?.onSessionRebound = { _, newSid ->
+                if (::mux.isInitialized && !sessionClosed) {
+                    mux.onE2eSessionRebound(newSid)
+                }
+            }
             rpc = DshRpc(
                 cookieProvider = { cookieJar.loadAllAsHeader() },
                 hostHeaderProvider = { hostHeader },
@@ -2150,31 +2162,58 @@ class LiveSession(
         startRenderPump()
         if (!watchingReconnect) {
             watchingReconnect = true
+            var statusDebounceJob: Job? = null
             var disconnectAlertJob: Job? = null
             var hadDisconnectAlert = false
             scope.launch {
                 mux.state.collect { st ->
+                    _muxState.value = st
                     when (st) {
-                        DshMux.State.RECONNECTING -> {
-                            disconnectAlertJob?.cancel()
-                            disconnectAlertJob = scope.launch {
-                                // 持续 6 秒未恢复才发送断开通知，过滤掉 0.5s 瞬时闪断
-                                delay(6_000)
-                                if (mux.state.value == DshMux.State.RECONNECTING && !sessionClosed) {
-                                    hadDisconnectAlert = true
-                                    emitNotification(
-                                        kind = NotificationEventKind.GATEWAY_STATUS,
-                                        sid = sessionId,
-                                        title = "网关连接已断开",
-                                        body = "与远程主机的连接中断，正在后台自动重连…",
-                                        dedupKey = "gw-down:$entryId:${System.currentTimeMillis() / 15_000}",
-                                    )
+                        DshMux.State.CONNECTING, DshMux.State.RECONNECTING -> {
+                            statusDebounceJob?.cancel()
+                            statusDebounceJob = scope.launch {
+                                // 超过 1.2s 未恢复才更新 UI 连接态，避免 80ms 瞬时重连闪烁，同时杜绝假「已连接」
+                                delay(1_200)
+                                val cur = mux.state.value
+                                if (!sessionClosed && (cur == DshMux.State.RECONNECTING || cur == DshMux.State.CONNECTING)) {
+                                    _status.value = "重连中…"
+                                }
+                            }
+                            if (st == DshMux.State.RECONNECTING) {
+                                disconnectAlertJob?.cancel()
+                                disconnectAlertJob = scope.launch {
+                                    // 持续 6 秒未恢复才发送断开通知并升级状态文案，过滤掉瞬时闪断
+                                    delay(6_000)
+                                    val cur = mux.state.value
+                                    if (!sessionClosed && (cur == DshMux.State.RECONNECTING || cur == DshMux.State.CONNECTING)) {
+                                        _status.value = "连接已断开，正在重连…"
+                                        hadDisconnectAlert = true
+                                        emitNotification(
+                                            kind = NotificationEventKind.GATEWAY_STATUS,
+                                            sid = sessionId,
+                                            title = "网关连接已断开",
+                                            body = "与远程主机的连接中断，正在后台自动重连…",
+                                            dedupKey = "gw-down:$entryId:${System.currentTimeMillis() / 15_000}",
+                                        )
+                                    }
                                 }
                             }
                         }
-                        DshMux.State.READY, DshMux.State.CLOSED -> {
+                        DshMux.State.READY -> {
+                            statusDebounceJob?.cancel()
+                            statusDebounceJob = null
                             disconnectAlertJob?.cancel()
                             disconnectAlertJob = null
+                            consecutiveRpcFailures = 0
+                            val homeOrCwd = sessionCwd.ifBlank { mux.generation.value?.home.orEmpty() }
+                            _status.value = "ready: $homeOrCwd"
+                        }
+                        DshMux.State.CLOSED -> {
+                            statusDebounceJob?.cancel()
+                            statusDebounceJob = null
+                            disconnectAlertJob?.cancel()
+                            disconnectAlertJob = null
+                            _status.value = "closed"
                         }
                         else -> Unit
                     }
@@ -2182,9 +2221,14 @@ class LiveSession(
             }
             scope.launch {
                 mux.onReconnected.collect {
-                    android.util.Log.i("DshLive", "mux reconnected → resync follow")
+                    android.util.Log.i("DshLive", "mux reconnected → resync follow & catalog")
+                    statusDebounceJob?.cancel()
+                    statusDebounceJob = null
                     disconnectAlertJob?.cancel()
                     disconnectAlertJob = null
+                    consecutiveRpcFailures = 0
+                    val homeOrCwd = sessionCwd.ifBlank { mux.generation.value?.home.orEmpty() }
+                    _status.value = "ready: $homeOrCwd"
                     // 旧 mux 代际下的 $events waterfall eventId 在服务端已失效，必须立即清掉避免变成僵尸卡积压底部
                     clearStaleWaterfalls(null)
                     cardDismissIntent.clearAll()
@@ -2202,7 +2246,10 @@ class LiveSession(
                         },
                         dedupKey = "gw-up:$entryId:${System.currentTimeMillis() / 5_000}",
                     )
-                    runCatching { resyncFollow() }
+                    // 通知侧边栏立即刷新历史会话列表（修复断线期间历史/新会话不刷新的问题）
+                    _catalogDirty.tryEmit(Unit)
+                    runCatching { resyncFollow(force = true) }
+                    runCatching { refreshProjections() }
                     runCatching { refreshCards() }
                 }
             }
@@ -2240,25 +2287,86 @@ class LiveSession(
         return cache?.hasCache(sid) == true
     }
 
+    private fun hasActiveHealthyFollow(sid: String = sessionId): Boolean {
+        if (sid.isBlank() || !::mux.isInitialized) return false
+        val currentMuxGen = mux.generation.value?.number ?: -1
+        return currentMuxGen > 0 &&
+            activeFollowMuxGen == currentMuxGen &&
+            activeFollowSessionId == sid &&
+            followJobs.any { it.isActive }
+    }
+
     /**
      * 回到前台自愈总入口：
-     * - 链路健康且当前代际已有活跃 follow 流：0 开销直接返回，不打断现有流；
-     * - 链路正在重连或处于假连接：温和唤醒/触发重连（ensureConnected），等待 READY 后静默增量同步。
+     * - 不盲信 `mux.isHealthy()`（移动网络/退后台后 TCP 可能处于半开假连接态）：
+     *   若距离上次收到服务端帧已超过 5 秒，主动发一次端到端探活（3.5s 超时），不通则立刻强切重连；
+     * - 链路恢复 READY 后，若当前会话的 follow 流已失效或尚未就绪则补拉同步，并刷新历史目录。
      */
     suspend fun resumeHealthy(): Boolean {
         if (!::mux.isInitialized) return startReady()
-        if (!mux.isHealthy()) {
+        if (mux.isHealthy()) {
+            val silentMs = System.currentTimeMillis() - mux.lastRxAt
+            if (silentMs > 5_000L) {
+                val alive = mux.verifyAlive(timeoutMs = 3_500L)
+                if (!alive) {
+                    android.util.Log.i("DshLive", "resumeHealthy: active probe failed after ${silentMs}ms silence, waiting reconnect")
+                    if (!awaitReady(15_000)) return false
+                }
+            }
+        } else {
             mux.ensureConnected()
             if (!awaitReady(15_000)) {
                 return false
             }
         }
-        // 链路健康后：仅当当前代际尚未建立该会话的 follow 流或流已断开时才补一次 follow
-        if (sessionId.isNotBlank() && sessionOpened) {
-            resyncFollow(force = false)
+        // 链路健康后：补建已断开的 follow 流，并通知侧边栏静默刷新目录
+        if (sessionId.isNotBlank() && !sessionOpening) {
+            if (!hasActiveHealthyFollow(sessionId) || (_runningFlow.value && System.currentTimeMillis() - lastFollowItemAt > 12_000L)) {
+                resyncFollow(force = true)
+            } else if (sessionOpened) {
+                resyncFollow(force = false)
+            }
         }
-        _status.value = "ready: $sessionCwd"
+        _catalogDirty.tryEmit(Unit)
+        val homeOrCwd = sessionCwd.ifBlank { mux.generation.value?.home.orEmpty() }
+        _status.value = "ready: $homeOrCwd"
         return true
+    }
+
+    /** 系统网络完全断开时：立即切离假 READY，避免页面继续显示「已连接」。 */
+    fun onNetworkLost() {
+        if (sessionClosed || !::mux.isInitialized) return
+        _status.value = "网络已断开，等待恢复…"
+        mux.notifyNetworkLost()
+    }
+
+    /** 系统网络恢复或切换（Wi-Fi ↔ 4G/5G）：主动探测旧通道，死链立即重连并 resync。 */
+    fun onNetworkChanged() {
+        if (sessionClosed || !::mux.isInitialized) return
+        mux.notifyNetworkAvailable()
+        scope.launch {
+            delay(300)
+            if (!sessionClosed) {
+                runCatching { resumeHealthy() }
+            }
+        }
+    }
+
+    /** 用户手动点击重连横幅或看门狗触发：强制重建底层链路并重新同步当前会话。 */
+    fun forceReconnectNow() {
+        if (sessionClosed || !::mux.isInitialized) return
+        _status.value = "重连中…"
+        mux.forceReconnect(refreshUnderlyingLink = true)
+        scope.launch {
+            if (awaitReady(15_000) && !sessionClosed) {
+                _catalogDirty.tryEmit(Unit)
+                if (sessionId.isNotBlank()) {
+                    runCatching { resyncFollow(force = true) }
+                }
+                runCatching { refreshProjections() }
+                runCatching { refreshCards() }
+            }
+        }
     }
 
     /** 等 mux 到 READY（重连中也算：只有 state 真正为 READY 且底层 ws 打开才放行）。 */
@@ -2318,15 +2426,25 @@ class LiveSession(
                     }
                 })
             })
-            // 流直接 end/error 且首帧没到 → 立即放行重试，不干等超时
+            // 流直接 end/error：
+            // 1) 首帧未到 → 立即放行重试，不干等超时；
+            // 2) 首帧已到但运行期间服务端主动关闭/中断了 follow 流 → 取消空转的 flow.collect 并自动拉起恢复，
+            //    彻底杜绝「网关仍在运行输出但 App 卡在旧画面不再刷新」。
             scope.launch {
                 val err = runCatching { end.await() }.getOrNull()
                 if (gen == followGeneration.get()) {
                     activeFollowMuxGen = -1
                 }
-                if (!first.isCompleted) first.completeExceptionally(
-                    IllegalStateException("follow stream ended: ${err?.get("error") ?: "no snapshot"}")
-                )
+                if (!first.isCompleted) {
+                    first.completeExceptionally(
+                        IllegalStateException("follow stream ended: ${err?.get("error") ?: "no snapshot"}")
+                    )
+                } else if (gen == followGeneration.get() && !sessionClosed && !sessionOpening && sessionId == sid) {
+                    android.util.Log.w("DshLive", "active follow stream ended unexpectedly for $sid (err=$err), scheduling recovery")
+                    followJobs.forEach { it.cancel() }
+                    followJobs.clear()
+                    scheduleFollowRecovery(sid)
+                }
             }
             var gotFirst = false
             flow.collect { item ->
@@ -2388,6 +2506,35 @@ class LiveSession(
             )
             val snap = openFollowStream(sid, 15_000, maxMessages = window, mergeWithCache = merge)
             android.util.Log.i("DshLive", "resync follow result snap=${snap != null}")
+        }
+    }
+
+    /**
+     * follow 流在会话运行期间意外结束/卡死时的单飞自动恢复：
+     * 先在当前健康 mux 上最多重试 2 次重开 follow；若均失败则判定底层链路僵死，直接强切重连。
+     */
+    private fun scheduleFollowRecovery(sid: String) {
+        if (sessionClosed || sessionOpening || sid.isBlank() || sessionId != sid) return
+        if (followRecoveryJob?.isActive == true) return
+        followRecoveryJob = scope.launch {
+            for (attempt in 1..2) {
+                delay(if (attempt == 1) 350L else 1_200L)
+                if (sessionClosed || sessionOpening || sessionId != sid) return@launch
+                if (hasActiveHealthyFollow(sid)) return@launch
+                if (!::mux.isInitialized || !mux.isHealthy()) {
+                    // mux 自身正在重连，等待 onReconnected 统一 resync
+                    return@launch
+                }
+                android.util.Log.i("DshLive", "follow recovery attempt=$attempt session=$sid")
+                runCatching { resyncFollow(force = true) }
+                if (hasActiveHealthyFollow(sid)) return@launch
+            }
+            if (!sessionClosed && !sessionOpening && sessionId == sid && !hasActiveHealthyFollow(sid)) {
+                android.util.Log.w("DshLive", "follow recovery failed twice for $sid, forcing mux reconnect")
+                if (::mux.isInitialized) {
+                    mux.forceReconnect(refreshUnderlyingLink = true)
+                }
+            }
         }
     }
 
@@ -2811,7 +2958,7 @@ class LiveSession(
         return null
     }
 
-    /** 会话统计刷新的公共启动段。 */
+    /** 会话统计刷新 + 双平面断流/卡死看门狗（每 10s 交叉核验 HTTP RPC 与 WS follow 流健康度）。 */
     private fun startUsageLoop() {
         usageRefreshJob?.cancel()
         usageRefreshJob = scope.launch {
@@ -2820,22 +2967,60 @@ class LiveSession(
             while (!sessionClosed) {
                 delay(10_000)
                 if (sessionClosed) break
-                runCatching { refreshProjections() }
+                val rpcOk = refreshProjections()
+                if (rpcOk) {
+                    consecutiveRpcFailures = 0
+                } else {
+                    consecutiveRpcFailures += 1
+                    // HTTP 连续 2 次失败但 WS 仍自以为 READY → 主动探活 WS，假连接立即强切重连
+                    if (consecutiveRpcFailures >= 2 && ::mux.isInitialized && mux.isHealthy()) {
+                        android.util.Log.w("DshLive", "RPC failed $consecutiveRpcFailures times while mux READY, probing WS")
+                        val alive = mux.verifyAlive(timeoutMs = 3_500L)
+                        if (!alive) {
+                            consecutiveRpcFailures = 0
+                            continue
+                        }
+                    }
+                }
                 runCatching { refreshCards() }
+
+                // 检查当前会话 follow 流是否静默丢失或运行中卡住无刷新
+                val sid = sessionId
+                if (!sessionClosed && sessionOpened && !sessionOpening && sid.isNotBlank() && ::mux.isInitialized && mux.isHealthy()) {
+                    if (!hasActiveHealthyFollow(sid)) {
+                        android.util.Log.w("DshLive", "watchdog: follow job inactive for $sid while mux READY, recovering")
+                        scheduleFollowRecovery(sid)
+                    } else if (_runningFlow.value && lastFollowItemAt > 0L && System.currentTimeMillis() - lastFollowItemAt >= 18_000L) {
+                        val remoteCursor = fetchRemoteCursor()
+                        if (remoteCursor == null) {
+                            // 既收不到 follow 增量，RPC 查 cursor 也超时 → 极可能是半开假连接
+                            android.util.Log.w("DshLive", "watchdog: running session silent & cursor probe failed, probing WS")
+                            mux.verifyAlive(timeoutMs = 3_500L)
+                        } else if (remoteCursor > transcript.cursor) {
+                            // 服务端已产生新事件但 follow 流迟迟没收到 → 立即强制重建 follow
+                            android.util.Log.w(
+                                "DshLive",
+                                "watchdog: follow stalled for $sid (localCursor=${transcript.cursor}, remoteCursor=$remoteCursor), forcing resync"
+                            )
+                            runCatching { resyncFollow(force = true) }
+                        }
+                    }
+                }
             }
         }
     }
 
     /** Fetch whole-session stats + token usage from DSH (session/projections, unary). */
-    suspend fun refreshProjections() {
-        if (sessionId.isBlank()) return
-        runCatching {
+    suspend fun refreshProjections(): Boolean {
+        if (sessionId.isBlank()) return true
+        return runCatching {
             val v = rpc.call("session/projections", buildJsonObject {
                 put("request", buildJsonObject { put("sessionId", sessionId) })
             })
-            val values = v["values"] as? JsonObject ?: return
+            val values = v["values"] as? JsonObject ?: return true
             applyProjectionValues(values, partial = false)
-        }
+            true
+        }.getOrDefault(false)
     }
 
     private val controlWatching = AtomicBoolean(false)
@@ -4181,6 +4366,45 @@ class LiveSession(
             return Result.success(PluginBootstrap.ResolvedSpec(packageName = name, spec = name))
         }
         return PluginBootstrap(rpc).resolveLatest(packageName, timeoutMs)
+    }
+
+    /**
+     * 查询 DSH 引擎在注册表上的最新稳定版本（供设置页「检查更新」按钮使用）。
+     *
+     * 走网关宿主机的 `pluginManager/inspect`，由宿主机执行 `pnpm view @deepseek-ai/dsh version`，
+     * 手机端只发一条 RPC：因此版本判定跟随网关宿主机的网络与镜像，不会因手机网络环境取到过期结果。
+     * `@deepseek-ai/dsh` 本身不在 profile 依赖里，`inspect` 会按普通 registry 包解析并返回 `version`。
+     * 旧网关没有该端点或注册表网络异常时返回 [Result.failure]，调用方展示可读原因即可。
+     */
+    suspend fun checkDshLatestVersion(timeoutMs: Long = 25_000): Result<String> {
+        if (!::rpc.isInitialized) {
+            return Result.failure(IllegalStateException("RPC 尚未就绪"))
+        }
+        val res = runCatching {
+            rpc.call(
+                "pluginManager/inspect",
+                buildJsonObject { put("spec", "@deepseek-ai/dsh") },
+                timeoutMs = timeoutMs,
+            )
+        }.getOrElse { return Result.failure(it) }
+        return when (res.str("status")) {
+            "accepted" -> {
+                val version = res.str("version")?.takeIf { it.isNotBlank() && it != "null" }
+                if (version != null) Result.success(version)
+                else Result.failure(IllegalStateException("网关未返回版本号"))
+            }
+            "refused" -> {
+                val problem = res.str("problem")
+                val reason = res.str("reason")?.trim()?.takeIf { it.isNotBlank() }
+                val hint = when (problem) {
+                    "network", "timeout" -> "网关访问包仓库网络失败"
+                    "not-found" -> "网关在源仓库中未找到 @deepseek-ai/dsh"
+                    else -> "网关无法解析 @deepseek-ai/dsh 的最新版本"
+                }
+                Result.failure(IllegalStateException(if (reason.isNullOrBlank()) hint else "$hint：$reason"))
+            }
+            else -> Result.failure(IllegalStateException("网关不支持版本查询（DSH 版本过旧）"))
+        }
     }
 
     /**
@@ -6376,10 +6600,13 @@ class LiveSession(
         saveCache()
         sessionClosed = true
         clearLocalFirstIntents()
+        followRecoveryJob?.cancel()
         usageRefreshJob?.cancel()
         followJobs.forEach { it.cancel() }
+        e2eSession?.onSessionRebound = null
         if (::mux.isInitialized) mux.close()
         tunnel?.close()
+        _muxState.value = DshMux.State.CLOSED
         _status.value = "closed"
         scope.cancel()
     }
@@ -6392,6 +6619,7 @@ class LiveSession(
     // ------------------------------------------------------------- follow 事件路由
 
     private suspend fun onFollowItem(item: JsonObject) {
+        lastFollowItemAt = System.currentTimeMillis()
         val vType = item.str("type") ?: ""
         when (vType) {
             "snapshot" -> {

@@ -31,10 +31,18 @@ class E2eSession(
     private val hostHeader: String? = null,
     private val allowInsecureTls: Boolean = false,
     private val onPskRenewed: ((newPsk: String, kid: String?) -> Unit)? = null,
+    /**
+     * 凭据续期回调（例如 QuayRemote 账号免密一次性 ticket 过期时自动换取新票据）。
+     * 在账号票据临期或 `/__dsh/bind` 返回 `invalid_account_ticket` 时由底层自动调用，
+     * 避免重连与 HTTP 401 续绑死循环。
+     */
+    private val credentialRefresher: (() -> E2eCredential?)? = null,
 ) {
     sealed class E2eCredential {
         data class Psk(val psk: String) : E2eCredential()
         data class Password(val password: String) : E2eCredential()
+        /** 账号免密绑定：ticket 由 quayremote 登录后签发，bindKey = SHA256(ticket)。 */
+        data class Account(val ticket: String) : E2eCredential()
     }
 
     sealed class BindResult {
@@ -102,6 +110,10 @@ class E2eSession(
     @Volatile
     private var active: ActiveSession? = null
 
+    /** 会话成功换绑新 sid 时的通知钩子（用于同步唤醒 DshMux 切离旧 sid 的僵尸 WS）。 */
+    @Volatile
+    var onSessionRebound: ((oldSid: String?, newSid: String) -> Unit)? = null
+
     @Volatile
     var lastTunnelId: String? = null
         private set
@@ -158,16 +170,36 @@ class E2eSession(
     }
 
     fun rebind(failedSid: String?, client: OkHttpClient = rawClient): BindResult {
-        synchronized(lock) {
+        var oldSid: String? = null
+        val res = synchronized(lock) {
             if (failedSid != null && active != null && active?.sid != failedSid) {
                 return BindResult.Success(active!!)
             }
+            oldSid = active?.sid ?: failedSid
             active = null
-            return handshakeAndBindLocked(client)
+            handshakeAndBindLocked(client, allowCredentialRefresh = true)
         }
+        if (res is BindResult.Success && res.session.sid != oldSid) {
+            runCatching { onSessionRebound?.invoke(oldSid, res.session.sid) }
+        }
+        return res
     }
 
-    private fun handshakeAndBindLocked(client: OkHttpClient): BindResult {
+    private fun handshakeAndBindLocked(
+        client: OkHttpClient,
+        allowCredentialRefresh: Boolean = true,
+    ): BindResult {
+        // 账号票据临近过期（剩余不足 2 分钟）时提前静默换票，避免握手/重连撞上 401
+        val initialCred = credential
+        if (allowCredentialRefresh &&
+            initialCred is E2eCredential.Account &&
+            isAccountTicketNearExpiry(initialCred.ticket)
+        ) {
+            val refreshed = runCatching { credentialRefresher?.invoke() }.getOrNull()
+            if (refreshed != null) {
+                credential = refreshed
+            }
+        }
         val hsReq = Request.Builder()
             .url("$baseUrl/__dsh/handshake")
             .get()
@@ -233,6 +265,14 @@ class E2eSession(
                 val saltOverride = pwKdf["salt"]?.jsonPrimitive?.content?.takeIf { it.isNotBlank() }
                 secretKey = E2eCrypto.derivePasswordKey(cred.password, tunnelId!!, iterations, saltOverride)
             }
+            is E2eCredential.Account -> {
+                // 账号票据绑定：必须用 v2（绑定 hostId），bindKey = SHA256(ticket ASCII)
+                if (!useV2) {
+                    return BindResult.Unsupported("gateway does not support v2 account binding")
+                }
+                authMode = "account"
+                secretKey = E2eCrypto.sha256(cred.ticket.toByteArray(Charsets.US_ASCII))
+            }
         }
 
         val keyPair = E2eCrypto.generateEcKeyPair()
@@ -253,6 +293,7 @@ class E2eSession(
                 put("auth", authMode)
                 put("tunnelId", tunnelId!!)
             }
+            if (cred is E2eCredential.Account) put("ticket", cred.ticket)
             put("kid", kid)
             put("cpk", cpk)
             put("nonce", nonce)
@@ -280,9 +321,21 @@ class E2eSession(
                     val obj = runCatching { json.parseToJsonElement(text).jsonObject }.getOrNull()
                     val errCode = obj?.get("error")?.jsonPrimitive?.content
                     val hint = obj?.get("hint")?.jsonPrimitive?.content
+                    // 账号免密 ticket 已过期：现场通过 credentialRefresher 换取新票据并透明重试一次
+                    if (allowCredentialRefresh &&
+                        cred is E2eCredential.Account &&
+                        (errCode == "invalid_account_ticket" || errCode == "challenge_expired")
+                    ) {
+                        val refreshed = runCatching { credentialRefresher?.invoke() }.getOrNull()
+                        if (refreshed != null) {
+                            credential = refreshed
+                            return handshakeAndBindLocked(client, allowCredentialRefresh = false)
+                        }
+                    }
                     val msg = when {
                         !hint.isNullOrBlank() -> hint
                         errCode == "bad_connect_password" -> "连接密码错误"
+                        errCode == "invalid_account_ticket" -> "账号票据无效或已过期，请重新登录账号"
                         errCode == "challenge_expired" -> "握手挑战已过期"
                         else -> "端到端加密密钥被拒绝（可能已轮换）"
                     }
@@ -290,7 +343,12 @@ class E2eSession(
                 }
                 if (resp.code == 403) {
                     val errCode = runCatching { json.parseToJsonElement(text).jsonObject["error"]?.jsonPrimitive?.content }.getOrNull()
-                    return BindResult.Failed(if (errCode == "tunnel_mismatch") "隧道身份不匹配，已拦截跨隧道连接" else "绑定被策略拒绝 (403)")
+                    val msg = when (errCode) {
+                        "tunnel_mismatch" -> "隧道身份不匹配，已拦截跨隧道连接"
+                        "account_ticket_host_mismatch" -> "账号票据与设备不匹配，请重新选择设备"
+                        else -> "绑定被策略拒绝 (403)"
+                    }
+                    return BindResult.Failed(msg)
                 }
                 if (!resp.isSuccessful) {
                     return BindResult.Failed("bind HTTP ${resp.code}: ${text.take(120)}")
@@ -371,6 +429,22 @@ class E2eSession(
     }
 
     companion object {
+        /**
+         * 判断账号免密票据（`<base64url(email|hostId|expMs|nonce)>.<sig>`）是否已过期或临近过期。
+         * 解析失败时返回 false（交由远端 bind 校验）。
+         */
+        internal fun isAccountTicketNearExpiry(
+            ticket: String,
+            nowMs: Long = System.currentTimeMillis(),
+            skewMs: Long = 120_000L,
+        ): Boolean {
+            val payloadB64 = ticket.substringBefore('.', "")
+            if (payloadB64.isBlank()) return true
+            val decoded = runCatching { String(E2eCrypto.unb64u(payloadB64), Charsets.UTF_8) }.getOrNull() ?: return false
+            val expMs = decoded.split('|').getOrNull(2)?.toLongOrNull() ?: return false
+            return expMs - nowMs <= skewMs
+        }
+
         private fun computeOrigin(baseUrl: String): String = runCatching {
             val uri = URI(baseUrl)
             val scheme = (uri.scheme ?: "https").lowercase()

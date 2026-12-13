@@ -5,6 +5,7 @@ import android.graphics.BitmapFactory
 import android.net.Uri
 import android.util.LruCache
 import androidx.activity.compose.BackHandler
+import kotlin.math.roundToInt
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -59,7 +60,6 @@ import androidx.compose.material.icons.filled.Logout
 import androidx.compose.material.icons.filled.Notifications
 import androidx.compose.material.icons.filled.Palette
 import androidx.compose.material.icons.filled.Person
-import androidx.compose.material.icons.filled.PowerSettingsNew
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Remove
 import androidx.compose.material.icons.filled.RestartAlt
@@ -68,6 +68,7 @@ import androidx.compose.material.icons.filled.Shield
 import androidx.compose.material.icons.filled.Speed
 import androidx.compose.material.icons.filled.Storage
 import androidx.compose.material.icons.filled.SwapHoriz
+import androidx.compose.material.icons.filled.SystemUpdate
 import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material.icons.filled.Widgets
 import androidx.compose.material3.AlertDialog
@@ -79,6 +80,8 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Slider
+import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
@@ -175,6 +178,10 @@ data class DshSettingsUiState(
     val cacheUsageText: String = "",
     val startupSessionMode: String = "new",
     val appVersion: String = "0.2.2-rc.1",
+    /** DSH 引擎检查更新状态：idle / checking / upToDate / available / error。 */
+    val dshUpdateState: String = "idle",
+    val dshLatestVersion: String? = null,
+    val dshUpdateError: String? = null,
 )
 
 private enum class SettingsPage(val title: String) {
@@ -271,6 +278,7 @@ internal fun SettingsScreen(
     onCancelAccountLogin: () -> Unit = {},
     onSignOutAccount: () -> Unit = {},
     onRestartGateway: () -> Unit = {},
+    onCheckDshUpdate: () -> Unit = {},
     onToggleUserPlugin: (pluginId: String, enabled: Boolean) -> Unit = { _, _ -> },
     onToggleInventoryPlugin: (entryId: String, moduleName: String, enabled: Boolean) -> Unit = { _, _, _ -> },
     onInstallUserPlugin: (packageSpec: String, preferredRegistry: String?) -> Unit = { _, _ -> },
@@ -929,7 +937,7 @@ internal fun SettingsScreen(
                             SearchSettingEntry("账号信息", "登录状态、用户名与余额", Icons.Filled.Person, iconBlueBg, iconBlueTint, "账号 余额 登录 钱包") {
                                 currentPage = SettingsPage.ACCOUNT
                             },
-                            SearchSettingEntry("引擎与连接", "网关状态、打开配置文件、断开连接", Icons.Filled.Storage, iconSlateBg, iconSlateTint, "引擎 网关 配置文件 同步 断开") {
+                            SearchSettingEntry("引擎与连接", "网关状态、检查更新、重启网关", Icons.Filled.Storage, iconSlateBg, iconSlateTint, "引擎 网关 配置文件 同步 更新 重启 版本") {
                                 currentPage = SettingsPage.ENGINE
                             },
                             SearchSettingEntry("手机通知", "任务完成、中断、报错、审批与提问提醒", Icons.Filled.Notifications, iconAmberBg, iconAmberTint, "通知 推送 提醒 审批 提问 报错 中断 完成 后台 保活") {
@@ -1318,6 +1326,84 @@ internal fun SettingsScreen(
                                 fontSize = 11.5.sp,
                                 lineHeight = 16.sp,
                                 color = TextGray,
+                            )
+                        }
+                    }
+
+                    // 思考动效个性化：10 种效果实时预览，点击即切换，聊天轨迹立即跟随
+                    item(key = "sub-pers-thinking-effect") {
+                        SettingsCard {
+                            Text("思考动效", fontSize = 15.sp, fontWeight = FontWeight.SemiBold, color = TextWhite)
+                            Spacer(Modifier.height(4.dp))
+                            Text(
+                                text = "智能体思考时的点阵效果 · 速度 1，选中即在对话中生效；下方格子实时预览当前粒子设置",
+                                fontSize = 11.5.sp, lineHeight = 16.sp, color = TextGray,
+                            )
+                            Spacer(Modifier.height(12.dp))
+                            val currentEffect = ThinkingEffectPrefs.presetId.value
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                verticalArrangement = Arrangement.spacedBy(10.dp),
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                ThinkingEffects.PRESETS.forEach { p ->
+                                    val selected = currentEffect == p.id
+                                    Column(
+                                        horizontalAlignment = Alignment.CenterHorizontally,
+                                        verticalArrangement = Arrangement.Center,
+                                        modifier = Modifier
+                                            .width(96.dp)
+                                            .clip(RoundedCornerShape(12.dp))
+                                            .background(if (selected) p.color.copy(alpha = 0.12f) else ChipBg)
+                                            .border(
+                                                width = if (selected) 1.5.dp else 0.5.dp,
+                                                color = if (selected) p.color else BorderLight,
+                                                shape = RoundedCornerShape(12.dp),
+                                            )
+                                            .clickable { ThinkingEffectPrefs.set(context, p.id) }
+                                            .padding(vertical = 10.dp, horizontal = 4.dp),
+                                    ) {
+                                        ThinkingEffectCanvas(
+                                            presetId = p.id,
+                                            active = true,
+                                            modifier = Modifier.size(36.dp),
+                                        )
+                                        Spacer(Modifier.height(6.dp))
+                                        Text(
+                                            text = "${p.code} ${p.title}",
+                                            fontSize = 10.5.sp,
+                                            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                                            color = if (selected) p.color else TextGray,
+                                            maxLines = 1,
+                                        )
+                                    }
+                                }
+                            }
+
+                            Spacer(Modifier.height(14.dp))
+                            HorizontalDivider(color = BorderLight.copy(alpha = 0.6f))
+                            Spacer(Modifier.height(10.dp))
+
+                            // 密度滑杆：5/7/9/11/13 奇数点阵
+                            ThinkingSliderRow(
+                                title = "粒子密度",
+                                subtitle = "点阵网格数，越密粒子越细",
+                                value = ThinkingEffectPrefs.gridSize.value.toFloat(),
+                                valueRange = 5f..13f,
+                                steps = 3, // 5,7,9,11,13 共5档 → 4段 → steps=3
+                                valueLabel = { "${it.roundToInt()}×${it.roundToInt()}" },
+                                onChange = { ThinkingEffectPrefs.setGrid(context, it.roundToInt()) },
+                            )
+                            Spacer(Modifier.height(10.dp))
+                            // 粒子大小滑杆：0.6..1.6 系数
+                            ThinkingSliderRow(
+                                title = "粒子大小",
+                                subtitle = "单个粒子（小方块）的边长系数",
+                                value = ThinkingEffectPrefs.particleScale.value,
+                                valueRange = 0.6f..1.6f,
+                                steps = 9, // 每 0.1 一档
+                                valueLabel = { String.format("%.1f×", it) },
+                                onChange = { ThinkingEffectPrefs.setScale(context, it) },
                             )
                         }
                     }
@@ -1975,59 +2061,66 @@ internal fun SettingsScreen(
                             InfoKVRow("连接状态", dsh.liveStatus.ifBlank { dsh.syncStatus })
                             InfoKVRow("同步状态", dsh.syncStatus)
                             InfoKVRow("引擎版本", dsh.appVersion)
+                            if (dsh.dshUpdateState == "available") {
+                                dsh.dshLatestVersion?.takeIf { it.isNotBlank() }?.let { InfoKVRow("最新版本", it) }
+                            }
+                            if (dsh.dshUpdateState == "error") {
+                                dsh.dshUpdateError?.takeIf { it.isNotBlank() }?.let { InfoKVRow("检查失败", it) }
+                            }
                             if (dsh.sessionCwd.isNotBlank()) InfoKVRow("工作目录", dsh.sessionCwd)
                             Spacer(Modifier.height(12.dp))
                             FlowRow(
                                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                                 verticalArrangement = Arrangement.spacedBy(8.dp),
                             ) {
-                                if (dsh.connected) {
+                                Surface(
+                                    shape = RoundedCornerShape(10.dp),
+                                    color = LinkBlue.copy(alpha = 0.12f),
+                                    border = BorderStroke(1.dp, LinkBlue.copy(alpha = 0.35f)),
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(10.dp))
+                                        .clickable(enabled = dsh.dshUpdateState != "checking", onClick = onCheckDshUpdate),
+                                ) {
+                                    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)) {
+                                        if (dsh.dshUpdateState == "checking") {
+                                            CircularProgressIndicator(modifier = Modifier.size(14.dp), strokeWidth = 2.dp, color = LinkBlue)
+                                        } else {
+                                            Icon(Icons.Filled.SystemUpdate, contentDescription = null, tint = LinkBlue, modifier = Modifier.size(15.dp))
+                                        }
+                                        Spacer(Modifier.width(5.dp))
+                                        Text(
+                                            when (dsh.dshUpdateState) {
+                                                "checking" -> "正在检查…"
+                                                "upToDate" -> "已是最新版本 · 再次检查"
+                                                "available" -> "发现新版本 · 点击查看"
+                                                else -> "检查更新"
+                                            },
+                                            fontSize = 13.sp,
+                                            color = LinkBlue,
+                                        )
+                                    }
+                                }
+                                if (dsh.canRestartGateway) {
                                     Surface(
                                         shape = RoundedCornerShape(10.dp),
-                                        color = ChipBg,
-                                        border = BorderStroke(1.dp, BorderLight),
-                                        modifier = Modifier.clip(RoundedCornerShape(10.dp)).clickable(onClick = onOpenDocument),
+                                        color = LinkBlue.copy(alpha = 0.12f),
+                                        border = BorderStroke(1.dp, LinkBlue.copy(alpha = 0.35f)),
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(10.dp))
+                                            .clickable(enabled = !dsh.gatewayRestarting, onClick = onRestartGateway),
                                     ) {
                                         Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)) {
-                                            Icon(Icons.Filled.Description, contentDescription = null, tint = TextWhite, modifier = Modifier.size(15.dp))
-                                            Spacer(Modifier.width(5.dp))
-                                            Text("打开配置文件", fontSize = 13.sp, color = TextWhite)
-                                        }
-                                    }
-                                    if (dsh.canRestartGateway) {
-                                        Surface(
-                                            shape = RoundedCornerShape(10.dp),
-                                            color = LinkBlue.copy(alpha = 0.12f),
-                                            border = BorderStroke(1.dp, LinkBlue.copy(alpha = 0.35f)),
-                                            modifier = Modifier
-                                                .clip(RoundedCornerShape(10.dp))
-                                                .clickable(enabled = !dsh.gatewayRestarting, onClick = onRestartGateway),
-                                        ) {
-                                            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)) {
-                                                if (dsh.gatewayRestarting) {
-                                                    CircularProgressIndicator(modifier = Modifier.size(14.dp), strokeWidth = 2.dp, color = LinkBlue)
-                                                } else {
-                                                    Icon(Icons.Filled.RestartAlt, contentDescription = null, tint = LinkBlue, modifier = Modifier.size(15.dp))
-                                                }
-                                                Spacer(Modifier.width(5.dp))
-                                                Text(
-                                                    if (dsh.gatewayRestarting) "正在重启…" else "重启网关",
-                                                    fontSize = 13.sp,
-                                                    color = LinkBlue,
-                                                )
+                                            if (dsh.gatewayRestarting) {
+                                                CircularProgressIndicator(modifier = Modifier.size(14.dp), strokeWidth = 2.dp, color = LinkBlue)
+                                            } else {
+                                                Icon(Icons.Filled.RestartAlt, contentDescription = null, tint = LinkBlue, modifier = Modifier.size(15.dp))
                                             }
-                                        }
-                                    }
-                                    Surface(
-                                        shape = RoundedCornerShape(10.dp),
-                                        color = Color(0xFFDC2626).copy(alpha = 0.1f),
-                                        border = BorderStroke(1.dp, Color(0xFFDC2626).copy(alpha = 0.3f)),
-                                        modifier = Modifier.clip(RoundedCornerShape(10.dp)).clickable { confirmDisconnect = true },
-                                    ) {
-                                        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)) {
-                                            Icon(Icons.Filled.PowerSettingsNew, contentDescription = null, tint = Color(0xFFDC2626), modifier = Modifier.size(15.dp))
                                             Spacer(Modifier.width(5.dp))
-                                            Text("断开连接", fontSize = 13.sp, color = Color(0xFFDC2626))
+                                            Text(
+                                                if (dsh.gatewayRestarting) "正在重启…" else "重启网关",
+                                                fontSize = 13.sp,
+                                                color = LinkBlue,
+                                            )
                                         }
                                     }
                                 }
@@ -2065,7 +2158,7 @@ internal fun SettingsScreen(
                                             color = Color(0xFF92400E),
                                         )
                                         Text(
-                                            "授权后可在任务完成、中断、报错、审批与提问时实时推送到通知栏",
+                                            "授权后可在任务完成、中断、报错、审批与提问，以及 BOT 审批/提问/接管时实时推送到通知栏",
                                             fontSize = 12.sp,
                                             color = Color(0xFF92400E).copy(alpha = 0.85f),
                                         )
@@ -2171,6 +2264,36 @@ internal fun SettingsScreen(
                                 enabled = notificationPrefs.enabled,
                                 onCheckedChange = { checked ->
                                     onUpdateNotificationPrefs { it.copy(notifyGatewayStatus = checked) }
+                                },
+                            )
+                            HorizontalDivider(Modifier.padding(vertical = 10.dp), color = BorderLight.copy(alpha = 0.6f))
+                            SettingSwitchRow(
+                                title = "BOT 需要审批",
+                                subtitle = "BOT 请求工具/行动审批等待你确认时发送高优通知",
+                                checked = notificationPrefs.notifyBotApproval,
+                                enabled = notificationPrefs.enabled,
+                                onCheckedChange = { checked ->
+                                    onUpdateNotificationPrefs { it.copy(notifyBotApproval = checked) }
+                                },
+                            )
+                            HorizontalDivider(Modifier.padding(vertical = 10.dp), color = BorderLight.copy(alpha = 0.6f))
+                            SettingSwitchRow(
+                                title = "BOT 提问",
+                                subtitle = "BOT 向你发起提问等待回复时发送高优通知",
+                                checked = notificationPrefs.notifyBotQuestion,
+                                enabled = notificationPrefs.enabled,
+                                onCheckedChange = { checked ->
+                                    onUpdateNotificationPrefs { it.copy(notifyBotQuestion = checked) }
+                                },
+                            )
+                            HorizontalDivider(Modifier.padding(vertical = 10.dp), color = BorderLight.copy(alpha = 0.6f))
+                            SettingSwitchRow(
+                                title = "BOT 申请接管",
+                                subtitle = "虚拟屏运行到需人工介入时，BOT 申请接管会发送高优通知",
+                                checked = notificationPrefs.notifyBotTakeover,
+                                enabled = notificationPrefs.enabled,
+                                onCheckedChange = { checked ->
+                                    onUpdateNotificationPrefs { it.copy(notifyBotTakeover = checked) }
                                 },
                             )
                         }
@@ -2896,6 +3019,45 @@ private fun AppearanceTile(
             Spacer(Modifier.height(5.dp))
             Text(label, fontSize = 12.5.sp, fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal, color = if (selected) LinkBlue else TextWhite)
         }
+    }
+}
+
+@Composable
+private fun ThinkingSliderRow(
+    title: String,
+    subtitle: String,
+    value: Float,
+    valueRange: ClosedFloatingPointRange<Float>,
+    steps: Int,
+    valueLabel: (Float) -> String,
+    onChange: (Float) -> Unit,
+) {
+    Column(modifier = Modifier.fillMaxWidth()) {
+        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+            Column(Modifier.weight(1f)) {
+                Text(title, fontSize = 14.5.sp, fontWeight = FontWeight.Medium, color = TextWhite)
+                if (subtitle.isNotBlank()) Text(subtitle, fontSize = 12.sp, color = TextGray, lineHeight = 17.sp)
+            }
+            Spacer(Modifier.width(8.dp))
+            Text(
+                text = valueLabel(value),
+                fontSize = 13.5.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = LinkBlue,
+            )
+        }
+        Slider(
+            value = value,
+            valueRange = valueRange,
+            steps = steps,
+            onValueChange = onChange,
+            colors = SliderDefaults.colors(
+                thumbColor = LinkBlue,
+                activeTrackColor = LinkBlue,
+                inactiveTrackColor = BorderLight,
+            ),
+            modifier = Modifier.fillMaxWidth(),
+        )
     }
 }
 

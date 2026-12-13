@@ -18,6 +18,7 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Cloud
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Public
@@ -64,6 +65,7 @@ fun AddHostMenu(
     onSsh: () -> Unit,
     onGateway: () -> Unit,
     onScan: () -> Unit,
+    onQuayRemote: () -> Unit,
     onDismiss: () -> Unit,
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
@@ -129,6 +131,13 @@ fun AddHostMenu(
                 title = "网关连接",
                 subtitle = "粘贴 https://host/?token=… 完整启动链接，远程直连",
                 onClick = onGateway,
+            )
+            Spacer(Modifier.height(8.dp))
+            AddHostMenuItem(
+                icon = Icons.Filled.Cloud,
+                title = "QuayRemote 账号",
+                subtitle = "登录中转账号，自动发现并连接账号下的设备",
+                onClick = onQuayRemote,
             )
             Spacer(Modifier.height(8.dp))
             AddHostMenuItem(

@@ -33,6 +33,12 @@ enum class NotificationEventKind {
     QUESTION,
     /** 网关连接状态变化（断开重连 / 恢复连接） */
     GATEWAY_STATUS,
+    /** BOT 工具/行动审批（来自 /botmode/api/state 的 approvals） */
+    BOT_APPROVAL,
+    /** BOT 提问（来自 state.questions） */
+    BOT_QUESTION,
+    /** BOT 申请人工接管（虚拟屏 state.screenHelps，NEED_HUMAN / HUMAN_TAKEOVER） */
+    BOT_TAKEOVER,
 }
 
 /** 一次待投递的系统通知事件。 */
@@ -45,6 +51,9 @@ data class DshNotificationEvent(
     val dedupKey: String,
     val entryId: String = "",
     val hostName: String = "",
+    /** 点击通知后进入 BOT 模式并定位到该 BOT / 群聊。 */
+    val botId: String = "",
+    val roomId: String = "",
 )
 
 /** 本地持久化的手机通知偏好设置（默认全开）。 */
@@ -56,6 +65,10 @@ data class NotificationPreferences(
     val notifyApproval: Boolean = true,
     val notifyQuestion: Boolean = true,
     val notifyGatewayStatus: Boolean = true,
+    /** BOT 模式：工具/行动审批、提问、申请人工接管三类专属通知。 */
+    val notifyBotApproval: Boolean = true,
+    val notifyBotQuestion: Boolean = true,
+    val notifyBotTakeover: Boolean = true,
     /** App 在前台且正停留在同一会话时是否仍然弹出系统通知。 */
     val notifyInForeground: Boolean = false,
     /** 退后台时挂载低打扰前台服务保活 WebSocket，避免收不到通知。 */
@@ -70,6 +83,9 @@ data class NotificationPreferences(
             NotificationEventKind.APPROVAL -> notifyApproval
             NotificationEventKind.QUESTION -> notifyQuestion
             NotificationEventKind.GATEWAY_STATUS -> notifyGatewayStatus
+            NotificationEventKind.BOT_APPROVAL -> notifyBotApproval
+            NotificationEventKind.BOT_QUESTION -> notifyBotQuestion
+            NotificationEventKind.BOT_TAKEOVER -> notifyBotTakeover
         }
     }
 }
@@ -91,10 +107,14 @@ object DshNotificationManager {
     const val CHANNEL_DOWNLOAD = "dsh_download_progress"
     /** 流体云/灵动岛状态（常驻单例，必须可显示级别，否则部分 ROM 不提升为实况）。 */
     const val CHANNEL_ISLAND = "dsh_island"
+    /** BOT 模式待处理事项（审批 / 提问 / 申请接管），高优提醒。 */
+    const val CHANNEL_BOT = "dsh_bot_pending"
 
     const val EXTRA_SESSION_ID = "dsh_notify_session_id"
     const val EXTRA_ENTRY_ID = "dsh_notify_entry_id"
     const val EXTRA_KIND = "dsh_notify_kind"
+    const val EXTRA_BOT_ID = "dsh_notify_bot_id"
+    const val EXTRA_ROOM_ID = "dsh_notify_room_id"
 
     const val KEEP_ALIVE_NOTIFICATION_ID = 10001
     private const val DOWNLOAD_NOTIFICATION_BASE = 90000
@@ -108,6 +128,9 @@ object DshNotificationManager {
     private const val KEY_APPROVAL = "notify_approval"
     private const val KEY_QUESTION = "notify_question"
     private const val KEY_GATEWAY_STATUS = "notify_gateway_status"
+    private const val KEY_BOT_APPROVAL = "notify_bot_approval"
+    private const val KEY_BOT_QUESTION = "notify_bot_question"
+    private const val KEY_BOT_TAKEOVER = "notify_bot_takeover"
     private const val KEY_FOREGROUND = "notify_foreground"
     private const val KEY_KEEP_ALIVE = "notify_keep_alive"
     private const val KEY_PERMISSION_ASKED = "notify_permission_asked"
@@ -129,6 +152,8 @@ object DshNotificationManager {
 
     /** 记录每个会话投递过的通知 ID，切回该会话时自动清理通知栏。 */
     private val activeNotifIdsBySession = ConcurrentHashMap<String, MutableSet<Int>>()
+    /** BOT 待办：dedupKey -> 投递过的通知 ID，待办处理掉后按 dedupKey 精确清除。 */
+    private val activeNotifIdsByDedupKey = ConcurrentHashMap<String, MutableSet<Int>>()
 
     fun ensureChannels(context: Context) {
         if (channelsReady.get()) return
@@ -198,7 +223,16 @@ object DshNotificationManager {
                 enableVibration(false)
                 setSound(null, null)
             }
-            nm.createNotificationChannels(listOf(interaction, alert, completed, gateway, keepAlive, download, island))
+            val bot = NotificationChannel(
+                CHANNEL_BOT,
+                "BOT 待处理（审批·提问·接管）",
+                NotificationManager.IMPORTANCE_HIGH,
+            ).apply {
+                description = "BOT 需要工具审批、向你提问或申请人工接管虚拟屏时发送高优提醒"
+                enableVibration(true)
+                enableLights(true)
+            }
+            nm.createNotificationChannels(listOf(interaction, alert, completed, gateway, keepAlive, download, island, bot))
         }
         channelsReady.set(true)
     }
@@ -213,6 +247,9 @@ object DshNotificationManager {
             notifyApproval = sp.getBoolean(KEY_APPROVAL, true),
             notifyQuestion = sp.getBoolean(KEY_QUESTION, true),
             notifyGatewayStatus = sp.getBoolean(KEY_GATEWAY_STATUS, true),
+            notifyBotApproval = sp.getBoolean(KEY_BOT_APPROVAL, true),
+            notifyBotQuestion = sp.getBoolean(KEY_BOT_QUESTION, true),
+            notifyBotTakeover = sp.getBoolean(KEY_BOT_TAKEOVER, true),
             notifyInForeground = sp.getBoolean(KEY_FOREGROUND, false),
             backgroundKeepAlive = sp.getBoolean(KEY_KEEP_ALIVE, true),
         )
@@ -227,6 +264,9 @@ object DshNotificationManager {
             .putBoolean(KEY_APPROVAL, prefs.notifyApproval)
             .putBoolean(KEY_QUESTION, prefs.notifyQuestion)
             .putBoolean(KEY_GATEWAY_STATUS, prefs.notifyGatewayStatus)
+            .putBoolean(KEY_BOT_APPROVAL, prefs.notifyBotApproval)
+            .putBoolean(KEY_BOT_QUESTION, prefs.notifyBotQuestion)
+            .putBoolean(KEY_BOT_TAKEOVER, prefs.notifyBotTakeover)
             .putBoolean(KEY_FOREGROUND, prefs.notifyInForeground)
             .putBoolean(KEY_KEEP_ALIVE, prefs.backgroundKeepAlive)
             .apply()
@@ -313,12 +353,19 @@ object DshNotificationManager {
             NotificationEventKind.ERROR, NotificationEventKind.INTERRUPTED -> CHANNEL_ALERT
             NotificationEventKind.COMPLETED -> CHANNEL_COMPLETED
             NotificationEventKind.GATEWAY_STATUS -> CHANNEL_GATEWAY
+            NotificationEventKind.BOT_APPROVAL,
+            NotificationEventKind.BOT_QUESTION,
+            NotificationEventKind.BOT_TAKEOVER,
+            -> CHANNEL_BOT
         }
         val priority = when (event.kind) {
             NotificationEventKind.APPROVAL,
             NotificationEventKind.QUESTION,
             NotificationEventKind.ERROR,
             NotificationEventKind.INTERRUPTED,
+            NotificationEventKind.BOT_APPROVAL,
+            NotificationEventKind.BOT_QUESTION,
+            NotificationEventKind.BOT_TAKEOVER,
             -> NotificationCompat.PRIORITY_HIGH
             NotificationEventKind.COMPLETED,
             NotificationEventKind.GATEWAY_STATUS,
@@ -330,6 +377,9 @@ object DshNotificationManager {
             NotificationEventKind.ERROR -> 0xFFDC2626.toInt()
             NotificationEventKind.APPROVAL -> 0xFFD97706.toInt()
             NotificationEventKind.QUESTION -> 0xFF2563EB.toInt()
+            NotificationEventKind.BOT_APPROVAL -> 0xFFD97706.toInt()
+            NotificationEventKind.BOT_QUESTION -> 0xFF2563EB.toInt()
+            NotificationEventKind.BOT_TAKEOVER -> 0xFFDC2626.toInt()
             NotificationEventKind.GATEWAY_STATUS ->
                 if (event.title.contains("断开") || event.title.contains("异常")) 0xFFF59E0B.toInt() else 0xFF16A34A.toInt()
         }
@@ -341,6 +391,8 @@ object DshNotificationManager {
             putExtra(EXTRA_SESSION_ID, event.sessionId)
             putExtra(EXTRA_ENTRY_ID, event.entryId)
             putExtra(EXTRA_KIND, event.kind.name)
+            if (event.botId.isNotBlank()) putExtra(EXTRA_BOT_ID, event.botId)
+            if (event.roomId.isNotBlank()) putExtra(EXTRA_ROOM_ID, event.roomId)
         }
         val pendingIntent = PendingIntent.getActivity(
             context,
@@ -366,8 +418,14 @@ object DshNotificationManager {
             .setStyle(NotificationCompat.BigTextStyle().bigText(bodyText))
             .setPriority(priority)
             .setCategory(
-                if (event.kind == NotificationEventKind.ERROR) NotificationCompat.CATEGORY_ERROR
-                else NotificationCompat.CATEGORY_MESSAGE,
+                when (event.kind) {
+                    NotificationEventKind.ERROR -> NotificationCompat.CATEGORY_ERROR
+                    NotificationEventKind.APPROVAL, NotificationEventKind.QUESTION,
+                    NotificationEventKind.BOT_APPROVAL, NotificationEventKind.BOT_QUESTION,
+                    NotificationEventKind.BOT_TAKEOVER,
+                    -> NotificationCompat.CATEGORY_MESSAGE
+                    else -> NotificationCompat.CATEGORY_STATUS
+                },
             )
             .setAutoCancel(true)
             .setOnlyAlertOnce(false)
@@ -384,6 +442,16 @@ object DshNotificationManager {
             if (event.sessionId.isNotBlank()) {
                 activeNotifIdsBySession
                     .computeIfAbsent(event.sessionId) { ConcurrentHashMap.newKeySet() }
+                    .add(notifId)
+            }
+            if (event.dedupKey.isNotBlank() && event.kind in setOf(
+                    NotificationEventKind.BOT_APPROVAL,
+                    NotificationEventKind.BOT_QUESTION,
+                    NotificationEventKind.BOT_TAKEOVER,
+                )
+            ) {
+                activeNotifIdsByDedupKey
+                    .computeIfAbsent(event.dedupKey) { ConcurrentHashMap.newKeySet() }
                     .add(notifId)
             }
             true
@@ -417,6 +485,26 @@ object DshNotificationManager {
         val nm = NotificationManagerCompat.from(context)
         for (id in ids) {
             runCatching { nm.cancel(id) }
+        }
+    }
+
+    /** BOT 待办处理掉（从 state 消失）后，按类型 + 条目 id 精确清除对应通知。 */
+    fun clearBotPendingNotification(context: Context, kind: NotificationEventKind, itemId: String) {
+        if (itemId.isBlank()) return
+        val prefix = when (kind) {
+            NotificationEventKind.BOT_APPROVAL -> "bot:approval:"
+            NotificationEventKind.BOT_QUESTION -> "bot:question:"
+            NotificationEventKind.BOT_TAKEOVER -> "bot:takeover:"
+            else -> return
+        }
+        val nm = NotificationManagerCompat.from(context)
+        val iterator = activeNotifIdsByDedupKey.entries.iterator()
+        while (iterator.hasNext()) {
+            val entry = iterator.next()
+            if (entry.key.startsWith(prefix) && entry.key.endsWith(":$itemId")) {
+                entry.value.forEach { runCatching { nm.cancel(it) } }
+                iterator.remove()
+            }
         }
     }
 
@@ -680,6 +768,11 @@ object DshNotificationManager {
             -> "${event.sessionId}:${event.kind.name}"
             // 网关状态通知按主机覆盖：恢复连接时自动顶替旧的“连接断开”通知
             NotificationEventKind.GATEWAY_STATUS -> "gateway:${event.entryId.ifBlank { event.hostName }}"
+            // BOT 待办每张卡独立一条，审批/提问/接管、乃至同类多条都互不覆盖。
+            NotificationEventKind.BOT_APPROVAL,
+            NotificationEventKind.BOT_QUESTION,
+            NotificationEventKind.BOT_TAKEOVER,
+            -> event.dedupKey.ifBlank { "bot:${event.botId}:${event.roomId}:${event.kind.name}" }
         }
         val hash = seed.hashCode() and 0x0FFFFFFF
         return 20000 + (hash % 50000)

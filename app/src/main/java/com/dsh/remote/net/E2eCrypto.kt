@@ -43,6 +43,7 @@ object E2eCrypto {
     private const val BIND_CONTEXT_V1 = "dsh-remote/v1/bind"
     private const val BIND_CONTEXT_V2 = "dsh-remote/v2/bind"
     private const val BIND_CONTEXT_V2_PW = "dsh-remote/v2/bind-pw"
+    private const val BIND_CONTEXT_V2_ACCOUNT = "dsh-remote/v2/bind-account"
     private const val KEY_INFO_V1 = "dsh-remote/v1/keys"
     private const val KEY_INFO_V2 = "dsh-remote/v2/keys"
 
@@ -106,7 +107,11 @@ object E2eCrypto {
         val out = ByteArrayOutputStream()
         val zero = byteArrayOf(0)
         if (!tunnelId.isNullOrEmpty()) {
-            val ctx = if (auth == "password") BIND_CONTEXT_V2_PW else BIND_CONTEXT_V2
+            val ctx = when (auth) {
+                "password" -> BIND_CONTEXT_V2_PW
+                "account" -> BIND_CONTEXT_V2_ACCOUNT
+                else -> BIND_CONTEXT_V2
+            }
             out.write(ctx.toByteArray(Charsets.UTF_8))
             out.write(zero)
             out.write(tunnelId.toByteArray(Charsets.UTF_8))
@@ -260,6 +265,9 @@ object E2eCrypto {
     }
 
     fun constantTimeEquals(a: ByteArray, b: ByteArray): Boolean = MessageDigest.isEqual(a, b)
+
+    /** SHA-256（账号票据派生 bindKey 用）。 */
+    fun sha256(data: ByteArray): ByteArray = MessageDigest.getInstance("SHA-256").digest(data)
 
     class FrameDecoder(private val maxFrameBytes: Int = 64 * 1024 * 1024) {
         private var buf = ByteArray(0)

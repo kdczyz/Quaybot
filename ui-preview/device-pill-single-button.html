@@ -1,0 +1,212 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>连接设备胶囊 · 单一融合按钮</title>
+<style>
+  :root{
+    --bg:#101014; --card:#1c1c22; --card-hi:#23232b;
+    --fg:#edeef2; --muted:#9298a6; --muted2:#6b7280;
+    --primary:#3b82f6; --online:#34d399; --off:#94a3b8; --danger:#f87171;
+    --border:#2a2e3a; --h:52px; --r-pill:999px; --r-card:22px;
+    --ease:cubic-bezier(.22,1,.36,1);
+  }
+  *{box-sizing:border-box}
+  html,body{margin:0;background:#0b0b0e;color:var(--fg);
+    font-family:-apple-system,BlinkMacSystemFont,"Inter","PingFang SC","Microsoft YaHei",sans-serif;}
+  .wrap{max-width:1200px;margin:0 auto;padding:30px 20px 70px}
+  h1{font-size:19px;font-weight:650;margin:0 0 6px}
+  .sub{font-size:13px;color:var(--muted);margin-bottom:26px;line-height:1.7}
+  .sub b{color:#ff8a80;font-weight:600}
+  .sub em{color:#7dd3fc;font-style:normal;font-weight:600}
+  .grid{display:grid;grid-template-columns:repeat(2,1fr);gap:24px}
+
+  .scene{background:var(--bg);border:1px solid #22232b;border-radius:20px;overflow:hidden}
+  .scene-tag{font-size:11px;letter-spacing:.4px;color:var(--muted2);padding:13px 16px 0}
+  .scene-tag b{color:var(--muted)}
+
+  /* 侧栏舞台：底部锚定 dock */
+  .stage{height:430px;position:relative;padding-top:40px}
+  .ghost{padding:0 18px}
+  .ghost .row{height:26px;border-radius:8px;background:linear-gradient(90deg,#191a20,#1d1e25);margin-bottom:11px;width:76%}
+  .ghost .row:nth-child(2){width:58%}.ghost .row:nth-child(3){width:68%}
+  .ghost .more{color:#6b7280;font-size:12.5px;margin-top:6px;display:flex;gap:7px;align-items:center}
+
+  /* ===== 单一融合体 ===== */
+  .dock{position:absolute;left:14px;right:14px;bottom:18px;height:var(--h)}
+  /* 轮廓本体：中间胶囊 → 展开时自身伸长、撑满、圆角收紧；两侧圆按钮被吞并 */
+  .shape{
+    position:absolute;left:calc(var(--h) + 10px);right:calc(var(--h) + 10px);bottom:0;
+    height:var(--h);border-radius:var(--r-pill);
+    background:var(--card);border:1px solid var(--border);
+    transition:left .3s var(--ease),right .3s var(--ease),height .3s var(--ease),border-radius .3s var(--ease);
+    overflow:hidden;
+  }
+  .round{
+    position:absolute;bottom:0;width:var(--h);height:var(--h);border-radius:50%;
+    background:var(--card-hi);display:flex;align-items:center;justify-content:center;color:#e9ebf0;
+    transition:opacity .22s ease,transform .3s var(--ease);
+    z-index:2;
+  }
+  .round svg{width:22px;height:22px}
+  .round.l{left:0} .round.r{right:0}
+  /* 内容：trigger 永远在底部；sheet 在其上方，展开时长出 */
+  .inner{position:absolute;left:12px;right:12px;bottom:0;height:var(--h);display:flex;flex-direction:column;justify-content:flex-end;
+    transition:height .3s var(--ease)}
+
+  .sheet{max-height:0;opacity:0;overflow:hidden;
+    transition:max-height .3s var(--ease),opacity .2s ease,padding .3s var(--ease)}
+  .sheet-head{display:flex;align-items:center;gap:6px;color:var(--muted2);font-size:11px;padding:10px 4px 6px}
+  .sheet-head svg{width:13px;height:13px}
+
+  .dev{display:flex;align-items:center;gap:10px;padding:9px 6px;border-radius:12px}
+  .dev.sel{background:rgba(59,130,246,.13)}
+  .av{width:28px;height:28px;border-radius:50%;flex:none;display:flex;align-items:center;justify-content:center;background:#141419;overflow:hidden}
+  .av svg{width:18px;height:18px}
+  .av.acc{background:linear-gradient(135deg,#3b6fd4,#7c4dff);color:#fff;font-size:11px;font-weight:700}
+  .dev-m{flex:1;min-width:0;display:flex;flex-direction:column;gap:2px}
+  .dev-n{font-size:13.5px;font-weight:600;display:flex;align-items:center;gap:6px}
+  .dev-n svg{width:15px;height:15px;color:var(--primary)}
+  .dev-s{font-size:11px;color:var(--muted2);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .dot{width:7px;height:7px;border-radius:50%;flex:none;background:var(--online)}
+  .dot.off{background:var(--off)}
+  .divider{height:1px;background:var(--border);margin:8px 2px}
+
+  /* 账号区：不再嵌套独立卡片，直接平铺在展开内容里；仅展开态出现 */
+  .acct{display:flex;align-items:center;gap:10px;padding:6px 4px 10px}
+  .acct-m{flex:1;min-width:0;display:flex;flex-direction:column;gap:2px}
+  .acct-n{font-size:13.5px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .acct-s{font-size:11px;color:var(--muted2)}
+  .btn{display:flex;align-items:center;gap:5px;border-radius:999px;padding:7px 12px;font-size:12px;font-weight:600;cursor:pointer;white-space:nowrap}
+  .btn svg{width:14px;height:14px}
+  .btn.out{color:var(--danger);background:rgba(248,113,113,.12)}
+  .btn.login{color:#fff;background:var(--primary)}
+
+  /* trigger 折叠行 */
+  .trigger{height:var(--h);display:flex;align-items:center;gap:10px;cursor:pointer;flex:none}
+  .tr-av{width:30px;height:30px;border-radius:50%;flex:none;display:flex;align-items:center;justify-content:center;background:#123d2b;overflow:hidden}
+  .tr-av.acc{background:linear-gradient(135deg,#3b6fd4,#7c4dff);color:#fff;font-size:11px;font-weight:700}
+  .tr-av svg{width:20px;height:20px}
+  .tr-m{flex:1;min-width:0;display:flex;flex-direction:column;gap:3px}
+  .tr-l1{display:flex;align-items:center;gap:5px;font-size:13.5px;font-weight:600;white-space:nowrap}
+  .tr-l1 .acctxt{color:var(--muted);font-weight:400;font-size:11.5px;overflow:hidden;text-overflow:ellipsis}
+  .tr-l2{display:flex;align-items:center;gap:6px;font-size:11px;color:var(--muted)}
+  .chev{width:18px;height:18px;color:var(--muted);flex:none;transition:transform .3s var(--ease)}
+
+  /* ===== 展开态：同一个按钮伸长 ===== */
+  .dock.open .shape{left:0;right:0;height:300px;border-radius:var(--r-card)}
+  .dock.open .round{opacity:0;transform:scale(.4)}
+  .dock.open .round.l{transform:translateX(26px) scale(.4)}
+  .dock.open .round.r{transform:translateX(-26px) scale(.4)}
+  .dock.open .inner{height:300px}
+  .dock.open .sheet{max-height:230px;opacity:1;padding-top:4px}
+  .dock.open .chev{transform:rotate(180deg)}
+
+  .note{margin-top:30px;font-size:12px;color:var(--muted2);line-height:1.9;border-top:1px solid #1d1e25;padding-top:16px}
+  .note code{color:#9db4d8;background:#15161c;padding:2px 6px;border-radius:5px;font-size:11px}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>连接设备胶囊 · 单一融合按钮</h1>
+  <div class="sub">登录/退出不是独立卡片 —— 它就是<em>收纳胶囊本身</em>向上伸长、两侧圆按钮（设置/新建）被吞并融合后长出来的内容。<b>点胶囊</b>看折叠 → 展开的连续变化。</div>
+  <div class="grid">
+
+    <!-- 已登录 -->
+    <div class="scene">
+      <div class="scene-tag"><b>01</b> · 已登录 → 展开后是「退出」</div>
+      <div class="stage">
+        <div class="ghost">
+          <div class="row"></div><div class="row"></div><div class="row"></div>
+          <div class="more">⌄ 还有 4 个较早会话</div>
+        </div>
+        <div class="dock" id="d1">
+          <div class="round l"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .34 1.88M4.6 9a1.7 1.7 0 0 0-1.56 1.03"/></svg></div>
+          <div class="round r"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 5v14M5 12h14"/></svg></div>
+          <div class="shape"></div>
+          <div class="inner">
+            <div class="sheet">
+              <div class="sheet-head"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M6 15l6-6 6 6"/></svg>连接设备</div>
+              <div class="dev sel">
+                <div class="av"><svg viewBox="0 0 24 24" fill="#111"><path d="M12 3C7 3 4 6.5 4 11c0 3 1.5 5 3 6l-1 3 3-1.5c1 .4 2 .6 3 .6s2-.2 3-.6L18 20l-1-3c1.5-1 3-3 3-6 0-4.5-3-8-8-8Z"/><circle cx="9.5" cy="11" r="1" fill="#fff"/><circle cx="14.5" cy="11" r="1" fill="#fff"/></svg></div>
+                <div class="dev-m"><div class="dev-n">arm <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><path d="M20 6L9 17l-5-5"/></svg></div><div class="dev-s">10.0.0.140 · arm64 · 已连接</div></div>
+                <span class="dot"></span>
+              </div>
+              <div class="dev">
+                <div class="av"><svg viewBox="0 0 24 24" fill="none" stroke="#9298a6" stroke-width="1.8"><rect x="4" y="4" width="16" height="12" rx="2"/><path d="M2 20h20"/></svg></div>
+                <div class="dev-m"><div class="dev-n">work-pc</div><div class="dev-s">192.168.1.24 · 离线</div></div>
+                <span class="dot off"></span>
+              </div>
+              <div class="divider"></div>
+              <div class="acct">
+                <div class="av acc">LB</div>
+                <div class="acct-m"><div class="acct-n">Lucas B.</div><div class="acct-s">远程网关账号 · 已登录</div></div>
+                <div class="btn out"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4M16 17l5-5-5-5M21 12H9"/></svg>退出</div>
+              </div>
+            </div>
+            <div class="trigger" onclick="tog('d1')">
+              <div class="tr-av acc">LB</div>
+              <div class="tr-m">
+                <div class="tr-l1">arm <span class="acctxt">· Lucas B.</span></div>
+                <div class="tr-l2"><span class="dot"></span>已连接</div>
+              </div>
+              <svg class="chev" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><path d="M6 15l6-6 6 6"/></svg>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- 未登录 -->
+    <div class="scene">
+      <div class="scene-tag"><b>02</b> · 未登录 → 展开后是「登录」</div>
+      <div class="stage">
+        <div class="ghost">
+          <div class="row"></div><div class="row"></div><div class="row"></div>
+          <div class="more">⌄ 还有 4 个较早会话</div>
+        </div>
+        <div class="dock" id="d2">
+          <div class="round l"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .34 1.88M4.6 9a1.7 1.7 0 0 0-1.56 1.03"/></svg></div>
+          <div class="round r"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 5v14M5 12h14"/></svg></div>
+          <div class="shape"></div>
+          <div class="inner">
+            <div class="sheet">
+              <div class="sheet-head"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M6 15l6-6 6 6"/></svg>连接设备</div>
+              <div class="dev sel">
+                <div class="av"><svg viewBox="0 0 24 24" fill="#111"><path d="M12 3C7 3 4 6.5 4 11c0 3 1.5 5 3 6l-1 3 3-1.5c1 .4 2 .6 3 .6s2-.2 3-.6L18 20l-1-3c1.5-1 3-3 3-6 0-4.5-3-8-8-8Z"/><circle cx="9.5" cy="11" r="1" fill="#fff"/><circle cx="14.5" cy="11" r="1" fill="#fff"/></svg></div>
+                <div class="dev-m"><div class="dev-n">arm <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><path d="M20 6L9 17l-5-5"/></svg></div><div class="dev-s">10.0.0.140 · arm64 · 已连接</div></div>
+                <span class="dot"></span>
+              </div>
+              <div class="divider"></div>
+              <div class="acct">
+                <div class="av" style="background:#2a2d38"><svg viewBox="0 0 24 24" fill="none" stroke="#9aa0ae" stroke-width="1.8"><circle cx="12" cy="8" r="4"/><path d="M4 21c0-4 3.6-7 8-7s8 3 8 7"/></svg></div>
+                <div class="acct-m"><div class="acct-n">未登录账号</div><div class="acct-s">远程网关账号 · 登录后可同步</div></div>
+                <div class="btn login"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M15 3h4a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2h-4M10 17l5-5-5-5M15 12H3"/></svg>登录</div>
+              </div>
+            </div>
+            <div class="trigger" onclick="tog('d2')">
+              <div class="tr-av"><svg viewBox="0 0 24 24" fill="#111"><path d="M12 3C7 3 4 6.5 4 11c0 3 1.5 5 3 6l-1 3 3-1.5c1 .4 2 .6 3 .6s2-.2 3-.6L18 20l-1-3c1.5-1 3-3 3-6 0-4.5-3-8-8-8Z"/><circle cx="9.5" cy="11" r="1" fill="#fff"/><circle cx="14.5" cy="11" r="1" fill="#fff"/></svg></div>
+              <div class="tr-m">
+                <div class="tr-l1">arm <span class="acctxt">· 未登录账号</span></div>
+                <div class="tr-l2"><span class="dot"></span>已连接</div>
+              </div>
+              <svg class="chev" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><path d="M6 15l6-6 6 6"/></svg>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div class="note">
+    对照 Kotlin <code>LiquidAccountDock</code>：展开区与触发行同处一个 <code>clipPath(buildLiquidDockPath(...))</code> 轮廓；
+    <code>computeLiquidCapsuleMetrics</code> 在进度 0→0.66 把中间胶囊向两侧扩展吞并圆按钮，0.08→1.0 向上伸长。
+    登录/退出、设备列表都是这<em style="color:#7dd3fc;font-style:normal">同一枚按钮</em>伸长后内部的内容，没有第二个卡片。
+  </div>
+</div>
+<script>
+  function tog(id){ document.getElementById(id).classList.toggle('open'); }
+</script>
+</body>
+</html>

@@ -42,6 +42,26 @@ enum class ChatMode(val label: String) {
     }
 }
 
+/**
+ * 输入栏「是否回复中」的唯一判定口径。
+ *
+ * 群聊（inRoom）时只认房间自身的 running：live 会话的 runningFlow 绑定的是进入 BOT 模式时
+ * 打开的私聊 session，与群聊无关。把它算进来会让已 settled 的群聊仍显示「AI 回复中，
+ * 输入将加入排队…」并只能靠「打断」清除（room_67b44836ee 复现）。
+ * 单聊 / 普通会话维持原语义：live 在跑，或当前 BOT 在跑。
+ */
+internal fun resolveComposerRunning(
+    mode: ChatMode,
+    liveRunning: Boolean,
+    activeBotRunning: Boolean,
+    inRoom: Boolean,
+    roomRunning: Boolean,
+): Boolean = if (mode == ChatMode.BOT && inRoom) {
+    roomRunning
+} else {
+    liveRunning || (mode == ChatMode.BOT && activeBotRunning)
+}
+
 // ---- 账号：左侧边栏底部胶囊里最多 3 个，index 即 selectedAccount ----
 data class ReplicaAccount(
     val name: String,
@@ -69,6 +89,15 @@ data class ReplicaSession(
         com.dsh.remote.gateway.LiveSession.SessionStatusKind.IDLE,
     val waitingLabel: String? = null,
     val endedAt: Long = 0L,
+)
+
+// ---- 群聊 @提及抽屉候选成员 ----
+/** 输入 @ 时向上弹出的成员候选；id 唯一，name 用于填充 @名字，avatarPrefs 决定头像。 */
+data class MentionCandidate(
+    val id: String,
+    val name: String,
+    val avatarPrefs: BotAvatarPrefs? = null,
+    val role: String = "",
 )
 
 data class ReplicaFolder(
@@ -157,6 +186,8 @@ data class ChatReplicaUiState(
     val activeContextWindow: Long? = null,
     val rightSidebarTab: String = "trajectory",
     val currentModelName: String = "选择模型",
+    // 群聊 @提及抽屉候选（仅 bot 群聊模式有值；空列表时不弹出抽屉）
+    val mentionCandidates: List<MentionCandidate> = emptyList(),
     // 当前会话权限的中文标签（只读 / 工作区写入 / 完全访问 / 自动 / 权限）
     val permissionLabel: String = "权限",
     val isRunning: Boolean = false,
@@ -275,6 +306,10 @@ interface ChatReplicaActions {
     fun onAccountEdit(index: Int) {}
     /** 主机面板里的二维码按钮：Gateway 类型主机展示完整启动链接二维码。 */
     fun onAccountShowQr(index: Int) {}
+    /** 主机胶囊展开面板：远程网关账号登录（授权链接由上层打开浏览器）。 */
+    fun onAccountLogin() {}
+    /** 主机胶囊展开面板：退出远程网关账号登录。 */
+    fun onAccountSignOut() {}
     fun onAddConnection()
     fun onSettingsClick()
     fun onCloseSettings() {}

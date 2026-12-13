@@ -1,0 +1,119 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>AI Agent Thinking Widget</title>
+<style>
+  html, body {
+    margin: 0;
+    height: 100%;
+    background: radial-gradient(circle at 50% 45%, #1a1a22 0%, #0a0a0e 70%);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    font-family: -apple-system, BlinkMacSystemFont, "Inter", sans-serif;
+  }
+</style>
+</head>
+<body>
+
+<!-- AI Agent Thinking Widget (神经网络闪烁) -->
+<div class="agent-thinking-pill">
+  <canvas id="agentMatrix" width="40" height="40"></canvas>
+  <span class="agent-thinking-text">Thinking</span>
+</div>
+
+<style>
+.agent-thinking-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 14px;
+  padding: 8px 20px 8px 12px;
+  background: linear-gradient(180deg, #131318 0%, #08080b 100%);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  border-radius: 999px;
+  font-family: -apple-system, BlinkMacSystemFont, "Inter", sans-serif;
+}
+#agentMatrix {
+  width: 40px;
+  height: 40px;
+  display: block;
+}
+.agent-thinking-text {
+  font-size: 15px;
+  font-weight: 500;
+  background: linear-gradient(90deg, rgba(255,255,255,0.42), rgba(255,255,255,0.98), rgba(255,255,255,0.42));
+  background-size: 200% 100%;
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+  animation: agentShimmer 2.4s linear infinite;
+}
+@keyframes agentShimmer {
+  0% { background-position: 100% 0; }
+  100% { background-position: -100% 0; }
+}
+</style>
+
+<script>
+(() => {
+  const canvas = document.getElementById('agentMatrix');
+  const dpr = window.devicePixelRatio || 1;
+  const size = 40;
+  canvas.width = size * dpr;
+  canvas.height = size * dpr;
+  const ctx = canvas.getContext('2d');
+  ctx.scale(dpr, dpr);
+
+  const gridSize = 7;
+  const speed = 1.1;
+  const color = '#ff5a52';
+  const bgDot = 'rgba(255, 90, 82, 0.14)';
+  const mode = (x, y, t, n) => {
+          const cx = (n - 1) / 2;
+          const cy = (n - 1) / 2;
+          const dist = Math.hypot(x - cx, y - cy);
+          const wave = Math.sin(dist * 1.15 - t * 4.2);
+          const noise = Math.sin(x * 2.3 + t * 3.1) * Math.cos(y * 2.1 - t * 2.7);
+          return Math.max(0, wave * 0.55 + noise * 0.45 + 0.35);
+        };
+
+  const padding = 3;
+  const step = (size - padding * 2) / (gridSize - 1);
+  const baseRadius = 1.55;
+
+  function render(now) {
+    const t = (now / 1000) * speed;
+    ctx.clearRect(0, 0, size, size);
+    for (let y = 0; y < gridSize; y++) {
+      for (let x = 0; x < gridSize; x++) {
+        const px = padding + x * step;
+        const py = padding + y * step;
+        const intensity = Math.max(0, Math.min(1, mode(x, y, t, gridSize)));
+        ctx.beginPath();
+        ctx.arc(px, py, baseRadius, 0, Math.PI * 2);
+        ctx.fillStyle = bgDot;
+        ctx.shadowBlur = 0;
+        ctx.fill();
+        if (intensity > 0.05) {
+          ctx.save();
+          ctx.globalAlpha = intensity;
+          ctx.beginPath();
+          ctx.arc(px, py, baseRadius + intensity * 0.42, 0, Math.PI * 2);
+          ctx.fillStyle = intensity > 0.82 ? '#ffffff' : color;
+          ctx.shadowColor = color;
+          ctx.shadowBlur = 6.5 * intensity;
+          ctx.fill();
+          ctx.restore();
+        }
+      }
+    }
+    requestAnimationFrame(render);
+  }
+  requestAnimationFrame(render);
+})();
+</script>
+
+</body>
+</html>

@@ -81,6 +81,9 @@ import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.SmartToy
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.KeyboardArrowUp
+import androidx.compose.material.icons.filled.Login
+import androidx.compose.material.icons.filled.Logout
+import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.PushPin
 import androidx.compose.material.icons.filled.QrCode2
 import androidx.compose.material.icons.filled.Search
@@ -563,6 +566,10 @@ internal fun ReplicaLeftSidebar(
     onAccountSelect: (Int) -> Unit,
     onAccountEdit: (Int) -> Unit = {},
     onAccountShowQr: (Int) -> Unit = {},
+    /** 主机胶囊展开面板：远程网关账号登录（回调拿授权链接去开浏览器）。 */
+    onAccountLogin: () -> Unit = {},
+    /** 主机胶囊展开面板：退出远程网关账号登录。 */
+    onAccountSignOut: () -> Unit = {},
     onAddConnection: () -> Unit,
     onSettingsClick: () -> Unit,
     settingsOpen: Boolean = false,
@@ -1222,6 +1229,8 @@ internal fun ReplicaLeftSidebar(
             onAccountSelect = onAccountSelect,
             onAccountEdit = onAccountEdit,
             onAccountShowQr = onAccountShowQr,
+            onAccountLogin = onAccountLogin,
+            onAccountSignOut = onAccountSignOut,
             onAddConnection = onAddConnection,
         )
     }
@@ -1567,6 +1576,8 @@ private fun LiquidAccountDock(
     onAccountSelect: (Int) -> Unit,
     onAccountEdit: (Int) -> Unit,
     onAccountShowQr: (Int) -> Unit,
+    onAccountLogin: () -> Unit = {},
+    onAccountSignOut: () -> Unit = {},
     onAddConnection: () -> Unit,
 ) {
     val density = LocalDensity.current
@@ -1689,7 +1700,8 @@ private fun LiquidAccountDock(
                 )
             }
 
-            // 3. 上方展开内容：添加连接 + 主机列表（锚定在触发行上方随液滴轮廓向上展开，拦截内部非按钮点按避免误收起）
+            // 3. 向上弹出的连接面板：「感叹号」结构 —— 上半段设备点列 + 下半段账号长条。
+            //    锚定在触发行上方随液滴轮廓向上展开，拦截内部非按钮点按避免误收起。
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -1702,98 +1714,199 @@ private fun LiquidAccountDock(
                         alpha = contentAlpha
                         scaleX = lerpF(0.90f, 1f, contentAlpha)
                     }
-                    .padding(start = 12.dp, end = 12.dp, top = 10.dp, bottom = 4.dp),
+                    .padding(start = 12.dp, end = 12.dp, top = 10.dp, bottom = 6.dp),
             ) {
+                // 面板小标题：连接设备
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(10.dp))
-                        .clickable(enabled = accountPanelExpanded) { onAddConnection() }
-                        .padding(horizontal = 4.dp, vertical = 9.dp),
+                    modifier = Modifier.padding(start = 4.dp, bottom = 6.dp),
                 ) {
-                    Icon(Icons.Filled.Add, contentDescription = null, tint = LinkBlue, modifier = Modifier.size(19.dp))
-                    Spacer(modifier = Modifier.width(8.dp))
-                    Text("添加连接", color = TextWhite, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+                    Icon(
+                        imageVector = Icons.Filled.KeyboardArrowUp,
+                        contentDescription = null,
+                        tint = TextGray.copy(alpha = 0.7f),
+                        modifier = Modifier.size(13.dp),
+                    )
+                    Spacer(modifier = Modifier.width(4.dp))
+                    Text("连接设备", color = TextGray.copy(alpha = 0.85f), fontSize = 11.sp, fontWeight = FontWeight.Medium)
                 }
-                HorizontalDivider(color = BorderLight.copy(alpha = 0.65f))
+
+                // —— 感叹号上半段：设备列表（圆点态：状态色点 + 名称 + 地址/在线状态）——
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .heightIn(max = 220.dp)
-                        .verticalScroll(rememberScrollState())
-                        .padding(top = 4.dp),
+                        .heightIn(max = 200.dp)
+                        .verticalScroll(rememberScrollState()),
                 ) {
                     accounts.forEachIndexed { index, account ->
                         val isCur = selectedAccount == index
-                        val ok = account.status.contains("已连接")
+                        val online = account.status.contains("已连接")
+                        val connecting = account.status.contains("连接中") || account.status.contains("重连")
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .clip(RoundedCornerShape(10.dp))
-                                .background(if (isCur) SurfaceWhite.copy(alpha = 0.55f) else Color.Transparent)
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(if (isCur) LinkBlue.copy(alpha = 0.13f) else Color.Transparent)
                                 .clickable(enabled = accountPanelExpanded) { onAccountSelect(index) }
-                                .padding(horizontal = 6.dp, vertical = 8.dp),
+                                .padding(horizontal = 6.dp, vertical = 9.dp),
                         ) {
+                            // 设备头像：当前主机默认 BOT 形象（或 neko 兜底），其余用终端图标
                             Box(
+                                contentAlignment = Alignment.Center,
                                 modifier = Modifier
-                                    .size(7.dp)
+                                    .size(28.dp)
                                     .clip(CircleShape)
-                                    .background(if (ok) Color(0xFF4CAF50) else TextGray.copy(alpha = 0.55f)),
-                            )
-                            Spacer(modifier = Modifier.width(8.dp))
+                                    .background(SurfaceWhite.copy(alpha = 0.10f)),
+                            ) {
+                                if (isCur) {
+                                    BotAvatarView(
+                                        prefs = hostBotAvatarPrefs ?: BotAvatarPrefs(
+                                            avatarId = "neko", color = "#111111", eyeColor = "#FFFFFF",
+                                        ),
+                                        stateKey = "idle",
+                                        animated = false,
+                                        modifier = Modifier.size(28.dp).clip(CircleShape),
+                                    )
+                                } else {
+                                    Icon(
+                                        imageVector = Icons.Filled.Terminal,
+                                        contentDescription = null,
+                                        tint = TextGray,
+                                        modifier = Modifier.size(15.dp),
+                                    )
+                                }
+                            }
+                            Spacer(modifier = Modifier.width(10.dp))
                             Column(modifier = Modifier.weight(1f)) {
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Text(
+                                        account.name,
+                                        color = TextWhite,
+                                        fontSize = 13.5.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                    if (isCur) {
+                                        Spacer(modifier = Modifier.width(5.dp))
+                                        Icon(Icons.Filled.Check, contentDescription = "当前设备", tint = LinkBlue, modifier = Modifier.size(15.dp))
+                                    }
+                                }
                                 Text(
-                                    account.name,
-                                    color = TextWhite,
-                                    fontSize = 13.5.sp,
-                                    fontWeight = FontWeight.SemiBold,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                                Text(
-                                    account.subtitle,
+                                    text = buildString {
+                                        append(account.subtitle)
+                                        if (account.subtitle.isNotBlank()) append(" · ")
+                                        append(account.status)
+                                    },
                                     color = TextGray,
                                     fontSize = 11.sp,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis,
                                 )
                             }
-                            if (isCur) {
-                                Icon(Icons.Filled.Check, contentDescription = "当前主机", tint = LinkBlue, modifier = Modifier.size(15.dp))
-                                Spacer(Modifier.width(4.dp))
-                            }
-                            if (account.kind == ConnectionKind.GATEWAY) {
-                                Icon(
-                                    imageVector = Icons.Filled.QrCode2,
-                                    contentDescription = "显示主机二维码",
-                                    tint = TextGray,
-                                    modifier = Modifier
-                                        .size(22.dp)
-                                        .clip(CircleShape)
-                                        .clickable(enabled = accountPanelExpanded) { onAccountShowQr(index) }
-                                        .padding(3.dp),
-                                )
-                                Spacer(Modifier.width(2.dp))
-                            }
-                            Icon(
-                                imageVector = Icons.Filled.Edit,
-                                contentDescription = "编辑主机",
-                                tint = TextGray,
+                            // 状态点：在线绿 / 连接中蓝 / 离线灰（色 + 文字双表达，文字已在上行副标题）
+                            Box(
                                 modifier = Modifier
-                                    .size(22.dp)
+                                    .size(7.dp)
                                     .clip(CircleShape)
-                                    .clickable(enabled = accountPanelExpanded) { onAccountEdit(index) }
-                                    .padding(3.dp),
+                                    .background(
+                                        when {
+                                            online -> Color(0xFF34D399)
+                                            connecting -> LinkBlue
+                                            else -> TextGray.copy(alpha = 0.55f)
+                                        },
+                                    ),
                             )
                         }
                     }
+                    if (accounts.isEmpty()) {
+                        Text(
+                            "暂无连接设备",
+                            color = TextGray,
+                            fontSize = 12.5.sp,
+                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 12.dp),
+                        )
+                    }
                 }
-                HorizontalDivider(
-                    modifier = Modifier.padding(top = 4.dp),
-                    color = BorderLight.copy(alpha = 0.55f),
-                )
+
+                HorizontalDivider(modifier = Modifier.padding(vertical = 8.dp), color = BorderLight.copy(alpha = 0.7f))
+
+                // —— 感叹号下半段：远程网关账号信息（仅展开时露出，不嵌套独立卡片）——
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 6.dp, vertical = 9.dp),
+                ) {
+                    AccountAvatar(
+                        avatarUrl = accountAvatarUrl,
+                        displayName = accountDisplayName,
+                        signedIn = accountSignedIn,
+                        size = 30.dp,
+                        fallbackBg = if (accountSignedIn) LinkBlue.copy(alpha = 0.9f) else SurfaceWhite.copy(alpha = 0.14f),
+                        fallbackTint = Color.White,
+                    )
+                    Spacer(modifier = Modifier.width(10.dp))
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = if (accountSignedIn && accountDisplayName.isNotBlank()) accountDisplayName else "未登录账号",
+                            color = TextWhite,
+                            fontSize = 13.5.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        Text(
+                            text = if (accountSignedIn) "远程网关账号 · 已登录" else "远程网关账号 · 登录后可同步",
+                            color = TextGray,
+                            fontSize = 11.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    if (accountSignedIn) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(999.dp))
+                                .background(Color(0xFFF87171).copy(alpha = 0.12f))
+                                .clickable(enabled = accountPanelExpanded, indication = null, interactionSource = remember { MutableInteractionSource() }) {
+                                    onAccountSignOut()
+                                }
+                                .padding(horizontal = 12.dp, vertical = 7.dp),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.Logout,
+                                contentDescription = null,
+                                tint = Color(0xFFF87171),
+                                modifier = Modifier.size(14.dp),
+                            )
+                            Spacer(modifier = Modifier.width(5.dp))
+                            Text("退出", color = Color(0xFFF87171), fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                        }
+                    } else {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(999.dp))
+                                .background(LinkBlue)
+                                .clickable(enabled = accountPanelExpanded, indication = null, interactionSource = remember { MutableInteractionSource() }) {
+                                    onAccountLogin()
+                                }
+                                .padding(horizontal = 12.dp, vertical = 7.dp),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.Login,
+                                contentDescription = null,
+                                tint = Color.White,
+                                modifier = Modifier.size(14.dp),
+                            )
+                            Spacer(modifier = Modifier.width(5.dp))
+                            Text("登录", color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                        }
+                    }
+                }
             }
 
             // 4. 始终锚定在底部的主机胶囊触发行（高度固定 52dp，随胶囊向两侧同步拉宽）
@@ -1840,14 +1953,27 @@ private fun LiquidAccountDock(
                 }
                 Spacer(modifier = Modifier.width(8.dp))
                 Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = selected?.name ?: "添加主机",
-                        color = TextWhite,
-                        fontSize = 13.5.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
+                    // 第一行：设备名 + 账号信息
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(
+                            text = selected?.name ?: "添加主机",
+                            color = TextWhite,
+                            fontSize = 13.5.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        val accountLabel = if (accountSignedIn && accountDisplayName.isNotBlank()) accountDisplayName else "未登录账号"
+                        Text(
+                            text = " · $accountLabel",
+                            color = if (accountSignedIn) TextGray else TextGray.copy(alpha = 0.7f),
+                            fontSize = 11.5.sp,
+                            fontWeight = FontWeight.Normal,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    // 第二行：连接在线状态（色点 + 文字）
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Box(
                             modifier = Modifier
@@ -1855,7 +1981,7 @@ private fun LiquidAccountDock(
                                 .clip(CircleShape)
                                 .background(
                                     when {
-                                        selectedOnline -> Color(0xFF4CAF50)
+                                        selectedOnline -> Color(0xFF34D399)
                                         selectedConnecting -> LinkBlue
                                         else -> Color(0xFFFFA726)
                                     },

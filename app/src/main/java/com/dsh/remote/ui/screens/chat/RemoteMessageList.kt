@@ -7,6 +7,7 @@ import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.horizontalScroll
@@ -39,12 +40,16 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AttachFile
 import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.FolderOpen
+import androidx.compose.material.icons.filled.Forum
 import androidx.compose.material.icons.filled.Hub
 import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.KeyboardArrowUp
+import androidx.compose.material.icons.filled.Monitor
+import androidx.compose.material.icons.filled.VerifiedUser
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -78,6 +83,7 @@ import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontFamily
@@ -181,6 +187,10 @@ internal fun RemoteMessageList(
     isBotLastErrorDismissed: (botId: String, errorText: String) -> Boolean = { _, _ -> false },
     /** 关闭底部 BOT 最近错误卡片。 */
     onDismissBotLastError: (botId: String, errorText: String) -> Unit = { _, _ -> },
+    /** 回复底部「新建分支会话」：从当前会话分叉出一个新会话。 */
+    onForkSession: () -> Unit = {},
+    /** 回复底部按钮的轻提示通道（复制成功等）。 */
+    onAssistantActionNotice: (String) -> Unit = {},
 ) {
     val uiPrefs = DshTheme.prefs
     val textSp = DshTheme.textFontSizeSp
@@ -280,6 +290,8 @@ internal fun RemoteMessageList(
                 onRetryFailedNotice = onRetryFailedNotice,
                 isBotLastErrorDismissed = isBotLastErrorDismissed,
                 onDismissBotLastError = onDismissBotLastError,
+                onForkSession = onForkSession,
+                onAssistantActionNotice = onAssistantActionNotice,
             )
         }
     }
@@ -360,29 +372,63 @@ private fun RemoteMessageListContent(
     isBotLastErrorDismissed: (botId: String, errorText: String) -> Boolean = { _, _ -> false },
     /** 关闭底部 BOT 最近错误卡片。 */
     onDismissBotLastError: (botId: String, errorText: String) -> Unit = { _, _ -> },
+    /** 回复底部「新建分支会话」：从当前会话分叉出一个新会话。 */
+    onForkSession: () -> Unit = {},
+    /** 回复底部按钮的轻提示通道（复制成功等）。 */
+    onAssistantActionNotice: (String) -> Unit = {},
 ) {
     // 倒置列表里索引 0 的消息继续长高会把上方内容顶动。上翻读历史 / 拖动侧栏时，
     // 不 collectAsState 读取每一帧，而是在协程里只保留最新快照；恢复跟随时一次接上。
     val activeSessionId by live.sessionIdFlow.collectAsState()
     var autoFollow by remember(live) { mutableStateOf(true) }
     var items by remember(live, activeSessionId) { mutableStateOf(live.itemsFlow.value) }
+    // 命令式贴底的保护窗口（纳秒绝对时间）：贴底 scrollToItem 期间冻结 snapshotFlow 对
+    // autoFollow 的改写，避免滚动中间帧把「正在贴底」误判成「离开底部」。
+    var programmaticSnapUntilNs by remember(live, activeSessionId) { mutableLongStateOf(0L) }
+    // 「用户自己发送」的版本号：每次乐观 User 气泡出现就 +1，供贴底 effect 无条件命中。
+    var ownSendEpoch by remember(live, activeSessionId) { mutableLongStateOf(0L) }
     val followNow by rememberUpdatedState(autoFollow)
     val sidebarMovingNow by rememberUpdatedState(sidebarMoving)
     LaunchedEffect(live, activeSessionId) {
         live.itemsFlow.collect { raw ->
             val sentOptimistic = raw.lastOrNull()
                 ?.takeIf { it.optimistic && it.kind == ChatTranscript.Kind.User } != null
-            if (sentOptimistic) autoFollow = true
-            if (!sidebarMovingNow && (followNow || sentOptimistic)) items = raw
+            if (sentOptimistic) {
+                autoFollow = true
+                ownSendEpoch++
+            }
+            // 数据更新只受「拖侧栏」门控，绝不能门控在 autoFollow/followNow 上：
+            // 命令式贴底 scrollToItem(0) 会让 snapshotFlow 在滚动中间帧误判「离开底部」，
+            // 把 autoFollow 打回 false；若这里再按 followNow 冻结 items，流式吐字、AI 回复、
+            // 工具事件等所有非乐观新数据都不再写入列表 —— 表现成「发送后会话永久冻结/不刷新」。
+            // 阅读位置的保持交给 LazyColumn 的 scroll anchoring + 贴底 effect，不靠冻结数据。
+            if (shouldApplyItemsUpdate(sidebarMovingNow)) items = raw
         }
     }
-    LaunchedEffect(live, activeSessionId, autoFollow, sidebarMoving) {
-        if (!sidebarMoving && autoFollow) items = live.itemsFlow.value
+    LaunchedEffect(live, activeSessionId, sidebarMoving) {
+        // 侧栏松手后无条件接上最新数据。数据更新已与 autoFollow 解耦，key 里不再保留 autoFollow
+        // （否则它每次抖动都会白跑一次同步，还会误导维护者以为数据刷新依赖跟随状态）。
+        if (shouldApplyItemsUpdate(sidebarMoving)) items = live.itemsFlow.value
     }
     val running by live.runningFlow.collectAsState()
     val turnStartTime by live.turnStartTimeFlow.collectAsState()
     val deliverablesByTurn by live.deliverablesFlow.collectAsState()
     val changesSummaries by live.changesSummaryFlow.collectAsState()
+    // token 按钮：会话累计来自 projections；逐轮数据来自原始事件的 usage 字段。
+    val sessionUsage by live.usageFlow.collectAsState()
+    var turnUsageByNumber by remember(live, activeSessionId) {
+        mutableStateOf<kotlin.collections.Map<Int, AssistantTurnUsage>>(emptyMap())
+    }
+    // durableVersion 是 StateFlow：必须 collectAsState 取「值」作为 effect key。
+    // 直接把 StateFlow 对象当 key 引用恒定，effect 永不随 turn/end 重启 → token 明细只算一次、之后不刷新。
+    val durableVersion by live.transcript.durableVersion.collectAsState()
+    LaunchedEffect(live, activeSessionId, durableVersion) {
+        // durableVersion 是原始事件的版本号：turn/end 落定后才有稳定 usage，用 Default 线程算，不卡 UI。
+        val snapshot = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
+            computeTurnUsage(live.rawEventsSnapshot())
+        }
+        turnUsageByNumber = snapshot
+    }
     var previewPresented by remember(live, activeSessionId) { mutableStateOf<DshDeliverables.PresentedFile?>(null) }
     var previewDiffTarget by remember(live, activeSessionId) { mutableStateOf<Triple<Int, Int, DshDeliverables.ChangedFile>?>(null) }
     val msgScope = rememberCoroutineScope()
@@ -453,6 +499,7 @@ private fun RemoteMessageListContent(
         BotRoomTranscriptView(
             room = activeRoom,
             bots = roomBots,
+            listState = listState,
             helps = roomHelps,
             approvals = roomApprovals,
             questions = roomQuestions,
@@ -586,19 +633,47 @@ private fun RemoteMessageListContent(
     // 倒置语义下的「停在最新内容上」：索引 0 且滚动偏移在容差内。
     // 这里不再有「进会话贴底」标记、也不再补溢出像素 —— reverseLayout 的滚动原点是底边，
     // 新消息插在索引 0、末条流式长高都是从底边向上长，视口本身不动，不需要任何命令式滚动。
+    // programmaticSnapUntilNs：命令式贴底发出的瞬间，滚动中间帧 firstVisibleIndex 还是旧值(>0)，
+    // 若此时让 snapshotFlow 按 atLatest 改写 autoFollow，会被误判成「离开底部」而关闭跟随。
+    // 贴底窗口内冻结这处改写；贴底完成后 atLatest 自然为 true，下一帧照常恢复。
     LaunchedEffect(listState, bottomThresholdPx) {
         snapshotFlow {
             isInvertedListAtLatest(
                 firstVisibleIndex = listState.firstVisibleItemIndex,
                 firstVisibleOffsetPx = listState.firstVisibleItemScrollOffset,
                 thresholdPx = bottomThresholdPx,
-            ) to listState.isScrollInProgress
-        }.collect { (atLatest, scrolling) ->
+            ) to (listState.isScrollInProgress to System.nanoTime())
+        }.collect { (atLatest, scrollingAndNow) ->
+            val (scrolling, now) = scrollingAndNow
+            if (now < programmaticSnapUntilNs) return@collect
             if (scrolling) {
                 autoFollow = atLatest
             } else if (atLatest && !autoFollow) {
                 autoFollow = true
             }
+        }
+    }
+
+    // 「发送后贴底」：倒置列表的滚动原点在底边，但 Compose 的 scroll anchoring 会在头部
+    // 插入新条目时锁住旧锚点的视觉位置 —— 键盘收起、顶部插入运行计时行后，刚发出的消息
+    // 会停在视口下方。旧实现只更新 items/autoFollow，从不发命令式滚动，于是表现为
+    // 「发出去了却不往下滚」。这里在「最新一行换成新条目」时瞬时贴底到索引 0：
+    // - 用户自己发消息：ownSendEpoch 递增 → 无条件贴底（键盘收起可能误关 autoFollow，不看它）；
+    // - 别人发新消息但用户在读历史：autoFollow=false，不贴底，保留阅读位置；
+    // - 流式吐字：行 key 不变、epoch 不变，effect 不重启，倒置布局天然跟随，不抢滚动锁。
+    val snapFirstKey = displayEntries.firstOrNull()?.key
+    var prevSnapFirstKey by remember(live, activeSessionId) { mutableStateOf<String?>(null) }
+    var prevOwnSendEpoch by remember(live, activeSessionId) { mutableLongStateOf(ownSendEpoch) }
+    LaunchedEffect(live, activeSessionId, snapFirstKey, ownSendEpoch) {
+        val changed = latestRowKeyChanged(prevSnapFirstKey, snapFirstKey)
+        val ownSend = ownSendEpoch != prevOwnSendEpoch
+        prevSnapFirstKey = snapFirstKey
+        prevOwnSendEpoch = ownSendEpoch
+        if (shouldSnapToLatest(followNow, sidebarMovingNow, changed || ownSend, ownSend)) {
+            // 贴底前先开保护窗口：scrollToItem 的中间帧 firstVisibleIndex 还是旧值，
+            // snapshotFlow 会据此把 autoFollow 误判为 false。窗口内冻结那处改写。
+            programmaticSnapUntilNs = System.nanoTime() + 200L * 1_000_000L
+            scrollToLatest(listState, animate = false)
         }
     }
 
@@ -927,6 +1002,22 @@ private fun RemoteMessageListContent(
                                 loadReferencedImageBytes = { src -> live.loadReferencedImageBytes(src) },
                             )
                         }
+                        // 每个已完成轮次的最终回答底部三个实体操作：复制 / 新建分支会话 / 本轮 token。
+                        // isFinalAssistantOfTurn 锁定「这一轮最终回答」、!streaming 锁定「这条已生成完毕」，
+                        // 两者叠加即「最终回复」：中间流式片段、进行中的临时回复都不显示按钮。
+                        if (isFinalAssistantOfTurn && !entry.item.streaming) {
+                            val sessionTotals = sessionUsage?.totalTokens ?: 0L
+                            val usage = turnUsageByNumber[turn]?.copy(sessionTokens = sessionTotals)
+                                ?: AssistantTurnUsage(sessionTokens = sessionTotals)
+                            AssistantActionRow(
+                                text = entry.item.text,
+                                usage = usage,
+                                light = light,
+                                onForkSession = onForkSession,
+                                onNotice = onAssistantActionNotice,
+                                modifier = Modifier.padding(top = 2.dp),
+                            )
+                        }
                         Spacer(Modifier.height(10.dp))
                     }
                 }
@@ -1107,6 +1198,43 @@ internal fun isInvertedListAtLatest(
     firstVisibleOffsetPx: Int,
     thresholdPx: Int,
 ): Boolean = firstVisibleIndex <= 0 && firstVisibleOffsetPx <= thresholdPx
+
+/**
+ * itemsFlow 的新快照是否应写入 UI 数据 [items]。
+ *
+ * 只受 [sidebarMoving] 门控：拖侧栏期间冻结数据以保满帧跟手；其余时刻一律应用，
+ * 与 autoFollow/阅读位置彻底解耦。阅读位置由 LazyColumn scroll anchoring 与贴底 effect
+ * 负责，绝不通过「不更新数据」来保持 —— 后者会让 autoFollow 被贴底滚动误判关闭后，
+ * 整个会话的数据流冻结（流式/回复/工具事件全停），表现为「发送不过去、会话不刷新」。
+ */
+internal fun shouldApplyItemsUpdate(sidebarMoving: Boolean): Boolean = !sidebarMoving
+
+/**
+ * 最新行的稳定 key 是否真的换成了新条目。
+ *
+ * 首帧（previous == null）与列表清空（current == null）都不算「新消息」——
+ * 否则进会话 / 切会话时会空滚一次，正好破坏「倒置列表切会话零定位」的设计。
+ */
+internal fun latestRowKeyChanged(previous: String?, current: String?): Boolean =
+    previous != null && current != null && previous != current
+
+/**
+ * 新行到达时是否要命令式贴底（修「在最底部发送后新消息不跟随」）。
+ *
+ * - [ownSend]：新首行是用户自己刚发的乐观气泡。发送瞬间键盘收起会改 bottomPadding，
+ *   可能把 autoFollow 误判成「离开底部」，所以自己的消息必须无条件贴底，不看 autoFollow。
+ * - [autoFollow]：其它新行（助手新回复 / 网关回灌）只在用户没上翻读历史时贴底，
+ *   读历史时保留阅读位置不动。
+ * - [sidebarMoving]：拖侧栏期间冻结一切命令式滚动，保证满帧跟手。
+ * - [latestKeyChanged]：只在新条目插入时贴底；流式吐字时行 key 不变，倒置布局天然跟随，
+ *   没必要每帧抢滚动锁（那正是旧实现去掉命令式滚动的原因，这里不破坏它）。
+ */
+internal fun shouldSnapToLatest(
+    autoFollow: Boolean,
+    sidebarMoving: Boolean,
+    latestKeyChanged: Boolean,
+    ownSend: Boolean = false,
+): Boolean = !sidebarMoving && latestKeyChanged && (ownSend || autoFollow)
 
 /**
  * 倒置列表的「回到底部」：滚回索引 0 即可。
@@ -1982,6 +2110,8 @@ private fun BotEmptyHero(
 private fun BotRoomTranscriptView(
     room: com.dsh.remote.gateway.BotModeModels.BotRoomInfo,
     bots: List<com.dsh.remote.gateway.BotModeModels.BotInfo> = emptyList(),
+    /** 由外层 ChatReplicaScreen 传入，与「回到底部」箭头共享同一实例；群聊滚动必须更新它，箭头点击才能生效。 */
+    listState: LazyListState,
     helps: List<com.dsh.remote.gateway.BotModeModels.BotScreenHelp>,
     approvals: List<com.dsh.remote.gateway.BotModeModels.BotApproval>,
     questions: List<com.dsh.remote.gateway.BotModeModels.BotQuestion>,
@@ -2010,7 +2140,6 @@ private fun BotRoomTranscriptView(
     onOpenDownloaded: (String) -> Unit = {},
     onLinkClick: (String) -> Unit = {},
 ) {
-    val listState = androidx.compose.foundation.lazy.rememberLazyListState()
     var roomArtifactsOpen by remember(room.id) { mutableStateOf(false) }
     // 倒置列表：新消息在索引 0，所以这里按「新 → 旧」喂数据；同时过滤掉网关自动派发的 [vault] 等内部服务消息
     val transcriptDesc = remember(room.transcript) {
@@ -2261,101 +2390,100 @@ private fun BotScreenHelpSessionCard(
     onCancel: (String) -> Unit,
 ) {
     var note by remember(help.id) { mutableStateOf("") }
-    val accent = Color(0xFFF59E0B)
-    val categoryLabel = when (help.category.lowercase()) {
-        "captcha" -> "验证码验证"
-        "login" -> "登录授权"
-        "mfa" -> "二次验证 (MFA)"
-        "payment" -> "支付确认"
-        "confirm" -> "高风险确认"
-        else -> "人工接管"
-    }
+    // 0=待用户决定，1=已接管（等待交还/取消），2=已结束
+    var phase by remember(help.id) { mutableIntStateOf(0) }
+    var finished by remember(help.id) { mutableStateOf<Pair<String, Boolean>?>(null) }
+
+    val cardBg = if (light) Color(0xFFFFFFFF) else Color(0xFF1B1B1E)
+    val borderCol = if (light) Color(0xFFE2E2E6) else Color(0xFF2E2E33)
+    val textCol = if (light) Color(0xFF17171A) else Color(0xFFF5F5F7)
+    val secondaryCol = if (light) Color(0xFF8B8B91) else Color(0xFF98989F)
+    val boardCol = if (light) Color(0xFFF2F2F4) else Color(0xFF29292E)
+    val outlineCol = if (light) Color(0xFFD8D8DE) else Color(0xFF3A3A40)
+    val primaryBg = if (light) Color(0xFF17171A) else Color(0xFFF5F5F7)
+    val primaryText = if (light) Color(0xFFFFFFFF) else Color(0xFF17171A)
+    val successCol = if (light) Color(0xFF1A7F4B) else Color(0xFF4CC38A)
+    val dangerCol = if (light) Color(0xFFB3261E) else Color(0xFFFF8A80)
+
     Surface(
-        shape = RoundedCornerShape(16.dp),
-        color = if (light) Color(0xFFFFFBEB) else accent.copy(alpha = 0.12f),
-        border = BorderStroke(1.dp, accent.copy(alpha = 0.45f)),
+        shape = RoundedCornerShape(14.dp),
+        color = cardBg,
+        border = BorderStroke(1.dp, borderCol),
         modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp),
     ) {
-        Column(modifier = Modifier.padding(14.dp)) {
+        Column(modifier = Modifier.padding(16.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                Surface(
-                    shape = RoundedCornerShape(999.dp),
-                    color = accent.copy(alpha = 0.18f),
-                ) {
-                    Text(
-                        text = categoryLabel,
-                        color = accent,
-                        fontSize = 11.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
-                    )
-                }
+                Icon(
+                    Icons.Filled.Monitor,
+                    contentDescription = null,
+                    tint = textCol,
+                    modifier = Modifier.size(22.dp),
+                )
                 Spacer(Modifier.width(8.dp))
+                Text("请求接管屏幕", color = textCol, fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
                 Text(
-                    text = "${help.botName.ifBlank { "BOT" }} 请求人工介入",
-                    color = TextWhite,
-                    fontSize = 14.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    modifier = Modifier.weight(1f),
-                )
-            }
-            if (help.reason.isNotBlank()) {
-                Spacer(Modifier.height(8.dp))
-                Text(
-                    text = help.reason,
-                    color = TextWhite.copy(alpha = 0.92f),
+                    "${help.botName.ifBlank { "Agent" }} 需要你操作",
+                    color = secondaryCol,
                     fontSize = 13.sp,
-                    lineHeight = 19.sp,
+                    maxLines = 1,
+                    modifier = Modifier.weight(1f).padding(start = 8.dp),
                 )
             }
-            Spacer(Modifier.height(10.dp))
-            OutlinedTextField(
-                value = note,
-                onValueChange = { note = it },
-                singleLine = true,
-                placeholder = { Text("可选：交还时附带说明（如已登录/已完成验证）", color = TextGray, fontSize = 12.sp) },
-                modifier = Modifier.fillMaxWidth(),
-            )
-            Spacer(Modifier.height(10.dp))
-            Row(
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                modifier = Modifier.fillMaxWidth(),
-            ) {
-                Surface(
-                    shape = RoundedCornerShape(10.dp),
-                    color = LinkBlue,
-                    modifier = Modifier
-                        .weight(1f)
-                        .clip(RoundedCornerShape(10.dp))
-                        .clickable { onOpenTakeover() },
-                ) {
-                    Box(contentAlignment = Alignment.Center, modifier = Modifier.padding(vertical = 9.dp)) {
-                        Text("打开虚拟屏接管", color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+            Spacer(Modifier.height(14.dp))
+            // 需求原因：因为什么原因需要接管屏幕
+            Surface(shape = RoundedCornerShape(14.dp), color = boardCol, modifier = Modifier.fillMaxWidth()) {
+                Text(
+                    text = if (help.reason.isNotBlank()) help.reason else "当前屏幕等待人工接管",
+                    color = textCol,
+                    fontSize = 14.sp,
+                    lineHeight = 20.sp,
+                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+                )
+            }
+
+            when (phase) {
+                0 -> {
+                    Spacer(Modifier.height(16.dp))
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        NewCardPrimaryButton("接管", primaryBg, primaryText, borderCol, Modifier.weight(1f)) {
+                            phase = 1
+                            onOpenTakeover()
+                        }
+                        Spacer(Modifier.width(10.dp))
+                        NewCardTextButton("拒绝", secondaryCol) {
+                            finished = "已拒绝" to false
+                            phase = 2
+                            onCancel("")
+                        }
                     }
                 }
-                Surface(
-                    shape = RoundedCornerShape(10.dp),
-                    color = Color(0xFF10B981).copy(alpha = 0.18f),
-                    border = BorderStroke(1.dp, Color(0xFF10B981).copy(alpha = 0.5f)),
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(10.dp))
-                        .clickable { onRelease(note.trim()) },
-                ) {
-                    Box(contentAlignment = Alignment.Center, modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp)) {
-                        Text("已完成交还", color = Color(0xFF10B981), fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                1 -> {
+                    Spacer(Modifier.height(12.dp))
+                    OutlinedTextField(
+                        value = note,
+                        onValueChange = { note = it },
+                        singleLine = true,
+                        placeholder = { Text("可选：交还时附带说明（如已登录/已完成验证）", color = secondaryCol, fontSize = 12.sp) },
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    Spacer(Modifier.height(10.dp))
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        NewCardPrimaryButton("已完成交还", primaryBg, primaryText, borderCol, Modifier.weight(1f)) {
+                            finished = "已交还" to true
+                            phase = 2
+                            onRelease(note.trim())
+                        }
+                        Spacer(Modifier.width(10.dp))
+                        NewCardTextButton("取消", secondaryCol) {
+                            finished = "已取消" to false
+                            phase = 2
+                            onCancel(note.trim())
+                        }
                     }
                 }
-                Surface(
-                    shape = RoundedCornerShape(10.dp),
-                    color = ChipBg,
-                    border = BorderStroke(1.dp, BorderLight.copy(alpha = 0.6f)),
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(10.dp))
-                        .clickable { onCancel(note.trim()) },
-                ) {
-                    Box(contentAlignment = Alignment.Center, modifier = Modifier.padding(horizontal = 10.dp, vertical = 9.dp)) {
-                        Text("取消", color = TextGray, fontSize = 13.sp)
-                    }
+                else -> {
+                    Spacer(Modifier.height(16.dp))
+                    finished?.let { NewCardResult(it.first, it.second, successCol, dangerCol) }
                 }
             }
         }
@@ -2368,60 +2496,158 @@ private fun BotApprovalSessionCard(
     light: Boolean,
     onDecide: (String) -> Unit,
 ) {
+    var decided by remember(approval.id) { mutableStateOf<Pair<String, Boolean>?>(null) }
+
+    // 目标样式：中性黑白灰卡片。命令放灰底等宽块；按钮「本次允许 / 始终允许 / 拒绝」；点选后原地显示结果。
+    val cardBg = if (light) Color(0xFFFFFFFF) else Color(0xFF1B1B1E)
+    val borderCol = if (light) Color(0xFFE2E2E6) else Color(0xFF2E2E33)
+    val textCol = if (light) Color(0xFF17171A) else Color(0xFFF5F5F7)
+    val secondaryCol = if (light) Color(0xFF8B8B91) else Color(0xFF98989F)
+    val boardCol = if (light) Color(0xFFF2F2F4) else Color(0xFF29292E)
+    val outlineCol = if (light) Color(0xFFD8D8DE) else Color(0xFF3A3A40)
+    val hoverCol = if (light) Color(0xFFECECEF) else Color(0xFF2C2C31)
+    val primaryBg = if (light) Color(0xFF17171A) else Color(0xFFF5F5F7)
+    val primaryText = if (light) Color(0xFFFFFFFF) else Color(0xFF17171A)
+    val successCol = if (light) Color(0xFF1A7F4B) else Color(0xFF4CC38A)
+    val dangerCol = if (light) Color(0xFFB3261E) else Color(0xFFFF8A80)
+
     Surface(
-        shape = RoundedCornerShape(16.dp),
-        color = if (light) Color(0xFFEFF6FF) else LinkBlue.copy(alpha = 0.12f),
-        border = BorderStroke(1.dp, LinkBlue.copy(alpha = 0.45f)),
+        shape = RoundedCornerShape(14.dp),
+        color = cardBg,
+        border = BorderStroke(1.dp, borderCol),
         modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp),
     ) {
-        Column(modifier = Modifier.padding(14.dp)) {
-            Text(
-                text = "工具审批 · ${approval.toolName}",
-                color = TextWhite,
-                fontSize = 14.sp,
-                fontWeight = FontWeight.SemiBold,
-            )
-            if (approval.reason.isNotBlank()) {
-                Spacer(Modifier.height(6.dp))
-                Text(approval.reason, color = TextGray, fontSize = 12.5.sp, lineHeight = 18.sp)
+        Column(modifier = Modifier.padding(16.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Icon(
+                    Icons.Filled.VerifiedUser,
+                    contentDescription = null,
+                    tint = textCol,
+                    modifier = Modifier.size(22.dp),
+                )
+                Spacer(Modifier.width(8.dp))
+                Text("请求权限", color = textCol, fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
+                Text(
+                    "Agent 想执行命令",
+                    color = secondaryCol,
+                    fontSize = 13.sp,
+                    maxLines = 1,
+                    modifier = Modifier.weight(1f).padding(start = 8.dp),
+                )
             }
-            Spacer(Modifier.height(10.dp))
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Surface(
-                    shape = RoundedCornerShape(10.dp),
-                    color = LinkBlue,
-                    modifier = Modifier.clip(RoundedCornerShape(10.dp)).clickable { onDecide("once") },
-                ) {
-                    Text("允许一次", color = Color.White, fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp))
-                }
-                if (approval.roomId.isBlank()) {
-                    Surface(
-                        shape = RoundedCornerShape(10.dp),
-                        color = ChipBg,
-                        border = BorderStroke(1.dp, BorderLight.copy(alpha = 0.6f)),
-                        modifier = Modifier.clip(RoundedCornerShape(10.dp)).clickable { onDecide("session") },
-                    ) {
-                        Text("本会话允许", color = TextWhite, fontSize = 12.5.sp, modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp))
+            Spacer(Modifier.height(14.dp))
+            // 命令内容：需要审批的指令权限
+            Surface(shape = RoundedCornerShape(14.dp), color = boardCol, modifier = Modifier.fillMaxWidth()) {
+                Text(
+                    text = approval.toolName.ifBlank { "（未指定命令）" },
+                    color = textCol,
+                    fontSize = 14.sp,
+                    fontFamily = FontFamily.Monospace,
+                    lineHeight = 20.sp,
+                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+                )
+            }
+            if (approval.reason.isNotBlank()) {
+                Spacer(Modifier.height(8.dp))
+                Text(approval.reason, color = secondaryCol, fontSize = 12.5.sp, lineHeight = 18.sp)
+            }
+            Spacer(Modifier.height(16.dp))
+
+            val current = decided
+            if (current == null) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    NewCardPrimaryButton("本次允许", primaryBg, primaryText, borderCol, Modifier.weight(1f)) {
+                        decided = "已允许 · 本次" to true; onDecide("once")
                     }
-                    Surface(
-                        shape = RoundedCornerShape(10.dp),
-                        color = ChipBg,
-                        border = BorderStroke(1.dp, BorderLight.copy(alpha = 0.6f)),
-                        modifier = Modifier.clip(RoundedCornerShape(10.dp)).clickable { onDecide("always") },
-                    ) {
-                        Text("始终允许", color = TextWhite, fontSize = 12.5.sp, modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp))
+                    Spacer(Modifier.width(10.dp))
+                    NewCardOutlineButton("始终允许", outlineCol, textCol, hoverCol, Modifier.weight(1f)) {
+                        decided = "已允许 · 始终" to true; onDecide(if (approval.roomId.isBlank()) "always" else "session")
+                    }
+                    Spacer(Modifier.width(10.dp))
+                    NewCardTextButton("拒绝", secondaryCol) {
+                        decided = "已拒绝" to false; onDecide("deny")
                     }
                 }
-                Surface(
-                    shape = RoundedCornerShape(10.dp),
-                    color = Color(0xFFEF4444).copy(alpha = 0.15f),
-                    border = BorderStroke(1.dp, Color(0xFFEF4444).copy(alpha = 0.5f)),
-                    modifier = Modifier.clip(RoundedCornerShape(10.dp)).clickable { onDecide("deny") },
-                ) {
-                    Text("拒绝", color = Color(0xFFEF4444), fontSize = 12.5.sp, fontWeight = FontWeight.Medium, modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp))
-                }
+            } else {
+                NewCardResult(current.first, current.second, successCol, dangerCol)
             }
         }
+    }
+}
+
+/** 新卡片样式的主按钮：填充色、14dp 圆角、最小高度 40dp。 */
+@Composable
+private fun NewCardPrimaryButton(
+    label: String,
+    bg: Color,
+    fg: Color,
+    borderCol: Color,
+    modifier: Modifier = Modifier,
+    enabled: Boolean = true,
+    onClick: () -> Unit,
+) {
+    Surface(
+        shape = RoundedCornerShape(14.dp),
+        color = bg,
+        border = BorderStroke(1.dp, borderCol),
+        modifier = modifier.height(40.dp)
+            .clip(RoundedCornerShape(14.dp))
+            .then(if (enabled) Modifier.clickable(onClick = onClick) else Modifier)
+            .alpha(if (enabled) 1f else 0.35f),
+    ) {
+        Box(contentAlignment = Alignment.Center) {
+            Text(label, color = fg, fontSize = 14.sp, fontWeight = FontWeight.Medium, maxLines = 1)
+        }
+    }
+}
+
+/** 新卡片样式的描边次按钮。 */
+@Composable
+private fun NewCardOutlineButton(
+    label: String,
+    outlineCol: Color,
+    textCol: Color,
+    hoverCol: Color,
+    modifier: Modifier = Modifier,
+    onClick: () -> Unit,
+) {
+    Surface(
+        shape = RoundedCornerShape(14.dp),
+        color = Color.Transparent,
+        border = BorderStroke(1.dp, outlineCol),
+        modifier = modifier.height(40.dp).clip(RoundedCornerShape(14.dp)).clickable(onClick = onClick),
+    ) {
+        Box(contentAlignment = Alignment.Center) {
+            Text(label, color = textCol, fontSize = 14.sp, fontWeight = FontWeight.Medium, maxLines = 1)
+        }
+    }
+}
+
+/** 新卡片样式的纯文字按钮（拒绝 / 跳过）。 */
+@Composable
+private fun NewCardTextButton(label: String, color: Color, onClick: () -> Unit) {
+    Box(
+        contentAlignment = Alignment.Center,
+        modifier = Modifier.height(40.dp).clip(RoundedCornerShape(10.dp))
+            .clickable(onClick = onClick)
+            .padding(horizontal = 8.dp),
+    ) {
+        Text(label, color = color, fontSize = 14.sp, fontWeight = FontWeight.Medium, maxLines = 1)
+    }
+}
+
+/** 新卡片样式的操作结果行：成功绿勾 / 失败红叉 + 文案。 */
+@Composable
+private fun NewCardResult(text: String, ok: Boolean, successCol: Color, dangerCol: Color) {
+    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.height(40.dp)) {
+        Icon(
+            if (ok) Icons.Filled.CheckCircle else Icons.Filled.Close,
+            contentDescription = null,
+            tint = if (ok) successCol else dangerCol,
+            modifier = Modifier.size(18.dp),
+        )
+        Spacer(Modifier.width(8.dp))
+        Text(text, color = if (ok) successCol else dangerCol, fontSize = 14.sp, fontWeight = FontWeight.Medium)
     }
 }
 
@@ -2431,91 +2657,186 @@ private fun BotQuestionSessionCard(
     light: Boolean,
     onSubmit: (kotlinx.serialization.json.JsonObject) -> Unit,
 ) {
+    val items = question.questions
+    var index by remember(question.id) { mutableIntStateOf(0) }
+    var submitted by remember(question.id) { mutableStateOf(false) }
+    var cancelled by remember(question.id) { mutableStateOf(false) }
     val selected = remember(question.id) { mutableStateMapOf<String, List<String>>() }
     val customInputs = remember(question.id) { mutableStateMapOf<String, String>() }
+
+    val cardBg = if (light) Color(0xFFFFFFFF) else Color(0xFF1B1B1E)
+    val borderCol = if (light) Color(0xFFE2E2E6) else Color(0xFF2E2E33)
+    val textCol = if (light) Color(0xFF17171A) else Color(0xFFF5F5F7)
+    val secondaryCol = if (light) Color(0xFF8B8B91) else Color(0xFF98989F)
+    val boardCol = if (light) Color(0xFFF2F2F4) else Color(0xFF29292E)
+    val outlineCol = if (light) Color(0xFFD8D8DE) else Color(0xFF3A3A40)
+    val primaryBg = if (light) Color(0xFF17171A) else Color(0xFFF5F5F7)
+    val primaryText = if (light) Color(0xFFFFFFFF) else Color(0xFF17171A)
+    val successCol = if (light) Color(0xFF1A7F4B) else Color(0xFF4CC38A)
+    val dangerCol = if (light) Color(0xFFB3261E) else Color(0xFFFF8A80)
+
+    val isLast = index >= items.lastIndex
+    val current = items.getOrNull(index)
+
     Surface(
-        shape = RoundedCornerShape(16.dp),
-        color = if (light) Color(0xFFF5F3FF) else Color(0xFF8B5CF6).copy(alpha = 0.12f),
-        border = BorderStroke(1.dp, Color(0xFF8B5CF6).copy(alpha = 0.45f)),
+        shape = RoundedCornerShape(14.dp),
+        color = cardBg,
+        border = BorderStroke(1.dp, borderCol),
         modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp),
     ) {
-        Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            Text(
-                text = "${question.botName.ifBlank { "BOT" }} 需要你确认",
-                color = TextWhite,
-                fontSize = 14.sp,
-                fontWeight = FontWeight.SemiBold,
-            )
-            question.questions.forEach { item ->
-                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    if (item.header.isNotBlank()) {
-                        Text(item.header, color = LinkBlue, fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold)
+        Column(modifier = Modifier.padding(16.dp)) {
+            Row(verticalAlignment = Alignment.Top) {
+                Icon(
+                    Icons.Filled.Forum,
+                    contentDescription = null,
+                    tint = textCol,
+                    modifier = Modifier.size(22.dp),
+                )
+                Spacer(Modifier.width(8.dp))
+                Text("提问", color = textCol, fontSize = 16.sp, fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier.weight(1f))
+                Text(
+                    if (items.isNotEmpty()) "${index + 1} / ${items.size}" else "0 / 0",
+                    color = secondaryCol,
+                    fontSize = 13.sp,
+                    modifier = Modifier.padding(start = 8.dp, top = 3.dp),
+                )
+            }
+
+            if (cancelled) {
+                Spacer(Modifier.height(16.dp))
+                NewCardResult("已取消", false, successCol, dangerCol)
+            } else if (submitted) {
+                Spacer(Modifier.height(16.dp))
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Icon(Icons.Filled.CheckCircle, contentDescription = null, tint = successCol, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(8.dp))
+                    Text("已提交", color = successCol, fontSize = 14.sp, fontWeight = FontWeight.Medium)
+                }
+                Spacer(Modifier.height(10.dp))
+                items.forEachIndexed { i, item ->
+                    val answer = buildList {
+                        selected[item.id].orEmpty().forEach { add(it) }
+                        customInputs[item.id]?.trim()?.takeIf { it.isNotBlank() }?.let { add(it) }
+                    }.joinToString("、")
+                    Surface(shape = RoundedCornerShape(14.dp), color = boardCol, modifier = Modifier.fillMaxWidth()) {
+                        Column(modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp)) {
+                            Text("${i + 1}. ${item.question}", color = secondaryCol, fontSize = 13.sp, lineHeight = 18.sp)
+                            Text(
+                                answer.ifBlank { "已跳过" },
+                                color = if (answer.isBlank()) secondaryCol else textCol,
+                                fontSize = 14.sp, fontWeight = if (answer.isBlank()) FontWeight.Normal else FontWeight.Medium,
+                                lineHeight = 20.sp,
+                            )
+                        }
                     }
-                    Text(
-                        text = if (item.multiSelect) "${item.question}（可多选）" else item.question,
-                        color = TextWhite,
-                        fontSize = 13.sp,
-                        lineHeight = 18.sp,
-                    )
-                    if (item.options.isNotEmpty()) {
-                        val curSel = selected[item.id].orEmpty()
-                        item.options.forEach { opt ->
-                            val isSel = opt.label in curSel
-                            Surface(
-                                shape = RoundedCornerShape(10.dp),
-                                color = if (isSel) LinkBlue.copy(alpha = 0.18f) else ChipBg,
-                                border = BorderStroke(1.dp, if (isSel) LinkBlue else BorderLight.copy(alpha = 0.5f)),
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .clip(RoundedCornerShape(10.dp))
-                                    .clickable {
-                                        selected[item.id] = if (item.multiSelect) {
-                                            if (isSel) curSel - opt.label else curSel + opt.label
-                                        } else {
-                                            listOf(opt.label)
-                                        }
-                                    },
+                    if (i < items.lastIndex) Spacer(Modifier.height(10.dp))
+                }
+            } else if (current != null) {
+                Spacer(Modifier.height(14.dp))
+                if (current.header.isNotBlank()) {
+                    Text(current.header, color = textCol, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                    Spacer(Modifier.height(6.dp))
+                }
+                Text(
+                    if (current.multiSelect) "${current.question}（可多选）" else current.question,
+                    color = textCol,
+                    fontSize = 15.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    lineHeight = 21.sp,
+                )
+                if (current.detail.isNotBlank()) {
+                    Spacer(Modifier.height(4.dp))
+                    Text(current.detail, color = secondaryCol, fontSize = 12.5.sp, lineHeight = 18.sp)
+                }
+
+                val curSel = selected[current.id].orEmpty()
+                if (current.options.isNotEmpty()) {
+                    Spacer(Modifier.height(12.dp))
+                    current.options.forEach { opt ->
+                        val isSel = opt.label in curSel
+                        Surface(
+                            shape = RoundedCornerShape(14.dp),
+                            color = if (isSel) boardCol else Color.Transparent,
+                            border = BorderStroke(1.dp, if (isSel) textCol else outlineCol),
+                            modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(14.dp))
+                                .clickable {
+                                    selected[current.id] = if (current.multiSelect) {
+                                        if (isSel) curSel - opt.label else curSel + opt.label
+                                    } else {
+                                        listOf(opt.label)
+                                    }
+                                },
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
                             ) {
-                                Column(modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp)) {
-                                    Text(opt.label, color = if (isSel) LinkBlue else TextWhite, fontSize = 12.5.sp, fontWeight = FontWeight.Medium)
+                                // 单选圆点 / 多选方框
+                                Box(
+                                    modifier = Modifier.size(16.dp)
+                                        .border(1.5.dp, if (isSel) textCol else secondaryCol,
+                                            if (current.multiSelect) RoundedCornerShape(3.dp) else CircleShape)
+                                        .background(if (isSel) textCol else Color.Transparent,
+                                            if (current.multiSelect) RoundedCornerShape(3.dp) else CircleShape),
+                                )
+                                Spacer(Modifier.width(10.dp))
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(opt.label, color = textCol,
+                                        fontSize = 14.sp, fontWeight = if (isSel) FontWeight.SemiBold else FontWeight.Normal,
+                                        lineHeight = 19.sp)
                                     if (opt.description.isNotBlank()) {
-                                        Text(opt.description, color = TextGray, fontSize = 11.sp)
+                                        Text(opt.description, color = secondaryCol, fontSize = 12.sp, lineHeight = 17.sp)
                                     }
                                 }
                             }
                         }
+                        Spacer(Modifier.height(10.dp))
                     }
-                    OutlinedTextField(
-                        value = customInputs[item.id].orEmpty(),
-                        onValueChange = { customInputs[item.id] = it },
-                        singleLine = true,
-                        placeholder = {
-                            Text(
-                                if (item.options.isEmpty()) "输入你的回答…" else "补充自定义说明（可选）…",
-                                color = TextGray,
-                                fontSize = 12.sp,
-                            )
-                        },
-                        modifier = Modifier.fillMaxWidth(),
-                    )
                 }
-            }
-            Surface(
-                shape = RoundedCornerShape(10.dp),
-                color = LinkBlue,
-                modifier = Modifier
-                    .align(Alignment.End)
-                    .clip(RoundedCornerShape(10.dp))
-                    .clickable {
-                        val payload = com.dsh.remote.gateway.BotModeModelSync.buildQuestionAnswersPayload(
-                            items = question.questions,
-                            selectedByItemId = selected,
-                            customByItemId = customInputs,
+
+                OutlinedTextField(
+                    value = customInputs[current.id].orEmpty(),
+                    onValueChange = { customInputs[current.id] = it },
+                    singleLine = true,
+                    placeholder = {
+                        Text(
+                            if (current.options.isEmpty()) "输入你的回答…" else "手动输入…",
+                            color = secondaryCol,
+                            fontSize = 14.sp,
                         )
-                        onSubmit(payload)
                     },
-            ) {
-                Text("提交回答", color = Color.White, fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp))
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                Spacer(Modifier.height(16.dp))
+
+                val canAdvance = curSel.isNotEmpty() || !customInputs[current.id].orEmpty().trim().isBlank()
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    NewCardPrimaryButton(
+                        if (isLast) "提交" else "下一个",
+                        primaryBg, primaryText, borderCol, Modifier.weight(1f),
+                        enabled = canAdvance,
+                    ) {
+                        if (isLast) {
+                            onSubmit(
+                                com.dsh.remote.gateway.BotModeModelSync.buildQuestionAnswersPayload(
+                                    items, selected, customInputs,
+                                )
+                            )
+                            submitted = true
+                        } else {
+                            index += 1
+                        }
+                    }
+                    Spacer(Modifier.width(10.dp))
+                    NewCardTextButton(if (isLast) "取消" else "跳过", secondaryCol) {
+                        if (isLast) {
+                            cancelled = true
+                        } else {
+                            index += 1
+                        }
+                    }
+                }
             }
         }
     }
@@ -2636,4 +2957,47 @@ private fun SessionArtifactsTail(
         }
         Spacer(Modifier.height(8.dp))
     }
+}
+
+/**
+ * 从原始事件里按 turn 汇总 token 用量。
+ *
+ * `assistant/message` 事件的 `usage` 对象带 inputTokens / outputTokens / cacheReadTokens /
+ * thinkingTokens，是 DSH 投影里唯一能拿到「逐轮」口径的数据；没有 usage 的旧网关事件返回空表，
+ * token 按钮据此回退到会话累计并明确标注。纯函数，便于单测。
+ */
+internal fun computeTurnUsage(
+    events: List<ChatTranscript.Event>,
+): Map<Int, AssistantTurnUsage> {
+    val out = LinkedHashMap<Int, AssistantTurnUsage>()
+    for (e in events) {
+        if (e.type != "assistant/message") continue
+        val usage = (e.data["usage"] as? kotlinx.serialization.json.JsonObject)
+            ?: ((e.data["message"] as? kotlinx.serialization.json.JsonObject)?.get("usage") as? kotlinx.serialization.json.JsonObject)
+            ?: continue
+        fun num(vararg keys: String): Long {
+            for (k in keys) {
+                val p = usage[k] as? kotlinx.serialization.json.JsonPrimitive ?: continue
+                val parsed = p.content.toLongOrNull()
+                if (parsed != null) return parsed
+            }
+            return 0L
+        }
+        val input = num("inputTokens", "input", "promptTokens")
+        val output = num("outputTokens", "output", "completionTokens")
+        val think = num("thinkTokens", "thinkingTokens", "reasoningTokens", "thinking")
+        val cacheRead = num("cacheReadTokens", "cachedInputTokens", "cacheRead")
+        val turn = (e.data["turn"] as? kotlinx.serialization.json.JsonPrimitive)?.content?.toIntOrNull() ?: continue
+        if (input <= 0L && output <= 0L && think <= 0L && cacheRead <= 0L) continue
+        val prev = out[turn] ?: AssistantTurnUsage()
+        val total = input + output + think + cacheRead
+        out[turn] = prev.copy(
+            inputTokens = prev.inputTokens + input,
+            outputTokens = prev.outputTokens + output,
+            thinkTokens = prev.thinkTokens + think,
+            cacheReadTokens = prev.cacheReadTokens + cacheRead,
+            turnTokens = prev.turnTokens + total,
+        )
+    }
+    return out
 }

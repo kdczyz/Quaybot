@@ -1,0 +1,111 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>思考动效个性化 - 密度与粒子大小预览</title>
+<style>
+  * { box-sizing: border-box; }
+  html, body { margin:0; padding:0; background:#0d0d12; color:#d7d9df;
+    font-family:-apple-system,BlinkMacSystemFont,"Inter","PingFang SC",sans-serif; }
+  .wrap { max-width:760px; margin:0 auto; padding:36px 24px 100px; }
+  h1 { font-size:20px; margin:0 0 6px; color:#fff; }
+  .lead { font-size:12.5px; color:#7d8493; line-height:1.7; margin-bottom:26px; }
+  .card { background:#15151c; border:1px solid #2a2a35; border-radius:18px; padding:18px; margin-bottom:18px; }
+  .card h2 { font-size:14px; margin:0 0 4px; color:#fff; }
+  .card .sub { font-size:11.5px; color:#8c93a1; margin-bottom:14px; }
+  .grid { display:flex; flex-wrap:wrap; gap:10px; }
+  .cell { width:104px; border-radius:12px; border:0.5px solid #2a2a35; background:#1b1b24;
+    padding:10px 4px; display:flex; flex-direction:column; align-items:center; gap:6px; }
+  .cell.sel { border:1.5px solid var(--c); background:color-mix(in srgb, var(--c) 12%, #1b1b24); }
+  .cell canvas { width:38px; height:38px; display:block; }
+  .cell span { font-size:10.5px; color:#8c93a1; white-space:nowrap; }
+  .cell.sel span { color:var(--c); font-weight:600; }
+  .row { display:flex; align-items:center; gap:14px; margin:14px 0 4px; }
+  .row label { width:82px; font-size:13.5px; color:#fff; }
+  .row .val { width:52px; text-align:right; font-size:13.5px; color:#4d9bff; font-weight:600; }
+  input[type=range] { flex:1; accent-color:#4d9bff; }
+  .hint2 { font-size:11px; color:#6b7280; margin-top:6px; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>思考动效个性化</h1>
+  <div class="lead">10 种效果实时预览 · 速度 1 · 点击格子切换选中效果。调节下方「密度」与「粒子大小」，所有格子即时反映设置。</div>
+
+  <div class="card">
+    <h2>思考动效</h2>
+    <div class="sub">选中即在对话的思考标签生效</div>
+    <div class="grid" id="grid"></div>
+  </div>
+
+  <div class="card">
+    <h2>点阵参数</h2>
+    <div class="sub">7×7 为默认；密度可设 5/7/9/11/13，粒子大小 0.6×–1.6×</div>
+    <div class="row">
+      <label>粒子密度</label>
+      <input type="range" id="density" min="0" max="4" step="1" value="1">
+      <span class="val" id="densityVal">7×7</span>
+    </div>
+    <div class="row">
+      <label>粒子大小</label>
+      <input type="range" id="psize" min="0.6" max="1.6" step="0.1" value="1.0">
+      <span class="val" id="psizeVal">1.0×</span>
+    </div>
+    <div class="hint2">移动端为原生 Slider；此处用滑杆演示同一组参数的效果。</div>
+  </div>
+</div>
+
+<script>
+const PRESETS = [
+ {id:'01',title:'神经网络脉冲',color:'#ff5a52',bg:'rgba(255,90,82,0.14)',mode:(x,y,t,n)=>{const cx=(n-1)/2,cy=(n-1)/2,d=Math.hypot(x-cx,y-cy);return clamp(Math.sin(d*1.15-t*4.2)*.55+Math.sin(x*2.3+t*3.1)*Math.cos(y*2.1-t*2.7)*.45+.35)}},
+ {id:'02',title:'环形旋转扫描',color:'#38bdf8',bg:'rgba(56,189,248,0.14)',mode:(x,y,t,n)=>{const cx=(n-1)/2,cy=(n-1)/2,dx=x-cx,dy=y-cy,r=Math.hypot(dx,dy),tr=(n-1)*.37;if(Math.abs(r-tr)>.78)return 0;let a=Math.atan2(dy,dx),h=(t*3.6)%(2*Math.PI)-Math.PI,dif=h-a;while(dif<0)dif+=2*Math.PI;while(dif>2*Math.PI)dif-=2*Math.PI;const s=Math.PI*1.35;return dif<s?Math.pow(1-dif/s,1.8):0}},
+ {id:'03',title:'中心核心呼吸',color:'#f59e0b',bg:'rgba(245,158,11,0.13)',mode:(x,y,t,n)=>{const cx=(n-1)/2,cy=(n-1)/2,d=Math.max(Math.abs(x-cx),Math.abs(y-cy)),p=(Math.sin(t*3.5)+1)/2,mr=(n-1)*.44,r=.6+p*mr,v=1-Math.abs(d-r)*.9,core=d<=1.05?.5+.5*p:0;return clamp(Math.max(v*.85,core))}},
+ {id:'04',title:'矩阵数字雨',color:'#c084fc',bg:'rgba(192,132,252,0.14)',mode:(x,y,t,n)=>{const sp=2.8+(x%3)*.9,off=(x*1.7)%n,h=(t*sp+off)%(n+3),d=h-y;if(d<0||d>3.2)return 0;return Math.pow(1-d/3.2,1.5)}},
+ {id:'05',title:'边缘折线游走',color:'#60a5fa',bg:'rgba(96,165,250,0.13)',mode:(x,y,t,n)=>{const m=n-1;let idx=-1;if(y===0)idx=x;else if(x===m)idx=m+y;else if(y===m)idx=m*2+(m-x);else if(x===0)idx=m*3+(m-y);if(idx===-1)return 0;const per=m*4;let h=(t*14)%per,d=h-idx;if(d<0)d+=per;const tl=Math.max(6,Math.round(per*.33));return d<tl?Math.pow(1-d/tl,1.6):0}},
+ {id:'06',title:'音频声波均衡器',color:'#fbbf24',bg:'rgba(251,191,36,0.13)',mode:(x,y,t,n)=>{const cy=(n-1)/2,amp=(Math.sin(t*4.5+x*.95)*.5+.5)*(cy*.95)+.45,d=Math.abs(y-cy);if(d>amp)return 0;return .4+.6*(1-d/(amp+.01))}},
+ {id:'07',title:'雷达扇形扫描',color:'#a855f7',bg:'rgba(168,85,247,0.14)',mode:(x,y,t,n)=>{const cx=(n-1)/2,cy=(n-1)/2,a=Math.atan2(y-cy,x-cx),s=(t*3)%(2*Math.PI)-Math.PI;let d=s-a;while(d<0)d+=2*Math.PI;while(d>2*Math.PI)d-=2*Math.PI;const sec=Math.PI*.85;return d<sec?Math.pow(1-d/sec,2):0}},
+ {id:'08',title:'粒子游走集群',color:'#f472b6',bg:'rgba(244,114,182,0.13)',mode:(x,y,t,n)=>{const cx=(n-1)/2,cy=(n-1)/2,sp=cx*.82;const a=[cx+Math.cos(t*2.1)*sp,cy+Math.sin(t*2.7)*sp],b=[cx+Math.sin(t*1.9+2)*(sp*.9),cy+Math.cos(t*2.3+1)*(sp*.9)],c=[cx+Math.cos(t*3.1+4)*(sp*.68),cy+Math.sin(t*2+3)*(sp*.68)];const d=Math.min(Math.hypot(x-a[0],y-a[1]),Math.hypot(x-b[0],y-b[1]),Math.hypot(x-c[0],y-c[1]));return Math.max(0,1-d/1.85)}},
+ {id:'09',title:'立体点阵光球',color:'#22d3ee',bg:'rgba(34,211,238,0.12)',mode:(x,y,t,n)=>{const cx=(n-1)/2,cy=(n-1)/2,r=(n-1)/2+.35,nx=(x-cx)/r,ny=(y-cy)/r,r2=nx*nx+ny*ny;if(r2>1)return 0;const nz=Math.sqrt(1-r2),lx=Math.cos(t*2.2)*.72,ly=Math.sin(t*1.6)*.55,lz=.65,ll=Math.hypot(lx,ly,lz),df=Math.max(0,(nx*lx+ny*ly+nz*lz)/ll),sp=Math.pow(df,4)*.65,lon=Math.atan2(nx,nz)+t*2.6,band=Math.pow((Math.sin(lon*2)+1)*.5,3)*.45*nz;return Math.max(.08,Math.min(1,df*.7+sp+band))}},
+ {id:'10',title:'3D粒子旋转球',color:'#34d399',bg:'rgba(52,211,153,0.12)',sphere:true},
+];
+function clamp(v){return Math.max(0,Math.min(1,v))}
+function fib(count){const pts=[],ga=Math.PI*(3-Math.sqrt(5));for(let i=0;i<count;i++){const y=1-(i/Math.max(1,count-1))*2,r=Math.sqrt(Math.max(0,1-y*y)),th=ga*i;pts.push([Math.cos(th)*r,y,Math.sin(th)*r])}return pts}
+let selected=0, grid=7, scale=1.0, canvases=[];
+
+const gridEl=document.getElementById('grid');
+PRESETS.forEach((p,i)=>{
+  const cell=document.createElement('div'); cell.className='cell'+(i===0?' sel':''); cell.style.setProperty('--c',p.color);
+  const cv=document.createElement('canvas'); cell.appendChild(cv);
+  const sp=document.createElement('span'); sp.textContent=p.id+' · '+p.title; cell.appendChild(sp);
+  cell.onclick=()=>{selected=i;document.querySelectorAll('.cell').forEach(c=>c.classList.remove('sel'));cell.classList.add('sel')};
+  gridEl.appendChild(cell); canvases.push(cv);
+});
+function frame(cv,p,t){
+  const dpr=window.devicePixelRatio||1,S=38; if(cv.width!==S*dpr){cv.width=S*dpr;cv.height=S*dpr}
+  const ctx=cv.getContext('2d'); ctx.setTransform(dpr,0,0,dpr,0,0); ctx.clearRect(0,0,S,S);
+  if(p.sphere){
+    const pts=fib(grid*grid),cx=S/2,cy=S/2,R=S*.41,ry=t*1.45,rx=Math.sin(t*.85)*.45+.35;
+    const cyR=Math.cos(ry),sy=Math.sin(ry),cxR=Math.cos(rx),sx=Math.sin(rx);
+    const proj=pts.map(q=>{const x1=q[0]*cyR-q[2]*sy,z1=q[0]*sy+q[2]*cyR,y2=q[1]*cxR-z1*sx,z2=q[1]*sx+z1*cxR,dep=(z2+1)*.5,pe=1.55/(2.15-z2*.55);return{px:cx+x1*R*pe,py:cy+y2*R*pe,z:z2,dep}}).sort((a,b)=>a.z-b.z);
+    const bs=Math.max(1.4,Math.min(2.8,S/(grid*2.3)))*scale;
+    for(const pt of proj){const side=bs+pt.dep*bs*.5;ctx.globalAlpha=.14+Math.pow(pt.dep,1.5)*.86;ctx.fillStyle=pt.dep>.84?'#fff':p.color;ctx.fillRect(pt.px-side/2,pt.py-side/2,side,side)}
+    ctx.globalAlpha=1; return;
+  }
+  const pad=3,step=(S-pad*2)/(grid-1),bs=Math.max(1.6,Math.min(4.4,step*.62))*scale;
+  for(let gy=0;gy<grid;gy++)for(let gx=0;gx<grid;gx++){
+    const px=pad+gx*step,py=pad+gy*step,v=p.mode(gx,gy,t,grid);
+    ctx.globalAlpha=1;ctx.fillStyle=p.bg;ctx.fillRect(px-bs/2,py-bs/2,bs,bs);
+    if(v>.05){const side=bs+v*bs*.32;ctx.globalAlpha=v;ctx.fillStyle=v>.82?'#fff':p.color;ctx.fillRect(px-side/2,py-side/2,side,side)}
+  }
+  ctx.globalAlpha=1;
+}
+function loop(now){const t=now/1000;canvases.forEach((cv,i)=>frame(cv,PRESETS[i],t));requestAnimationFrame(loop)}
+requestAnimationFrame(loop);
+const dens=document.getElementById('density'),psz=document.getElementById('psize');
+const DN=[5,7,9,11,13];
+dens.oninput=()=>{grid=DN[+dens.value];document.getElementById('densityVal').textContent=grid+'×'+grid};
+psz.oninput=()=>{scale=+psz.value;document.getElementById('psizeVal').textContent=scale.toFixed(1)+'×'};
+</script>
+</body>
+</html>

@@ -1,0 +1,131 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>折叠标签胶囊样式 - 效果预览</title>
+<style>
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0; padding: 0; min-height: 100%;
+    background: #101014;
+    font-family: -apple-system, BlinkMacSystemFont, "Inter", "PingFang SC", sans-serif;
+    color: #d7d9df;
+  }
+  .stage {
+    max-width: 632px; margin: 0 auto; padding: 48px 24px 120px;
+  }
+  .hint { font-size: 13px; color: #6b7280; margin-bottom: 28px; line-height: 1.6; }
+  .hint b { color: #ff6b64; font-weight: 600; }
+
+  /* ---- 新：无背板悬浮 header ---- */
+  .pill {
+    display: inline-flex; align-items: center; gap: 10px;
+    padding: 5px 2px;
+    background: transparent;
+    border: none;
+    min-width: 300px;
+  }
+  #agentMatrix { width: 22px; height: 22px; display: block; flex: none; }
+  .pill-text {
+    font-size: 13.5px; font-weight: 500; color: #9aa0ae;
+    flex: 1; white-space: nowrap;
+  }
+  .count { font-size: 11px; color: rgba(142,149,165,0.8); white-space: nowrap; }
+  .chev { width: 14px; height: 14px; fill: none; stroke: rgba(142,149,165,0.9); stroke-width: 2; flex: none; transition: transform .22s; }
+  .pill.expanded .chev { transform: rotate(180deg); }
+
+  /* ---- 展开内容（保持原样） ---- */
+  .expanded-body { margin-top: 10px; padding-left: 2px; }
+  .step {
+    display: flex; align-items: flex-start; gap: 10px;
+    padding: 7px 2px; font-size: 13px; color: #9aa0ae; line-height: 1.45;
+    position: relative;
+  }
+  .step .glyph { width: 16px; height: 16px; flex: none; color: #8e95a5; }
+  .step .txt { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .connector {
+    position: absolute; left: 7px; top: 24px; bottom: -7px;
+    width: 1px; background: #282c3a;
+  }
+  .step:last-child .connector { display: none; }
+  .arrow-toggle {
+    margin-top: 22px; font-size: 12px; color: #6b7280;
+    cursor: pointer; user-select: none;
+  }
+  .arrow-toggle:hover { color: #aab0bd; }
+</style>
+</head>
+<body>
+<div class="stage">
+  <div class="hint">折叠标签已移除背板，<b>字体与点阵动画悬浮展示</b>；点阵粒子改为<b>更大的小正方形</b>。点击可切换折叠／展开，展开的内容完全保持原样。</div>
+
+  <div class="pill" id="pill" onclick="document.getElementById('pill').classList.toggle('expanded'); document.getElementById('body').style.display = document.getElementById('pill').classList.contains('expanded') ? 'block' : 'none';">
+    <canvas id="agentMatrix" width="44" height="44"></canvas>
+    <span class="pill-text">正在分析请求</span>
+    <span class="count">4步</span>
+    <svg class="chev" viewBox="0 0 24 24"><path d="M6 9l6 6 6-6"/></svg>
+  </div>
+
+  <div class="expanded-body" id="body" style="display:none">
+    <div class="step">
+      <span class="connector"></span>
+      <svg class="glyph" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2.5 V11"/><path d="M9 8 L12 11 L15 8"/><path d="M4 13.5 L12 17.3 L20 13.5"/><path d="M4 17.5 L12 21.3 L20 17.5"/></svg>
+      <span class="txt">上下文注入 runtime-context · The following i…</span>
+    </div>
+    <div class="step">
+      <span class="connector"></span>
+      <svg class="glyph" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2.5 V11"/><path d="M9 8 L12 11 L15 8"/><path d="M4 13.5 L12 17.3 L20 13.5"/><path d="M4 17.5 L12 21.3 L20 17.5"/></svg>
+      <span class="txt">上下文注入 skill-catalog · A skill is a reusable …</span>
+    </div>
+    <div class="step">
+      <span class="connector"></span>
+      <svg class="glyph" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2.5 V11"/><path d="M9 8 L12 11 L15 8"/><path d="M4 13.5 L12 17.3 L20 13.5"/><path d="M4 17.5 L12 21.3 L20 17.5"/></svg>
+      <span class="txt">上下文注入 time-context · Time sampled while…</span>
+    </div>
+    <div class="step">
+      <svg class="glyph" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M9.5 2A2.5 2.5 0 0 1 12 4.5v15a2.5 2.5 0 0 1-4.96.44 2.5 2.5 0 0 1-2.96-3.08 3 3 0 0 1-.34-5.58 2.5 2.5 0 0 1 1.32-4.24 2.5 2.5 0 0 1 4.44-2.54Z"/><path d="M14.5 2A2.5 2.5 0 0 0 12 4.5v15a2.5 2.5 0 0 0 4.96.44 2.5 2.5 0 0 0 2.96-3.08 3 3 0 0 0 .34-5.58 2.5 2.5 0 0 0-1.32-4.24 2.5 2.5 0 0 0-4.44-2.54Z"/></svg>
+      <span class="txt">思考推理</span>
+    </div>
+  </div>
+</div>
+
+<script>
+(() => {
+  const canvas = document.getElementById('agentMatrix');
+  const dpr = window.devicePixelRatio || 1;
+  const size = 22;
+  canvas.width = size * dpr; canvas.height = size * dpr;
+  const ctx = canvas.getContext('2d'); ctx.scale(dpr, dpr);
+  const gridSize = 7, speed = 1.1, color = '#ff5a52', bgDot = 'rgba(255,90,82,0.14)';
+  const mode = (x,y,t,n) => {
+    const cx=(n-1)/2, cy=(n-1)/2, dist=Math.hypot(x-cx,y-cy);
+    const wave=Math.sin(dist*1.15 - t*4.2);
+    const noise=Math.sin(x*2.3 + t*3.1)*Math.cos(y*2.1 - t*2.7);
+    return Math.max(0, wave*0.55 + noise*0.45 + 0.35);
+  };
+  const padding=3, step=(size-padding*2)/(gridSize-1), baseSide=3.4;
+  function render(now){
+    const t=(now/1000)*speed;
+    ctx.clearRect(0,0,size,size);
+    for(let y=0;y<gridSize;y++)for(let x=0;x<gridSize;x++){
+      const px=padding+x*step, py=padding+y*step;
+      const intensity=Math.max(0,Math.min(1,mode(x,y,t,gridSize)));
+      // 底点：淡红小方块
+      ctx.fillStyle='rgba(255,90,82,0.18)';
+      ctx.fillRect(px-baseSide/2, py-baseSide/2, baseSide, baseSide);
+      if(intensity>0.05){
+        const side=baseSide+intensity*1.1;
+        ctx.save(); ctx.globalAlpha=intensity;
+        ctx.fillStyle=intensity>0.82?'#ffffff':color;
+        ctx.shadowColor=color; ctx.shadowBlur=4.5*intensity;
+        ctx.fillRect(px-side/2, py-side/2, side, side); ctx.restore();
+      }
+    }
+    requestAnimationFrame(render);
+  }
+  requestAnimationFrame(render);
+})();
+</script>
+</body>
+</html>

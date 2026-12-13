@@ -76,6 +76,11 @@ data class GatewayEntry(
     /** 已兑换成功的 dsh-auth-* 会话 Cookie 序列化快照（30 天有效期，随加密注册表持久化） */
     val authCookieJson: String = "",
     /**
+     * QuayRemote 账号免密登录关联的设备 hostId（非敏感）。非空时，连接/重连前用账号会话
+     * 现场换取一次性免密票据（auth=account），避免一次性 ticket 过期导致重连失败。
+     */
+    val accountHostId: String = "",
+    /**
      * 允许不校验证书的 TLS（自签 / 内网 CA）。默认关闭，只对用户在连接里显式勾选的网关生效，
      * 作用于 HTTP 腿、WebSocket 腿与 Typert RPC。
      */

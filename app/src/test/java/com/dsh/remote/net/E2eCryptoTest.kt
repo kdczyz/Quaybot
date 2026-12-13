@@ -12,6 +12,29 @@ import org.junit.Test
 class E2eCryptoTest {
 
     @Test
+    fun accountBindProofMatchesNodeVector() {
+        // ticket → bindKey=SHA256(ticket) → auth=account 的独立 context，须与宿主机 dsh-quay-bot crypto.mjs 逐字节一致
+        val ticket = "user@example.com|acct111/remote1|1799999999999|nonce123"
+        val bindKey = E2eCrypto.sha256(ticket.toByteArray(Charsets.US_ASCII))
+        assertEquals("SgGdp7ADnG0gJmCdIOUjKX39sidTW5-ZlVtIcmuHZ6U", E2eCrypto.b64u(bindKey))
+        val proof = E2eCrypto.bindProof(
+            bindKey,
+            "a1b2c3d4e5f60708",
+            "c2VydmVyLXNwa2ktZGVtby1ieXRlcy0wMTIzNDU2Nzg5",
+            "Y2xpZW50LXNwa2ktZGVtby1ieXRlcy05ODc2NTQzMjEw",
+            "MDEyMzQ1Njc4OWFiY2RlZg",
+            tunnelId = "acct111/remote1",
+            auth = "account",
+        )
+        assertEquals("1ym_beWjKloe_NREZzbWC8uiVZjiCF53BftUXXRTWHc", E2eCrypto.b64u(proof))
+        // account 与 psk/password 用不同 context，proof 绝不相等（防跨模式重放）
+        assertNotEquals(
+            E2eCrypto.b64u(E2eCrypto.bindProof(bindKey, "a1b2c3d4e5f60708", "c2VydmVyLXNwa2ktZGVtby1ieXRlcy0wMTIzNDU2Nzg5", "Y2xpZW50LXNwa2ktZGVtby1ieXRlcy05ODc2NTQzMjEw", "MDEyMzQ1Njc4OWFiY2RlZg", tunnelId = "acct111/remote1", auth = "psk")),
+            E2eCrypto.b64u(proof),
+        )
+    }
+
+    @Test
     fun matchesNodeCryptoV2TestVectorsByteForByte() {
         val tunnelId = "he912d48a5077e8a4"
         val kid = "a1b2c3d4e5f60708"

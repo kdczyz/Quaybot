@@ -70,6 +70,7 @@ import com.dsh.remote.ui.screens.chat.BotVirtualScreenSidebar
 import com.dsh.remote.ui.screens.chat.ChatLoadingSkeleton
 import com.dsh.remote.ui.screens.chat.ChatMode
 import com.dsh.remote.ui.screens.chat.ChatReplicaActions
+import com.dsh.remote.ui.screens.chat.resolveComposerRunning
 import com.dsh.remote.ui.screens.chat.ChatReplicaUiState
 import com.dsh.remote.ui.screens.chat.ChipBg
 import com.dsh.remote.ui.screens.chat.GatewayChatReplicaDataSource
@@ -103,6 +104,7 @@ import java.util.Locale
 @OptIn(androidx.compose.material3.ExperimentalMaterial3Api::class)
 @Composable
 fun GatewayApp(vm: GatewayViewModel = viewModel()) {
+    val context = androidx.compose.ui.platform.LocalContext.current
     // 顶部悬浮 Bot 形象档位（无/小/中/大）：全局共享，面板改档即时生效并持久化
     val botAvatarSizeState = rememberBotAvatarSizeState()
     var showAddSsh by remember { mutableStateOf(false) }
@@ -110,6 +112,18 @@ fun GatewayApp(vm: GatewayViewModel = viewModel()) {
     // 「添加主机」先行二级菜单：SSH 链接 / 网关连接 / 扫码链接
     var showAddHostMenu by remember { mutableStateOf(false) }
     var showAddScan by remember { mutableStateOf(false) }
+    var showQuayRemote by remember { mutableStateOf(false) }
+    // GitHub 深链回调到达时自动弹出 QuayRemote 登录弹窗去消费票据
+    LaunchedEffect(vm.pendingGithubTicket) {
+        if (!vm.pendingGithubTicket.isNullOrBlank()) showQuayRemote = true
+    }
+    // 账号会话失效自愈：续票失败时 ViewModel 发信号，自动弹出登录框让用户重登
+    LaunchedEffect(Unit) {
+        vm.reLoginPrompt.collect { msg ->
+            showQuayRemote = true
+            android.widget.Toast.makeText(context, msg, android.widget.Toast.LENGTH_LONG).show()
+        }
+    }
     var addPrefill by remember { mutableStateOf<AddDevicePrefill?>(null) }
     /** 主机面板里点二维码按钮的目标主机（Gateway 类型）。 */
     var qrEntry by remember { mutableStateOf<GatewayEntry?>(null) }
@@ -200,7 +214,36 @@ fun GatewayApp(vm: GatewayViewModel = viewModel()) {
                 showAddHostMenu = false
                 showAddScan = true
             },
+            onQuayRemote = {
+                showAddHostMenu = false
+                showQuayRemote = true
+            },
             onDismiss = { showAddHostMenu = false },
+        )
+    }
+    if (showQuayRemote) {
+        QuayRemoteLoginDialog(
+            vm = vm,
+            onDismiss = { showQuayRemote = false },
+            onSelectDevice = { host, ticket ->
+                showQuayRemote = false
+                val deviceUrl = com.dsh.remote.quayremote.QuayRemoteModels.buildDeviceUrl(
+                    com.dsh.remote.quayremote.QuayRemoteModels.DEFAULT_BASE_URL, host,
+                )
+                // 账号票据免密连接：直接建条目并用票据完成 E2EE 绑定，无需设备连接密码。
+                // 账号票据免密连接：建条目并带票据直接连接，无需设备连接密码。
+                vm.addGatewayWithAccountTicket(
+                    name = host.displayName.ifBlank { host.hostId },
+                    url = deviceUrl,
+                    ticket = ticket,
+                    accountHostId = host.hostId,
+                )
+                android.widget.Toast.makeText(
+                    context,
+                    "正在免密连接：${host.displayName}",
+                    android.widget.Toast.LENGTH_SHORT,
+                ).show()
+            },
         )
     }
     if (showAddScan) {
@@ -532,6 +575,7 @@ fun GatewayApp(vm: GatewayViewModel = viewModel()) {
                     status = if (e.name == vm.activeEntryName) {
                         when {
                             liveStatus.startsWith("ready") -> "已连接"
+                            liveStatus.contains("断开") || liveStatus.contains("网络") -> "连接断开"
                             liveStatus.contains("重连") -> "重新连接中"
                             liveStatus == "closed" -> "未连接"
                             liveStatus == "connecting" -> "连接中…"
@@ -769,6 +813,17 @@ fun GatewayApp(vm: GatewayViewModel = viewModel()) {
                     accountPanelExpanded = false
                     qrEntry = vm.registry.entries.getOrNull(index)
                 }
+                override fun onAccountLogin() {
+                    vm.startDeepSeekAccountLogin { url ->
+                        runCatching {
+                            val intent = android.content.Intent(android.content.Intent.ACTION_VIEW, android.net.Uri.parse(url)).apply {
+                                addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
+                            }
+                            context.startActivity(intent)
+                        }
+                    }
+                }
+                override fun onAccountSignOut() { vm.signOutDeepSeekAccount() }
                 override fun onAddConnection() {
                     accountPanelExpanded = false
                     showAddHostMenu = true
@@ -781,8 +836,11 @@ fun GatewayApp(vm: GatewayViewModel = viewModel()) {
                     showSettings = false
                 }
                 override fun onBannerClick() {
-                    if (vm.connectionBannerError) vm.retryConnection()
-                    else if (vm.registry.entries.isEmpty()) showAddHostMenu = true
+                    if (vm.connectionBannerError || (vm.connectionBannerBusy && vm.activeLive != null)) {
+                        vm.forceReconnectActive()
+                    } else if (vm.registry.entries.isEmpty()) {
+                        showAddHostMenu = true
+                    }
                 }
                 override fun onRightSidebarTabSelect(tab: String) { vm.updateRightSidebarTab(tab) }
                 override fun onSelectAgentPreset(presetId: String) {
@@ -886,6 +944,28 @@ fun GatewayApp(vm: GatewayViewModel = viewModel()) {
                 ?: botModeState?.visibleBots?.firstOrNull()
             defaultBot?.effectiveAvatarPrefs() ?: blackNekoAvatarPrefs()
         }
+        // 群聊 @提及抽屉候选：当前房间成员 BOT；无房间时取该机可见 BOT 列表。
+        // 仅用于输入 "@" 时向上弹出选择面板，点选后把 @名字 填进输入框。
+        val mentionCandidates = remember(botModeState, activeRoom, selectedMode, vm.activeBotId) {
+            if (selectedMode != ChatMode.BOT) emptyList()
+            else {
+                val bots = botModeState?.bots.orEmpty()
+                val memberIds = activeRoom?.memberIds.orEmpty().ifEmpty { activeRoom?.members?.map { it.id }.orEmpty() }
+                val source = if (activeRoom != null && memberIds.isNotEmpty()) {
+                    memberIds.mapNotNull { id -> bots.firstOrNull { it.id == id } }
+                } else {
+                    botModeState?.visibleBots.orEmpty()
+                }
+                source.map { bot ->
+                    com.dsh.remote.ui.screens.chat.MentionCandidate(
+                        id = bot.id,
+                        name = bot.name.ifBlank { bot.id },
+                        avatarPrefs = bot.effectiveAvatarPrefs(),
+                        role = bot.role,
+                    )
+                }.distinctBy { it.name }
+            }
+        }
         // 侧栏会话列表还在路上：刚连上主机（banner busy）或切换会话正在拉列表。
         // 只在列表真的空着时才铺骨架，已有列表绝不因一次切换被抹成灰块。
         val sessionListLoading = summaries.isEmpty() && (vm.connectionBannerBusy || vm.switchingSessionId != null)
@@ -906,11 +986,18 @@ fun GatewayApp(vm: GatewayViewModel = viewModel()) {
             activeContextWindow = activeContextWindow,
             rightSidebarTab = vm.rightSidebarTab,
             currentModelName = displayedModelName,
+            mentionCandidates = mentionCandidates,
             permissionLabel = displayedPermissionLabel,
             currentSessionId = sessionId,
             switchingSessionId = vm.switchingSessionId,
             sessionListLoading = sessionListLoading,
-            isRunning = running || (selectedMode == ChatMode.BOT && (activeBot?.running == true || activeRoom?.running == true)),
+            isRunning = resolveComposerRunning(
+                mode = selectedMode,
+                liveRunning = running,
+                activeBotRunning = activeBot?.running == true,
+                inRoom = activeRoom != null,
+                roomRunning = activeRoom?.running == true,
+            ),
             connectionBannerText = vm.connectionBannerText,
             connectionBannerBusy = vm.connectionBannerBusy,
             connectionBannerSuccess = vm.connectionBannerSuccess,
@@ -1245,6 +1332,8 @@ fun GatewayApp(vm: GatewayViewModel = viewModel()) {
                 onRetryFailedNotice = { key -> vm.retryFailedNotice(key) },
                 isBotLastErrorDismissed = { bid, err -> vm.isBotLastErrorDismissed(bid, err) },
                 onDismissBotLastError = { bid, err -> vm.dismissBotLastError(bid, err) },
+                onForkSession = { vm.forkSession(live.sessionId) },
+                onAssistantActionNotice = { msg -> vm.showToast(msg) },
             )
         }
         // 权限选择器：BOT 模式走 BOT 审批策略，普通模式走服务端 permissionPresets/catalog
@@ -1446,6 +1535,17 @@ fun GatewayApp(vm: GatewayViewModel = viewModel()) {
                 offlineAccountExpanded = false
                 qrEntry = vm.registry.entries.getOrNull(index)
             }
+            override fun onAccountLogin() {
+                vm.startDeepSeekAccountLogin { url ->
+                    runCatching {
+                        val intent = android.content.Intent(android.content.Intent.ACTION_VIEW, android.net.Uri.parse(url)).apply {
+                            addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
+                        }
+                        context.startActivity(intent)
+                    }
+                }
+            }
+            override fun onAccountSignOut() { vm.signOutDeepSeekAccount() }
             override fun onAddConnection() {
                 offlineAccountExpanded = false
                 showAddHostMenu = true
@@ -1742,6 +1842,7 @@ private fun StyledDeviceDialogCard(
 /** 二级菜单 / 扫码链接得到的预填内容，直接落进「添加设备」表单。 */
 private data class AddDevicePrefill(
     val kind: ConnectionKind,
+    val name: String = "",
     val sshHost: String = "",
     val gatewayUrl: String = "",
     val gatewayToken: String = "",
@@ -1770,7 +1871,7 @@ private fun AddDeviceDialog(
         parseSshHostParts(prefill?.sshHost.orEmpty())
     }
     var mode by remember(prefill, initialKind) { mutableStateOf(prefill?.kind ?: initialKind) }
-    var name by remember { mutableStateOf("") }
+    var name by remember(prefill) { mutableStateOf(prefill?.name.orEmpty()) }
 
     // SSH 表单状态
     var sshUser by remember(prefill) { mutableStateOf(prefillUser) }
@@ -3025,6 +3126,9 @@ private fun dshUi(
     cacheUsageText = vm.cacheUsageText,
     startupSessionMode = vm.startupSessionMode,
     appVersion = "0.2.2-rc.1",
+    dshUpdateState = vm.dshUpdateState,
+    dshLatestVersion = vm.dshLatestVersion,
+    dshUpdateError = vm.dshUpdateError,
 )
 
 /**
@@ -3104,6 +3208,7 @@ private fun EmbeddedSidebarSettings(
         onCancelAccountLogin = { vm.cancelDeepSeekAccountLogin() },
         onSignOutAccount = { vm.signOutDeepSeekAccount() },
         onRestartGateway = { vm.restartGateway() },
+        onCheckDshUpdate = { vm.checkDshUpdate() },
         onToggleUserPlugin = { id, enabled -> vm.toggleUserPlugin(id, enabled) },
         onToggleInventoryPlugin = { entryId, mod, enabled -> vm.toggleInventoryPlugin(entryId, mod, enabled) },
         onInstallUserPlugin = { spec, reg -> vm.installUserPlugin(spec, reg) },

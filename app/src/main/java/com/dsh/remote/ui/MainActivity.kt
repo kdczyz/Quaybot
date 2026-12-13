@@ -34,6 +34,7 @@ import com.dsh.remote.notify.DshNotificationManager
 import com.dsh.remote.ssh.KnownHostsStore
 import com.dsh.remote.ui.screens.GatewayApp
 import com.dsh.remote.ui.screens.chat.DshTheme
+import com.dsh.remote.ui.screens.chat.ThinkingEffectPrefs
 
 /** 空点击反馈：不绘制任何按压效果，用于全局取消灰色涟漪。 */
 private object NoRippleIndication : IndicationNodeFactory {
@@ -85,12 +86,15 @@ class MainActivity : ComponentActivity() {
         SshKeyStore.init(this)
         SshKeyStore.cleanupTemps()
         KnownHostsStore.init(this)
+        ThinkingEffectPrefs.init(this)
         DshNotificationManager.ensureChannels(this)
         enableEdgeToEdge()
 
         // 应用从后台回到前台：主动触发网关链路自愈（WebSocket/SSH/cookie），
         // 退后台/熄屏时立即落盘未结算卡片与对话缓存，并按需挂载后台连接保活服务。
         vm = ViewModelProvider(this)[GatewayViewModel::class.java]
+        // 冷启动经 GitHub 深链打开时，intent 在 onCreate 里，需主动处理一次。
+        vm.handleNotificationIntent(intent)
         lifecycle.addObserver(LifecycleEventObserver { _, event ->
             when (event) {
                 Lifecycle.Event.ON_RESUME -> vm.onAppResumed()

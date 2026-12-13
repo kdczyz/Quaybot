@@ -37,6 +37,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.displayCutout
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.isImeVisible
@@ -108,6 +109,7 @@ import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
@@ -159,7 +161,8 @@ import kotlin.math.sqrt
 
 /**
  * 虚拟屏缩放与镜头边缘跟随数学模型（Windows App 风格）：
- * - 当 zoom == 1f 时画面完整适配视口居中，pan == (0, 0)
+ * - 画面按原始宽高比等比缩放完整显示，绝不拉伸变形；
+ * - 画面之外的空余区域由黑色背景补齐，整个手机屏仍然被铺满（黑边填充）；
  * - 当 zoom > 1f 时画面放大，移动鼠标指针靠近视口边缘（默认 16% 安全区）时，
  *   镜头自动跟随鼠标平移，保证指针始终处于视野安全区且画面不越界留白。
  */
@@ -191,6 +194,8 @@ internal object VirtualScreenCameraMath {
         val sw = screenW.coerceAtLeast(1).toFloat()
         val sh = screenH.coerceAtLeast(1).toFloat()
         val z = zoom.coerceIn(MIN_ZOOM, MAX_ZOOM)
+        // 等比适配：宽度和高度用同一缩放系数，保证画面不变形。
+        // 未覆盖的空余部分由外层黑色背景补齐（黑边填充），整个手机屏依旧铺满。
         val baseScale = minOf(vw / sw, vh / sh)
         val drawW = sw * baseScale * z
         val drawH = sh * baseScale * z
@@ -282,6 +287,81 @@ internal object VirtualScreenCameraMath {
         }
         return nextPanX to nextPanY
     }
+}
+
+/**
+ * 摄像头挖孔避让数学（纯函数，便于单测）。
+ *
+ * 全面屏手机的前置摄像头可能是居中打孔 / 右上角打孔 / 左上角打孔 / 刘海。全屏虚拟屏是
+ * edge-to-edge 的，顶部 HUD 控制条会压到摄像头。本对象根据系统 WindowInsets 上报的
+ * cutout 区域，给出控制条应该放在哪一侧、让开多少内边距。
+ */
+internal data class ScreenCutout(
+    val left: Int = 0,
+    val top: Int = 0,
+    val right: Int = 0,
+    val bottom: Int = 0,
+) {
+    val isPresent: Boolean get() = left > 0 || top > 0 || right > 0 || bottom > 0
+    val widthPx: Int get() = (right - left).coerceAtLeast(0)
+    val heightPx: Int get() = (bottom - top).coerceAtLeast(0)
+}
+
+internal object CutoutAvoidance {
+
+    enum class HudSide { LEFT, CENTER, RIGHT }
+
+    /**
+     * 依据挖孔相对屏幕中线的位置，决定竖屏顶部控制条整体停靠在哪一侧：
+     * - 挖孔在左侧 1/3：控制条靠右；
+     * - 挖孔在右侧 1/3：控制条靠左；
+     * - 居中打孔或刘海（覆盖中线）：保持居中，但整体下移到挖孔下方（见 [topOffsetPx]）。
+     */
+    fun chooseHudSide(screenWidth: Int, cutout: ScreenCutout): HudSide {
+        val w = screenWidth.coerceAtLeast(1)
+        if (!cutout.isPresent || cutout.widthPx <= 0) return HudSide.CENTER
+        val cutoutCenter = (cutout.left + cutout.right) / 2f
+        val leftThird = w / 3f
+        val rightThird = w * 2f / 3f
+        return when {
+            cutoutCenter < leftThird -> HudSide.RIGHT
+            cutoutCenter > rightThird -> HudSide.LEFT
+            else -> HudSide.CENTER
+        }
+    }
+
+    /**
+     * 居中挖孔 / 刘海时，控制条顶部应下沉多少像素，才能完全让开摄像头。
+     * 侧边挖孔时返回 0（靠 [chooseHudSide] 横向避让）。
+     * [cutoutTopInset] 传系统状态栏高度之类已计入的基准，保证不重复叠加。
+     */
+    fun topOffsetPx(screenWidth: Int, cutout: ScreenCutout, cutoutTopInset: Int = 0): Int {
+        val side = chooseHudSide(screenWidth, cutout)
+        if (side != HudSide.CENTER || !cutout.isPresent) return 0
+        // 居中挖孔：下沉到挖孔底边 + 8px 间隙；减去已计入的基准，避免重复。
+        val target = cutout.bottom + GAP_PX
+        return (target - cutoutTopInset).coerceAtLeast(0)
+    }
+
+    /**
+     * 角部挖孔时控制条横向需要额外让出的内边距（返回 startPx / endPx）：
+     * - 挖孔在左（HUD 靠右）：加大 start 内边距，把内容从左侧摄像头推开；
+     * - 挖孔在右（HUD 靠左）：加大 end 内边距；
+     * - 居中：两侧都为 0，交给 [topOffsetPx] 下沉处理。
+     * 对横屏左侧竖排工具轨，只需取返回的 startPx。
+     */
+    fun horizontalAvoidPx(screenWidth: Int, cutout: ScreenCutout): Pair<Int, Int> {
+        val side = chooseHudSide(screenWidth, cutout)
+        if (!cutout.isPresent || cutout.widthPx <= 0) return 0 to 0
+        val avoid = cutout.widthPx + GAP_PX
+        return when (side) {
+            HudSide.RIGHT -> avoid to 0
+            HudSide.LEFT -> 0 to avoid
+            HudSide.CENTER -> 0 to 0
+        }
+    }
+
+    private const val GAP_PX = 8
 }
 
 private enum class FullscreenGestureMode {
@@ -1226,6 +1306,34 @@ private fun BotScreenFullscreenDialog(
     val haptic = LocalHapticFeedback.current
     val scope = rememberCoroutineScope()
 
+    // 前置摄像头挖孔：从系统 WindowInsets 读出，驱动 HUD 控制条自动避让
+    val decorView = activity?.window?.decorView
+    val cutoutCompat = decorView?.let { ViewCompat.getRootWindowInsets(it) }
+        ?.getInsets(WindowInsetsCompat.Type.displayCutout())
+    val cutout = ScreenCutout(
+        left = cutoutCompat?.left ?: 0,
+        top = cutoutCompat?.top ?: 0,
+        right = cutoutCompat?.right ?: 0,
+        bottom = cutoutCompat?.bottom ?: 0,
+    )
+    val hudSide = CutoutAvoidance.chooseHudSide(
+        screenWidth = context.resources.displayMetrics.widthPixels,
+        cutout = cutout,
+    )
+    val hudTopOffsetDp = with(LocalDensity.current) {
+        CutoutAvoidance.topOffsetPx(
+            screenWidth = context.resources.displayMetrics.widthPixels,
+            cutout = cutout,
+            cutoutTopInset = cutout.top,
+        ).toDp()
+    }
+    val (hudAvoidStartPx, hudAvoidEndPx) = CutoutAvoidance.horizontalAvoidPx(
+        screenWidth = context.resources.displayMetrics.widthPixels,
+        cutout = cutout,
+    )
+    val hudAvoidStartDp = with(LocalDensity.current) { hudAvoidStartPx.toDp() }
+    val hudAvoidEndDp = with(LocalDensity.current) { hudAvoidEndPx.toDp() }
+
     val isRunning = screen?.isRunning == true
     val isFrozen = screen?.isFrozen == true
     val serverTakenOver = screen?.state == "HUMAN_TAKEOVER"
@@ -1463,27 +1571,59 @@ private fun BotScreenFullscreenDialog(
             decorFitsSystemWindows = false,
         ),
     ) {
-        // 横屏时隐藏系统状态栏/导航栏实现真正沉浸全屏，竖屏保持沉浸黑底
-        val dialogWindow = (LocalView.current.parent as? DialogWindowProvider)?.window
-        DisposableEffect(dialogWindow, isLandscape) {
-            if (dialogWindow != null) {
-                // adjustResize：软键盘弹出时远程视口自动压缩到键盘上方，输入位置始终可见
-                dialogWindow.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
-                WindowCompat.setDecorFitsSystemWindows(dialogWindow, false)
-                val controller = WindowInsetsControllerCompat(dialogWindow, dialogWindow.decorView)
-                controller.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
-                if (isLandscape) {
-                    controller.hide(WindowInsetsCompat.Type.systemBars())
-                } else {
-                    controller.show(WindowInsetsCompat.Type.systemBars())
-                    controller.isAppearanceLightStatusBars = false
-                    controller.isAppearanceLightNavigationBars = false
+        // 横竖屏统一：画面真正铺满物理屏四边（含系统栏、刘海、圆角外沿）。
+        // 关键：组合期直接读 LocalView.current.parent 常为 null（View 还没 attach 到 Dialog 窗口），
+        // 那样下面所有「隐藏系统栏 / 挖孔模式」设置都会落空，正是「边缘未覆盖」的根因。
+        // 因此改为 view.post 之后、沿 parent 链可靠地取窗口再设置。
+        val dialogView = LocalView.current
+        DisposableEffect(dialogView) {
+            var appliedWindow: android.view.Window? = null
+            val applyFullscreen = {
+                val w = runCatching {
+                    generateSequence(dialogView.parent) { it.parent }
+                        .filterIsInstance<DialogWindowProvider>()
+                        .firstOrNull()?.window
+                }.getOrNull()
+                appliedWindow = w
+                if (w != null) {
+                    // 内容绘制到系统栏背后，不 inset 裁剪
+                    WindowCompat.setDecorFitsSystemWindows(w, false)
+                    // 窗口尺寸铺满整个 display（而不是「除系统栏外」的区域）
+                    w.setLayout(
+                        WindowManager.LayoutParams.MATCH_PARENT,
+                        WindowManager.LayoutParams.MATCH_PARENT,
+                    )
+                    // adjustResize：软键盘弹出时远程视口压缩到键盘上方，输入位置始终可见
+                    w.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
+                    // ALWAYS：画面铺进四边挖孔/圆角区域，横屏长边刘海与竖屏顶部打孔都不留黑边。
+                    if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.P) {
+                        w.attributes = w.attributes.apply {
+                            layoutInDisplayCutoutMode =
+                                WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+                        }
+                    }
+                    // NO_LIMITS：窗口延伸到物理屏四边，不受状态栏/导航栏 inset 裁剪。
+                    // 这是铺满横屏下边缘 / 竖屏顶部的关键——单靠 hide(systemBars) 窗口仍受 inset 限制。
+                    w.addFlags(WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS)
+                    // 去掉 Dialog 默认的半透明遮罩：否则窗口未盖到的边缘会透出下层界面（灰边）。
+                    w.addFlags(WindowManager.LayoutParams.FLAG_DRAWS_SYSTEM_BAR_BACKGROUNDS)
+                    w.clearFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND)
+                    w.setDimAmount(0f)
+                    // 窗口自身底色设为纯黑，配合画面等比居中：左右/上下空余即黑边填充，整屏仍被铺满。
+                    w.setBackgroundDrawable(android.graphics.drawable.ColorDrawable(android.graphics.Color.BLACK))
+                    w.decorView.setBackgroundColor(android.graphics.Color.BLACK)
+                    WindowInsetsControllerCompat(w, dialogView).apply {
+                        systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+                        hide(WindowInsetsCompat.Type.systemBars())
+                    }
                 }
             }
+            // post 确保 View 已 attach、parent 链已建立后再取窗口
+            dialogView.post(applyFullscreen)
             onDispose {
-                if (dialogWindow != null) {
-                    val controller = WindowInsetsControllerCompat(dialogWindow, dialogWindow.decorView)
-                    controller.show(WindowInsetsCompat.Type.systemBars())
+                appliedWindow?.let { w ->
+                    w.clearFlags(WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS)
+                    WindowInsetsControllerCompat(w, dialogView).show(WindowInsetsCompat.Type.systemBars())
                 }
             }
         }
@@ -2087,7 +2227,7 @@ private fun BotScreenFullscreenDialog(
                         modifier = Modifier
                             .align(Alignment.CenterStart)
                             .statusBarsPadding()
-                            .padding(start = 8.dp),
+                            .padding(start = 8.dp + hudAvoidStartDp),
                     ) {
                         Column(
                             horizontalAlignment = Alignment.CenterHorizontally,
@@ -2124,14 +2264,28 @@ private fun BotScreenFullscreenDialog(
                     }
                 } else {
                     // 竖屏：最上方横排，左身份 / 中主按钮 / 右工具
+                    // 摄像头避让：角部挖孔时整条靠远离摄像头的一侧；居中挖孔时整体下沉到挖孔下方。
+                    val rowAlignment = when (hudSide) {
+                        CutoutAvoidance.HudSide.LEFT -> Alignment.TopStart
+                        CutoutAvoidance.HudSide.RIGHT -> Alignment.TopEnd
+                        CutoutAvoidance.HudSide.CENTER -> Alignment.TopCenter
+                    }
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = when (hudSide) {
+                            CutoutAvoidance.HudSide.LEFT -> Arrangement.Start
+                            CutoutAvoidance.HudSide.RIGHT -> Arrangement.End
+                            CutoutAvoidance.HudSide.CENTER -> Arrangement.Center
+                        },
                         modifier = Modifier
-                            .align(Alignment.TopCenter)
+                            .align(rowAlignment)
                             .fillMaxWidth()
                             .statusBarsPadding()
-                            .padding(top = 8.dp)
-                            .padding(horizontal = 12.dp),
+                            .padding(top = 8.dp + hudTopOffsetDp)
+                            .padding(
+                                start = 12.dp + hudAvoidStartDp,
+                                end = 12.dp + hudAvoidEndDp,
+                            ),
                     ) {
                         Surface(
                             shape = RoundedCornerShape(20.dp),
@@ -2209,7 +2363,7 @@ private fun BotScreenFullscreenDialog(
                         color = Color(0xAA2563EB),
                         modifier = Modifier
                             .align(Alignment.TopCenter)
-                            .padding(top = if (isLandscape) 10.dp else 62.dp, start = if (isLandscape) 56.dp else 0.dp)
+                            .padding(top = if (isLandscape) 10.dp else 62.dp + hudTopOffsetDp, start = if (isLandscape) 56.dp else 0.dp)
                             .clip(RoundedCornerShape(999.dp))
                             .clickable {
                                 zoom = 1f

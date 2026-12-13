@@ -25,6 +25,8 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -281,6 +283,55 @@ private fun slashBoundaryOk(draft: String, index: Int): Boolean {
     if (prev == '/') return false
     if (prev == ':' && index >= 2 && !draft[index - 2].isWhitespace()) return false
     return true
+}
+
+/** @提及触发识别：光标前的 `@` + 允许的字符（中英文/数字/_-），@ 前需是开头或空白/标点边界。 */
+internal data class MentionTriggerMatch(
+    val start: Int,
+    val end: Int,
+    val query: String,
+)
+
+internal fun detectMentionTrigger(draft: String, caret: Int = draft.length): MentionTriggerMatch? {
+    val safeCaret = caret.coerceIn(0, draft.length)
+    var i = safeCaret - 1
+    // 从光标往回收集 @名字 的合法字符；遇到 @ 且边界合法即命中。
+    while (i >= 0) {
+        val ch = draft[i]
+        if (ch == '@') {
+            if (mentionBoundaryOk(draft, i)) {
+                return MentionTriggerMatch(i, safeCaret, draft.substring(i + 1, safeCaret))
+            }
+            return null
+        }
+        if (!(ch == '_' || ch == '-' || Character.isLetterOrDigit(ch))) return null
+        i--
+    }
+    return null
+}
+
+private fun mentionBoundaryOk(draft: String, index: Int): Boolean {
+    if (index == 0) return true
+    val prev = draft[index - 1]
+    if (prev.isWhitespace()) return true
+    // 邮箱/用户名中的 @（前面是字母数字或 _）不触发提及抽屉。
+    return !(prev.isLetterOrDigit() || prev == '_')
+}
+
+/** 纯函数：用选中的成员名字替换草稿里的 @触发串，得到新文本与光标位置。 */
+internal data class MentionReplacement(val text: String, val caret: Int)
+
+internal fun applyMentionReplacement(
+    draft: String,
+    trigger: MentionTriggerMatch,
+    name: String,
+): MentionReplacement {
+    val before = draft.substring(0, trigger.start)
+    val after = draft.substring(trigger.end)
+    val suffix = if (after.startsWith(" ")) "" else " "
+    val replacement = "@$name$suffix"
+    val nextText = before + replacement + after
+    return MentionReplacement(nextText, (before.length + replacement.length).coerceIn(0, nextText.length))
 }
 
 private val OFFICIAL_ADD_ORDER = listOf("file", "goal", "plan", "feedback")
@@ -648,4 +699,113 @@ internal fun SessionFeedbackDialog(
             }
         },
     )
+}
+
+/**
+ * 群聊 @提及抽屉：输入 @ 时向上展开，列出该群所有 BOT（头像 + 名字 + 角色），
+ * 点选后由调用方把 @名字 填进输入框。与斜杠指令菜单同一套视觉语言。
+ */
+@Composable
+internal fun MentionMemberPopup(
+    visible: Boolean,
+    entries: List<MentionCandidate>,
+    isLight: Boolean,
+    onSelect: (MentionCandidate) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val panelBg = if (isLight) Color(0xFFFFFFFF) else Color(0xFF1F2127)
+    val panelBorder = if (isLight) Color(0xFFE4E7EC) else Color.White.copy(alpha = 0.09f)
+    val activeRowBg = if (isLight) Color(0xFFF3F5F8) else Color.White.copy(alpha = 0.08f)
+    val titleColor = TextWhite
+    val roleColor = if (isLight) Color(0xFF6B7280) else Color(0xFF9CA3AF)
+    val headerColor = if (isLight) Color(0xFF6B7280) else Color(0xFF9CA3AF)
+    val shadowColor = if (isLight) Color(0xFF0F172A).copy(alpha = 0.12f) else Color.Black.copy(alpha = 0.45f)
+
+    AnimatedVisibility(
+        visible = visible && entries.isNotEmpty(),
+        enter = fadeIn(tween(150, easing = CubicBezierEasing(0.22f, 1f, 0.36f, 1f))) +
+            slideInVertically(tween(180, easing = CubicBezierEasing(0.22f, 1f, 0.36f, 1f))) { it / 5 },
+        exit = fadeOut(tween(120)) + slideOutVertically(tween(140)) { it / 6 },
+        modifier = modifier,
+    ) {
+        val shape = RoundedCornerShape(18.dp)
+        Surface(
+            shape = shape,
+            color = panelBg,
+            border = BorderStroke(1.dp, panelBorder),
+            modifier = Modifier
+                .fillMaxWidth()
+                .shadow(elevation = if (isLight) 10.dp else 14.dp, shape = shape, ambientColor = shadowColor, spotColor = shadowColor),
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(max = 316.dp)
+                    .padding(horizontal = 8.dp, vertical = 10.dp),
+            ) {
+                Text(
+                    text = "群成员 · 选择要提及的 BOT",
+                    fontSize = 11.5.sp,
+                    fontWeight = FontWeight.Medium,
+                    color = headerColor,
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                )
+                LazyColumn(Modifier.fillMaxWidth()) {
+                    items(entries, key = { it.id }) { member ->
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(12.dp))
+                                .clickable { onSelect(member) }
+                                .padding(horizontal = 10.dp, vertical = 8.dp),
+                        ) {
+                            Box(
+                                contentAlignment = Alignment.Center,
+                                modifier = Modifier
+                                    .size(30.dp)
+                                    .clip(CircleShape)
+                                    .background(LinkBlue.copy(alpha = if (isLight) 0.14f else 0.24f)),
+                            ) {
+                                if (member.avatarPrefs != null) {
+                                    BotAvatarView(
+                                        prefs = member.avatarPrefs!!,
+                                        stateKey = "idle",
+                                        animated = false,
+                                        modifier = Modifier.size(26.dp),
+                                    )
+                                } else {
+                                    Text(
+                                        text = member.name.take(1).uppercase(),
+                                        color = LinkBlue,
+                                        fontWeight = FontWeight.Bold,
+                                        fontSize = 14.sp,
+                                    )
+                                }
+                            }
+                            Spacer(Modifier.width(10.dp))
+                            Text(
+                                text = member.name,
+                                color = titleColor,
+                                fontSize = 14.sp,
+                                fontWeight = FontWeight.Medium,
+                                maxLines = 1,
+                            )
+                            if (member.role.isNotBlank()) {
+                                Spacer(Modifier.width(8.dp))
+                                Text(
+                                    text = member.role,
+                                    color = roleColor,
+                                    fontSize = 12.sp,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f),
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
 }

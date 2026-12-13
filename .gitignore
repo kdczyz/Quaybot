@@ -20,3 +20,6 @@ findings.md
 progress.md
 # OS
 .DS_Store
+
+# macOS AppleDouble 元数据垃圾
+._*

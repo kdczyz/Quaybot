@@ -88,6 +88,81 @@ class VirtualScreenCameraMathTest {
     }
 
     @Test
+    fun `screen keeps aspect ratio and centers with black bars on portrait phone`() {
+        // 竖屏视口 1080x2400，远程画面 1280x720（16:9）
+        // 等比适配：缩放系数统一，画面 1080x607.5 居中，上下由黑边填充（不变形）
+        val m = VirtualScreenCameraMath.computeMetrics(
+            viewportW = 1080f, viewportH = 2400f,
+            screenW = 1280, screenH = 720,
+            zoom = 1f, panX = 0f, panY = 0f,
+        )
+        assertEquals(1080f, m.drawWidth, 0.01f)
+        assertEquals(607.5f, m.drawHeight, 0.01f)
+        // 等比：宽高缩放系数必须一致，不能拉伸
+        val scaleX = m.drawWidth / 1280f
+        val scaleY = m.drawHeight / 720f
+        assertEquals(scaleX, scaleY, 0.0001f)
+        // 水平铺满、垂直居中留黑边
+        assertEquals(0f, m.left, 0.01f)
+        assertTrue("top black bar should be positive", m.top > 0f)
+        // 1x 不产生平移空间
+        assertEquals(0f, m.maxPanX, 0.01f)
+        assertEquals(0f, m.maxPanY, 0.01f)
+    }
+
+    @Test
+    fun `1x contain has no pan space so black bars stay stable`() {
+        val (px, py) = VirtualScreenCameraMath.clampPan(
+            viewportW = 1080f, viewportH = 2400f,
+            screenW = 1280, screenH = 720,
+            zoom = 1f, panX = 99999f, panY = -99999f,
+        )
+        assertEquals(0f, px, 0.01f)
+        assertEquals(0f, py, 0.01f)
+    }
+
+    @Test
+    fun `cutout at left third moves HUD to right`() {
+        // 1080 宽屏，挖孔在左侧（left=80,right=200，中心 140 < 360）
+        val cutout = ScreenCutout(left = 80, top = 0, right = 200, bottom = 40)
+        assertEquals(CutoutAvoidance.HudSide.RIGHT, CutoutAvoidance.chooseHudSide(1080, cutout))
+        val (start, end) = CutoutAvoidance.horizontalAvoidPx(1080, cutout)
+        assertTrue("start padding must grow to avoid left camera", start > 0)
+        assertEquals(0, end)
+    }
+
+    @Test
+    fun `cutout at right third moves HUD to left`() {
+        val cutout = ScreenCutout(left = 880, top = 0, right = 1000, bottom = 40)
+        assertEquals(CutoutAvoidance.HudSide.LEFT, CutoutAvoidance.chooseHudSide(1080, cutout))
+        val (start, end) = CutoutAvoidance.horizontalAvoidPx(1080, cutout)
+        assertEquals(0, start)
+        assertTrue("end padding must grow to avoid right camera", end > 0)
+    }
+
+    @Test
+    fun `centered punch hole keeps HUD centered but pushes it down`() {
+        // 居中打孔：中心在 540（中线），左右都在中间 1/3
+        val cutout = ScreenCutout(left = 470, top = 0, right = 610, bottom = 36)
+        assertEquals(CutoutAvoidance.HudSide.CENTER, CutoutAvoidance.chooseHudSide(1080, cutout))
+        val (start, end) = CutoutAvoidance.horizontalAvoidPx(1080, cutout)
+        assertEquals(0, start)
+        assertEquals(0, end)
+        // 下沉到挖孔底边(36)+间隙(8) - 已计入基准(0) = 44
+        assertEquals(44, CutoutAvoidance.topOffsetPx(1080, cutout, cutoutTopInset = 0))
+        // 若状态栏已计入 24，则只需再下沉 20
+        assertEquals(20, CutoutAvoidance.topOffsetPx(1080, cutout, cutoutTopInset = 24))
+    }
+
+    @Test
+    fun `no cutout means no avoidance`() {
+        val none = ScreenCutout()
+        assertEquals(CutoutAvoidance.HudSide.CENTER, CutoutAvoidance.chooseHudSide(1080, none))
+        assertEquals(0 to 0, CutoutAvoidance.horizontalAvoidPx(1080, none))
+        assertEquals(0, CutoutAvoidance.topOffsetPx(1080, none))
+    }
+
+    @Test
     fun `exiting fullscreen releases takeover exactly once when active`() {
         assertTrue(
             shouldReleaseTakeoverOnFullscreenExit(
