@@ -15,8 +15,6 @@ import androidx.compose.foundation.interaction.DragInteraction
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.ExperimentalLayoutApi
-import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -42,9 +40,7 @@ import androidx.compose.material.icons.filled.AttachFile
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
-import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.Forum
-import androidx.compose.material.icons.filled.Hub
 import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.KeyboardArrowUp
@@ -1015,7 +1011,7 @@ private fun RemoteMessageListContent(
                                 light = light,
                                 onForkSession = onForkSession,
                                 onNotice = onAssistantActionNotice,
-                                modifier = Modifier.padding(top = 2.dp),
+                                modifier = Modifier.padding(top = 6.dp),
                             )
                         }
                         Spacer(Modifier.height(10.dp))
@@ -1268,171 +1264,6 @@ internal fun chatMessageWindowStart(total: Int, windowSize: Int): Int {
     if (total <= 0) return 0
     val w = windowSize.coerceIn(1, total)
     return (total - w).coerceIn(0, total)
-}
-
-@OptIn(ExperimentalLayoutApi::class)
-@Composable
-private fun DshEmptyHero(
-    sessionReady: Boolean,
-    cwd: String,
-    light: Boolean,
-    workspaces: List<Pair<String, String>> = emptyList(),
-    agentPresets: List<LiveSession.AgentPresetItem> = emptyList(),
-    /** 预设目录是否已成功同步过网关（已同步后即使为空也不再展示内置占位）。 */
-    presetsSynced: Boolean = false,
-    selectedPresetId: String = "standard",
-    onSelectWorkspace: ((String) -> Unit)? = null,
-    onSelectPreset: ((String) -> Unit)? = null,
-    /** 打开预设选择器时向网关重新拉目录（三处签名共用，默认不刷新）。 */
-    onRefreshPresets: (() -> Unit)? = null,
-    hostDirectoryListing: LiveSession.HostDirectoryListing? = null,
-    hostDirectoryLoading: Boolean = false,
-    hostDirectoryError: String? = null,
-    onBrowseHostDirectory: (String?) -> Unit = {},
-    onCreateHostDirectory: (parentPath: String, name: String) -> Unit = { _, _ -> },
-    modifier: Modifier = Modifier,
-) {
-    val titleColor = if (light) Color(0xFF1F2329) else Color(0xFFE8E8F0)
-    val subColor = if (light) Color(0xFF8A8F98) else Color(0xFF9BA0AF)
-    val pillBg = if (light) Color(0xFFF3F5F8) else Color(0xFF1E2128)
-    val pillBorder = if (light) Color(0xFFE2E6EE) else Color(0xFF2E3340)
-
-    var showWorkspacePicker by remember { mutableStateOf(false) }
-    var showPresetPicker by remember { mutableStateOf(false) }
-
-    // 网关目录优先：已同步过就照网关展示（含空），只有从未同步成功时才用内置占位
-    val presets = when {
-        agentPresets.isNotEmpty() -> agentPresets
-        presetsSynced -> emptyList()
-        else -> fallbackAgentPresets(selectedPresetId)
-    }
-    val activePreset = presets.firstOrNull { it.id == selectedPresetId } ?: presets.firstOrNull()
-    val presetLabel = presetDisplayName(activePreset, selectedPresetId)
-
-    if (showWorkspacePicker && onSelectWorkspace != null) {
-        HostDirectoryBrowserDialog(
-            title = "选择工作区目录",
-            confirmLabel = "使用此目录",
-            initialPath = cwd.takeIf { it.isNotBlank() },
-            recentWorkspaces = workspaces,
-            listing = hostDirectoryListing,
-            loading = hostDirectoryLoading,
-            error = hostDirectoryError,
-            onBrowsePath = onBrowseHostDirectory,
-            onCreateDirectory = onCreateHostDirectory,
-            onConfirmPath = { selectedPath ->
-                showWorkspacePicker = false
-                onSelectWorkspace(selectedPath)
-            },
-            onDismiss = { showWorkspacePicker = false },
-        )
-    }
-
-    if (showPresetPicker && onSelectPreset != null) {
-        // 与侧栏同一套底部抽屉：空会话页的模式切换也直接读网关目录
-        AgentPresetPickerSheet(
-            presets = presets,
-            activePresetId = selectedPresetId,
-            title = "选择工作模式（Agent 预设）",
-            onSelect = { presetId ->
-                showPresetPicker = false
-                onSelectPreset(presetId)
-            },
-            onDismiss = { showPresetPicker = false },
-            onRefresh = { onRefreshPresets?.invoke() },
-        )
-    }
-
-    Box(modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-        Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.padding(horizontal = 24.dp)) {
-            Text(
-                if (sessionReady) "探索未至之境" else "正在连接网关…",
-                fontSize = 20.sp,
-                fontWeight = FontWeight.SemiBold,
-                color = titleColor,
-            )
-            Spacer(Modifier.height(12.dp))
-            if (!sessionReady) {
-                Text(
-                    "正在建立远程 DSH 会话通道",
-                    fontSize = 13.sp,
-                    color = subColor,
-                )
-            } else if (onSelectWorkspace != null || onSelectPreset != null) {
-                FlowRow(
-                    horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    if (onSelectWorkspace != null) {
-                        val wsLabel = workspaces.firstOrNull { it.second.trimEnd('/') == cwd.trimEnd('/') }?.first
-                            ?: cwd.substringAfterLast('/').ifBlank { cwd }.ifBlank { "选择工作区" }
-                        Surface(
-                            shape = RoundedCornerShape(999.dp),
-                            color = pillBg,
-                            border = BorderStroke(1.dp, pillBorder),
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(999.dp))
-                                .clickable { showWorkspacePicker = true },
-                        ) {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
-                            ) {
-                                Icon(Icons.Filled.FolderOpen, contentDescription = null, tint = LinkBlue, modifier = Modifier.size(15.dp))
-                                Spacer(Modifier.width(6.dp))
-                                Text(
-                                    text = "工作区：$wsLabel",
-                                    fontSize = 12.5.sp,
-                                    color = titleColor,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                    modifier = Modifier.widthIn(max = 170.dp),
-                                )
-                                Spacer(Modifier.width(4.dp))
-                                Icon(Icons.Filled.KeyboardArrowDown, contentDescription = null, tint = subColor, modifier = Modifier.size(15.dp))
-                            }
-                        }
-                    }
-                    if (onSelectPreset != null) {
-                        Surface(
-                            shape = RoundedCornerShape(999.dp),
-                            color = pillBg,
-                            border = BorderStroke(1.dp, pillBorder),
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(999.dp))
-                                .clickable {
-                                    showPresetPicker = true
-                                    onRefreshPresets?.invoke()
-                                },
-                        ) {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
-                            ) {
-                                Icon(Icons.Filled.Hub, contentDescription = null, tint = LinkBlue, modifier = Modifier.size(15.dp))
-                                Spacer(Modifier.width(6.dp))
-                                Text(
-                                    text = "模式：$presetLabel",
-                                    fontSize = 12.5.sp,
-                                    color = titleColor,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                                Spacer(Modifier.width(4.dp))
-                                Icon(Icons.Filled.KeyboardArrowDown, contentDescription = null, tint = subColor, modifier = Modifier.size(15.dp))
-                            }
-                        }
-                    }
-                }
-            } else {
-                Text(
-                    if (cwd.isNotBlank()) "工作区：$cwd" else "输入任务或提问开始对话",
-                    fontSize = 13.sp,
-                    color = subColor,
-                )
-            }
-        }
-    }
 }
 
 @Composable

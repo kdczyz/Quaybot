@@ -1,8 +1,11 @@
 package com.dsh.remote.ui.screens.chat
 
 import com.dsh.remote.gateway.LiveSession
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class RightSidebarTrajectoryTest {
@@ -136,5 +139,53 @@ class RightSidebarTrajectoryTest {
         org.junit.Assert.assertTrue(small.ringSizeDp > tiny.ringSizeDp)
         org.junit.Assert.assertTrue(normal.cardPadVDp > small.cardPadVDp)
         org.junit.Assert.assertTrue(small.cardPadVDp > tiny.cardPadVDp)
+    }
+
+    @Test
+    fun buildsFlatItemsAndHitsTimelineSegmentsAccurately() {
+        val r1 = sampleRecord("u1", 1, seq = 10, turn = 1, kind = TrajectoryModel.RecordKind.USER, durationMs = 200L)
+        val r2 = sampleRecord("m1", 2, seq = 12, turn = 1, kind = TrajectoryModel.RecordKind.MODEL, durationMs = 3000L)
+        val r3 = sampleRecord("t1", 3, seq = 15, turn = 2, kind = TrajectoryModel.RecordKind.TOOL, durationMs = 800L)
+
+        val g1 = TrajectoryModel.TurnGroup(1, "第 1 轮", listOf(r1, r2), 3200L, 0, 0, 0, 0, 0, 0)
+        val g2 = TrajectoryModel.TurnGroup(2, "第 2 轮", listOf(r3), 800L, 1, 0, 0, 0, 0, 0)
+
+        val expanded = buildFlatTrajectoryItems(
+            visibleTurns = listOf(g1, g2),
+            hasMoreHistory = true,
+            hasAnyRecords = true,
+        ) { _, _ -> false }
+        // LoadOlder(0), Turn1(1), r1(2), r2(3), Turn2(4), r3(5)
+        assertEquals(6, expanded.size)
+        assertTrue(expanded[0] is TrajectoryListItem.LoadOlder)
+        assertTrue(expanded[2] is TrajectoryListItem.RecordItem)
+        assertEquals("u1", (expanded[2] as TrajectoryListItem.RecordItem).record.id)
+        assertTrue((expanded[2] as TrajectoryListItem.RecordItem).isFirstInTurn)
+        assertTrue((expanded[3] as TrajectoryListItem.RecordItem).isLastInTurn)
+
+        val collapsedTurn1 = buildFlatTrajectoryItems(
+            visibleTurns = listOf(g1, g2),
+            hasMoreHistory = false,
+            hasAnyRecords = true,
+        ) { tk, _ -> tk == 1 }
+        // Turn1(0), Turn2(1), r3(2)
+        assertEquals(3, collapsedTurn1.size)
+        assertEquals("t1", (collapsedTurn1[2] as TrajectoryListItem.RecordItem).record.id)
+
+        val segments = buildTimelineSegments(listOf(r1, r2, r3), actualDuration = true)
+        assertEquals(3, segments.size)
+        assertEquals("u1", hitTestTimelineSegment(segments, 0.01f)?.recordId)
+        assertEquals("m1", hitTestTimelineSegment(segments, 0.5f)?.recordId)
+        assertEquals("t1", hitTestTimelineSegment(segments, 0.99f)?.recordId)
+
+        // 校验懒加载 rawJson 与大小写无关查询
+        val lazyRec = r1.copy(
+            rawJson = "",
+            rawEventData = buildJsonObject { put("tool", "edit") },
+            title = "EditFile",
+        )
+        assertTrue(lazyRec.resolveRawJson().contains("\"tool\":\"edit\""))
+        assertTrue(lazyRec.matchesQuery("editfile"))
+        assertTrue(lazyRec.matchesQuery("#1"))
     }
 }

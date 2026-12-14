@@ -90,6 +90,7 @@ import com.dsh.remote.ui.screens.chat.activityText
 import com.dsh.remote.ui.screens.chat.avatarSignals
 import com.dsh.remote.ui.screens.chat.speakerBotOrNull
 import com.dsh.remote.ui.screens.chat.speakerMember
+import com.dsh.remote.ui.screens.chat.resolveGroupAvatars
 import com.dsh.remote.ui.screens.chat.effectiveAvatarPrefs
 import com.dsh.remote.ui.screens.chat.rememberBotAvatarPrefsState
 import com.dsh.remote.ui.screens.chat.toAvatarConfig
@@ -934,6 +935,9 @@ fun ChatReplicaScreen(
         }
         val roomSpeakerMember = activeRemoteRoom?.speakerMember()
         val roomSpeakerBot = activeRemoteRoom?.speakerBotOrNull(allKnownBots)
+        val activeRoomAvatars = remember(activeRemoteRoom, allKnownBots) {
+            activeRemoteRoom?.resolveGroupAvatars(allKnownBots, prioritizeSpeaker = true).orEmpty()
+        }
         val topTargetBotId = activeRemoteBot?.id ?: roomSpeakerBot?.id ?: roomSpeakerMember?.id
         val topTargetBotName = activeRemoteBot?.name ?: roomSpeakerBot?.name ?: roomSpeakerMember?.name
         val remoteOverridePrefs = when {
@@ -970,6 +974,8 @@ fun ChatReplicaScreen(
                 overridePrefs = remoteOverridePrefs,
                 remoteBotId = topTargetBotId,
                 remoteBotName = topTargetBotName,
+                roomId = activeRemoteRoom?.id,
+                groupAvatars = activeRoomAvatars,
                 remoteSyncing = state.botAvatarSyncing,
                 remoteCatalog = state.botAvatarCatalog,
                 onSaveRemotePrefs = topTargetBotId?.let { bid ->

@@ -53,6 +53,7 @@ private enum class AuthMode { LOGIN, REGISTER, RESET }
 fun QuayRemoteLoginDialog(
     baseUrl: String = QuayRemoteModels.DEFAULT_BASE_URL,
     vm: com.dsh.remote.ui.GatewayViewModel? = null,
+    onSessionChanged: () -> Unit = {},
     onDismiss: () -> Unit,
     onSelectDevice: (QuayRemoteModels.Host, String) -> Unit,
 ) {
@@ -111,6 +112,8 @@ fun QuayRemoteLoginDialog(
             loggedIn = false
             sessionCookie = ""
             accountStore.clear()
+            vm?.refreshQuayAccountSession()
+            onSessionChanged()
         }
         message = result.error ?: "获取设备列表失败"
         return false
@@ -131,6 +134,8 @@ fun QuayRemoteLoginDialog(
                 loggedInAt = System.currentTimeMillis(),
             ),
         )
+        vm?.refreshQuayAccountSession()
+        onSessionChanged()
         sessionCookie = cookie
         password = ""
         code = ""
@@ -180,6 +185,8 @@ fun QuayRemoteLoginDialog(
                         loggedInAt = System.currentTimeMillis(),
                     ),
                 )
+                vm?.refreshQuayAccountSession()
+                onSessionChanged()
                 sessionCookie = cookie
                 hosts = result.hosts
                 password = ""
@@ -441,6 +448,8 @@ fun QuayRemoteLoginDialog(
                     OutlinedButton(
                         onClick = {
                             accountStore.clear()
+                            vm?.refreshQuayAccountSession()
+                            onSessionChanged()
                             sessionCookie = ""; email = ""; hosts = emptyList(); loggedIn = false; message = ""
                         },
                         shape = RoundedCornerShape(12.dp), border = BorderStroke(1.dp, BorderLight),

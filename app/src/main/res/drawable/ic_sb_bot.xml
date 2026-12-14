@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+    <!-- 线描机器人 -->
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#FFFFFFFF"
+        android:strokeWidth="1.9"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:pathData="M12 4 V 8 M8 4 H 16 M6 8 H 18 a 2 2 0 0 1 2 2 v 8 a 2 2 0 0 1 -2 2 H 6 a 2 2 0 0 1 -2 -2 v -8 a 2 2 0 0 1 2 -2 Z M9 13 V 14 M15 13 V 14 M2 13 H 4 M20 13 H 22" />
+</vector>

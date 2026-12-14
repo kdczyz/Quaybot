@@ -74,6 +74,7 @@ import com.dsh.remote.ui.screens.chat.resolveComposerRunning
 import com.dsh.remote.ui.screens.chat.ChatReplicaUiState
 import com.dsh.remote.ui.screens.chat.ChipBg
 import com.dsh.remote.ui.screens.chat.GatewayChatReplicaDataSource
+import com.dsh.remote.ui.screens.chat.GatewayDisconnectedHero
 import com.dsh.remote.ui.screens.chat.PerformanceUsageSummary
 import com.dsh.remote.ui.screens.chat.ReplicaAccount
 import com.dsh.remote.ui.screens.chat.ReplicaFolder
@@ -109,10 +110,11 @@ fun GatewayApp(vm: GatewayViewModel = viewModel()) {
     val botAvatarSizeState = rememberBotAvatarSizeState()
     var showAddSsh by remember { mutableStateOf(false) }
     var showAddGateway by remember { mutableStateOf(false) }
-    // 「添加主机」先行二级菜单：SSH 链接 / 网关连接 / 扫码链接
+    // 「添加主机」先行二级菜单：SSH 链接 / 网关连接 / QuayRemote / 本机 DSH / 扫码链接
     var showAddHostMenu by remember { mutableStateOf(false) }
     var showAddScan by remember { mutableStateOf(false) }
     var showQuayRemote by remember { mutableStateOf(false) }
+    var showLocalDshSetup by remember { mutableStateOf(false) }
     // GitHub 深链回调到达时自动弹出 QuayRemote 登录弹窗去消费票据
     LaunchedEffect(vm.pendingGithubTicket) {
         if (!vm.pendingGithubTicket.isNullOrBlank()) showQuayRemote = true
@@ -188,10 +190,18 @@ fun GatewayApp(vm: GatewayViewModel = viewModel()) {
 
     // 编辑对话框（预填原值，保存时按 id 更新）
     editingEntry?.let { e ->
-        if (e.kind == ConnectionKind.SSH) {
-            EditSshDialog(vm, e) { editingEntry = null }
-        } else {
-            EditGatewayDialog(vm, e) { editingEntry = null }
+        when (e.kind) {
+            ConnectionKind.SSH -> EditSshDialog(vm, e) { editingEntry = null }
+            ConnectionKind.LOCAL -> EditLocalDshDialog(
+                vm = vm,
+                entry = e,
+                onOpenSetup = {
+                    editingEntry = null
+                    showLocalDshSetup = true
+                },
+                onDismiss = { editingEntry = null },
+            )
+            ConnectionKind.GATEWAY -> EditGatewayDialog(vm, e) { editingEntry = null }
         }
         return
     }
@@ -218,13 +228,28 @@ fun GatewayApp(vm: GatewayViewModel = viewModel()) {
                 showAddHostMenu = false
                 showQuayRemote = true
             },
+            onLocalDsh = {
+                showAddHostMenu = false
+                showLocalDshSetup = true
+            },
             onDismiss = { showAddHostMenu = false },
+        )
+    }
+    if (showLocalDshSetup) {
+        LocalDshSetupDialog(
+            vm = vm,
+            onDismiss = { showLocalDshSetup = false },
+            onBound = { showLocalDshSetup = false },
         )
     }
     if (showQuayRemote) {
         QuayRemoteLoginDialog(
             vm = vm,
-            onDismiss = { showQuayRemote = false },
+            onSessionChanged = { vm.refreshQuayAccountSession() },
+            onDismiss = {
+                showQuayRemote = false
+                vm.refreshQuayAccountSession()
+            },
             onSelectDevice = { host, ticket ->
                 showQuayRemote = false
                 val deviceUrl = com.dsh.remote.quayremote.QuayRemoteModels.buildDeviceUrl(
@@ -534,15 +559,15 @@ fun GatewayApp(vm: GatewayViewModel = viewModel()) {
                     )
                 }
             } else {
-                // workspace/follow 尚未返回或远端无工作区表：按 cwd 分组
-                val byCwd = unpinned.groupBy { it.cwd.ifBlank { "(未知目录)" } }
-                byCwd.forEach { (k, v) ->
-                    workingFolders += ReplicaFolder(
-                        id = k, name = k.substringAfterLast('/').ifBlank { k },
-                        sessions = v.newestFirst().map { toSession(it, k) },
-                        expanded = k !in collapsedFolders,
-                        cwd = if (k == "(未知目录)") "" else k,
-                        isSpecialGroup = k == "(未知目录)",
+                // Host 工作区列表为空（尚未注册任何工作区）：
+                // 统一按「未分组」展示，不再把裸路径伪装成工作区 id（否则点 + 会把路径当 workspaceId 发给服务端报错）。
+                if (unpinned.isNotEmpty()) {
+                    ungroupedFolder = ReplicaFolder(
+                        id = "ungrouped",
+                        name = "未分组",
+                        sessions = unpinned.newestFirst().map { toSession(it, "ungrouped") },
+                        expanded = "ungrouped" !in collapsedFolders,
+                        isSpecialGroup = true,
                     )
                 }
             }
@@ -570,7 +595,11 @@ fun GatewayApp(vm: GatewayViewModel = viewModel()) {
             vm.registry.entries.map { e ->
                 ReplicaAccount(
                     name = e.name,
-                    subtitle = if (e.kind == ConnectionKind.SSH) e.sshHost else e.url,
+                    subtitle = when (e.kind) {
+                        ConnectionKind.SSH -> e.sshHost
+                        ConnectionKind.LOCAL -> if (e.localDshPort > 0) "127.0.0.1:${e.localDshPort} · 本机自托管" else "本机自托管 DSH"
+                        ConnectionKind.GATEWAY -> e.url
+                    },
                     kind = e.kind,
                     status = if (e.name == vm.activeEntryName) {
                         when {
@@ -814,16 +843,10 @@ fun GatewayApp(vm: GatewayViewModel = viewModel()) {
                     qrEntry = vm.registry.entries.getOrNull(index)
                 }
                 override fun onAccountLogin() {
-                    vm.startDeepSeekAccountLogin { url ->
-                        runCatching {
-                            val intent = android.content.Intent(android.content.Intent.ACTION_VIEW, android.net.Uri.parse(url)).apply {
-                                addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
-                            }
-                            context.startActivity(intent)
-                        }
-                    }
+                    accountPanelExpanded = false
+                    showQuayRemote = true
                 }
-                override fun onAccountSignOut() { vm.signOutDeepSeekAccount() }
+                override fun onAccountSignOut() { vm.signOutQuayAccount() }
                 override fun onAddConnection() {
                     accountPanelExpanded = false
                     showAddHostMenu = true
@@ -1037,9 +1060,9 @@ fun GatewayApp(vm: GatewayViewModel = viewModel()) {
             botAvatarCatalog = vm.botAvatarCatalog,
             botAvatarSyncing = vm.botAvatarSyncing,
             hostBotAvatarPrefs = hostBotAvatarPrefs,
-            accountAvatarUrl = vm.dshAccount?.avatarUrl,
-            accountDisplayName = vm.dshAccount?.displayName.orEmpty(),
-            accountSignedIn = vm.dshAccount?.signedIn == true,
+            accountAvatarUrl = null,
+            accountDisplayName = vm.quayAccountSession.email,
+            accountSignedIn = vm.quayAccountSession.isLoggedIn,
             pendingActionLabel = vm.pendingActionLabel,
         )
         // 消息区与轨迹侧栏分别按需订阅 live.itemsFlow 与 live.usageFlow：流式吐字期间不再牵动顶栏/左栏/输入栏重组
@@ -1476,7 +1499,11 @@ fun GatewayApp(vm: GatewayViewModel = viewModel()) {
         vm.registry.entries.map { e ->
             ReplicaAccount(
                 name = e.name,
-                subtitle = if (e.kind == ConnectionKind.SSH) e.sshHost else e.url,
+                subtitle = when (e.kind) {
+                    ConnectionKind.SSH -> e.sshHost
+                    ConnectionKind.LOCAL -> if (e.localDshPort > 0) "127.0.0.1:${e.localDshPort} · 本机自托管" else "本机自托管 DSH"
+                    ConnectionKind.GATEWAY -> e.url
+                },
                 kind = e.kind,
                 status = if (e.name == vm.activeEntryName) {
                     when {
@@ -1536,16 +1563,10 @@ fun GatewayApp(vm: GatewayViewModel = viewModel()) {
                 qrEntry = vm.registry.entries.getOrNull(index)
             }
             override fun onAccountLogin() {
-                vm.startDeepSeekAccountLogin { url ->
-                    runCatching {
-                        val intent = android.content.Intent(android.content.Intent.ACTION_VIEW, android.net.Uri.parse(url)).apply {
-                            addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
-                        }
-                        context.startActivity(intent)
-                    }
-                }
+                offlineAccountExpanded = false
+                showQuayRemote = true
             }
-            override fun onAccountSignOut() { vm.signOutDeepSeekAccount() }
+            override fun onAccountSignOut() { vm.signOutQuayAccount() }
             override fun onAddConnection() {
                 offlineAccountExpanded = false
                 showAddHostMenu = true
@@ -1592,6 +1613,9 @@ fun GatewayApp(vm: GatewayViewModel = viewModel()) {
             error = vm.connectionBannerError,
         ),
         hostBotAvatarPrefs = blackNekoAvatarPrefs(),
+        accountAvatarUrl = null,
+        accountDisplayName = vm.quayAccountSession.email,
+        accountSignedIn = vm.quayAccountSession.isLoggedIn,
         pendingActionLabel = vm.pendingActionLabel,
     )
     val offlinePermission by vm.permission.collectAsState()
@@ -1667,55 +1691,40 @@ fun GatewayApp(vm: GatewayViewModel = viewModel()) {
             contentAlignment = Alignment.Center,
             modifier = Modifier
                 .fillMaxSize()
-                .padding(top = 88.dp, bottom = bottomPadding)
-                .padding(horizontal = if (linkingHost) 0.dp else 24.dp),
+                .padding(top = 88.dp, bottom = bottomPadding),
         ) {
             if (linkingHost) {
                 ChatLoadingSkeleton(modifier = Modifier.fillMaxSize())
             } else {
-                Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                    Text(
-                        text = "探索未至之境",
-                        fontSize = 20.sp,
-                        fontWeight = androidx.compose.ui.text.font.FontWeight.SemiBold,
-                        color = TextWhite,
-                    )
-                    Spacer(Modifier.height(8.dp))
-                    Text(
-                        text = when {
-                            vm.connectionBannerBusy -> "正在连接 ${vm.activeEntryName}…"
-                            vm.registry.entries.isEmpty() -> "请点击左上角菜单添加你的主机设备"
-                            vm.connectionBannerError -> "连接失败，点击重试或切换主机"
-                            else -> "正在准备会话…"
-                        },
-                        fontSize = 13.5.sp,
-                        color = TextGray,
-                    )
-                    if (vm.connectionBannerError) {
-                        Spacer(Modifier.height(14.dp))
-                        Button(
-                            onClick = { vm.retryConnection() },
-                            colors = ButtonDefaults.buttonColors(containerColor = LinkBlue),
-                        ) {
-                            Text("重新连接", color = androidx.compose.ui.graphics.Color.White)
-                        }
-                    } else if (vm.registry.entries.isEmpty()) {
-                        Spacer(Modifier.height(14.dp))
-                        Button(
-                            onClick = { showAddHostMenu = true },
-                            colors = ButtonDefaults.buttonColors(containerColor = LinkBlue),
-                        ) {
-                            Text("添加主机连接", color = androidx.compose.ui.graphics.Color.White)
-                        }
-                    }
-                }
+                GatewayDisconnectedHero(
+                    light = com.dsh.remote.ui.screens.chat.DshTheme.isLight,
+                    title = "探索未至之境",
+                    subtitle = when {
+                        vm.connectionBannerBusy -> "正在连接 ${vm.activeEntryName}…"
+                        vm.registry.entries.isEmpty() -> "请点击左上角菜单或下方按钮添加你的主机设备"
+                        vm.connectionBannerError -> "连接失败，请点击重试或切换主机"
+                        else -> "正在准备会话…"
+                    },
+                    actionLabel = when {
+                        vm.connectionBannerError -> "重新连接"
+                        vm.registry.entries.isEmpty() -> "添加主机连接"
+                        else -> null
+                    },
+                    isError = vm.connectionBannerError,
+                    busy = vm.connectionBannerBusy,
+                    onAction = when {
+                        vm.connectionBannerError -> ({ vm.retryConnection() })
+                        vm.registry.entries.isEmpty() -> ({ showAddHostMenu = true })
+                        else -> null
+                    },
+                )
             }
         }
     }
 }
 
 @Composable
-private fun themedInputColors() = OutlinedTextFieldDefaults.colors(
+internal fun themedInputColors() = OutlinedTextFieldDefaults.colors(
     focusedTextColor = TextWhite,
     unfocusedTextColor = TextWhite,
     focusedContainerColor = ChipBg,
@@ -1770,7 +1779,7 @@ private fun ModeTabButton(
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun StyledDeviceDialogCard(
+internal fun StyledDeviceDialogCard(
     title: String,
     subtitle: String,
     onDismiss: () -> Unit,
@@ -1947,6 +1956,7 @@ private fun AddDeviceDialog(
                 parsedGatewayToken.isNotBlank() ||
                 gatewayUrl.contains("token=", ignoreCase = true)
             )
+        ConnectionKind.LOCAL -> true
     }
 
     StyledDeviceDialogCard(
@@ -3152,6 +3162,7 @@ private fun EmbeddedSidebarSettings(
     },
 ) {
     LaunchedEffect(vm.activeLive) { vm.startSettingsSync() }
+    val releaseContext = androidx.compose.ui.platform.LocalContext.current
     // 产物下载目录选择器（SAF 持久授权，无需存储权限）
     val pickDownloadTreeLauncher = androidx.activity.compose.rememberLauncherForActivityResult(
         androidx.activity.result.contract.ActivityResultContracts.OpenDocumentTree(),
@@ -3159,6 +3170,7 @@ private fun EmbeddedSidebarSettings(
         if (uri != null) vm.selectDownloadDirectory(uri)
     }
     val lifecycleOwner = androidx.lifecycle.compose.LocalLifecycleOwner.current
+    val settingsContext = androidx.compose.ui.platform.LocalContext.current
     DisposableEffect(lifecycleOwner) {
         val obs = androidx.lifecycle.LifecycleEventObserver { _, event ->
             if (event == androidx.lifecycle.Lifecycle.Event.ON_RESUME && vm.accountAuthBusy) {
@@ -3200,6 +3212,8 @@ private fun EmbeddedSidebarSettings(
         onUpdateStartupSessionMode = { vm.updateStartupSessionMode(it) },
         onToggleLanBridge = { vm.updateLanBridgeEnabled(it) },
         lanBridgeEnabled = vm.lanBridgeEnabled,
+        onToggleLocalDshPowerSave = { vm.updateLocalDshPowerSave(it) },
+        localDshPowerSave = vm.localDshPowerSave,
         onResetKnownHosts = { vm.resetKnownHosts() },
         knownHostsCount = vm.knownHostsCount(),
         onOpenKeyManager = onOpenKeyManager,
@@ -3209,6 +3223,17 @@ private fun EmbeddedSidebarSettings(
         onSignOutAccount = { vm.signOutDeepSeekAccount() },
         onRestartGateway = { vm.restartGateway() },
         onCheckDshUpdate = { vm.checkDshUpdate() },
+        onOpenDshRelease = { version: String ->
+            runCatching {
+                // 版本号只用于日志占位；GitHub release 的 tag 命名不保证与 npm 版本一致，
+                // 因此统一打开 releases 列表页，避免拼出不存在的 tag 导致 404。
+                val url = "https://github.com/deepseek-ai/deepseek-harness/releases"
+                val intent = android.content.Intent(android.content.Intent.ACTION_VIEW, android.net.Uri.parse(url)).apply {
+                    addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                settingsContext.startActivity(intent)
+            }
+        },
         onToggleUserPlugin = { id, enabled -> vm.toggleUserPlugin(id, enabled) },
         onToggleInventoryPlugin = { entryId, mod, enabled -> vm.toggleInventoryPlugin(entryId, mod, enabled) },
         onInstallUserPlugin = { spec, reg -> vm.installUserPlugin(spec, reg) },

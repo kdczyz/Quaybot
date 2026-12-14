@@ -89,6 +89,11 @@ android {
         unitTests.isIncludeAndroidResources = true
     }
     packaging {
+        jniLibs {
+            // 强制将 jniLibs/*.so（含 libproot.so / libproot-loader.so）解压到 nativeLibraryDir，
+            // 满足 Android 10+ W^X 安全策略下直接 execve 运行 PRoot 引擎的要求。
+            useLegacyPackaging = true
+        }
         resources {
             excludes += "/META-INF/{AL2.0,LGPL2.1}"
             excludes += "/META-INF/DEPENDENCIES"

@@ -395,6 +395,18 @@ internal fun AgentSvgBadge(
     val border = if (tintedBadge) accent.copy(alpha = 0.30f) else BorderLight
     val shape = RoundedCornerShape(cornerRadius)
 
+    val iconModifier = if (pulseScaleState != null) {
+        Modifier
+            .size(iconSize)
+            .graphicsLayer {
+                val s = pulseScaleState.value
+                scaleX = s
+                scaleY = s
+            }
+    } else {
+        Modifier.size(iconSize)
+    }
+
     Box(
         contentAlignment = Alignment.Center,
         modifier = modifier
@@ -406,13 +418,7 @@ internal fun AgentSvgBadge(
         AgentSvgIcon(
             glyph = glyph,
             tint = accent,
-            modifier = Modifier
-                .size(iconSize)
-                .graphicsLayer {
-                    val s = pulseScaleState?.value ?: 1f
-                    scaleX = s
-                    scaleY = s
-                },
+            modifier = iconModifier,
         )
     }
 }

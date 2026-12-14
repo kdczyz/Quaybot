@@ -1,0 +1,168 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>QuayBot · 附件气泡与输入栏预览</title>
+<style>
+  :root{
+    --bg:#0e1015; --panel:#151821; --line:rgba(255,255,255,.08);
+    --text:#eceef4; --sub:#8e95a5; --blue:#4d6bfe; --bubble:#22304d;
+    --light-bg:#f4f6fa; --light-text:#1f2329; --light-sub:#8a93a3;
+    --light-bubble:#dcebff; --light-line:#d9e2f0;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;font-family:-apple-system,"PingFang SC","Noto Sans SC",system-ui,sans-serif;background:var(--bg);color:var(--text)}
+  .wrap{max-width:1040px;margin:0 auto;padding:28px 20px 60px}
+  h1{font-size:19px;font-weight:600;margin:0 0 6px}
+  .lead{color:var(--sub);font-size:13px;line-height:1.7;margin:0 0 22px}
+  .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(320px,1fr));gap:18px}
+  .card{border:1px solid var(--line);border-radius:18px;background:var(--panel);padding:16px}
+  .card h2{font-size:12px;letter-spacing:.08em;text-transform:uppercase;color:var(--sub);margin:0 0 14px;font-weight:600}
+  .chat{display:flex;flex-direction:column;gap:14px}
+  .row{display:flex;justify-content:flex-end}
+  .bubble{max-width:310px;border-radius:18px 6px 18px 18px;background:var(--bubble);padding:10px 14px}
+  .bubble .text{font-size:15px;line-height:1.5;margin:0 0 8px}
+  .thumbs{display:flex;gap:6px;flex-wrap:wrap;margin-bottom:6px}
+  .thumb{width:136px;aspect-ratio:1.33;border-radius:12px;overflow:hidden;position:relative;background:linear-gradient(135deg,#5b7cfa,#8fb2ff)}
+  .thumb.single{width:200px}
+  .thumb img{width:100%;height:100%;object-fit:cover;display:block;opacity:.92}
+  .thumb .tag{position:absolute;right:6px;bottom:6px;font-size:9px;background:rgba(0,0,0,.45);padding:2px 6px;border-radius:99px}
+  .file{display:flex;align-items:center;gap:10px;width:268px;max-width:100%;padding:9px 10px;border-radius:14px;
+        background:#1b1d24;border:1px solid rgba(255,255,255,.1);cursor:pointer}
+  .file .ic{width:38px;height:38px;border-radius:10px;background:rgba(77,107,254,.14);display:grid;place-items:center;flex:0 0 auto}
+  .file .ic svg{width:19px;height:19px;stroke:#7f9bff;fill:none;stroke-width:1.75;stroke-linecap:round;stroke-linejoin:round}
+  .file .meta{min-width:0}
+  .file .name{font-size:13px;font-weight:500;line-height:1.35;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
+  .file .sub{font-size:10.5px;color:var(--sub);margin-top:2px}
+  .rail{display:flex;gap:8px;margin-top:14px;padding:12px 14px 6px;border-radius:18px;background:#1b1e27;border:1px solid var(--line)}
+  .chip{position:relative;width:56px;height:56px;border-radius:12px;background:#232733;border:1px solid rgba(255,255,255,.08);cursor:pointer}
+  .chip.img{background:linear-gradient(135deg,#5b7cfa,#8fb2ff);background-size:cover}
+  .chip .x{position:absolute;top:-4px;right:-4px;width:18px;height:18px;border-radius:99px;background:#3a3f4b;color:#fff;
+          font-size:10px;display:grid;place-items:center}
+  .chip.file-chip{width:150px}
+  .chip.file-chip .inner{display:flex;align-items:center;gap:8px;padding:0 10px;height:100%}
+  .chip.file-chip .inner .ic{width:32px;height:32px;border-radius:8px;background:rgba(77,107,254,.14);display:grid;place-items:center}
+  .chip.file-chip .inner .n{font-size:10.5px;line-height:1.3;max-width:100px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .chip.file-chip .inner .s{font-size:9px;color:var(--sub)}
+  /* light column */
+  .light{background:var(--light-bg);color:var(--light-text);border-color:#e6e9f0}
+  .light h2{color:#8a93a3}
+  .light .bubble{background:var(--light-bubble)}
+  .light .file{background:#fff;border-color:var(--light-line)}
+  .light .file .name{color:var(--light-text)}
+  .light .file .sub{color:var(--light-sub)}
+  .light .file .ic{background:rgba(77,107,254,.12)}
+  .light .sub,.light .lead{color:var(--light-sub)}
+  .light .rail{background:#fff;border-color:var(--light-line)}
+  .light .chip{background:#f3f5f8;border-color:#e3e6ed}
+  .light .chip.file-chip .inner .s{color:var(--light-sub)}
+  .note{font-size:12px;line-height:1.7;color:var(--sub);margin-top:18px}
+  .overlay{margin-top:12px;border-radius:14px;background:#000;padding:18px;color:#fff;position:relative}
+  .overlay .close{position:absolute;right:12px;top:12px;width:30px;height:30px;border-radius:99px;background:rgba(255,255,255,.14);
+                  display:grid;place-items:center;font-size:14px}
+  .overlay .title{font-size:13px;opacity:.9}
+  .overlay .ph{margin-top:12px;height:180px;border-radius:10px;background:linear-gradient(135deg,#28407a,#5b7cfa);
+               display:grid;place-items:center;font-size:12px;color:rgba(255,255,255,.8)}
+  code{font-family:ui-monospace,Menlo,monospace;font-size:11.5px;background:rgba(255,255,255,.06);padding:1px 5px;border-radius:5px}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>附件气泡 · 上传的图片与文件直接显示</h1>
+  <p class="lead">左侧深色、右侧浅色是同一套组件：图片铺缩略图（单张 200dp / 多张 136dp 每行两张），文件铺卡片（图标 + 文件名 + <code>DOC · 133 KB</code>）。点附件进预览；输入栏里的待发送附件同样可点。</p>
+  <div class="grid">
+    <section class="card">
+      <h2>深色 · 已发送消息</h2>
+      <div class="chat">
+        <div class="row">
+          <div class="bubble">
+            <p class="text">这份奖助学金附件帮我看下格式</p>
+            <div class="file">
+              <span class="ic"><svg viewBox="0 0 24 24"><path d="M14 2.5 H6.5 A2 2 0 0 0 4.5 4.5 V19.5 A2 2 0 0 0 6.5 21.5 H17.5 A2 2 0 0 0 19.5 19.5 V8 L14 2.5 Z"/><path d="M14 2.5 V8 H19.5"/><path d="M8.5 13 H15.5"/><path d="M8.5 17 H13.5"/></svg></span>
+              <span class="meta"><span class="name">校内奖助学金附件3 (1).docx</span><span class="sub">DOC · 130 KB</span></span>
+            </div>
+          </div>
+        </div>
+        <div class="row">
+          <div class="bubble">
+            <div class="thumbs">
+              <div class="thumb single"><img alt="" src="data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='200' height='150'><defs><linearGradient id='g' x1='0' y1='0' x2='1' y2='1'><stop offset='0' stop-color='%235b7cfa'/><stop offset='1' stop-color='%23a7c4ff'/></linearGradient></defs><rect width='200' height='150' fill='url(%23g)'/><circle cx='150' cy='38' r='16' fill='%23ffffff' opacity='.7'/><path d='M0 150 L70 78 L120 120 L160 92 L200 130 V150 Z' fill='%23ffffff' opacity='.35'/></svg>"><span class="tag">截图</span></div>
+            </div>
+          </div>
+        </div>
+        <div class="row">
+          <div class="bubble">
+            <p class="text">两张参考图，第三张没传上去</p>
+            <div class="thumbs" style="margin-bottom:0">
+              <div class="thumb"><img alt="" src="data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='136' height='102'><rect width='136' height='102' fill='%232b4a8f'/><text x='68' y='56' font-family='sans-serif' font-size='13' fill='white' text-anchor='middle'>图 1</text></svg>"></div>
+              <div class="thumb"><img alt="" src="data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='136' height='102'><rect width='136' height='102' fill='%23305963'/><text x='68' y='56' font-family='sans-serif' font-size='13' fill='white' text-anchor='middle'>图 2</text></svg>"></div>
+            </div>
+          </div>
+        </div>
+      </div>
+      <h2 style="margin-top:18px">输入栏待发送附件（可点预览）</h2>
+      <div class="rail">
+        <div class="chip img" style="background-image:url('data:image/svg+xml;utf8,<svg xmlns=%22http://www.w3.org/2000/svg%22 width=%2256%22 height=%2256%22><defs><linearGradient id=%22a%22 x1=%220%22 y1=%220%22 x2=%221%22 y2=%221%22><stop offset=%220%22 stop-color=%22%234f74ff%22/><stop offset=%221%22 stop-color=%22%239ec1ff%22/></linearGradient></defs><rect width=%2256%22 height=%2256%22 fill=%22url(%23a)%22/><path d=%22M0 56 L22 30 L34 42 L46 32 L56 44 V56 Z%22 fill=%22white%22 opacity=%22.4%22/></svg>')">
+          <span class="x">✕</span>
+        </div>
+        <div class="chip file-chip">
+          <div class="inner">
+            <span class="ic"><svg viewBox="0 0 24 24" style="width:16px;height:16px;stroke:#7f9bff;fill:none;stroke-width:1.75"><path d="M14 2.5 H6.5 A2 2 0 0 0 4.5 4.5 V19.5 A2 2 0 0 0 6.5 21.5 H17.5 A2 2 0 0 0 19.5 19.5 V8 L14 2.5 Z"/><path d="M14 2.5 V8 H19.5"/></svg></span>
+            <span><span class="n">校内奖助学金附件3.docx</span><br><span class="s">130 KB</span></span>
+          </div>
+          <span class="x">✕</span>
+        </div>
+      </div>
+      <div class="overlay">
+        <span class="title">图片预览 · 点附件打开</span>
+        <span class="close">✕</span>
+        <div class="ph">全屏黑底 · 等比 Fit · 双击关闭</div>
+      </div>
+    </section>
+    <section class="card light">
+      <h2>浅色 · 同一套组件</h2>
+      <div class="chat">
+        <div class="row">
+          <div class="bubble">
+            <div class="file">
+              <span class="ic"><svg viewBox="0 0 24 24"><path d="M14 2.5 H6.5 A2 2 0 0 0 4.5 4.5 V19.5 A2 2 0 0 0 6.5 21.5 H17.5 A2 2 0 0 0 19.5 19.5 V8 L14 2.5 Z"/><path d="M14 2.5 V8 H19.5"/><path d="M8.5 13 H15.5"/><path d="M8.5 17 H13.5"/></svg></span>
+              <span class="meta"><span class="name">校内奖助学金附件3 (1).docx</span><span class="sub">DOC · 130 KB</span></span>
+            </div>
+          </div>
+        </div>
+        <div class="row">
+          <div class="bubble">
+            <p class="text">只看这一张</p>
+            <div class="thumbs">
+              <div class="thumb single" style="aspect-ratio:1.7"><img alt="" src="data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='200' height='118'><rect width='200' height='118' fill='%23e8eef7'/><circle cx='160' cy='30' r='13' fill='%234d6bfe' opacity='.5'/><path d='M0 118 L60 62 L105 96 L145 74 L200 108 V118 Z' fill='%234d6bfe' opacity='.2'/></svg>"></div>
+            </div>
+          </div>
+        </div>
+        <div class="row">
+          <div class="bubble"><p class="text" style="margin:0">发送失败会在附件上方给提示，消息本身仍可重发</p></div>
+        </div>
+      </div>
+      <h2 style="margin-top:18px">文件预览信息卡</h2>
+      <div class="card" style="background:#fff;border-color:#e6e9f0;border-radius:16px;padding:14px 16px">
+        <div style="display:flex;gap:12px;align-items:center">
+          <span class="ic" style="width:44px;height:44px;border-radius:12px;background:rgba(77,107,254,.12);display:grid;place-items:center">
+            <svg viewBox="0 0 24 24" style="width:22px;height:22px;stroke:#4d6bfe;fill:none;stroke-width:1.75;stroke-linecap:round"><path d="M14 2.5 H6.5 A2 2 0 0 0 4.5 4.5 V19.5 A2 2 0 0 0 6.5 21.5 H17.5 A2 2 0 0 0 19.5 19.5 V8 L14 2.5 Z"/><path d="M14 2.5 V8 H19.5"/></svg>
+          </span>
+          <span><b style="font-size:15px;color:#1f2329">校内奖助学金附件3 (1).docx</b><br><span style="font-size:11.5px;color:#8a93a3">DOC · 130 KB</span></span>
+        </div>
+        <div style="display:flex;justify-content:flex-end;gap:6px;margin-top:12px">
+          <span style="padding:8px 14px;border-radius:99px;font-size:13px;color:#8a93a3">关闭</span>
+          <span style="padding:8px 14px;border-radius:99px;font-size:13px;color:#4d6bfe">用其他应用打开</span>
+        </div>
+      </div>
+    </section>
+  </div>
+  <p class="note">
+    「用其他应用打开」把待发送附件的本地字节写进 <code>cache/preview/&lt;文件名&gt;</code>，经 FileProvider 交给系统。
+    已发送的服务端文件没有本地副本，信息卡只给元数据，不假装能打开。
+    图片字节按需走 <code>session/attachment</code>（attachmentId → base64），本地刚发出去的图先用内存副本，不闪白。
+  </p>
+</div>
+</body>
+</html>

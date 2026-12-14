@@ -50,6 +50,10 @@ import com.dsh.remote.island.IslandActionReceiver
 import com.dsh.remote.island.IslandPublisher
 import com.dsh.remote.island.IslandSource
 import com.dsh.remote.gateway.extractFragmentPsk
+import com.dsh.remote.localdsh.LocalDshInstaller
+import com.dsh.remote.localdsh.LocalDshMeta
+import com.dsh.remote.localdsh.LocalDshPrefs
+import com.dsh.remote.localdsh.LocalDshRuntime
 import com.dsh.remote.net.E2eSession
 import com.dsh.remote.net.GatewayHttpClient
 import com.dsh.remote.net.MemoryCookieJar
@@ -95,8 +99,24 @@ import java.util.concurrent.ConcurrentHashMap
 
 class GatewayViewModel(app: Application) : AndroidViewModel(app) {
     private val store = SecureGatewayStore(app)
+    private val quayAccountStore = com.dsh.remote.quayremote.QuayRemoteAccountStore(app)
     private val tester = ConnectionTester()
     private val prefs = app.getSharedPreferences("dsh-remote", android.content.Context.MODE_PRIVATE)
+
+    /** QuayRemote 中转账号会话（响应式快照，供侧栏底部胶囊展示当前登录的 Remote 账号）。 */
+    var quayAccountSession by mutableStateOf(quayAccountStore.load())
+        private set
+
+    fun refreshQuayAccountSession() {
+        quayAccountSession = quayAccountStore.load()
+    }
+
+    fun signOutQuayAccount() {
+        quayAccountStore.clear()
+        quayAccountSession = com.dsh.remote.quayremote.QuayRemoteAccountStore.Session()
+        actionMessage = "已退出 Remote 账号"
+        actionUndo = null
+    }
 
     /**
      * 局域网分片桥接开关（默认关闭）。
@@ -105,6 +125,14 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
      * 默认关闭时所有流量走 SSH 隧道 / TLS 直连。
      */
     var lanBridgeEnabled by mutableStateOf(prefs.getBoolean("lan_bridge_enabled", false))
+        private set
+
+    /**
+     * 本机 DSH 省电模式开关（默认关闭）：
+     * - 关闭（默认）：退出 App 或划掉后台卡片不会停止本机 DSH 运行；
+     * - 开启：退出 App 或划掉后台卡片时自动停止本机 DSH，减少后台耗电。
+     */
+    var localDshPowerSave by mutableStateOf(LocalDshPrefs.isPowerSaveEnabled(app))
         private set
 
     /** 手机原生系统通知偏好设置（默认全开，实时持久化）。 */
@@ -512,6 +540,12 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
         prefs.edit().putBoolean("lan_bridge_enabled", enabled).apply()
     }
 
+    fun updateLocalDshPowerSave(enabled: Boolean) {
+        if (localDshPowerSave == enabled) return
+        localDshPowerSave = enabled
+        LocalDshPrefs.setPowerSaveEnabled(getApplication(), enabled)
+    }
+
     /** 已固定（TOFU）的 SSH 主机密钥条目数。 */
     fun knownHostsCount(): Int = runCatching { KnownHostsStore.lines().size }.getOrDefault(0)
 
@@ -705,6 +739,88 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
         return entry
     }
 
+    /**
+     * 添加或复用「本机 DSH」主机并立即自托管绑定连接。
+     * 若注册表已存在同模式本机 DSH 条目，直接更新并切过去，避免产生重复的本机条目。
+     */
+    fun addOrConnectLocalDsh(
+        name: String = "本机 DSH",
+        port: Int = 0,
+        mode: String = "managed",
+        externalUrl: String = "",
+        externalToken: String = "",
+    ): GatewayEntry {
+        val cleanMode = if (mode == "external") "external" else "managed"
+        val (cleanUrl, cleanToken) = if (cleanMode == "external") {
+            normalizeGatewayUrlAndToken(externalUrl.ifBlank { "http://127.0.0.1:${port.takeIf { it > 0 } ?: LocalDshMeta.DEFAULT_LOCAL_DSH_PORT}" }, externalToken)
+        } else {
+            val p = port.takeIf { it in 1024..65535 } ?: 0
+            (if (p > 0) "http://127.0.0.1:$p" else "http://127.0.0.1") to ""
+        }
+        val existing = registry.entries.firstOrNull {
+            it.kind == ConnectionKind.LOCAL && (it.localDshMode.ifBlank { "managed" }) == cleanMode
+        }
+        val entry = if (existing != null) {
+            existing.copy(
+                name = name.trim().ifBlank { existing.name },
+                url = cleanUrl,
+                launchToken = cleanToken,
+                localDshPort = port.coerceAtLeast(0),
+                localDshMode = cleanMode,
+                authCookieJson = "",
+            )
+        } else {
+            GatewayEntry(
+                id = UUID.randomUUID().toString(),
+                kind = ConnectionKind.LOCAL,
+                name = name.trim().ifBlank { "本机 DSH" },
+                url = cleanUrl,
+                launchToken = cleanToken,
+                localDshPort = port.coerceAtLeast(0),
+                localDshMode = cleanMode,
+            )
+        }
+        upsert(entry)
+        if (activeLive == null) {
+            connectAndChat(entry, freshSession = startupSessionMode == "new")
+        } else if (activeLive?.entryId == entry.id) {
+            closeActiveOnly()
+            connectAndChat(entry, freshSession = false)
+        } else {
+            switchHost(entry)
+        }
+        return entry
+    }
+
+    /** 停止本机托管 DSH 服务（不会删除主机条目或已部署环境）。 */
+    fun stopLocalDsh() {
+        viewModelScope.launch {
+            if (_lastEntry?.kind == ConnectionKind.LOCAL && _lastEntry?.localDshMode != "external") {
+                closeActiveOnly()
+                connectionBannerText = "本机 DSH 已停止"
+                connectionBannerBusy = false
+                connectionBannerSuccess = false
+                connectionBannerError = false
+            }
+            LocalDshRuntime.stop(getApplication())
+            actionMessage = "已停止本机 DSH 服务"
+            actionUndo = null
+        }
+    }
+
+    /** 清理本机已部署的 DSH 运行环境（释放存储空间，可随时重新一键部署）。 */
+    fun uninstallLocalDsh(onDone: () -> Unit = {}) {
+        viewModelScope.launch {
+            if (_lastEntry?.kind == ConnectionKind.LOCAL && _lastEntry?.localDshMode != "external") {
+                closeActiveOnly()
+            }
+            LocalDshInstaller.uninstall(getApplication())
+            actionMessage = "已清理本机 DSH 环境"
+            actionUndo = null
+            onDone()
+        }
+    }
+
     fun addAuto(name: String, input: String, launchToken: String = "", adopt: Boolean = false): GatewayEntry {
         val raw = input.trim()
         val kind = detectConnectionKind(raw)
@@ -731,6 +847,12 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
                     adopt = adopt,
                 )
             }
+            ConnectionKind.LOCAL -> GatewayEntry(
+                id = UUID.randomUUID().toString(),
+                kind = ConnectionKind.LOCAL,
+                name = name.trim().ifBlank { "本机 DSH" },
+                localDshMode = "managed",
+            )
         }
         upsert(entry)
         if (activeLive == null) connectAndChat(entry, freshSession = startupSessionMode == "new")
@@ -740,8 +862,12 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
     fun update(entry: GatewayEntry) = upsert(entry)
 
     fun delete(id: String) {
+        val removed = registry.find(id)
         registry = GatewayRegistry(registry.entries.filterNot { it.id == id })
         persist()
+        if (removed?.kind == ConnectionKind.LOCAL && registry.entries.none { it.kind == ConnectionKind.LOCAL }) {
+            viewModelScope.launch { LocalDshRuntime.stop(getApplication()) }
+        }
         if (activeLive?.entryId == id || _lastEntry?.id == id) {
             closeActiveOnly()
             val next = registry.entries.firstOrNull()
@@ -766,6 +892,7 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
             val report = when (entry.kind) {
                 ConnectionKind.SSH -> tester.testSsh(entry)
                 ConnectionKind.GATEWAY -> tester.testGateway(entry)
+                ConnectionKind.LOCAL -> tester.testLocal(getApplication(), entry)
             }
             testReport = testReport + (entry.id to report)
             testing = null
@@ -960,6 +1087,78 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
                         }
                         runtimeLaunchToken = effectiveToken
                     }
+                    ConnectionKind.LOCAL -> {
+                        val currentEntry = registry.find(entry.id) ?: entry
+                        val isExternal = currentEntry.localDshMode == "external"
+                        if (isExternal) {
+                            val (cleanUrl, effectiveToken) = normalizeGatewayUrlAndToken(currentEntry.url, currentEntry.launchToken)
+                            val targetUrl = cleanUrl.ifBlank { "http://127.0.0.1:${currentEntry.localDshPort.takeIf { it > 0 } ?: LocalDshMeta.DEFAULT_LOCAL_DSH_PORT}" }
+                            val authority = gatewayAuthority(targetUrl)
+                            baseUrl = targetUrl
+                            hostHeader = authority
+                            if (currentEntry.authCookieJson.isNotBlank()) {
+                                cookieJar.importJson(currentEntry.authCookieJson, authority)
+                            }
+                            val http = GatewayHttpClient(cookieJar, hostHeader = authority)
+                            showConnectingBanner("正在连接本机 DSH…")
+                            var authed = cookieJar.hasCookieFor(authority) && http.checkHealth(targetUrl, authority)
+                            if (!authed && effectiveToken.isNotBlank()) {
+                                cookieJar.clear()
+                                authed = http.exchangeTokenForCookie(targetUrl, effectiveToken, authority)
+                            }
+                            if (!authed && http.checkHealth(targetUrl, authority)) {
+                                authed = true
+                            }
+                            if (!authed) {
+                                showErrorBanner("连接失败，点击重试")
+                                actionMessage = "本机 DSH（$targetUrl）凭证兑换失败，请检查启动 token 或改用 App 内置部署"
+                                return@launch
+                            }
+                            val exported = cookieJar.exportJson()
+                            val updated = currentEntry.copy(
+                                url = targetUrl,
+                                launchToken = effectiveToken,
+                                authCookieJson = exported.ifBlank { currentEntry.authCookieJson },
+                            )
+                            if (updated != currentEntry) update(updated)
+                            runtimeLaunchToken = effectiveToken
+                        } else {
+                            showConnectingBanner("正在启动本机 DSH…")
+                            val ep = LocalDshRuntime.ensureRunning(
+                                context = getApplication(),
+                                preferredPort = currentEntry.localDshPort,
+                                forceRestart = forceRestart,
+                                onDetail = { detail ->
+                                    viewModelScope.launch(Dispatchers.Main) {
+                                        showConnectingBanner(detail)
+                                    }
+                                },
+                            )
+                            baseUrl = ep.baseUrl
+                            hostHeader = ep.authority
+                            val http = GatewayHttpClient(cookieJar, hostHeader = ep.authority)
+                            showConnectingBanner("正在绑定本机 DSH…")
+                            var exchanged = http.exchangeTokenForCookie(ep.baseUrl, ep.token, ep.authority)
+                            if (!exchanged) {
+                                kotlinx.coroutines.delay(500)
+                                exchanged = http.exchangeTokenForCookie(ep.baseUrl, ep.token, ep.authority)
+                            }
+                            if (!exchanged) {
+                                showErrorBanner("连接失败，点击重试")
+                                actionMessage = "本机 DSH 凭证兑换失败（端口 ${ep.port}）"
+                                return@launch
+                            }
+                            val updated = currentEntry.copy(
+                                url = ep.baseUrl,
+                                localDshPort = currentEntry.localDshPort.takeIf { it > 0 } ?: ep.port,
+                                localDshMode = "managed",
+                                launchToken = "",
+                                authCookieJson = "",
+                            )
+                            if (updated != currentEntry) update(updated)
+                            runtimeLaunchToken = ep.token
+                        }
+                    }
                 }
                 showConnectingBanner("正在连接中…")
                 // 先声明再赋值：refreshLink 里需要回头更新 live.hostHeader（端口变化时）
@@ -1084,6 +1283,43 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
                                 connectingStatus = if (latest.connectPassword.isNotBlank()) "连接密码已失效，请重新输入" else "会话凭证已失效，请重新获取 token"
                                 false
                             }
+                            ConnectionKind.LOCAL -> {
+                                val latest = registry.find(entry.id) ?: entry
+                                if (latest.localDshMode == "external") {
+                                    val (u, tok) = normalizeGatewayUrlAndToken(latest.url, runtimeLaunchToken ?: latest.launchToken)
+                                    val auth = gatewayAuthority(u)
+                                    if (live.hostHeader != auth) live.hostHeader = auth
+                                    val http = GatewayHttpClient(cookieJar, hostHeader = auth)
+                                    if (cookieJar.hasCookieFor(auth) && http.checkHealth(u, auth)) return@refreshLink true
+                                    cookieJar.clear()
+                                    if (tok.isNotBlank() && http.exchangeTokenForCookie(u, tok, auth)) return@refreshLink true
+                                    connectingStatus = "本机外部 DSH 暂不可达，请确认服务正在运行"
+                                    false
+                                } else {
+                                    val ep = runCatching {
+                                        LocalDshRuntime.ensureRunning(getApplication(), preferredPort = latest.localDshPort)
+                                    }.getOrNull() ?: return@refreshLink false
+                                    if (live.remoteBaseUrl != null && live.remoteBaseUrl != ep.baseUrl) {
+                                        // 端口发生变化（原端口被占而重分配）：重建会话切换到新端点
+                                        viewModelScope.launch(Dispatchers.Main) {
+                                            closeActiveOnly()
+                                            connectAndChat(latest.copy(url = ep.baseUrl, localDshPort = ep.port), freshSession = false)
+                                        }
+                                        return@refreshLink false
+                                    }
+                                    if (live.hostHeader != ep.authority) live.hostHeader = ep.authority
+                                    val http = GatewayHttpClient(cookieJar, hostHeader = ep.authority)
+                                    if (cookieJar.hasCookieFor(ep.authority) && http.checkHealth(ep.baseUrl, ep.authority)) {
+                                        return@refreshLink true
+                                    }
+                                    cookieJar.clear()
+                                    val okExchange = http.exchangeTokenForCookie(ep.baseUrl, ep.token, ep.authority)
+                                    if (okExchange) {
+                                        runtimeLaunchToken = ep.token
+                                    }
+                                    okExchange
+                                }
+                            }
                         }
                     },
                 )
@@ -1132,12 +1368,24 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
                     }
                 }
 
+                val defaultWs = if (entry.kind == ConnectionKind.LOCAL || live.workspaceState.value.workspaces.isEmpty()) {
+                    runCatching { live.ensureDefaultWorkspace() }.getOrNull()
+                } else {
+                    live.workspaceState.value.workspaces.firstOrNull { it.title == "default-workspace" }
+                }
+
                 val savedSid = prefs.getString("lastSessionId_${entry.id}", null)
                 if (freshSession) {
-                    // 按启动设置新开一个会话页
+                    // 按启动设置新开一个会话页：优先归属默认工作区，避免落进未分组
                     val activePreset = uiPrefs.defaultPreset.takeIf { it.isNotBlank() }
                     val openedNew = withTimeoutOrNull(45_000) {
-                        live.openSession(null, onLocalReady = { connectingStatus = null }, agentPreset = activePreset)
+                        live.openSession(
+                            sid = null,
+                            cwd = defaultWs?.path,
+                            workspaceId = defaultWs?.workspaceId,
+                            onLocalReady = { connectingStatus = null },
+                            agentPreset = activePreset,
+                        )
                     } ?: false
                     if (openedNew && live.sessionId.isNotBlank()) {
                         prefs.edit().putString("lastSessionId_${entry.id}", live.sessionId).apply()
@@ -1184,7 +1432,12 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
                         }
                         android.util.Log.i("DshVM", "connectAndChat: list=${list.size} targetSid=$targetSid")
                         val opened = withTimeoutOrNull(45_000) {
-                            live.openSession(targetSid, onLocalReady = { connectingStatus = null })
+                            live.openSession(
+                                sid = targetSid,
+                                cwd = if (targetSid == null) defaultWs?.path else null,
+                                workspaceId = if (targetSid == null) defaultWs?.workspaceId else null,
+                                onLocalReady = { connectingStatus = null },
+                            )
                         } ?: false
                         if (opened && live.sessionId.isNotBlank()) {
                             prefs.edit().putString("lastSessionId_${entry.id}", live.sessionId).apply()
@@ -1225,7 +1478,9 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
     var gatewayRestarting by mutableStateOf(false)
         private set
 
-    val canRestartGateway: Boolean get() = _lastEntry?.kind == ConnectionKind.SSH
+    val canRestartGateway: Boolean
+        get() = _lastEntry?.kind == ConnectionKind.SSH ||
+            (_lastEntry?.kind == ConnectionKind.LOCAL && _lastEntry?.localDshMode != "external")
 
     // ---- DSH 引擎版本检查（设置页「检查更新」按钮） ----
 
@@ -1244,7 +1499,7 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
     val dshCurrentVersion: String = "0.2.2-rc.1"
 
     /**
-     * 通过网关的 `pluginManager/inspect` 查询宿主机上 DSH 引擎在注册表里的最新版本，与当前版本比较。
+     * 通过 LiveSession 直连 npm registry 查询 DSH 引擎在注册表里的最新稳定版本，与当前版本比较。
      * 结果写入状态供设置页渲染；重复点击会取消上一次，避免旧结果覆盖。
      */
     fun checkDshUpdate() {
@@ -1272,33 +1527,58 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    /** 语义化版本比较：只比较数值段，rc/beta 等预发布视为低于同号的正式版。 */
+    /**
+     * 语义化版本比较：先比数值段，再比预发布后缀。
+     * 规则：正式版 > 同号预发布版；两个预发布版之间，把标识拆成
+     * "rc / beta / alpha / 数字"逐段比（数字 > 非数字，非数字按字典序），
+     * 因此 0.2.2-rc.5 > 0.2.2-rc.1、0.2.2 > 0.2.2-rc.5。
+     */
     private fun isNewerVersion(candidate: String, current: String): Boolean {
-        fun parse(v: String): Pair<List<Int>, Boolean> {
+        data class Parsed(val core: List<Int>, val pre: List<String>)
+        fun parse(v: String): Parsed {
             val trimmed = v.trim().trimStart('v', 'V')
-            val prerelease = trimmed.contains('-')
-            val core = trimmed.substringBefore('-')
-            val nums = core.split('.').mapNotNull { it.toIntOrNull() }
-            return nums to prerelease
+            val core = trimmed.substringBefore('-').split('.').mapNotNull { it.toIntOrNull() }
+            val preRaw = trimmed.substringAfter('-', "")
+            val pre = if (preRaw.isEmpty() || preRaw == trimmed) emptyList()
+                      else preRaw.split('.').map { it.trim() }
+            return Parsed(core, pre)
         }
-        val (aNums, aPre) = parse(candidate)
-        val (bNums, bPre) = parse(current)
-        val len = maxOf(aNums.size, bNums.size)
-        for (i in 0 until len) {
-            val a = aNums.getOrElse(i) { 0 }
-            val b = bNums.getOrElse(i) { 0 }
-            if (a != b) return a > b
+        val a = parse(candidate)
+        val b = parse(current)
+        // 1) 主版本数值段
+        for (i in 0 until maxOf(a.core.size, b.core.size)) {
+            val x = a.core.getOrElse(i) { 0 }
+            val y = b.core.getOrElse(i) { 0 }
+            if (x != y) return x > y
         }
-        // 数值相同：正式版 > 预发布版
-        if (aPre != bPre) return !aPre && bPre
+        // 2) 预发布：均无 → 相等；仅一方有 → 无预发布的更新
+        if (a.pre.isEmpty() && b.pre.isEmpty()) return false
+        if (a.pre.isEmpty()) return true   // candidate 是正式版，更新
+        if (b.pre.isEmpty()) return false  // candidate 仍是预发布，更旧
+        // 3) 两个预发布逐段比
+        for (i in 0 until maxOf(a.pre.size, b.pre.size)) {
+            val x = a.pre.getOrElse(i) { "" }
+            val y = b.pre.getOrElse(i) { "" }
+            if (x == y) continue
+            val xn = x.toIntOrNull()
+            val yn = y.toIntOrNull()
+            return when {
+                xn != null && yn != null -> xn > yn
+                xn != null -> true    // 数字段 > 非数字段
+                yn != null -> false
+                else -> x > y         // 字典序
+            }
+        }
         return false
     }
 
-    /** 重启远端 DSH 网关（仅 SSH 连接支持），完成后自动重连并恢复当前会话。 */
+    /** 重启远端/本机 DSH 网关（SSH 与本机自托管支持），完成后自动重连并恢复当前会话。 */
     fun restartGateway() {
         val entry = _lastEntry ?: return
-        if (entry.kind != ConnectionKind.SSH) {
-            actionMessage = "仅 SSH 连接支持远程重启 DSH 网关"
+        val canRestart = entry.kind == ConnectionKind.SSH ||
+            (entry.kind == ConnectionKind.LOCAL && entry.localDshMode != "external")
+        if (!canRestart) {
+            actionMessage = "仅 SSH 连接或本机自托管 DSH 支持重启网关"
             actionUndo = null
             return
         }
@@ -3252,6 +3532,11 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
         islandPublisher?.detach()
         islandPublisher = null
         DshKeepAliveService.stop(getApplication())
+        // 仅当用户手动开启「本机 DSH 省电模式」时，退出 App 同步停止本机 DSH；
+        // 默认关闭，平时退出或划掉 App 保持本机 DSH 在后台持续运行。
+        if (LocalDshPrefs.shouldStopOnAppExit(LocalDshPrefs.isPowerSaveEnabled(getApplication()))) {
+            LocalDshRuntime.stopNow(getApplication())
+        }
         super.onCleared()
     }
 
@@ -3601,7 +3886,9 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
             currentSid.isNotBlank() && wid.sessionIds.contains(currentSid)
         } ?: state.workspaces.firstOrNull { wid ->
             currentCwd.isNotBlank() && wid.path.trimEnd('/') == currentCwd
-        }
+        } ?: state.workspaces.firstOrNull { wid ->
+            wid.title == "default-workspace"
+        } ?: state.workspaces.firstOrNull()
         startNewSessionWithOptions(
             cwd = currentWorkspace?.path,
             workspaceId = currentWorkspace?.workspaceId,
@@ -3623,11 +3910,24 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
             connectingStatus = null
             try {
                 val resolvedPreset = agentPreset ?: uiPrefs.defaultPreset.takeIf { it.isNotBlank() }
+                // 校验 workspaceId 是否真实存在于 Host 工作区注册表：
+                // 避免把未分组伪文件夹的路径当成 workspaceId 发给服务端导致 session/create 报错。
+                val cleanWid = workspaceId?.trim()?.takeIf { it.isNotBlank() }
+                val cleanCwd = cwd?.trim()?.takeIf { it.isNotBlank() }
+                val knownWorkspaces = live.workspaceState.value.workspaces
+                var effectiveWorkspaceId: String? = cleanWid?.takeIf { id ->
+                    knownWorkspaces.any { it.workspaceId == id }
+                }
+                if (effectiveWorkspaceId == null && cleanCwd != null) {
+                    val byPath = knownWorkspaces.firstOrNull { it.path.trimEnd('/') == cleanCwd.trimEnd('/') }
+                    effectiveWorkspaceId = byPath?.workspaceId
+                        ?: runCatching { live.createWorkspace(cleanCwd).getOrNull()?.workspaceId }.getOrNull()
+                }
                 val ok = withTimeoutOrNull(45_000) {
                     live.openSession(
                         sid = null,
-                        cwd = cwd,
-                        workspaceId = workspaceId,
+                        cwd = cleanCwd,
+                        workspaceId = effectiveWorkspaceId,
                         agentPreset = resolvedPreset,
                         onLocalReady = {
                             if (gen == switchGeneration) endPendingAction(token)

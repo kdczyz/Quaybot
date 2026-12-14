@@ -1,5 +1,9 @@
 package com.dsh.remote.gateway
 
+import android.content.Context
+import com.dsh.remote.localdsh.LocalDshEnvironment
+import com.dsh.remote.localdsh.LocalDshPaths
+import com.dsh.remote.localdsh.LocalDshRuntime
 import com.dsh.remote.net.E2eSession
 import com.dsh.remote.net.GatewayHttpClient
 import com.dsh.remote.net.GatewayWebSocket
@@ -214,6 +218,73 @@ class ConnectionTester {
             else -> "升级失败：HTTP 通但 WS 不通 → 反代未透传 Upgrade；403 → fence 拒绝（trusted-host 未配置）"
         })
         TestReport(legs, legs.all { it.ok }).also { _lastReport.value = it }
+    }
+
+    /** 本机 DSH 分腿检测：环境校验 → 进程拉起/复用 → token→cookie → WebSocket 腿。 */
+    suspend fun testLocal(context: Context, entry: GatewayEntry): TestReport = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+        val legs = mutableListOf<Leg>()
+        val isExternal = entry.localDshMode == "external"
+        val cookieJar = MemoryCookieJar()
+        try {
+            val baseUrl: String
+            val authority: String
+            val token: String
+            if (isExternal) {
+                val (cleanUrl, cleanToken) = normalizeGatewayUrlAndToken(entry.url, entry.launchToken)
+                baseUrl = cleanUrl.ifBlank { "http://127.0.0.1:${entry.localDshPort.takeIf { it > 0 } ?: 3080}" }
+                authority = gatewayAuthority(baseUrl)
+                token = cleanToken
+                val http = GatewayHttpClient(cookieJar, hostHeader = authority)
+                val probe = http.probeRoot(baseUrl, null, authority)
+                val reachable = probe != GatewayHttpClient.HttpLegResult.UNREACHABLE
+                legs += Leg.Step("本机外部实例", reachable, if (reachable) "$baseUrl 在线" else "$baseUrl 不可达")
+                if (!reachable) return@withContext TestReport(legs, false).also { _lastReport.value = it }
+            } else {
+                val paths = LocalDshPaths.from(context)
+                val installed = LocalDshEnvironment.isManagedInstalled(paths)
+                legs += Leg.Step(
+                    "本机 DSH 环境",
+                    installed,
+                    if (installed) "已部署（${LocalDshEnvironment.readInstalledDshVersion(paths).ifBlank { "ready" }}）" else "尚未安装，请在「添加主机 → 本机 DSH」一键部署",
+                )
+                if (!installed) return@withContext TestReport(legs, false).also { _lastReport.value = it }
+
+                val ep = LocalDshRuntime.ensureRunning(context, preferredPort = entry.localDshPort)
+                baseUrl = ep.baseUrl
+                authority = ep.authority
+                token = ep.token
+                legs += Leg.Step(
+                    "本机自托管进程",
+                    true,
+                    if (ep.reused) "复用已运行实例 127.0.0.1:${ep.port}" else "已拉起 127.0.0.1:${ep.port}",
+                )
+            }
+
+            val http = GatewayHttpClient(cookieJar, hostHeader = authority)
+            val exchanged = if (token.isNotBlank()) {
+                http.exchangeTokenForCookie(baseUrl, token, authority)
+            } else {
+                http.checkHealth(baseUrl, authority)
+            }
+            legs += Leg.Step(
+                "凭证 → cookie",
+                exchanged,
+                if (exchanged) "已兑换本机 dsh-auth cookie" else "凭证校验失败（请检查启动 token 或重启本机 DSH）",
+            )
+            if (!exchanged) return@withContext TestReport(legs, false).also { _lastReport.value = it }
+
+            val wsUrl = baseUrl.trimEnd('/').replaceFirst("http://", "ws://") + "/api/remote.mux"
+            val wsOk = probeWs(http, cookieJar, wsUrl, authority)
+            legs += Leg.Step(
+                "WebSocket 腿",
+                wsOk,
+                if (wsOk) "/api/remote.mux 本地回环升级成功" else "本机 WS 升级失败",
+            )
+            TestReport(legs, legs.all { it.ok }).also { _lastReport.value = it }
+        } catch (e: Exception) {
+            legs += Leg.Step("异常", false, e.message ?: e.javaClass.simpleName)
+            TestReport(legs, false).also { _lastReport.value = it }
+        }
     }
 
     /**

@@ -11,11 +11,13 @@ import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandHorizontally
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
+import androidx.compose.animation.shrinkHorizontally
 import androidx.compose.animation.shrinkVertically
 import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideOutHorizontally
@@ -60,36 +62,11 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
+import androidx.annotation.DrawableRes
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.res.painterResource
 import com.dsh.remote.R
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
-import androidx.compose.material.icons.filled.Add
-import androidx.compose.material.icons.filled.Archive
-import androidx.compose.material.icons.filled.CallSplit
-import androidx.compose.material.icons.filled.Check
-import androidx.compose.material.icons.filled.Close
-import androidx.compose.material.icons.filled.ContentCopy
-import androidx.compose.material.icons.filled.CreateNewFolder
-import androidx.compose.material.icons.filled.DeleteOutline
-import androidx.compose.material.icons.filled.Edit
-import androidx.compose.material.icons.filled.Folder
-import androidx.compose.material.icons.filled.FolderOpen
-import androidx.compose.material.icons.filled.Hub
-import androidx.compose.material.icons.filled.Refresh
-import androidx.compose.material.icons.filled.SmartToy
-import androidx.compose.material.icons.filled.KeyboardArrowDown
-import androidx.compose.material.icons.filled.KeyboardArrowUp
-import androidx.compose.material.icons.filled.Login
-import androidx.compose.material.icons.filled.Logout
-import androidx.compose.material.icons.filled.Person
-import androidx.compose.material.icons.filled.PushPin
-import androidx.compose.material.icons.filled.QrCode2
-import androidx.compose.material.icons.filled.Search
-import androidx.compose.material.icons.filled.Settings
-import androidx.compose.material.icons.filled.Terminal
-import androidx.compose.material.icons.filled.Unarchive
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -557,18 +534,18 @@ internal fun ReplicaLeftSidebar(
     onAccountCollapse: () -> Unit = { if (accountPanelExpanded) onAccountToggle() },
     accounts: List<ReplicaAccount>,
     selectedAccount: Int,
-    /** 主机胶囊左侧头像：该机默认 BOT 形象（无则黑色 neko 白眼）。 */
+    /** 设备列表选中主机的默认 BOT 形象（无则黑色 neko 白眼）。 */
     hostBotAvatarPrefs: BotAvatarPrefs? = null,
-    /** 已登录的 DeepSeek 账号头像：登录后替换主机胶囊左侧的 BOT 形象。 */
+    /** 已登录的 QuayRemote 账号头像/名称/状态（显示在最下方展开按钮上）。 */
     accountAvatarUrl: String? = null,
     accountDisplayName: String = "",
     accountSignedIn: Boolean = false,
     onAccountSelect: (Int) -> Unit,
     onAccountEdit: (Int) -> Unit = {},
     onAccountShowQr: (Int) -> Unit = {},
-    /** 主机胶囊展开面板：远程网关账号登录（回调拿授权链接去开浏览器）。 */
+    /** 展开面板顶栏：打开 QuayRemote 中转账号登录 / 云端设备弹窗。 */
     onAccountLogin: () -> Unit = {},
-    /** 主机胶囊展开面板：退出远程网关账号登录。 */
+    /** 展开面板顶栏：退出 QuayRemote 中转账号。 */
     onAccountSignOut: () -> Unit = {},
     onAddConnection: () -> Unit,
     onSettingsClick: () -> Unit,
@@ -782,19 +759,25 @@ internal fun ReplicaLeftSidebar(
                         ) + fadeOut(tween(140)),
                     ) {
                         Surface(
-                            shape = RoundedCornerShape(16.dp),
+                            shape = RoundedCornerShape(14.dp),
                             color = SurfaceWhite,
-                            border = BorderStroke(1.dp, BorderLight.copy(alpha = 0.6f)),
+                            border = BorderStroke(1.dp, LinkBlue.copy(alpha = 0.42f)),
+                            shadowElevation = if (DshTheme.isLight) 1.dp else 0.dp,
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .padding(bottom = 4.dp),
+                                .padding(bottom = 8.dp),
                         ) {
                             Row(
                                 verticalAlignment = Alignment.CenterVertically,
-                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp),
                             ) {
-                                Icon(Icons.Filled.Search, contentDescription = null, tint = LinkBlue, modifier = Modifier.size(16.dp))
-                                Spacer(Modifier.width(7.dp))
+                                SidebarSvgIcon(
+                                    resId = R.drawable.ic_sb_search,
+                                    contentDescription = null,
+                                    tint = LinkBlue,
+                                    modifier = Modifier.size(15.dp),
+                                )
+                                Spacer(Modifier.width(8.dp))
                                 BasicTextField(
                                     value = searchQuery,
                                     onValueChange = { searchQuery = it },
@@ -820,15 +803,16 @@ internal fun ReplicaLeftSidebar(
                                 Box(
                                     contentAlignment = Alignment.Center,
                                     modifier = Modifier
-                                        .size(24.dp)
+                                        .size(22.dp)
                                         .clip(CircleShape)
+                                        .background(BubbleGray.copy(alpha = 0.75f))
                                         .clickable { searchOpen = false },
                                 ) {
-                                    Icon(
-                                        Icons.Filled.Close,
+                                    SidebarSvgIcon(
+                                        resId = R.drawable.ic_sb_close,
                                         contentDescription = "关闭搜索",
                                         tint = TextGray,
-                                        modifier = Modifier.size(16.dp),
+                                        modifier = Modifier.size(12.dp),
                                     )
                                 }
                             }
@@ -948,8 +932,8 @@ internal fun ReplicaLeftSidebar(
                                                             )
                                                             Spacer(Modifier.width(7.dp))
                                                         } else {
-                                                            Icon(
-                                                                imageVector = if (botPluginInstall.done) Icons.Filled.Check else Icons.Filled.Add,
+                                                            SidebarSvgIcon(
+                                                                resId = if (botPluginInstall.done) R.drawable.ic_sb_check else R.drawable.ic_sb_plus,
                                                                 contentDescription = null,
                                                                 tint = Color.White,
                                                                 modifier = Modifier.size(14.dp),
@@ -1010,12 +994,20 @@ internal fun ReplicaLeftSidebar(
                                             horizontalAlignment = Alignment.CenterHorizontally,
                                             modifier = Modifier.padding(16.dp),
                                         ) {
-                                            Icon(
-                                                imageVector = Icons.Filled.SmartToy,
-                                                contentDescription = null,
-                                                tint = LinkBlue,
-                                                modifier = Modifier.size(28.dp),
-                                            )
+                                            Box(
+                                                contentAlignment = Alignment.Center,
+                                                modifier = Modifier
+                                                    .size(46.dp)
+                                                    .clip(RoundedCornerShape(14.dp))
+                                                    .background(LinkBlue.copy(alpha = 0.12f)),
+                                            ) {
+                                                SidebarSvgIcon(
+                                                    resId = R.drawable.ic_sb_bot,
+                                                    contentDescription = null,
+                                                    tint = LinkBlue,
+                                                    modifier = Modifier.size(24.dp),
+                                                )
+                                            }
                                             Spacer(Modifier.height(8.dp))
                                             Text(
                                                 text = if (searchQuery.isNotBlank()) "未找到匹配的 BOT" else "还没有 BOT",
@@ -1054,7 +1046,8 @@ internal fun ReplicaLeftSidebar(
                                     LazyColumn(
                                         state = botListState,
                                         modifier = Modifier.fillMaxSize(),
-                                        contentPadding = PaddingValues(bottom = 60.dp),
+                                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                                        contentPadding = PaddingValues(top = 4.dp, bottom = 92.dp),
                                     ) {
                                         items(displayBots, key = { it.id }) { bot ->
                                             BotSidebarRow(
@@ -1070,9 +1063,11 @@ internal fun ReplicaLeftSidebar(
                                             )
                                         }
                                         // 群聊、BOT 均无分组标题/新建入口/空态标签：条目直接平铺，靠图标与名称区分
+                                        val registryBots = botModeState?.bots.orEmpty()
                                         items(filteredRooms, key = { "room-${it.id}" }) { room ->
                                             RoomSidebarRow(
                                                 room = room,
+                                                allBots = registryBots,
                                                 isActive = room.id == activeRoomId,
                                                 onClick = {
                                                     searchOpen = false
@@ -1093,19 +1088,39 @@ internal fun ReplicaLeftSidebar(
                             rowCount = 8,
                         )
                     } else {
-                        // 会话分组列表（搜索框按需从顶部展开，展开时由 AnimatedVisibility 推入，不必常驻预留）
+                        // 会话分组列表：按工作区/置顶/归档分组成圆角卡片，底部预留足够净空避免遮挡
                         LazyColumn(
                             modifier = Modifier.fillMaxWidth().weight(1f),
-                            contentPadding = PaddingValues(top = 4.dp, bottom = 60.dp),
+                            contentPadding = PaddingValues(top = 2.dp, bottom = 92.dp),
                         ) {
                             if (displayedFolders.isEmpty() && searchQuery.isNotBlank()) {
                                 item(key = "search-empty") {
-                                    Text(
-                                        text = "未找到包含“${searchQuery.trim()}”的会话",
-                                        color = TextGray,
-                                        fontSize = 12.5.sp,
-                                        modifier = Modifier.padding(vertical = 18.dp, horizontal = 4.dp),
-                                    )
+                                    Surface(
+                                        shape = RoundedCornerShape(16.dp),
+                                        color = SurfaceWhite,
+                                        border = BorderStroke(1.dp, BorderLight.copy(alpha = 0.65f)),
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(vertical = 8.dp),
+                                    ) {
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 16.dp),
+                                        ) {
+                                            SidebarSvgIcon(
+                                                resId = R.drawable.ic_sb_search,
+                                                contentDescription = null,
+                                                tint = TextGray.copy(alpha = 0.7f),
+                                                modifier = Modifier.size(16.dp),
+                                            )
+                                            Spacer(Modifier.width(8.dp))
+                                            Text(
+                                                text = "未找到包含“${searchQuery.trim()}”的会话",
+                                                color = TextGray,
+                                                fontSize = 12.5.sp,
+                                            )
+                                        }
+                                    }
                                 }
                             }
                             displayedFolders.forEachIndexed { folderIndex, folder ->
@@ -1136,23 +1151,29 @@ internal fun ReplicaLeftSidebar(
                                         } else null,
                                     )
                                 }
-                                if (folder.expanded) {
-                                    items(sessionsView.visible, key = { it.id }) { item ->
-                                        Box(modifier = Modifier.padding(start = 10.dp, bottom = 2.dp)) {
-                                            SessionRow(
-                                                item = item,
-                                                isActive = item.id == currentSessionId,
-                                                isSwitching = item.id == switchingSessionId,
-                                                nowMsState = timeTickState,
-                                                onClick = {
-                                                    searchOpen = false
-                                                    onSessionClick(item.id)
-                                                },
-                                                onLongClick = { actionCardSession = item },
-                                            )
-                                        }
+                                if (folder.expanded && sessionsView.visible.isNotEmpty()) {
+                                    val visibleCount = sessionsView.visible.size
+                                    val hasFooter = sessionsView.foldedCount > 0 || (limitSessions && folder.id in foldersShowAll && orderedSessions.size > 5)
+                                    items(visibleCount, key = { idx -> sessionsView.visible[idx].id }) { idx ->
+                                        val item = sessionsView.visible[idx]
+                                        val isFirst = idx == 0
+                                        val isLast = idx == visibleCount - 1 && !hasFooter
+                                        SessionRow(
+                                            item = item,
+                                            isActive = item.id == currentSessionId,
+                                            isSwitching = item.id == switchingSessionId,
+                                            isFirstInGroup = isFirst,
+                                            isLastInGroup = isLast,
+                                            showTopDivider = idx > 0,
+                                            nowMsState = timeTickState,
+                                            onClick = {
+                                                searchOpen = false
+                                                onSessionClick(item.id)
+                                            },
+                                            onLongClick = { actionCardSession = item },
+                                        )
                                     }
-                                    if (sessionsView.foldedCount > 0) {
+                                    if (hasFooter) {
                                         item(key = "more-${folder.id}") {
                                             MoreSessionsRow(
                                                 expanded = folder.id in foldersShowAll,
@@ -1168,7 +1189,7 @@ internal fun ReplicaLeftSidebar(
                                 }
                                 if (folderIndex < displayedFolders.size - 1) {
                                     item(key = "gap-$folderIndex") {
-                                        Spacer(modifier = Modifier.height(6.dp))
+                                        Spacer(modifier = Modifier.height(10.dp))
                                     }
                                 }
                             }
@@ -1195,6 +1216,22 @@ internal fun ReplicaLeftSidebar(
                     ) { onAccountCollapse() },
             )
         }
+
+        // 底部平滑渐变遮罩：消除列表滚动文字与底部悬浮 Dock 之间的视觉穿透重叠
+        Box(
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .fillMaxWidth()
+                .height(104.dp)
+                .background(
+                    Brush.verticalGradient(
+                        0.0f to Color.Transparent,
+                        0.32f to BgBlack.copy(alpha = 0.82f),
+                        0.60f to BgBlack,
+                        1.0f to BgBlack,
+                    ),
+                ),
+        )
 
         // 锚定底部的液态水滴融合 Dock
         LiquidAccountDock(
@@ -1553,6 +1590,21 @@ internal fun ReplicaLeftSidebar(
 
 private fun tweenDurationMs(): Int = 180
 
+@Composable
+private fun SidebarSvgIcon(
+    @DrawableRes resId: Int,
+    contentDescription: String?,
+    tint: Color,
+    modifier: Modifier = Modifier,
+) {
+    Icon(
+        painter = painterResource(id = resId),
+        contentDescription = contentDescription,
+        tint = tint,
+        modifier = modifier,
+    )
+}
+
 private class LiquidDockStateHolder {
     var expandedH: Float = 0f
 }
@@ -1587,12 +1639,17 @@ private fun LiquidAccountDock(
     val strokePx = with(density) { 1.dp.toPx() }
     val holder = remember { LiquidDockStateHolder() }
 
-    val bgColor = BubbleGray
+    val bgColor = if (DshTheme.isLight) SurfaceWhite else BubbleGray
     val borderColor = BorderLight
 
     val selected = accounts.getOrNull(selectedAccount)
     val selectedOnline = (selected?.status ?: "").contains("已连接")
-    val selectedConnecting = (selected?.status ?: "").contains("连接中")
+    val selectedConnecting = (selected?.status ?: "").let {
+        it.contains("连接中") || it.contains("重连")
+    }
+    val selectedWarning = (selected?.status ?: "").let {
+        it.contains("断开") || it.contains("失败") || it.contains("异常")
+    }
 
     Layout(
         modifier = modifier.drawWithContent {
@@ -1623,7 +1680,8 @@ private fun LiquidAccountDock(
                 )
                 val path = buildLiquidDockPath(m, size.width)
                 drawPath(path = path, color = bgColor)
-                if (m.borderAlpha > 0.01f) {
+                val effectiveBorderAlpha = if (DshTheme.isLight) max(0.85f, m.borderAlpha) else max(0.55f, m.borderAlpha)
+                if (effectiveBorderAlpha > 0.01f) {
                     // 向内略缩 0.5dp 描边，避免在 clipPath 边缘被裁半像素
                     val insetM = m.copy(
                         pillLeft = m.pillLeft + strokePx * 0.5f,
@@ -1635,7 +1693,7 @@ private fun LiquidAccountDock(
                     val borderPath = buildLiquidDockPath(insetM, size.width)
                     drawPath(
                         path = borderPath,
-                        color = borderColor.copy(alpha = m.borderAlpha),
+                        color = borderColor.copy(alpha = effectiveBorderAlpha),
                         style = Stroke(width = strokePx),
                     )
                 }
@@ -1660,12 +1718,12 @@ private fun LiquidAccountDock(
                             .border(1.dp, LinkBlue.copy(alpha = 0.5f), CircleShape),
                     )
                 }
-                Icon(
-                    imageVector = Icons.Filled.Settings,
+                SidebarSvgIcon(
+                    resId = R.drawable.ic_sb_settings,
                     contentDescription = "设置",
                     tint = if (settingsOpen) LinkBlue else TextWhite,
                     modifier = Modifier
-                        .size(22.dp)
+                        .size(21.dp)
                         .graphicsLayer {
                             val fade = smoothstep(0.0f, 0.30f, progressProvider())
                             alpha = 1f - fade
@@ -1676,7 +1734,7 @@ private fun LiquidAccountDock(
                 )
             }
 
-            // 2. 右侧：新建会话按钮（SVG 线描「圆环 + 铅笔」，透明悬浮、无背景遮罩）
+            // 2. 右侧：新建会话按钮（统一 SVG 线描方框+铅笔图标）
             Box(
                 contentAlignment = Alignment.Center,
                 modifier = Modifier
@@ -1684,12 +1742,12 @@ private fun LiquidAccountDock(
                     .clip(CircleShape)
                     .clickable(enabled = !accountPanelExpanded) { onNewSession() },
             ) {
-                Icon(
-                    painter = painterResource(id = R.drawable.ic_new_session),
+                SidebarSvgIcon(
+                    resId = R.drawable.ic_sb_compose,
                     contentDescription = "新建会话",
                     tint = TextWhite,
                     modifier = Modifier
-                        .size(24.dp)
+                        .size(20.dp)
                         .graphicsLayer {
                             val fade = smoothstep(0.0f, 0.30f, progressProvider())
                             alpha = 1f - fade
@@ -1700,8 +1758,8 @@ private fun LiquidAccountDock(
                 )
             }
 
-            // 3. 向上弹出的连接面板：「感叹号」结构 —— 上半段设备点列 + 下半段账号长条。
-            //    锚定在触发行上方随液滴轮廓向上展开，拦截内部非按钮点按避免误收起。
+            // 3. 向上弹出的设备切换面板：顶栏轻量 Remote 账号操作 + 已添加和连接的设备列表 + 添加设备。
+            //    锚定在底部账号触发行上方随液滴轮廓向上展开，拦截内部非按钮点按避免误收起。
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -1714,50 +1772,74 @@ private fun LiquidAccountDock(
                         alpha = contentAlpha
                         scaleX = lerpF(0.90f, 1f, contentAlpha)
                     }
-                    .padding(start = 12.dp, end = 12.dp, top = 10.dp, bottom = 6.dp),
+                    .padding(start = 12.dp, end = 12.dp, top = 12.dp, bottom = 0.dp),
             ) {
-                // 面板小标题：连接设备
+                // 顶栏：纯设备标题（账号操作归位到底部账号行，仅展开态露出）
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
-                    modifier = Modifier.padding(start = 4.dp, bottom = 6.dp),
-                ) {
-                    Icon(
-                        imageVector = Icons.Filled.KeyboardArrowUp,
-                        contentDescription = null,
-                        tint = TextGray.copy(alpha = 0.7f),
-                        modifier = Modifier.size(13.dp),
-                    )
-                    Spacer(modifier = Modifier.width(4.dp))
-                    Text("连接设备", color = TextGray.copy(alpha = 0.85f), fontSize = 11.sp, fontWeight = FontWeight.Medium)
-                }
-
-                // —— 感叹号上半段：设备列表（圆点态：状态色点 + 名称 + 地址/在线状态）——
-                Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .heightIn(max = 200.dp)
+                        .padding(start = 4.dp, end = 2.dp, bottom = 8.dp),
+                ) {
+                    SidebarSvgIcon(
+                        resId = R.drawable.ic_sb_devices,
+                        contentDescription = null,
+                        tint = TextGray.copy(alpha = 0.85f),
+                        modifier = Modifier.size(14.dp),
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text(
+                        text = if (accounts.isEmpty()) "连接设备" else "连接设备 (${accounts.size})",
+                        color = TextGray,
+                        fontSize = 11.5.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                    )
+                }
+
+                // —— 展开区主体：所添加和连接的设备列表 ——
+                Column(
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 220.dp)
                         .verticalScroll(rememberScrollState()),
                 ) {
                     accounts.forEachIndexed { index, account ->
                         val isCur = selectedAccount == index
                         val online = account.status.contains("已连接")
                         val connecting = account.status.contains("连接中") || account.status.contains("重连")
+                        val warning = account.status.contains("断开") ||
+                            account.status.contains("失败") ||
+                            account.status.contains("异常")
+                        val statusColor = when {
+                            online -> Color(0xFF10B981)
+                            connecting -> LinkBlue
+                            warning -> Color(0xFFF59E0B)
+                            else -> TextGray.copy(alpha = 0.7f)
+                        }
+                        val rowShape = RoundedCornerShape(14.dp)
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .clip(RoundedCornerShape(12.dp))
-                                .background(if (isCur) LinkBlue.copy(alpha = 0.13f) else Color.Transparent)
+                                .clip(rowShape)
+                                .background(if (isCur) LinkBlue.copy(alpha = 0.10f) else ChipBg)
+                                .border(
+                                    width = if (isCur) 1.dp else 0.75.dp,
+                                    color = if (isCur) LinkBlue.copy(alpha = 0.34f) else BorderLight.copy(alpha = 0.75f),
+                                    shape = rowShape,
+                                )
                                 .clickable(enabled = accountPanelExpanded) { onAccountSelect(index) }
-                                .padding(horizontal = 6.dp, vertical = 9.dp),
+                                .padding(horizontal = 10.dp, vertical = 9.dp),
                         ) {
-                            // 设备头像：当前主机默认 BOT 形象（或 neko 兜底），其余用终端图标
+                            // 设备头像：当前主机展示 BOT 形象，其余按连接类型显示云端/网关/SSH SVG 图标
                             Box(
                                 contentAlignment = Alignment.Center,
                                 modifier = Modifier
-                                    .size(28.dp)
+                                    .size(30.dp)
                                     .clip(CircleShape)
-                                    .background(SurfaceWhite.copy(alpha = 0.10f)),
+                                    .background(SurfaceWhite),
                             ) {
                                 if (isCur) {
                                     BotAvatarView(
@@ -1766,13 +1848,18 @@ private fun LiquidAccountDock(
                                         ),
                                         stateKey = "idle",
                                         animated = false,
-                                        modifier = Modifier.size(28.dp).clip(CircleShape),
+                                        modifier = Modifier.size(30.dp).clip(CircleShape),
                                     )
                                 } else {
-                                    Icon(
-                                        imageVector = Icons.Filled.Terminal,
+                                    SidebarSvgIcon(
+                                        resId = when {
+                                            account.kind == ConnectionKind.LOCAL -> R.drawable.ic_sb_devices
+                                            account.subtitle.contains("quaybot.cc.cd", ignoreCase = true) -> R.drawable.ic_sb_cloud
+                                            account.kind == ConnectionKind.GATEWAY -> R.drawable.ic_sb_globe
+                                            else -> R.drawable.ic_sb_terminal
+                                        },
                                         contentDescription = null,
-                                        tint = TextGray,
+                                        tint = if (online) LinkBlue else TextGray,
                                         modifier = Modifier.size(15.dp),
                                     )
                                 }
@@ -1781,23 +1868,47 @@ private fun LiquidAccountDock(
                             Column(modifier = Modifier.weight(1f)) {
                                 Row(verticalAlignment = Alignment.CenterVertically) {
                                     Text(
-                                        account.name,
+                                        text = account.name,
                                         color = TextWhite,
                                         fontSize = 13.5.sp,
                                         fontWeight = FontWeight.SemiBold,
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f, fill = false),
                                     )
                                     if (isCur) {
-                                        Spacer(modifier = Modifier.width(5.dp))
-                                        Icon(Icons.Filled.Check, contentDescription = "当前设备", tint = LinkBlue, modifier = Modifier.size(15.dp))
+                                        Spacer(modifier = Modifier.width(4.dp))
+                                        SidebarSvgIcon(
+                                            resId = R.drawable.ic_sb_check_circle,
+                                            contentDescription = "当前设备",
+                                            tint = LinkBlue,
+                                            modifier = Modifier.size(14.dp),
+                                        )
                                     }
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Box(
+                                        modifier = Modifier
+                                            .size(6.dp)
+                                            .clip(CircleShape)
+                                            .background(statusColor),
+                                    )
+                                    Spacer(modifier = Modifier.width(4.dp))
+                                    Text(
+                                        text = account.status,
+                                        color = statusColor,
+                                        fontSize = 10.5.sp,
+                                        fontWeight = FontWeight.Medium,
+                                        maxLines = 1,
+                                    )
                                 }
+                                Spacer(modifier = Modifier.height(2.dp))
                                 Text(
-                                    text = buildString {
-                                        append(account.subtitle)
-                                        if (account.subtitle.isNotBlank()) append(" · ")
-                                        append(account.status)
+                                    text = account.subtitle.ifBlank {
+                                        when (account.kind) {
+                                            ConnectionKind.SSH -> "SSH 连接"
+                                            ConnectionKind.LOCAL -> "本机自托管 DSH"
+                                            ConnectionKind.GATEWAY -> "网关连接"
+                                        }
                                     },
                                     color = TextGray,
                                     fontSize = 11.sp,
@@ -1805,111 +1916,84 @@ private fun LiquidAccountDock(
                                     overflow = TextOverflow.Ellipsis,
                                 )
                             }
-                            // 状态点：在线绿 / 连接中蓝 / 离线灰（色 + 文字双表达，文字已在上行副标题）
+                            Spacer(modifier = Modifier.width(4.dp))
+                            if (account.kind == ConnectionKind.GATEWAY) {
+                                Box(
+                                    contentAlignment = Alignment.Center,
+                                    modifier = Modifier
+                                        .size(28.dp)
+                                        .clip(CircleShape)
+                                        .clickable(enabled = accountPanelExpanded) { onAccountShowQr(index) },
+                                ) {
+                                    SidebarSvgIcon(
+                                        resId = R.drawable.ic_sb_qr,
+                                        contentDescription = "设备二维码",
+                                        tint = TextGray,
+                                        modifier = Modifier.size(15.dp),
+                                    )
+                                }
+                            }
                             Box(
+                                contentAlignment = Alignment.Center,
                                 modifier = Modifier
-                                    .size(7.dp)
+                                    .size(28.dp)
                                     .clip(CircleShape)
-                                    .background(
-                                        when {
-                                            online -> Color(0xFF34D399)
-                                            connecting -> LinkBlue
-                                            else -> TextGray.copy(alpha = 0.55f)
-                                        },
-                                    ),
-                            )
+                                    .clickable(enabled = accountPanelExpanded) { onAccountEdit(index) },
+                            ) {
+                                SidebarSvgIcon(
+                                    resId = R.drawable.ic_sb_edit,
+                                    contentDescription = "编辑设备",
+                                    tint = TextGray,
+                                    modifier = Modifier.size(14.dp),
+                                )
+                            }
                         }
                     }
                     if (accounts.isEmpty()) {
-                        Text(
-                            "暂无连接设备",
-                            color = TextGray,
-                            fontSize = 12.5.sp,
-                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 12.dp),
-                        )
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(ChipBg)
+                                .border(0.75.dp, BorderLight.copy(alpha = 0.7f), RoundedCornerShape(12.dp))
+                                .padding(horizontal = 12.dp, vertical = 14.dp),
+                        ) {
+                            Text(
+                                text = "暂无已添加设备，点击下方「添加设备」或登录 Remote 账号",
+                                color = TextGray,
+                                fontSize = 12.sp,
+                            )
+                        }
                     }
                 }
 
-                HorizontalDivider(modifier = Modifier.padding(vertical = 8.dp), color = BorderLight.copy(alpha = 0.7f))
+                Spacer(modifier = Modifier.height(8.dp))
 
-                // —— 感叹号下半段：远程网关账号信息（仅展开时露出，不嵌套独立卡片）——
+                // 添加设备按钮：始终可见，不受设备列表滚动高度限制，直接拉起添加主机/设备菜单
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = 6.dp, vertical = 9.dp),
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(LinkBlue.copy(alpha = 0.10f))
+                        .clickable(enabled = accountPanelExpanded) { onAddConnection() }
+                        .padding(horizontal = 12.dp, vertical = 10.dp),
                 ) {
-                    AccountAvatar(
-                        avatarUrl = accountAvatarUrl,
-                        displayName = accountDisplayName,
-                        signedIn = accountSignedIn,
-                        size = 30.dp,
-                        fallbackBg = if (accountSignedIn) LinkBlue.copy(alpha = 0.9f) else SurfaceWhite.copy(alpha = 0.14f),
-                        fallbackTint = Color.White,
+                    SidebarSvgIcon(
+                        resId = R.drawable.ic_sb_plus,
+                        contentDescription = null,
+                        tint = LinkBlue,
+                        modifier = Modifier.size(15.dp),
                     )
-                    Spacer(modifier = Modifier.width(10.dp))
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            text = if (accountSignedIn && accountDisplayName.isNotBlank()) accountDisplayName else "未登录账号",
-                            color = TextWhite,
-                            fontSize = 13.5.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                        Text(
-                            text = if (accountSignedIn) "远程网关账号 · 已登录" else "远程网关账号 · 登录后可同步",
-                            color = TextGray,
-                            fontSize = 11.sp,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
-                    if (accountSignedIn) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(999.dp))
-                                .background(Color(0xFFF87171).copy(alpha = 0.12f))
-                                .clickable(enabled = accountPanelExpanded, indication = null, interactionSource = remember { MutableInteractionSource() }) {
-                                    onAccountSignOut()
-                                }
-                                .padding(horizontal = 12.dp, vertical = 7.dp),
-                        ) {
-                            Icon(
-                                imageVector = Icons.Filled.Logout,
-                                contentDescription = null,
-                                tint = Color(0xFFF87171),
-                                modifier = Modifier.size(14.dp),
-                            )
-                            Spacer(modifier = Modifier.width(5.dp))
-                            Text("退出", color = Color(0xFFF87171), fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
-                        }
-                    } else {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(999.dp))
-                                .background(LinkBlue)
-                                .clickable(enabled = accountPanelExpanded, indication = null, interactionSource = remember { MutableInteractionSource() }) {
-                                    onAccountLogin()
-                                }
-                                .padding(horizontal = 12.dp, vertical = 7.dp),
-                        ) {
-                            Icon(
-                                imageVector = Icons.Filled.Login,
-                                contentDescription = null,
-                                tint = Color.White,
-                                modifier = Modifier.size(14.dp),
-                            )
-                            Spacer(modifier = Modifier.width(5.dp))
-                            Text("登录", color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
-                        }
-                    }
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text("添加设备", color = LinkBlue, fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold)
                 }
+
+                Spacer(modifier = Modifier.height(8.dp))
+                HorizontalDivider(color = BorderLight.copy(alpha = 0.7f))
             }
 
-            // 4. 始终锚定在底部的主机胶囊触发行（高度固定 52dp，随胶囊向两侧同步拉宽）
+            // 4. 始终锚定在最底部的展开按钮：展示当前登录的 QuayRemote 账号 + 当前连接设备状态
             Row(
                 verticalAlignment = Alignment.CenterVertically,
                 modifier = Modifier
@@ -1918,14 +2002,13 @@ private fun LiquidAccountDock(
                     .clickable { onAccountToggle() }
                     .padding(horizontal = 10.dp),
             ) {
-                // 头像槽位：已登录 DeepSeek 账号时展示该账号头像；未登录时沿用该机默认 BOT 形象（黑色 neko 兜底）。
                 if (accountSignedIn) {
                     AccountAvatar(
                         avatarUrl = accountAvatarUrl,
                         displayName = accountDisplayName,
                         signedIn = true,
                         size = 30.dp,
-                        fallbackBg = if (selectedOnline) Color(0xFF1E7A4C) else Color(0xFF4B5563),
+                        fallbackBg = LinkBlue,
                         fallbackTint = Color.White,
                     )
                 } else {
@@ -1934,46 +2017,29 @@ private fun LiquidAccountDock(
                         modifier = Modifier
                             .size(30.dp)
                             .clip(CircleShape)
-                            .background(if (selectedOnline) Color(0xFF1E7A4C) else Color(0xFF4B5563)),
+                            .background(ChipBg)
+                            .border(0.75.dp, BorderLight, CircleShape),
                     ) {
-                        // 主机头像：该机默认 BOT 形象（无则黑色 neko 白眼兜底），替代原终端图标。
-                        val hostAvatar = hostBotAvatarPrefs ?: BotAvatarPrefs(
-                            avatarId = "neko", color = "#111111", eyeColor = "#FFFFFF",
-                        )
-                        BotAvatarView(
-                            prefs = hostAvatar,
-                            stateKey = "idle",
-                            // 静态渲染：主机胶囊长期驻留，绝不能开 animated（那会常驻逐帧循环 + 每帧重组）
-                            animated = false,
-                            modifier = Modifier
-                                .size(30.dp)
-                                .clip(CircleShape),
+                        SidebarSvgIcon(
+                            resId = R.drawable.ic_sb_cloud_off,
+                            contentDescription = null,
+                            tint = TextGray,
+                            modifier = Modifier.size(15.dp),
                         )
                     }
                 }
                 Spacer(modifier = Modifier.width(8.dp))
                 Column(modifier = Modifier.weight(1f)) {
-                    // 第一行：设备名 + 账号信息
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Text(
-                            text = selected?.name ?: "添加主机",
-                            color = TextWhite,
-                            fontSize = 13.5.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                        val accountLabel = if (accountSignedIn && accountDisplayName.isNotBlank()) accountDisplayName else "未登录账号"
-                        Text(
-                            text = " · $accountLabel",
-                            color = if (accountSignedIn) TextGray else TextGray.copy(alpha = 0.7f),
-                            fontSize = 11.5.sp,
-                            fontWeight = FontWeight.Normal,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
-                    // 第二行：连接在线状态（色点 + 文字）
+                    // 第一行：当前登录的 QuayRemote 账号（未登录时提示「Remote 未登录」）
+                    Text(
+                        text = if (accountSignedIn && accountDisplayName.isNotBlank()) accountDisplayName else "Remote 未登录",
+                        color = TextWhite,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    // 第二行：当前连接设备名 + 在线状态（色点 + 文字）
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Box(
                             modifier = Modifier
@@ -1981,15 +2047,16 @@ private fun LiquidAccountDock(
                                 .clip(CircleShape)
                                 .background(
                                     when {
-                                        selectedOnline -> Color(0xFF34D399)
+                                        selectedOnline -> Color(0xFF10B981)
                                         selectedConnecting -> LinkBlue
-                                        else -> Color(0xFFFFA726)
+                                        selectedWarning -> Color(0xFFF59E0B)
+                                        else -> TextGray.copy(alpha = 0.65f)
                                     },
                                 ),
                         )
                         Spacer(modifier = Modifier.width(5.dp))
                         Text(
-                            text = selected?.status ?: "未连接",
+                            text = if (selected != null) "${selected.name} · ${selected.status}" else "未添加设备",
                             color = TextGray,
                             fontSize = 11.sp,
                             maxLines = 1,
@@ -1997,12 +2064,115 @@ private fun LiquidAccountDock(
                         )
                     }
                 }
-                Icon(
-                    imageVector = Icons.Filled.KeyboardArrowUp,
-                    contentDescription = "展开或收起主机列表",
+                // 云端 / 退出（或登录）操作胶囊：仅展开态在底部账号右侧平滑出现
+                AnimatedVisibility(
+                    visible = accountPanelExpanded,
+                    enter = fadeIn(tween(180, delayMillis = 80)) + expandHorizontally(
+                        animationSpec = tween(220, easing = FastOutSlowInEasing),
+                        expandFrom = Alignment.End,
+                    ),
+                    exit = fadeOut(tween(100)) + shrinkHorizontally(
+                        animationSpec = tween(160, easing = FastOutSlowInEasing),
+                        shrinkTowards = Alignment.End,
+                    ),
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.padding(start = 6.dp, end = 6.dp),
+                    ) {
+                        if (accountSignedIn) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(999.dp))
+                                    .background(LinkBlue.copy(alpha = 0.11f))
+                                    .clickable(
+                                        enabled = accountPanelExpanded,
+                                        indication = null,
+                                        interactionSource = remember { MutableInteractionSource() },
+                                    ) { onAccountLogin() }
+                                    .padding(horizontal = 8.dp, vertical = 5.dp),
+                            ) {
+                                SidebarSvgIcon(
+                                    resId = R.drawable.ic_sb_cloud,
+                                    contentDescription = "云端设备",
+                                    tint = LinkBlue,
+                                    modifier = Modifier.size(12.dp),
+                                )
+                                Spacer(modifier = Modifier.width(3.dp))
+                                Text(
+                                    text = "云端",
+                                    color = LinkBlue,
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    maxLines = 1,
+                                )
+                            }
+                            Spacer(modifier = Modifier.width(5.dp))
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(999.dp))
+                                    .background(Color(0xFFEF4444).copy(alpha = 0.10f))
+                                    .clickable(
+                                        enabled = accountPanelExpanded,
+                                        indication = null,
+                                        interactionSource = remember { MutableInteractionSource() },
+                                    ) { onAccountSignOut() }
+                                    .padding(horizontal = 8.dp, vertical = 5.dp),
+                            ) {
+                                SidebarSvgIcon(
+                                    resId = R.drawable.ic_sb_logout,
+                                    contentDescription = "退出账号",
+                                    tint = Color(0xFFEF4444),
+                                    modifier = Modifier.size(12.dp),
+                                )
+                                Spacer(modifier = Modifier.width(3.dp))
+                                Text(
+                                    text = "退出",
+                                    color = Color(0xFFEF4444),
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    maxLines = 1,
+                                )
+                            }
+                        } else {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(999.dp))
+                                    .background(LinkBlue)
+                                    .clickable(
+                                        enabled = accountPanelExpanded,
+                                        indication = null,
+                                        interactionSource = remember { MutableInteractionSource() },
+                                    ) { onAccountLogin() }
+                                    .padding(horizontal = 10.dp, vertical = 5.dp),
+                            ) {
+                                SidebarSvgIcon(
+                                    resId = R.drawable.ic_sb_login,
+                                    contentDescription = "登录 Remote",
+                                    tint = Color.White,
+                                    modifier = Modifier.size(12.dp),
+                                )
+                                Spacer(modifier = Modifier.width(4.dp))
+                                Text(
+                                    text = "登录",
+                                    color = Color.White,
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    maxLines = 1,
+                                )
+                            }
+                        }
+                    }
+                }
+                SidebarSvgIcon(
+                    resId = R.drawable.ic_sb_chevron_up,
+                    contentDescription = "展开或收起设备列表",
                     tint = TextGray,
                     modifier = Modifier
-                        .size(19.dp)
+                        .size(17.dp)
                         .graphicsLayer { rotationZ = chevronRotationProvider() },
                 )
             }
@@ -2071,31 +2241,43 @@ private fun MoreSessionsRow(
     foldedCount: Int,
     onClick: () -> Unit,
 ) {
-    Row(
-        verticalAlignment = Alignment.CenterVertically,
+    val footerShape = RoundedCornerShape(bottomStart = 16.dp, bottomEnd = 16.dp)
+    Column(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(start = 10.dp, bottom = 2.dp)
-            .clip(RoundedCornerShape(11.dp))
-            .clickable(
-                interactionSource = remember { MutableInteractionSource() },
-                indication = null,
-                onClick = onClick,
-            )
-            .padding(horizontal = 11.dp, vertical = 7.dp),
+            .clip(footerShape)
+            .background(SurfaceWhite),
     ) {
-        Icon(
-            imageVector = if (expanded) Icons.Filled.KeyboardArrowUp else Icons.Filled.KeyboardArrowDown,
-            contentDescription = if (expanded) "收起较早会话" else "展开较早会话",
-            tint = TextGray.copy(alpha = 0.8f),
-            modifier = Modifier.size(15.dp),
+        HorizontalDivider(
+            modifier = Modifier.padding(horizontal = 12.dp),
+            thickness = 0.5.dp,
+            color = BorderLight.copy(alpha = 0.65f),
         )
-        Spacer(modifier = Modifier.width(8.dp))
-        Text(
-            text = if (expanded) "收起较早会话" else "还有 $foldedCount 个较早会话",
-            color = TextGray.copy(alpha = 0.9f),
-            fontSize = 12.5.sp,
-        )
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier
+                .fillMaxWidth()
+                .clickable(
+                    interactionSource = remember { MutableInteractionSource() },
+                    indication = null,
+                    onClick = onClick,
+                )
+                .padding(horizontal = 14.dp, vertical = 10.dp),
+        ) {
+            SidebarSvgIcon(
+                resId = if (expanded) R.drawable.ic_sb_chevron_up else R.drawable.ic_sb_chevron_down,
+                contentDescription = if (expanded) "收起较早会话" else "展开较早会话",
+                tint = LinkBlue.copy(alpha = 0.85f),
+                modifier = Modifier.size(14.dp),
+            )
+            Spacer(modifier = Modifier.width(8.dp))
+            Text(
+                text = if (expanded) "收起较早会话" else "还有 $foldedCount 个较早会话",
+                color = TextGray,
+                fontSize = 12.sp,
+                fontWeight = FontWeight.Medium,
+            )
+        }
     }
 }
 
@@ -2111,62 +2293,103 @@ private fun FolderHeader(
     onLongClick: () -> Unit = {},
     onQuickNewSession: (() -> Unit)? = null,
 ) {
+    val iconRes = when (folderId) {
+        "pinned" -> R.drawable.ic_sb_pin
+        "archived" -> R.drawable.ic_sb_archive
+        else -> if (expanded) R.drawable.ic_sb_folder_open else R.drawable.ic_sb_folder
+    }
+    val iconTint = when (folderId) {
+        "pinned" -> Color(0xFFD97706)
+        "archived" -> TextGray.copy(alpha = 0.8f)
+        else -> LinkBlue
+    }
+    val badgeBg = when (folderId) {
+        "pinned" -> Color(0xFFF59E0B).copy(alpha = 0.14f)
+        "archived" -> BubbleGray.copy(alpha = 0.9f)
+        else -> LinkBlue.copy(alpha = 0.11f)
+    }
+    val chevronRot by animateFloatAsState(
+        targetValue = if (expanded) 0f else -90f,
+        animationSpec = tween(durationMillis = 200, easing = FastOutSlowInEasing),
+        label = "folderChevron",
+    )
+
     Row(
         verticalAlignment = Alignment.CenterVertically,
         modifier = Modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(11.dp))
+            .clip(RoundedCornerShape(12.dp))
             .combinedClickable(
                 onClick = onClick,
                 onLongClick = if (!isSpecialGroup) onLongClick else null,
             )
-            .padding(horizontal = 7.dp, vertical = 7.dp),
+            .padding(start = 4.dp, end = 2.dp, top = 6.dp, bottom = 7.dp),
     ) {
-        Icon(
-            imageVector = when (folderId) {
-                "pinned" -> Icons.Filled.PushPin
-                "archived" -> Icons.Filled.Archive
-                else -> if (expanded) Icons.Filled.FolderOpen else Icons.Filled.Folder
-            },
-            contentDescription = null,
-            tint = when (folderId) {
-                "pinned" -> Color(0xFFF59E0B)
-                "archived" -> TextGray.copy(alpha = 0.72f)
-                else -> LinkBlue.copy(alpha = 0.88f)
-            },
-            modifier = Modifier.size(17.dp),
-        )
+        Box(
+            contentAlignment = Alignment.Center,
+            modifier = Modifier
+                .size(24.dp)
+                .clip(RoundedCornerShape(7.dp))
+                .background(badgeBg),
+        ) {
+            SidebarSvgIcon(
+                resId = iconRes,
+                contentDescription = null,
+                tint = iconTint,
+                modifier = Modifier.size(13.5.dp),
+            )
+        }
         Spacer(modifier = Modifier.width(8.dp))
         Text(
             text = name,
-            color = if (isSpecialGroup) TextGray else TextWhite.copy(alpha = 0.92f),
-            fontSize = 14.sp,
+            color = if (folderId == "archived") TextGray else TextWhite,
+            fontSize = 13.5.sp,
             fontWeight = FontWeight.SemiBold,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
             modifier = Modifier.weight(1f),
         )
         if (onQuickNewSession != null) {
-            IconButton(
-                onClick = onQuickNewSession,
-                modifier = Modifier.size(26.dp),
+            Box(
+                contentAlignment = Alignment.Center,
+                modifier = Modifier
+                    .size(24.dp)
+                    .clip(CircleShape)
+                    .background(SurfaceWhite)
+                    .border(0.75.dp, BorderLight.copy(alpha = 0.8f), CircleShape)
+                    .clickable(onClick = onQuickNewSession),
             ) {
-                Icon(
-                    imageVector = Icons.Filled.Add,
+                SidebarSvgIcon(
+                    resId = R.drawable.ic_sb_plus,
                     contentDescription = "在工作区新建会话",
-                    tint = TextGray,
-                    modifier = Modifier.size(15.dp),
+                    tint = LinkBlue,
+                    modifier = Modifier.size(12.5.dp),
                 )
             }
+            Spacer(modifier = Modifier.width(6.dp))
+        }
+        Box(
+            contentAlignment = Alignment.Center,
+            modifier = Modifier
+                .clip(RoundedCornerShape(999.dp))
+                .background(BubbleGray.copy(alpha = 0.85f))
+                .padding(horizontal = 7.dp, vertical = 2.dp),
+        ) {
+            Text(
+                text = "$count",
+                color = TextGray,
+                fontSize = 11.sp,
+                fontWeight = FontWeight.Medium,
+            )
         }
         Spacer(modifier = Modifier.width(5.dp))
-        Text("$count", color = TextGray.copy(alpha = 0.78f), fontSize = 12.sp)
-        Spacer(modifier = Modifier.width(3.dp))
-        Icon(
-            imageVector = if (expanded) Icons.Filled.KeyboardArrowDown else Icons.AutoMirrored.Filled.KeyboardArrowRight,
+        SidebarSvgIcon(
+            resId = R.drawable.ic_sb_chevron_down,
             contentDescription = if (expanded) "折叠" else "展开",
-            tint = TextGray.copy(alpha = 0.75f),
-            modifier = Modifier.size(17.dp),
+            tint = TextGray.copy(alpha = 0.78f),
+            modifier = Modifier
+                .size(15.dp)
+                .graphicsLayer { rotationZ = chevronRot },
         )
     }
 }
@@ -2177,20 +2400,28 @@ private fun SessionRow(
     item: ReplicaSession,
     isActive: Boolean,
     isSwitching: Boolean = false,
+    isFirstInGroup: Boolean = true,
+    isLastInGroup: Boolean = true,
+    showTopDivider: Boolean = false,
     nowMsState: State<Long>? = null,
     onClick: () -> Unit,
     onLongClick: () -> Unit,
 ) {
-    val bgColor = when {
-        isActive -> SessionActiveGray
-        item.pinned -> BubbleGray.copy(alpha = 0.65f)
+    val cardShape = RoundedCornerShape(
+        topStart = if (isFirstInGroup) 16.dp else 0.dp,
+        topEnd = if (isFirstInGroup) 16.dp else 0.dp,
+        bottomStart = if (isLastInGroup) 16.dp else 0.dp,
+        bottomEnd = if (isLastInGroup) 16.dp else 0.dp,
+    )
+    val rowHighlightBg = when {
+        isActive -> LinkBlue.copy(alpha = if (DshTheme.isLight) 0.10f else 0.16f)
         else -> Color.Transparent
     }
     val statusDotColor: Color? = when (item.statusKind) {
         com.dsh.remote.gateway.LiveSession.SessionStatusKind.RUNNING -> Color(0xFF3B82F6)
         com.dsh.remote.gateway.LiveSession.SessionStatusKind.WAITING_INPUT -> Color(0xFFF59E0B)
         com.dsh.remote.gateway.LiveSession.SessionStatusKind.ERROR -> Color(0xFFEF4444)
-        com.dsh.remote.gateway.LiveSession.SessionStatusKind.UNREAD_DONE -> Color(0xFF22C55E)
+        com.dsh.remote.gateway.LiveSession.SessionStatusKind.UNREAD_DONE -> Color(0xFF10B981)
         com.dsh.remote.gateway.LiveSession.SessionStatusKind.IDLE -> null
     }
     val waitingLabel = item.waitingLabel?.takeIf {
@@ -2200,59 +2431,94 @@ private fun SessionRow(
         com.dsh.remote.gateway.LiveSession.SessionStatusKind.WAITING_INPUT -> Color(0xFFF59E0B)
         com.dsh.remote.gateway.LiveSession.SessionStatusKind.RUNNING -> Color(0xFF3B82F6)
         com.dsh.remote.gateway.LiveSession.SessionStatusKind.ERROR -> Color(0xFFEF4444)
-        else -> TextGray.copy(alpha = 0.85f)
+        else -> TextGray.copy(alpha = 0.78f)
     }
 
-    Row(
-        verticalAlignment = Alignment.CenterVertically,
+    Column(
         modifier = Modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(11.dp))
-            .background(bgColor)
-            .combinedClickable(onClick = onClick, onLongClick = onLongClick)
-            .padding(horizontal = 11.dp, vertical = 9.5.dp),
+            .clip(cardShape)
+            .background(SurfaceWhite),
     ) {
-        if (statusDotColor != null) {
-            Box(
+        if (showTopDivider && !isActive) {
+            HorizontalDivider(
+                modifier = Modifier.padding(horizontal = 14.dp),
+                thickness = 0.5.dp,
+                color = BorderLight.copy(alpha = 0.55f),
+            )
+        }
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(
+                    start = 5.dp,
+                    end = 5.dp,
+                    top = if (isFirstInGroup) 5.dp else 2.dp,
+                    bottom = if (isLastInGroup) 5.dp else 2.dp,
+                ),
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
                 modifier = Modifier
-                    .size(8.dp)
-                    .clip(CircleShape)
-                    .background(statusDotColor),
-            )
-            Spacer(modifier = Modifier.width(8.dp))
-        }
-        Text(
-            text = item.title,
-            color = if (isActive) TextWhite else TextWhite.copy(alpha = 0.9f),
-            fontSize = 15.sp,
-            fontWeight = if (isActive) FontWeight.SemiBold else FontWeight.Normal,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.weight(1f),
-        )
-        if (isSwitching) {
-            Spacer(modifier = Modifier.width(7.dp))
-            CircularProgressIndicator(
-                modifier = Modifier.size(14.5.dp),
-                strokeWidth = 2.dp,
-                color = LinkBlue,
-            )
-        }
-        // 时间文本下沉到叶子节点：30s tick 只更新这一小块，不重组整行/整个侧栏。
-        SessionTrailingText(
-            endedAt = item.endedAt,
-            waitingLabel = waitingLabel,
-            color = trailingColor,
-            nowMsState = nowMsState,
-        )
-        if (item.pinned) {
-            Spacer(modifier = Modifier.width(6.dp))
-            Icon(
-                imageVector = Icons.Filled.PushPin,
-                contentDescription = "已置顶",
-                tint = Color(0xFFF59E0B).copy(alpha = 0.85f),
-                modifier = Modifier.size(14.dp),
-            )
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(11.dp))
+                    .background(rowHighlightBg)
+                    .combinedClickable(onClick = onClick, onLongClick = onLongClick)
+                    .padding(horizontal = 9.dp, vertical = 9.5.dp),
+            ) {
+                if (isActive) {
+                    Box(
+                        modifier = Modifier
+                            .width(3.dp)
+                            .height(17.dp)
+                            .clip(RoundedCornerShape(999.dp))
+                            .background(LinkBlue),
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                }
+                if (statusDotColor != null) {
+                    Box(
+                        modifier = Modifier
+                            .size(7.dp)
+                            .clip(CircleShape)
+                            .background(statusDotColor),
+                    )
+                    Spacer(modifier = Modifier.width(7.dp))
+                }
+                Text(
+                    text = item.title,
+                    color = if (isActive) TextWhite else TextWhite.copy(alpha = 0.90f),
+                    fontSize = 14.sp,
+                    fontWeight = if (isActive) FontWeight.SemiBold else FontWeight.Normal,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                )
+                if (isSwitching) {
+                    Spacer(modifier = Modifier.width(7.dp))
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(14.dp),
+                        strokeWidth = 2.dp,
+                        color = LinkBlue,
+                    )
+                }
+                // 时间文本下沉到叶子节点：30s tick 只更新这一小块，不重组整行/整个侧栏。
+                SessionTrailingText(
+                    endedAt = item.endedAt,
+                    waitingLabel = waitingLabel,
+                    color = trailingColor,
+                    nowMsState = nowMsState,
+                )
+                if (item.pinned) {
+                    Spacer(modifier = Modifier.width(6.dp))
+                    SidebarSvgIcon(
+                        resId = R.drawable.ic_sb_pin,
+                        contentDescription = "已置顶",
+                        tint = Color(0xFFD97706),
+                        modifier = Modifier.size(13.dp),
+                    )
+                }
+            }
         }
     }
 }
@@ -2333,27 +2599,27 @@ private fun SessionActionCardDialog(
                 HorizontalDivider(color = BorderLight.copy(alpha = 0.5f))
                 Spacer(Modifier.height(6.dp))
                 ActionCardItem(
-                    icon = Icons.Filled.PushPin,
+                    iconRes = R.drawable.ic_sb_pin,
                     label = if (session.pinned) "取消置顶" else "置顶会话",
                     onClick = onTogglePin,
                 )
                 ActionCardItem(
-                    icon = Icons.Filled.Edit,
+                    iconRes = R.drawable.ic_sb_edit,
                     label = "重命名会话",
                     onClick = onRename,
                 )
                 ActionCardItem(
-                    icon = Icons.Filled.CallSplit,
+                    iconRes = R.drawable.ic_sb_fork,
                     label = "分叉分支会话 (Fork)",
                     onClick = onFork,
                 )
                 ActionCardItem(
-                    icon = Icons.Filled.ContentCopy,
+                    iconRes = R.drawable.ic_sb_copy,
                     label = "复制 Session ID",
                     onClick = onCopyId,
                 )
                 ActionCardItem(
-                    icon = if (session.archived) Icons.Filled.Unarchive else Icons.Filled.Archive,
+                    iconRes = if (session.archived) R.drawable.ic_sb_unarchive else R.drawable.ic_sb_archive,
                     label = if (session.archived) "取消归档" else "归档会话",
                     tint = if (session.archived) LinkBlue else Color(0xFFF59E0B),
                     onClick = onArchive,
@@ -2397,7 +2663,12 @@ private fun WorkspaceActionCardDialog(
                 .padding(bottom = 20.dp),
         ) {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                Icon(Icons.Filled.FolderOpen, contentDescription = null, tint = LinkBlue, modifier = Modifier.size(18.dp))
+                SidebarSvgIcon(
+                    resId = R.drawable.ic_sb_folder_open,
+                    contentDescription = null,
+                    tint = LinkBlue,
+                    modifier = Modifier.size(18.dp),
+                )
                 Spacer(Modifier.width(8.dp))
                 Text(
                     text = folder.name,
@@ -2423,25 +2694,25 @@ private fun WorkspaceActionCardDialog(
                 Spacer(Modifier.height(6.dp))
                 if (folder.cwd.isNotBlank()) {
                     ActionCardItem(
-                        icon = Icons.Filled.Add,
+                        iconRes = R.drawable.ic_sb_plus,
                         label = "在此工作区新建会话",
                         tint = LinkBlue,
                         onClick = onNewSession,
                     )
                 }
                 ActionCardItem(
-                    icon = Icons.Filled.Edit,
+                    iconRes = R.drawable.ic_sb_edit,
                     label = "编辑工作区名称",
                     onClick = onRename,
                 )
                 ActionCardItem(
-                    icon = Icons.Filled.Archive,
+                    iconRes = R.drawable.ic_sb_archive,
                     label = if (activeSessionCount > 0) "一键归档工作区会话 ($activeSessionCount)" else "一键归档工作区会话",
                     tint = Color(0xFFF59E0B),
                     onClick = onArchiveAll,
                 )
                 ActionCardItem(
-                    icon = Icons.Filled.DeleteOutline,
+                    iconRes = R.drawable.ic_sb_trash,
                     label = "删除工作区",
                     tint = Color(0xFFEF4444),
                     onClick = onDelete,
@@ -2460,7 +2731,8 @@ private fun BotSidebarRow(
     onClick: () -> Unit,
     onLongClick: () -> Unit,
 ) {
-    val bgColor = if (isActive) SessionActiveGray else Color.Transparent
+    val bgColor = if (isActive) LinkBlue.copy(alpha = if (DshTheme.isLight) 0.10f else 0.16f) else SurfaceWhite
+    val borderColor = if (isActive) LinkBlue.copy(alpha = 0.36f) else BorderLight.copy(alpha = 0.65f)
     val avatarColor = parseBotColor(bot.color)
     val preview = when {
         bot.lastError.isNotBlank() -> "错误：${bot.lastError.trim()}"
@@ -2475,15 +2747,16 @@ private fun BotSidebarRow(
         else -> Color(0xFF22C55E)
     }
 
+    val cardShape = RoundedCornerShape(15.dp)
     Row(
         verticalAlignment = Alignment.CenterVertically,
         modifier = Modifier
             .fillMaxWidth()
-            .padding(bottom = 3.dp)
-            .clip(RoundedCornerShape(12.dp))
+            .clip(cardShape)
             .background(bgColor)
+            .border(width = if (isActive) 1.dp else 0.75.dp, color = borderColor, shape = cardShape)
             .combinedClickable(onClick = onClick, onLongClick = onLongClick)
-            .padding(horizontal = 10.dp, vertical = 9.dp),
+            .padding(horizontal = 11.dp, vertical = 10.dp),
     ) {
         Box(
             contentAlignment = Alignment.Center,
@@ -2559,6 +2832,32 @@ private fun BotSidebarRow(
 
 @Composable
 internal fun ActionCardItem(
+    @DrawableRes iconRes: Int,
+    label: String,
+    tint: Color = TextWhite,
+    onClick: () -> Unit,
+) {
+    Surface(
+        shape = RoundedCornerShape(10.dp),
+        color = Color.Transparent,
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(10.dp))
+            .clickable(onClick = onClick),
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 10.dp),
+        ) {
+            SidebarSvgIcon(resId = iconRes, contentDescription = null, tint = tint, modifier = Modifier.size(17.dp))
+            Spacer(Modifier.width(10.dp))
+            Text(label, fontSize = 13.5.sp, fontWeight = FontWeight.Medium, color = tint)
+        }
+    }
+}
+
+@Composable
+internal fun ActionCardItem(
     icon: androidx.compose.ui.graphics.vector.ImageVector,
     label: String,
     tint: Color = TextWhite,
@@ -2587,12 +2886,15 @@ internal fun ActionCardItem(
 @Composable
 private fun RoomSidebarRow(
     room: com.dsh.remote.gateway.BotModeModels.BotRoomInfo,
+    allBots: List<com.dsh.remote.gateway.BotModeModels.BotInfo>,
     isActive: Boolean,
     onClick: () -> Unit,
     onLongClick: () -> Unit,
 ) {
-    val bgColor = if (isActive) SessionActiveGray else Color.Transparent
+    val bgColor = if (isActive) LinkBlue.copy(alpha = if (DshTheme.isLight) 0.10f else 0.16f) else SurfaceWhite
+    val borderColor = if (isActive) LinkBlue.copy(alpha = 0.36f) else BorderLight.copy(alpha = 0.65f)
     val avatarColor = parseBotColor(room.color)
+    val groupAvatars = remember(room, allBots) { room.resolveGroupAvatars(allBots) }
     val lastMsg = room.transcript.lastOrNull()?.let { msg ->
         val speaker = msg.botName.ifBlank { if (msg.kind == "user") "我" else "系统" }
         "$speaker: ${com.dsh.remote.ui.md.InjectedContext.strip(msg.text).trim()}"
@@ -2600,30 +2902,46 @@ private fun RoomSidebarRow(
     val memberSummary = room.members.joinToString("、") { it.name }.ifBlank { "${room.memberIds.size} 位成员" }
     val preview = lastMsg ?: room.purpose.trim().ifBlank { memberSummary }
 
+    val cardShape = RoundedCornerShape(15.dp)
     Row(
         verticalAlignment = Alignment.CenterVertically,
         modifier = Modifier
             .fillMaxWidth()
-            .padding(bottom = 3.dp)
-            .clip(RoundedCornerShape(12.dp))
+            .clip(cardShape)
             .background(bgColor)
+            .border(width = if (isActive) 1.dp else 0.75.dp, color = borderColor, shape = cardShape)
             .combinedClickable(onClick = onClick, onLongClick = onLongClick)
-            .padding(horizontal = 10.dp, vertical = 9.dp),
+            .padding(horizontal = 11.dp, vertical = 10.dp),
     ) {
-        Box(
-            contentAlignment = Alignment.Center,
-            modifier = Modifier
-                .size(34.dp)
-                .clip(RoundedCornerShape(10.dp))
-                .background(avatarColor.copy(alpha = 0.22f))
-                .border(1.dp, avatarColor.copy(alpha = 0.65f), RoundedCornerShape(10.dp)),
-        ) {
-            Text(
-                text = room.name.take(1).uppercase(),
-                color = avatarColor,
-                fontSize = 14.sp,
-                fontWeight = FontWeight.Bold,
-            )
+        if (groupAvatars.isNotEmpty()) {
+            Box(
+                contentAlignment = Alignment.Center,
+                modifier = Modifier.size(36.dp),
+            ) {
+                BotGroupStackedAvatar(
+                    members = groupAvatars,
+                    stateKey = if (room.running) "working" else "idle",
+                    animated = false,
+                    outlineColor = SurfaceWhite,
+                    modifier = Modifier.size(36.dp),
+                )
+            }
+        } else {
+            Box(
+                contentAlignment = Alignment.Center,
+                modifier = Modifier
+                    .size(36.dp)
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(avatarColor.copy(alpha = 0.22f))
+                    .border(1.dp, avatarColor.copy(alpha = 0.65f), RoundedCornerShape(10.dp)),
+            ) {
+                Text(
+                    text = room.name.take(1).uppercase(),
+                    color = avatarColor,
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.Bold,
+                )
+            }
         }
         Spacer(Modifier.width(10.dp))
         Column(modifier = Modifier.weight(1f)) {
@@ -2707,9 +3025,9 @@ private fun RoomActionCardDialog(
             Text(room.name, color = TextWhite, fontSize = 15.5.sp, fontWeight = FontWeight.SemiBold)
             Text("${room.memberIds.size} 位 BOT 成员 · 模式 ${room.mode}", color = TextGray, fontSize = 12.sp)
             Spacer(Modifier.height(10.dp))
-                ActionCardItem(icon = Icons.Filled.Edit, label = "编辑群聊设置", onClick = onEdit)
+                ActionCardItem(iconRes = R.drawable.ic_sb_edit, label = "编辑群聊设置", onClick = onEdit)
                 ActionCardItem(
-                    icon = Icons.Filled.DeleteOutline,
+                    iconRes = R.drawable.ic_sb_trash,
                     label = "删除群聊",
                     tint = Color(0xFFEF4444),
                     onClick = onDelete,
@@ -2902,7 +3220,7 @@ private fun SidebarTopHeaderBar(
     onCreateBot: () -> Unit,
     onCreateWorkspace: () -> Unit,
 ) {
-    val headerH = 44.dp
+    val headerH = 42.dp
     val sliderBg by animateColorAsState(
         targetValue = if (isBotMode) LinkBlue else SurfaceWhite,
         animationSpec = tween(220, easing = FastOutSlowInEasing),
@@ -2915,18 +3233,18 @@ private fun SidebarTopHeaderBar(
             .fillMaxWidth()
             .height(headerH),
     ) {
-        // 左：搜索圆按钮（与右侧 + 等大；胶囊 44dp 高，两侧圆钮同高）
+        // 左：搜索圆按钮（统一 SVG 线描图标）
         HeaderCircleButton(
             size = headerH,
-            glyph = Icons.Filled.Search,
+            iconRes = R.drawable.ic_sb_search,
             contentDescription = if (searchOpen) "关闭搜索" else "搜索会话",
             tint = if (searchOpen) LinkBlue else TextWhite,
-            background = if (searchOpen) LinkBlue.copy(alpha = 0.16f) else BubbleGray,
-            border = if (searchOpen) BorderStroke(1.dp, LinkBlue.copy(alpha = 0.55f)) else BorderStroke(1.dp, BorderLight.copy(alpha = 0.6f)),
+            background = if (searchOpen) LinkBlue.copy(alpha = 0.12f) else SurfaceWhite,
+            border = if (searchOpen) BorderStroke(1.dp, LinkBlue.copy(alpha = 0.5f)) else BorderStroke(1.dp, BorderLight.copy(alpha = 0.78f)),
             onClick = onToggleSearch,
         )
 
-        // 中：模式切换胶囊，中间区宽度 = 两侧圆钮之间的净空，Arrangement.Center 保证胶囊真正居中
+        // 中：双段模式切换胶囊，水平居中于左右圆钮之间
         Row(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.Center,
@@ -2935,12 +3253,12 @@ private fun SidebarTopHeaderBar(
                 .padding(horizontal = 8.dp),
         ) {
             Surface(
-                shape = RoundedCornerShape(14.dp),
-                color = BubbleGray,
-                border = BorderStroke(1.dp, BorderLight.copy(alpha = 0.6f)),
+                shape = RoundedCornerShape(999.dp),
+                color = BubbleGray.copy(alpha = 0.9f),
+                border = BorderStroke(1.dp, BorderLight.copy(alpha = 0.7f)),
                 modifier = Modifier
                     .height(headerH)
-                    .widthIn(min = 150.dp, max = 200.dp)
+                    .widthIn(min = 152.dp, max = 204.dp)
                     .weight(1f, fill = false),
             ) {
                 BoxWithConstraints(
@@ -2957,10 +3275,10 @@ private fun SidebarTopHeaderBar(
 
                     // 平滑左右移动的高亮滑块
                     Surface(
-                        shape = RoundedCornerShape(11.dp),
+                        shape = RoundedCornerShape(999.dp),
                         color = sliderBg,
-                        border = if (!isBotMode) BorderStroke(1.dp, BorderLight.copy(alpha = 0.78f)) else null,
-                        shadowElevation = if (!isBotMode && DshTheme.isLight) 1.dp else 0.dp,
+                        border = if (!isBotMode) BorderStroke(0.75.dp, BorderLight.copy(alpha = 0.75f)) else null,
+                        shadowElevation = if (!isBotMode && DshTheme.isLight) 1.5.dp else 0.dp,
                         modifier = Modifier
                             .offset(x = sliderOffset)
                             .width(segWidth)
@@ -2974,7 +3292,7 @@ private fun SidebarTopHeaderBar(
                             modifier = Modifier
                                 .weight(1f)
                                 .fillMaxHeight()
-                                .clip(RoundedCornerShape(11.dp))
+                                .clip(RoundedCornerShape(999.dp))
                                 .clickable(
                                     interactionSource = remember { MutableInteractionSource() },
                                     indication = null,
@@ -2986,13 +3304,13 @@ private fun SidebarTopHeaderBar(
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.Center,
                             ) {
-                                Icon(
-                                    imageVector = Icons.Filled.Hub,
+                                SidebarSvgIcon(
+                                    resId = R.drawable.ic_sb_preset,
                                     contentDescription = "标准模式",
                                     tint = if (!isBotMode) LinkBlue else TextGray,
-                                    modifier = Modifier.size(14.dp),
+                                    modifier = Modifier.size(13.5.dp),
                                 )
-                                Spacer(Modifier.width(3.dp))
+                                Spacer(Modifier.width(4.dp))
                                 Text(
                                     text = if (!isBotMode) activePresetShortLabel else "标准",
                                     color = if (!isBotMode) TextWhite else TextGray,
@@ -3002,11 +3320,12 @@ private fun SidebarTopHeaderBar(
                                     overflow = TextOverflow.Ellipsis,
                                 )
                                 if (!isBotMode) {
-                                    Icon(
-                                        imageVector = Icons.Filled.KeyboardArrowDown,
+                                    Spacer(Modifier.width(2.dp))
+                                    SidebarSvgIcon(
+                                        resId = R.drawable.ic_sb_chevron_down,
                                         contentDescription = "切换预设",
                                         tint = TextGray,
-                                        modifier = Modifier.size(13.dp),
+                                        modifier = Modifier.size(12.dp),
                                     )
                                 }
                             }
@@ -3018,7 +3337,7 @@ private fun SidebarTopHeaderBar(
                             modifier = Modifier
                                 .weight(1f)
                                 .fillMaxHeight()
-                                .clip(RoundedCornerShape(11.dp))
+                                .clip(RoundedCornerShape(999.dp))
                                 .clickable(
                                     interactionSource = remember { MutableInteractionSource() },
                                     indication = null,
@@ -3033,7 +3352,7 @@ private fun SidebarTopHeaderBar(
                                 Box(
                                     modifier = Modifier
                                         .size(18.dp)
-                                        .graphicsLayer { alpha = if (isBotMode) 1f else 0.55f },
+                                        .graphicsLayer { alpha = if (isBotMode) 1f else 0.6f },
                                 ) {
                                     BotAvatarView(
                                         prefs = botAvatarPrefs,
@@ -3042,7 +3361,7 @@ private fun SidebarTopHeaderBar(
                                         modifier = Modifier.fillMaxSize(),
                                     )
                                 }
-                                Spacer(Modifier.width(3.dp))
+                                Spacer(Modifier.width(4.dp))
                                 Text(
                                     text = "BOT",
                                     color = if (isBotMode) Color.White else TextGray,
@@ -3061,11 +3380,11 @@ private fun SidebarTopHeaderBar(
         // 右：新建圆按钮（标准模式新建工作区 / BOT 模式新建 BOT）
         HeaderCircleButton(
             size = headerH,
-            glyph = Icons.Filled.Add,
+            iconRes = R.drawable.ic_sb_plus,
             contentDescription = if (isBotMode) "新建 BOT" else "新建工作区",
             tint = if (isBotMode) Color.White else LinkBlue,
-            background = if (isBotMode) LinkBlue else LinkBlue.copy(alpha = 0.13f),
-            border = BorderStroke(1.dp, if (isBotMode) LinkBlue else LinkBlue.copy(alpha = 0.35f)),
+            background = if (isBotMode) LinkBlue else SurfaceWhite,
+            border = BorderStroke(1.dp, if (isBotMode) LinkBlue else LinkBlue.copy(alpha = 0.38f)),
             onClick = { if (isBotMode) onCreateBot() else onCreateWorkspace() },
         )
     }
@@ -3075,7 +3394,7 @@ private fun SidebarTopHeaderBar(
 @Composable
 private fun HeaderCircleButton(
     size: androidx.compose.ui.unit.Dp,
-    glyph: androidx.compose.ui.graphics.vector.ImageVector,
+    @DrawableRes iconRes: Int,
     contentDescription: String,
     tint: Color,
     background: Color,
@@ -3086,17 +3405,18 @@ private fun HeaderCircleButton(
         shape = CircleShape,
         color = background,
         border = border,
+        shadowElevation = if (DshTheme.isLight) 0.5.dp else 0.dp,
         modifier = Modifier
             .size(size)
             .clip(CircleShape)
             .clickable(onClick = onClick),
     ) {
         Box(contentAlignment = Alignment.Center) {
-            Icon(
-                imageVector = glyph,
+            SidebarSvgIcon(
+                resId = iconRes,
                 contentDescription = contentDescription,
                 tint = tint,
-                modifier = Modifier.size(20.dp),
+                modifier = Modifier.size(18.dp),
             )
         }
     }
@@ -3239,14 +3559,14 @@ private fun BotCreatePickerDialog(
             )
             Spacer(Modifier.height(16.dp))
             BotCreateOption(
-                icon = Icons.Filled.SmartToy,
+                iconRes = R.drawable.ic_sb_bot,
                 title = "创建 bot",
                 desc = "新建一个长期助手与专属虚拟屏幕",
                 onClick = onCreateBot,
             )
             Spacer(Modifier.height(10.dp))
             BotCreateOption(
-                icon = Icons.Filled.Hub,
+                iconRes = R.drawable.ic_sb_team,
                 title = "创建 bot 团队",
                 desc = "新建一个群聊，拉多个 BOT 协作",
                 onClick = onCreateTeam,
@@ -3264,7 +3584,7 @@ private fun BotCreatePickerDialog(
 
 @Composable
 private fun BotCreateOption(
-    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    @DrawableRes iconRes: Int,
     title: String,
     desc: String,
     onClick: () -> Unit,
@@ -3288,7 +3608,7 @@ private fun BotCreateOption(
                 modifier = Modifier.size(40.dp),
             ) {
                 Box(contentAlignment = Alignment.Center) {
-                    Icon(icon, contentDescription = null, tint = LinkBlue, modifier = Modifier.size(20.dp))
+                    SidebarSvgIcon(resId = iconRes, contentDescription = null, tint = LinkBlue, modifier = Modifier.size(19.dp))
                 }
             }
             Spacer(Modifier.width(12.dp))
@@ -3297,11 +3617,11 @@ private fun BotCreateOption(
                 Spacer(Modifier.height(2.dp))
                 Text(desc, color = TextGray, fontSize = 11.5.sp)
             }
-            Icon(
-                imageVector = Icons.AutoMirrored.Filled.KeyboardArrowRight,
+            SidebarSvgIcon(
+                resId = R.drawable.ic_sb_chevron_right,
                 contentDescription = null,
                 tint = TextGray,
-                modifier = Modifier.size(18.dp),
+                modifier = Modifier.size(17.dp),
             )
         }
     }

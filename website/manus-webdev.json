@@ -1,0 +1,8 @@
+{
+  "version": 1,
+  "projectId": "wdp_fb19fc6009a82f9ff1f61212",
+  "description": "QuayBot 官方产品官网：面向远端 AI Agent 编排的开发者与研究者，展示原生 Android 客户端能力、真实 UI 资产、原始 HTML 演示、安全模型与 Android 下载入口。",
+  "managedGit": {
+    "baseCommit": "137c7884dc932b41f86852994f55bec7d04f597d"
+  }
+}

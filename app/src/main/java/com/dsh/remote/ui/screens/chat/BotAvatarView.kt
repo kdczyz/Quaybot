@@ -10,10 +10,12 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
@@ -25,6 +27,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.withFrameNanos
@@ -35,6 +38,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
 import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.zIndex
 import androidx.core.graphics.PathParser
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
@@ -176,6 +180,8 @@ internal fun BotAvatarView(
     lockedMood: AvatarMood? = null,
     viewYaw: Float? = null,
     viewPitch: Float? = null,
+    outlineColor: Color? = null,
+    outlineWidth: Float = 5.5f,
     onReady: (Boolean) -> Unit = {},
 ) {
     val avatar = remember(prefs.definitionJson) { parseAvatar(prefs.definitionJson) }
@@ -258,6 +264,17 @@ internal fun BotAvatarView(
                 nc.translate(50f, 50f)
                 nc.scale(1f - kotlin.math.abs(yaw) * 0.18f, 1f - kotlin.math.abs(pitch) * 0.14f)
                 nc.translate(-50f + yaw * 3f, -50f + pitch * 2f)
+            }
+
+            if (outlineColor != null && outlineWidth > 0f) {
+                val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                    style = Paint.Style.STROKE
+                    strokeWidth = outlineWidth
+                    strokeJoin = Paint.Join.ROUND
+                    strokeCap = Paint.Cap.ROUND
+                    color = outlineColor.toArgb()
+                }
+                parsed.bodyPaths.forEach { nc.drawPath(it, strokePaint) }
             }
 
             val bodyPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -439,6 +456,63 @@ private fun drawFx(
             val a = k * (2 * PI / 14).toFloat()
             val r = 4f + pose.bloomAge * 22f + (k % 3) * 2f
             canvas.drawCircle(50f + cos(a) * r, 50f + sin(a) * r * 0.85f, 1.4f + (k % 2) * 0.6f, paint)
+        }
+    }
+}
+
+/**
+ * 群聊 BOT 形象堆叠头像：根据群内 BOT 数量（1~4 个，超过 4 个最多显示 4 个）
+ * 将多个 BOT 形象按 [computeGroupAvatarSlots] 堆叠成一个群头像。
+ *
+ * - 侧边栏群聊条目：`animated = false`，静态紧凑堆叠；
+ * - 群聊顶部悬浮形象：`animated = true`，正在发言的 BOT 置顶并展示活跃态，其余成员柔和待命。
+ */
+@Composable
+internal fun BotGroupStackedAvatar(
+    members: List<RoomMemberAvatar>,
+    stateKey: String,
+    modifier: Modifier = Modifier,
+    animated: Boolean = true,
+    outlineColor: Color? = null,
+) {
+    val visible = remember(members) { members.take(MAX_GROUP_STACK_AVATARS) }
+    val slots = remember(visible.size) { computeGroupAvatarSlots(visible.size) }
+    val anySpeaking = remember(visible) { visible.any { it.isSpeaking } }
+
+    BoxWithConstraints(modifier = modifier) {
+        val boxSize = minOf(maxWidth, maxHeight)
+        val baseX = (maxWidth - boxSize) / 2
+        val baseY = (maxHeight - boxSize) / 2
+        val stackOutline = if (visible.size > 1) outlineColor else null
+
+        visible.forEachIndexed { index, member ->
+            val slot = slots.getOrNull(index) ?: return@forEachIndexed
+            val itemSize = boxSize * slot.sizeFraction
+            val offsetX = baseX + boxSize * (slot.centerX - slot.sizeFraction / 2f)
+            val offsetY = baseY + boxSize * (slot.centerY - slot.sizeFraction / 2f)
+            val itemZ = if (animated && member.isSpeaking) slot.zIndex + 10f else slot.zIndex
+            val itemStateKey = when {
+                !animated -> if (member.isSpeaking) "working" else "idle"
+                anySpeaking -> if (member.isSpeaking) stateKey else "idle"
+                else -> stateKey
+            }
+
+            key(member.id) {
+                Box(
+                    modifier = Modifier
+                        .offset(x = offsetX, y = offsetY)
+                        .size(itemSize)
+                        .zIndex(itemZ),
+                ) {
+                    BotAvatarView(
+                        prefs = member.prefs,
+                        stateKey = itemStateKey,
+                        animated = animated,
+                        outlineColor = stackOutline,
+                        modifier = Modifier.fillMaxSize(),
+                    )
+                }
+            }
         }
     }
 }

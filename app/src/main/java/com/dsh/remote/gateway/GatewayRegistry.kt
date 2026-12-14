@@ -5,11 +5,12 @@ import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 
-/** 连接类型：SSH 托管隧道 / Remote Gateway 直连。 */
+/** 连接类型：SSH 托管隧道 / Remote Gateway 直连 / 手机本机自托管 DSH。 */
 @Serializable
 enum class ConnectionKind {
     @SerialName("ssh") SSH,
     @SerialName("gateway") GATEWAY,
+    @SerialName("local") LOCAL,
 }
 
 /**
@@ -85,6 +86,11 @@ data class GatewayEntry(
      * 作用于 HTTP 腿、WebSocket 腿与 Typert RPC。
      */
     val allowInsecureTls: Boolean = false,
+    // --- 本机 DSH 自托管字段 ---
+    /** 本机 DSH 监听端口；0 = 自动挑空闲端口 */
+    val localDshPort: Int = 0,
+    /** 本机 DSH 接入模式："managed"（App 内 PRoot 自托管）或 "external"（本机 127.0.0.1 已有实例） */
+    val localDshMode: String = "",
     val createdAt: Long = System.currentTimeMillis(),
     val lastTestedAt: Long = 0,
     val lastTestSummary: String = "",

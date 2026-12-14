@@ -236,9 +236,9 @@ data class ChatReplicaUiState(
     val botModelCatalog: com.dsh.remote.gateway.BotModeModels.BotModelCatalog? = null,
     val botAvatarCatalog: com.dsh.remote.gateway.BotModeModels.BotAvatarCatalogInfo? = null,
     val botAvatarSyncing: Boolean = false,
-    /** 侧栏主机胶囊左侧头像：该机默认 BOT 形象；无默认 BOT 时为黑色 neko 白眼兜底。 */
+    /** 侧栏主机胶囊左侧头像：设备行选中主机的默认 BOT 形象；无默认 BOT 时为黑色 neko 白眼兜底。 */
     val hostBotAvatarPrefs: BotAvatarPrefs? = null,
-    /** 已登录的 DeepSeek 账号头像：登录后用该账号头像（avatarUrl）替换主机胶囊左侧的 BOT 形象。 */
+    /** 已登录的 QuayRemote 账号（显示在最下方展开按钮上）。 */
     val accountAvatarUrl: String? = null,
     val accountDisplayName: String = "",
     val accountSignedIn: Boolean = false,
@@ -306,9 +306,9 @@ interface ChatReplicaActions {
     fun onAccountEdit(index: Int) {}
     /** 主机面板里的二维码按钮：Gateway 类型主机展示完整启动链接二维码。 */
     fun onAccountShowQr(index: Int) {}
-    /** 主机胶囊展开面板：远程网关账号登录（授权链接由上层打开浏览器）。 */
+    /** 展开面板顶栏：打开 QuayRemote 中转账号登录 / 云端设备弹窗。 */
     fun onAccountLogin() {}
-    /** 主机胶囊展开面板：退出远程网关账号登录。 */
+    /** 展开面板顶栏：退出 QuayRemote 中转账号。 */
     fun onAccountSignOut() {}
     fun onAddConnection()
     fun onSettingsClick()

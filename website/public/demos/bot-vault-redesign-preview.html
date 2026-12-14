@@ -1,0 +1,464 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>密码箱 · 重构预览</title>
+<style>
+  :root {
+    --bg: #e8eaef;
+    --app-bg: #f5f6f7;
+    --surface: #ffffff;
+    --text: #1f2329;
+    --gray: #6b7280;
+    --link: #0a7cff;
+    --border: #e0e3ea;
+    --chip: #f3f5f8;
+    --blue: #3b7bff;
+    --teal: #12a594;
+    --amber: #e08a00;
+    --violet: #8b5cf6;
+    --slate: #64748b;
+    --green: #1fa97a;
+    --danger: #e5484d;
+    --font: "Noto Sans CJK SC", "Noto Sans SC", -apple-system, "PingFang SC", system-ui, sans-serif;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; }
+  body {
+    background: radial-gradient(1200px 600px at 20% 0%, #f7f8fb, var(--bg));
+    font-family: var(--font);
+    color: var(--text);
+    padding: 40px 44px 48px;
+    -webkit-font-smoothing: antialiased;
+  }
+  .stage { display: flex; flex-direction: column; gap: 30px; }
+  .phones { display: flex; gap: 44px; align-items: flex-start; }
+  .dark {
+    color: var(--text);
+    --app-bg: #141519; --surface: #1e2026; --text: #eceef4; --gray: #9aa0ae;
+    --border: #2f333e; --chip: #272a33; --link: #4c9aff;
+    --blue: #5b8dff; --teal: #2bbfab; --amber: #f2a33c; --violet: #a78bfa; --slate: #94a3b8;
+    --green: #35c893; --danger: #ff6b6e;
+  }
+  .dark .tile { background: color-mix(in srgb, currentColor 18%, transparent) !important; }
+  .dark .chip.status { background: rgba(31,169,122,.20); }
+  .dark .icon-btn, .dark .hero-go, .dark .dock .round, .dark .pill { background: rgba(39,42,51,.95); }
+  .dark .status-dot { background: var(--surface); }
+  .dark .avatar-halo { background: radial-gradient(circle at 50% 45%, rgba(77,107,254,.30), rgba(77,107,254,.04) 72%); }
+  .dark .chat-sliver { background: linear-gradient(180deg, #1a1c22, #171920); }
+  .dark .chat-sliver .bubble { background: rgba(255,255,255,.05); }
+  .dark .hairline { background: rgba(47,51,62,.75); }
+  .dark .section-label b { background: rgba(76,154,255,.8); }
+  .dark .row-div { background: rgba(47,51,62,.75); }
+  .dark .dock .round.gear { background: linear-gradient(160deg, #2f4a7a, #1f3a66); color: #cfe0ff; }
+  .frame-wrap { flex: none; }
+  .caption { color: #6b7280; font-size: 12.5px; margin: 0 0 12px 2px; letter-spacing: .3px; }
+  .phone {
+    width: 504px; height: 1700px;
+    background: var(--app-bg);
+    border-radius: 44px;
+    border: 9px solid #1b1d23;
+    box-shadow: 0 30px 70px rgba(18, 22, 34, .28), 0 2px 0 rgba(255,255,255,.6) inset;
+    overflow: hidden;
+    position: relative;
+    display: flex;
+  }
+  .panel {
+    width: 82%;
+    height: 100%;
+    background: var(--app-bg);
+    display: flex;
+    flex-direction: column;
+    position: relative;
+    z-index: 2;
+    box-shadow: 18px 0 40px rgba(20, 24, 34, .10);
+  }
+  .chat-sliver { flex: 1; background: linear-gradient(180deg, #cfd3da, #c6cbd3); position: relative; }
+  .chat-sliver .bubble { position: absolute; left: 6px; right: 6px; height: 120px; background: rgba(255,255,255,.55); border-radius: 12px; }
+
+  /* ── top bar ── */
+  .topbar { padding: 11px 13px 0 11px; }
+  .topbar-row { display: flex; align-items: center; gap: 8px; padding-bottom: 11px; }
+  .icon-btn {
+    width: 55px; height: 55px; border-radius: 50%;
+    background: rgba(243,245,248,.95);
+    display: grid; place-items: center;
+    color: rgba(31,35,41,.82);
+    flex: none;
+  }
+  .icon-btn svg { width: 26px; height: 26px; }
+  .titles { flex: 1; min-width: 0; padding-left: 2px; }
+  .titles h1 { margin: 0; font-size: 29px; letter-spacing: -.3px; font-weight: 700; line-height: 1.22; }
+  .titles p { margin: 2px 0 0; font-size: 14.5px; color: var(--gray); letter-spacing: .55px; }
+  .hairline { height: 1px; background: rgba(224,227,234,.55); }
+
+  /* ── content ── */
+  .content { padding: 5px 19px 0; display: flex; flex-direction: column; gap: 25px; }
+  .content { padding-bottom: 34px; }
+  .content > * { flex: 0 0 auto; }
+
+  .hero {
+    background: var(--surface);
+    border: 1px solid rgba(224,227,234,.9);
+    border-radius: 30px;
+    padding: 20px 19px;
+    display: flex; align-items: center; gap: 18px;
+  }
+  .avatar-wrap { width: 86px; height: 86px; position: relative; flex: none; display: grid; place-items: center; }
+  .avatar-halo {
+    position: absolute; inset: 0; border-radius: 50%;
+    background: radial-gradient(circle at 50% 45%, rgba(77,107,254,.22), rgba(77,107,254,.03) 72%);
+  }
+  .avatar-svg { width: 72px; height: 72px; position: relative; }
+  .status-dot {
+    position: absolute; right: 2px; bottom: 2px;
+    width: 22px; height: 22px; border-radius: 50%;
+    background: var(--surface); display: grid; place-items: center;
+  }
+  .status-dot i { width: 12.5px; height: 12.5px; border-radius: 50%; background: var(--green); display: block; animation: pulse 1.8s ease-in-out infinite; }
+  @keyframes pulse { 0%,100% { opacity: 1; transform: scale(1);} 50% { opacity: .35; transform: scale(.88);} }
+
+  .hero-body { flex: 1; min-width: 0; }
+  .hero-name { font-size: 23.5px; font-weight: 700; margin: 0 0 8px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .chips { display: flex; align-items: center; gap: 8px; min-width: 0; }
+  .chip {
+    display: inline-flex; align-items: center; gap: 7px;
+    border-radius: 999px; padding: 4px 11px;
+    font-size: 14.5px; font-weight: 600; white-space: nowrap;
+  }
+  .chip.status { background: rgba(31,169,122,.12); color: var(--green); }
+  .chip.status i { width: 8px; height: 8px; border-radius: 50%; background: var(--green); display: block; animation: pulse 1.8s ease-in-out infinite; }
+  .chip.model { background: var(--chip); color: var(--gray); font-weight: 500; overflow: hidden; text-overflow: ellipsis; max-width: 210px; }
+  .hero-role { margin: 9px 0 0; font-size: 16px; color: var(--gray); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .hero-go {
+    width: 36px; height: 36px; border-radius: 50%; background: rgba(243,245,248,.9);
+    display: grid; place-items: center; color: var(--gray); flex: none;
+  }
+  .hero-go svg { width: 22px; height: 22px; }
+
+  /* ── section ── */
+  .section-label { display: flex; align-items: center; gap: 10px; padding: 0 0 11px 8px; }
+  .section-label b { width: 4px; height: 15px; border-radius: 2px; background: rgba(10,124,255,.8); display: block; }
+  .section-label span { font-size: 15.5px; font-weight: 600; color: var(--gray); letter-spacing: .8px; }
+  .section-card { background: var(--surface); border: 1px solid rgba(224,227,234,.85); border-radius: 25px; overflow: hidden; }
+  .row { display: flex; align-items: center; gap: 16px; padding: 15px 18px; min-height: 84px; }
+  .tile { width: 47px; height: 47px; border-radius: 15px; display: grid; place-items: center; flex: none; }
+  .tile svg { width: 25px; height: 25px; }
+  .row-body { flex: 1; min-width: 0; }
+  .row-title { font-size: 19.5px; font-weight: 500; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .row-sub { margin-top: 3px; font-size: 15.5px; color: var(--gray); line-height: 1.36; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .row-trail { font-size: 14.5px; color: var(--gray); white-space: nowrap; }
+  .row-chev { color: rgba(107,114,128,.7); display: grid; place-items: center; }
+  .row-chev svg { width: 22px; height: 22px; }
+  .row-div { height: 1px; background: rgba(224,227,234,.55); margin: 0 18px 0 81px; }
+
+  .footnote { font-size: 15px; color: rgba(107,114,128,.9); line-height: 1.5; padding: 0 6px; }
+
+  /* ── floating capsule ── */
+  .dock {
+    position: absolute; left: 11px; right: 11px; bottom: 14px; height: 72px;
+    display: flex; align-items: center; gap: 9px; z-index: 5;
+  }
+  .dock .round { width: 58px; height: 58px; border-radius: 50%; background: rgba(243,245,248,.98); display: grid; place-items: center; color: var(--gray); flex: none; box-shadow: 0 6px 18px rgba(20,24,34,.10); }
+  .dock .round svg { width: 26px; height: 26px; }
+  .dock .round.gear { color: #fff; background: linear-gradient(160deg, #bcd6ff, #7fb1ff); }
+  .pill {
+    flex: 1; height: 60px; border-radius: 999px; background: rgba(243,245,248,.98);
+    display: flex; align-items: center; gap: 10px; padding: 0 16px 0 7px;
+    box-shadow: 0 6px 18px rgba(20,24,34,.10);
+  }
+  .pill .mini { width: 44px; height: 44px; border-radius: 50%; background: radial-gradient(circle at 50% 45%, rgba(77,107,254,.20), rgba(77,107,254,.03)); display: grid; place-items: center; }
+  .pill .mini svg { width: 36px; height: 36px; }
+  .pill .who { flex: 1; min-width: 0; }
+  .pill .who b { display: block; font-size: 16.5px; font-weight: 600; }
+  .pill .who span { display: inline-flex; align-items: center; gap: 5px; font-size: 14px; color: var(--gray); }
+  .pill .who span i { width: 8px; height: 8px; border-radius: 50%; background: var(--green); display: block; }
+
+  /* ── notes ── */
+  .notes { max-width: 1120px; }
+  .notes .grid { display: grid; grid-template-columns: 1fr 1fr; column-gap: 44px; }
+  .notes .grid .note:nth-last-child(-n+2) { border-bottom: 1px solid rgba(17,24,39,.08); }
+  .notes h2 { font-size: 22px; margin: 0 0 6px; letter-spacing: -.3px; }
+  .notes .lead { color: #4b5563; font-size: 14.5px; line-height: 1.7; margin: 0 0 22px; }
+  .note { display: flex; gap: 12px; padding: 14px 0; border-top: 1px solid rgba(17,24,39,.08); }
+  .note:last-child { border-bottom: 1px solid rgba(17,24,39,.08); }
+  .note .k { flex: none; width: 96px; font-size: 13px; color: #6b7280; padding-top: 1px; }
+  .note .v { font-size: 14px; line-height: 1.62; color: #1f2937; }
+  .note .v code { font-family: ui-monospace, "SF Mono", Menlo, monospace; font-size: 12.5px; background: #eef1f6; padding: 1px 5px; border-radius: 5px; }
+  .swatches { display: flex; gap: 8px; margin-top: 26px; flex-wrap: wrap; }
+  .sw { display: flex; align-items: center; gap: 7px; font-size: 12.5px; color: #4b5563; background: #fff; border: 1px solid rgba(17,24,39,.07); border-radius: 999px; padding: 5px 11px; }
+  .sw i { width: 12px; height: 12px; border-radius: 4px; display: block; }
+
+  /* vault specific */
+  .notice { display:flex; align-items:center; gap:10px; background: rgba(31,169,122,.10); border-radius:19px; padding: 11px 8px 11px 16px; }
+  .notice .txt { flex:1; color: var(--green); font-size: 15.5px; line-height: 1.35; }
+  .notice .x { width: 40px; height: 40px; display:grid; place-items:center; color: var(--green); }
+  .notice svg { width: 22px; height: 22px; }
+  .search { display:flex; align-items:center; gap:11px; background: var(--surface); border:1px solid rgba(224,227,234,.85); border-radius:19px; padding: 13px 16px; color: var(--gray); font-size: 17px; }
+  .search svg { width: 22px; height: 22px; flex:none; }
+  .filters { display:flex; gap:9px; }
+  .fchip { display:inline-flex; align-items:center; gap:7px; border-radius:999px; padding: 8px 15px; font-size: 16px; background: var(--chip); color: var(--gray); }
+  .fchip.on { background: var(--link); color:#fff; font-weight:600; }
+  .fchip.on span { color: rgba(255,255,255,.8); }
+  .fchip span { font-size: 14.5px; color: rgba(107,114,128,.8); }
+  .ecard { background: var(--surface); border:1px solid rgba(224,227,234,.85); border-radius:25px; padding: 19px; }
+  .ecard .top { display:flex; align-items:center; gap:10px; }
+  .kind { border-radius:999px; padding: 3px 11px; font-size: 13px; font-weight:600; }
+  .kind.web { background: rgba(18,165,148,.10); color: var(--teal); }
+  .kind.app { background: rgba(224,138,0,.10); color: var(--amber); }
+  .ecard .top .used { font-size: 14.5px; color: var(--gray); }
+  .ecard .top .when { margin-left:auto; font-size: 14px; color: rgba(107,114,128,.85); }
+  .origin { margin: 11px 0 0; font-size: 19.5px; font-weight: 600; line-height: 1.35; word-break: break-all; }
+  .acct { display:flex; align-items:center; gap:12px; margin-top: 12px; }
+  .acct .lbl { font-size: 14px; color: var(--gray); }
+  .acct .val { font-size: 18px; margin-top: 2px; }
+  .acct .copy { margin-left:auto; display:inline-flex; align-items:center; gap:7px; background: var(--chip); border-radius:14px; padding: 8px 13px; font-size: 15px; color: var(--gray); }
+  .acct .copy svg { width: 18px; height: 18px; }
+  .meta { margin-top: 11px; font-size: 14.5px; color: var(--gray); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .ecard .line { height:1px; background: rgba(224,227,234,.6); margin: 15px 0 13px; }
+  .actions { display:flex; align-items:center; gap:12px; }
+  .fill { display:inline-flex; align-items:center; gap:9px; border-radius:15px; padding: 11px 17px; background: rgba(10,124,255,.10); color: var(--link); font-size: 16.5px; font-weight: 600; }
+  .fill svg { width: 21px; height: 21px; }
+  .del { margin-left:auto; padding: 10px 14px; font-size: 16px; color: var(--danger); font-weight: 500; }
+  .hint { margin-top: 10px; font-size: 14.5px; color: var(--gray); line-height: 1.4; }
+  .cap .row { display:flex; gap:14px; padding: 15px 18px; }
+  .cap .badge { width: 31px; height: 31px; border-radius: 10px; display:grid; place-items:center; background: rgba(10,124,255,.10); color: var(--link); font-size: 15.5px; font-weight: 700; flex:none; }
+  .cap .txt { font-size: 15.5px; color: var(--gray); line-height: 1.42; }
+  .cap .txt b { color: var(--text); font-weight: 600; }
+  .statrow { display:flex; }
+  .stat { flex:1; }
+  .stat b { display:block; font-size: 24px; font-weight: 700; letter-spacing: -.3px; }
+  .stat span { font-size: 14px; color: var(--gray); }
+  .lastused { margin-top: 12px; font-size: 14.5px; color: var(--gray); }
+  .sumdesc { font-size: 15.5px; color: var(--gray); line-height: 1.42; margin-top: 4px; }
+  .tag { border-radius:999px; padding: 3px 10px; font-size: 13px; font-weight: 600; background: rgba(139,92,246,.12); color: var(--violet); }
+  .dark .notice { background: rgba(53,200,147,.16); }
+  .dark .kind.web { background: rgba(43,191,171,.18); }
+  .dark .kind.app { background: rgba(242,163,60,.18); }
+  .dark .tag { background: rgba(167,139,250,.20); }
+  .dark .fill { background: rgba(91,141,255,.16); }
+
+  .dialogfig { display:flex; gap:44px; align-items:flex-start; max-width:1120px; }
+  .dfleft { flex:none; width:380px; }
+  .dfnote { flex:1; padding-top: 26px; }
+  .dlg { background: var(--surface); border-radius: 34px; padding: 26px 24px 18px; border:1px solid rgba(224,227,234,.9); box-shadow: 0 18px 40px rgba(20,24,34,.10); }
+  .dlg-title { font-size: 22px; font-weight: 700; margin-bottom: 18px; }
+  .dlg-bot { display:flex; align-items:center; gap:14px; }
+  .dlg-bot .mini { width:48px;height:48px;border-radius:50%;background:radial-gradient(circle at 50% 45%, rgba(77,107,254,.20), rgba(77,107,254,.03));display:grid;place-items:center; }
+  .dlg-bot .mini svg { width:40px;height:40px; }
+  .dlg-bot b { display:block; font-size:19px; }
+  .dlg-bot span { font-size:14.5px; color:var(--gray); }
+  .dlg-origin { margin-top:16px; font-size:17px; word-break:break-all; }
+  .dlg-note { margin-top:12px; font-size:15px; color:var(--gray); line-height:1.5; }
+  .dlg-switch { margin-top:16px; display:flex; align-items:center; gap:14px; }
+  .dlg-switch b { display:block; font-size:16.5px; font-weight:600; }
+  .dlg-switch span { font-size:14px; color:var(--gray); }
+  .toggle { width:46px;height:27px;border-radius:999px;background:#d7dbe2;display:block;margin-left:auto;position:relative; }
+  .toggle:after { content:'';position:absolute;top:3px;left:3px;width:21px;height:21px;border-radius:50%;background:#fff; }
+  .dlg-actions { margin-top:20px; display:flex; justify-content:flex-end; gap:22px; align-items:center; }
+  .dlg-actions .cancel { color:var(--gray); font-size:16px; }
+  .dlg-actions .ok { color:var(--link); font-size:16px; font-weight:600; }
+  .dark .dlg { border-color: rgba(47,51,62,.9); }
+  .dark .toggle { background:#3a3f4a; }
+</style>
+</head>
+
+<body>
+<div class="stage">
+  <div class="phones" id="phones">
+  <div class="frame-wrap" id="lightFrame">
+    <p class="caption">360 dp 宽 · 密码箱（滚动内容全览的长图）· 浅色主题</p>
+    <div class="phone">
+      <div class="panel">
+        <div class="topbar">
+          <div class="topbar-row">
+            <div class="icon-btn"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><path d="M6 6l12 12M18 6L6 18"/></svg></div>
+            <div class="titles"><h1>密码箱</h1><p>BOT 模式</p></div>
+            <div class="icon-btn"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M20 12a8 8 0 1 1-2.4-5.7"/><path d="M20 4v4.4h-4.4"/></svg></div>
+          </div>
+          <div class="hairline"></div>
+        </div>
+
+        <div class="content">
+          <!-- summary -->
+          <div class="section-card" style="padding:19px">
+            <div style="display:flex;align-items:center;gap:17px">
+              <div class="tile" style="width:62px;height:62px;border-radius:20px;background:rgba(139,92,246,.10);color:var(--violet)">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" style="width:30px;height:30px"><rect x="4.5" y="10.5" width="15" height="9.5" rx="2.4"/><path d="M8.2 10.5V8a3.8 3.8 0 0 1 7.6 0v2.5"/></svg>
+              </div>
+              <div style="flex:1;min-width:0">
+                <div style="display:flex;align-items:center;gap:9px">
+                  <span style="font-size:21px;font-weight:600">所有 BOT 共用</span>
+                  <span class="tag">无明文</span>
+                </div>
+                <div class="sumdesc">密码只在 vault 进程内解密，BOT 与 App 都拿不到明文。</div>
+              </div>
+            </div>
+            <div style="height:1px;background:rgba(224,227,234,.6);margin:18px 0 15px"></div>
+            <div class="statrow">
+              <div class="stat"><b>3</b><span>记录</span></div>
+              <div class="stat"><b>2</b><span>网页</span></div>
+              <div class="stat"><b>1</b><span>App 窗口</span></div>
+              <div class="stat"><b>7</b><span>填入次数</span></div>
+            </div>
+            <div class="lastused">最近一次填入：2026-11-30 05:32</div>
+          </div>
+
+          <!-- notice -->
+          <div class="notice">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="8.5"/><path d="M8.4 12.4l2.4 2.4 4.6-5"/></svg>
+            <div class="txt">已填入「cs」的虚拟屏（指纹 9f3c1a22）</div>
+            <div class="x"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M7 7l10 10M17 7L7 17"/></svg></div>
+          </div>
+
+          <!-- search -->
+          <div class="search">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><circle cx="11" cy="11" r="6.4"/><path d="M16 16l4.2 4.2"/></svg>
+            <span>搜索来源或账号</span>
+          </div>
+
+          <div class="filters">
+            <div class="fchip on">全部 <span>3</span></div>
+            <div class="fchip">网页 <span>2</span></div>
+            <div class="fchip">App 窗口 <span>1</span></div>
+          </div>
+
+          <!-- entry 1 -->
+          <div class="ecard">
+            <div class="top">
+              <span class="kind web">网页</span>
+              <span class="used">已填入 3 次</span>
+              <span class="when">2026-11-29 10:22</span>
+            </div>
+            <p class="origin">https://github.com/login</p>
+            <div class="acct">
+              <div>
+                <div class="lbl">账号</div>
+                <div class="val">cs@example.com</div>
+              </div>
+              <div class="copy">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="11" height="11" rx="2.2"/><path d="M6.5 15H5.6A1.6 1.6 0 0 1 4 13.4V5.6A1.6 1.6 0 0 1 5.6 4h7.8A1.6 1.6 0 0 1 15 5.6v.9"/></svg>
+                复制
+              </div>
+            </div>
+            <div class="meta">保存 2026-11-29 10:22  ·  最近 2026-11-30 05:30</div>
+            <div class="line"></div>
+            <div class="actions">
+              <div class="fill">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4.5" width="18" height="12" rx="2"/><path d="M9 20h6M12 16.5V20"/></svg>
+                填入 cs
+              </div>
+              <div class="del">删除</div>
+            </div>
+          </div>
+
+          <!-- entry 2 -->
+          <div class="ecard">
+            <div class="top">
+              <span class="kind app">App 窗口</span>
+              <span class="used">从未填入</span>
+              <span class="when">2026-11-30 02:10</span>
+            </div>
+            <p class="origin" style="color:var(--gray)">旧记录：来源未知</p>
+            <div class="acct">
+              <div>
+                <div class="lbl">账号</div>
+                <div class="val">wx_ops</div>
+              </div>
+              <div class="copy">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="11" height="11" rx="2.2"/><path d="M6.5 15H5.6A1.6 1.6 0 0 1 4 13.4V5.6A1.6 1.6 0 0 1 5.6 4h7.8A1.6 1.6 0 0 1 15 5.6v.9"/></svg>
+                复制
+              </div>
+            </div>
+            <div class="meta">保存 2026-11-30 02:10</div>
+            <div class="line"></div>
+            <div class="actions">
+              <div class="fill" style="background:var(--chip);color:var(--gray)">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4.5" width="18" height="12" rx="2"/><path d="M9 20h6M12 16.5V20"/></svg>
+                填入 cs
+              </div>
+              <div class="del">删除</div>
+            </div>
+            <div class="hint">旧记录缺少来源，让 BOT 重新发一次卡片即可补齐。</div>
+          </div>
+
+          <!-- capability -->
+          <div class="cap">
+            <div class="section-label"><b></b><span>与 dsh-bot 密码库对齐</span></div>
+            <div class="section-card">
+              <div class="row"><div class="badge">存</div><div class="txt"><b>vault_card_create</b> 发一次性卡片，App 直接取卡；密码不经过对话与模型。</div></div>
+              <div class="row-div"></div>
+              <div class="row"><div class="badge">用</div><div class="txt"><b>vault_fill</b> 由 BOT 自己填入，或在本页手动填入当前 BOT 的虚拟屏。</div></div>
+              <div class="row-div"></div>
+              <div class="row"><div class="badge">查</div><div class="txt">填入前先走 <b>vault_status</b> 核对来源仍在库，避免盲填失败。</div></div>
+              <div class="row-div"></div>
+              <div class="row"><div class="badge">删</div><div class="txt"><b>vault_revoke</b> 后所有 BOT 立即失效；审计只记事件名，不记内容。</div></div>
+            </div>
+          </div>
+        </div>
+      </div>
+      <div class="chat-sliver"><div class="bubble" style="top:180px"></div><div class="bubble" style="top:330px;height:80px"></div></div>
+    </div>
+  </div>
+  </div>
+
+  <div class="notes">
+    <h2>密码箱 · 与 dsh-bot 密码库对齐</h2>
+    <p class="lead">同一套设置页设计语言；把插件侧已经具备、而 App 只做了「列出 + 删除」的能力补齐：来源核对、手动填入、搜索筛选、统计与状态提示。</p>
+    <div class="grid">
+      <div class="note"><div class="k">手动填入</div><div class="v">新增 <code>vault/fill</code>：先 <code>vault/status</code> 核对来源仍在库，再让 vault 进程把密码以 <code>secret_type</code> 合成按键打进当前 BOT 虚拟屏。可选「填入后回车」，多步表单默认不提交。</div></div>
+      <div class="note"><div class="k">对齐插件</div><div class="v">插件侧是 <code>vault_card_create / vault_fill / vault_status</code> 三个工具加 list/revoke；本页把 存 / 用 / 查 / 删 四条通路逐条列出，说明密码永远不回到 App 与模型。</div></div>
+      <div class="note"><div class="k">检索</div><div class="v">来源与账号的关键词搜索、全部 / 网页 / App 窗口 分段筛选；统计条给出记录数、类型分布、累计填入次数与最近一次填入。</div></div>
+      <div class="note"><div class="k">条目卡</div><div class="v">类型标签 + 已填入次数 + 保存/最近时间；账号可一键复制（只复制账号，永不复制密码）；成功后顶部给绿色回执，失败给红色原因（no_entry / inject_rejected / botscreen_unreachable 都有中文提示）。</div></div>
+      <div class="note"><div class="k">边界</div><div class="v">旧记录缺来源时禁用填入并提示「让 BOT 重发卡片」；虚拟屏未启动、未选 BOT 都直接写清原因，不做无效点击。删除仍走二次确认，并说明不可恢复。</div></div>
+      <div class="note"><div class="k">代码</div><div class="v"><code>BotModeClient.vaultStatus / vaultFill</code> · <code>GatewayViewModel.fillVaultEntry</code> · <code>BotSettingsScreen.VaultSettings</code>；浅深色语义色沿用设置页令牌。</div></div>
+    </div>
+    <div class="swatches">
+      <span class="sw"><i style="background:#8b5cf6"></i>密码箱 #8B5CF6</span>
+      <span class="sw"><i style="background:#12a594"></i>网页 #12A594</span>
+      <span class="sw"><i style="background:#e08a00"></i>App 窗口 #E08A00</span>
+      <span class="sw"><i style="background:#1fa97a"></i>成功 #1FA97A</span>
+      <span class="sw"><i style="background:#e5484d"></i>危险 #E5484D</span>
+    </div>
+  </div>
+
+  <div class="dialogfig">
+    <div class="dfleft">
+      <p class="caption">填入确认（App 侧二次确认，不直接落键）</p>
+      <div class="dlg">
+        <div class="dlg-title">填入虚拟屏？</div>
+        <div class="dlg-bot">
+          <div class="mini">
+            <svg viewBox="0 0 100 100">
+              <path d="M50 14C56.65 14 65.46 15.25 71 20C76.54 24.75 82.47 36.4 85 44C87.53 51.6 89.22 61.35 87 68C84.78 74.65 76.86 82.83 71 86C65.14 89.17 56.65 88 50 88C43.35 88 34.86 89.17 29 86C23.14 82.83 15.22 74.65 13 68C10.78 61.35 12.47 51.6 15 44C17.53 36.4 23.46 24.75 29 20C34.54 15.25 43.35 14 50 14Z" fill="#4d6bfe"/>
+              <circle cx="41.5" cy="50" r="5.5" fill="#141622"/><circle cx="58.5" cy="50" r="5.5" fill="#141622"/>
+            </svg>
+          </div>
+          <div><b>cs</b><span>DSH 默认</span></div>
+        </div>
+        <div class="dlg-origin">https://github.com/login</div>
+        <div class="dlg-note">密码由 vault 进程直接合成按键打进当前焦点窗口，不经过剪贴板、日志和对话。先把光标点进密码框。</div>
+        <div class="dlg-switch"><div><b>填入后按回车提交</b><span>多步表单先关掉，等 BOT 填完再提交</span></div><i class="toggle"></i></div>
+        <div class="dlg-actions"><span class="cancel">取消</span><span class="ok">填入</span></div>
+      </div>
+    </div>
+    <div class="dfnote">
+      <div class="note" style="border-top:0;padding-top:0"><div class="k">为什么加确认</div><div class="v">填入等于把明文合成按键打进 BOT 的窗口，属于不可撤销动作：对话框明确目标 BOT、精确来源、以及「不经过剪贴板/日志」的通道，默认不按回车。</div></div>
+      <div class="note"><div class="k">失败分支</div><div class="v"><code>no_entry</code>：库里已无该来源（列表自动刷新）· <code>inject_rejected</code>：屏幕未聚焦密码框或被接管 · <code>botscreen_unreachable</code>：虚拟屏没启动 · <code>decrypt_failed</code>：条目损坏。每种都有中文提示，不做静默失败。</div></div>
+    </div>
+  </div>
+</div>
+<script>
+  (function () {
+    const src = document.getElementById('lightFrame');
+    const clone = src.cloneNode(true);
+    clone.id = 'darkFrame';
+    clone.querySelectorAll('[id]').forEach(el => { if (el.id !== 'darkFrame') el.id = el.id + '-dark'; });
+    clone.querySelector('.phone').classList.add('dark');
+    clone.querySelector('.caption').textContent = '360 dp 宽 · 同一屏的深色主题（DarkPalette）';
+    document.getElementById('phones').appendChild(clone);
+  })();
+</script>
+</body>
+</html>

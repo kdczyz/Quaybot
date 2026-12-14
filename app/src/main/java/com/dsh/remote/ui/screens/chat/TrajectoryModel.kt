@@ -1,5 +1,6 @@
 package com.dsh.remote.ui.screens.chat
 
+import androidx.compose.runtime.Immutable
 import com.dsh.remote.gateway.ChatTranscript
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
@@ -39,6 +40,7 @@ object TrajectoryModel {
         COMPACT,
     }
 
+    @Immutable
     data class Record(
         val id: String,
         val index: Int,
@@ -64,12 +66,20 @@ object TrajectoryModel {
         val parentCallId: String = "",
         val errorMessage: String = "",
         val rawJson: String = "",
+        val rawEventData: JsonObject? = null,
     ) {
-        val isError: Boolean
-            get() = errorMessage.isNotBlank() ||
-                status.equals("error", ignoreCase = true) ||
-                status.equals("failed", ignoreCase = true) ||
-                status.equals("denied", ignoreCase = true)
+        val isError: Boolean = errorMessage.isNotBlank() ||
+            status.equals("error", ignoreCase = true) ||
+            status.equals("failed", ignoreCase = true) ||
+            status.equals("denied", ignoreCase = true)
+
+        val isRunning: Boolean = status == "running" || status == "streaming"
+
+        val durationLabel: String = formatDuration(durationMs)
+
+        val compactTokenLabel: String? = (outputTokens ?: inputTokens)
+            ?.takeIf { it > 0 }
+            ?.let { "${formatCompactTokens(it)}t" }
 
         val isInputCategory: Boolean
             get() = kind == RecordKind.USER || kind == RecordKind.CONTEXT || kind == RecordKind.SYSTEM
@@ -83,6 +93,9 @@ object TrajectoryModel {
         val isCompactCategory: Boolean
             get() = kind == RecordKind.COMPACTED
 
+        /** 仅在用户主动查看「原始 JSON」时按需序列化，避免列表构建阶段大量字符串分配与 GC 卡顿。 */
+        fun resolveRawJson(): String = rawJson.ifBlank { rawEventData?.toString().orEmpty() }
+
         fun matchesFilter(filter: RecordFilter): Boolean = when (filter) {
             RecordFilter.ALL -> true
             RecordFilter.INPUT -> isInputCategory
@@ -93,23 +106,24 @@ object TrajectoryModel {
         }
 
         fun matchesQuery(query: String): Boolean {
-            val q = query.trim().lowercase(Locale.ROOT)
+            val q = query.trim()
             if (q.isEmpty()) return true
             val bare = q.removePrefix("#")
             if (bare.isNotEmpty() && bare == index.toString()) return true
-            return "#$index".contains(q) ||
-                title.lowercase(Locale.ROOT).contains(q) ||
-                summary.lowercase(Locale.ROOT).contains(q) ||
-                toolName.lowercase(Locale.ROOT).contains(q) ||
-                callId.lowercase(Locale.ROOT).contains(q) ||
-                inputDetail.lowercase(Locale.ROOT).contains(q) ||
-                thinkingDetail.lowercase(Locale.ROOT).contains(q) ||
-                outputDetail.lowercase(Locale.ROOT).contains(q) ||
-                errorMessage.lowercase(Locale.ROOT).contains(q) ||
-                status.lowercase(Locale.ROOT).contains(q)
+            return "#$index".contains(q, ignoreCase = true) ||
+                title.contains(q, ignoreCase = true) ||
+                summary.contains(q, ignoreCase = true) ||
+                toolName.contains(q, ignoreCase = true) ||
+                callId.contains(q, ignoreCase = true) ||
+                status.contains(q, ignoreCase = true) ||
+                errorMessage.contains(q, ignoreCase = true) ||
+                inputDetail.contains(q, ignoreCase = true) ||
+                thinkingDetail.contains(q, ignoreCase = true) ||
+                outputDetail.contains(q, ignoreCase = true)
         }
     }
 
+    @Immutable
     data class TurnGroup(
         val turn: Int?,
         val title: String,
@@ -121,8 +135,12 @@ object TrajectoryModel {
         val inputTokens: Int,
         val outputTokens: Int,
         val thinkTokens: Int,
-    )
+    ) {
+        val hasRunning: Boolean = records.any { it.isRunning }
+        val durationLabel: String = if (durationMs > 0L) formatDuration(durationMs) else ""
+    }
 
+    @Immutable
     data class Ledger(
         val turns: List<TurnGroup>,
         val records: List<Record>,
@@ -209,16 +227,16 @@ object TrajectoryModel {
         var status: String = "running",
         var outputDetail: String = "",
         var errorMessage: String = "",
-        var rawJson: String = "",
+        var rawEventData: JsonObject? = null,
     ) {
         fun toRecord(): Record {
             val dur = endedAtMs?.let { end -> (end - startedAtMs).coerceAtLeast(0L) }
             val summaryText = when {
-                errorMessage.isNotBlank() -> errorMessage.lineSequence().firstOrNull().orEmpty()
-                outputDetail.isNotBlank() -> outputDetail.lineSequence().firstOrNull().orEmpty()
-                arguments.isNotBlank() -> arguments.lineSequence().firstOrNull().orEmpty()
+                errorMessage.isNotBlank() -> firstNonBlankLine(errorMessage)
+                outputDetail.isNotBlank() -> firstNonBlankLine(outputDetail)
+                arguments.isNotBlank() -> firstNonBlankLine(arguments)
                 else -> status
-            }.take(96)
+            }
             return Record(
                 id = id,
                 index = 0,
@@ -243,7 +261,7 @@ object TrajectoryModel {
                 callId = callId,
                 parentCallId = parentCallId,
                 errorMessage = errorMessage,
-                rawJson = rawJson,
+                rawEventData = rawEventData,
             )
         }
     }
@@ -258,7 +276,7 @@ object TrajectoryModel {
         var summary: String = "",
         var compactedCount: Int = 0,
         var tokens: Int = 0,
-        var rawJson: String = "",
+        var rawEventData: JsonObject? = null,
     ) {
         fun toRecord(): Record {
             val dur = endedAtMs?.let { (it - startedAtMs).coerceAtLeast(0L) }
@@ -290,7 +308,7 @@ object TrajectoryModel {
                 inputDetail = headline,
                 thinkingDetail = "",
                 outputDetail = summary,
-                rawJson = rawJson,
+                rawEventData = rawEventData,
             )
         }
     }
@@ -342,7 +360,7 @@ object TrajectoryModel {
                         val producer = jstr(src, "producer") ?: srcKind
                         "上下文 · $producer"
                     }
-                    val firstLine = text.lineSequence().map { it.trim() }.firstOrNull { it.isNotEmpty() }.orEmpty().take(96)
+                    val firstLine = firstNonBlankLine(text)
                     slots += TimelineSlot.Fixed(
                         Record(
                             id = "e#${e.seq}",
@@ -364,7 +382,7 @@ object TrajectoryModel {
                             inputDetail = text,
                             thinkingDetail = "",
                             outputDetail = "",
-                            rawJson = data.toString(),
+                            rawEventData = data,
                         ),
                     )
                     lastEventTime = e.time
@@ -374,7 +392,7 @@ object TrajectoryModel {
                     val src = msg["source"] as? JsonObject
                     val srcKind = jstr(src, "kind") ?: "developer"
                     val text = extractBlocksText(msg)
-                    val firstLine = text.lineSequence().map { it.trim() }.firstOrNull { it.isNotEmpty() }.orEmpty().take(96)
+                    val firstLine = firstNonBlankLine(text)
                     slots += TimelineSlot.Fixed(
                         Record(
                             id = "e#${e.seq}",
@@ -396,7 +414,7 @@ object TrajectoryModel {
                             inputDetail = text,
                             thinkingDetail = "",
                             outputDetail = "",
-                            rawJson = data.toString(),
+                            rawEventData = data,
                         ),
                     )
                     lastEventTime = e.time
@@ -419,11 +437,11 @@ object TrajectoryModel {
                         ?: if (lastEventTime > 0L && e.time >= lastEventTime) e.time - lastEventTime else null
                     val toolBlocks = extractToolCallNames(msg)
                     val summary = when {
-                        text.isNotBlank() -> text.lineSequence().map { it.trim() }.firstOrNull { it.isNotEmpty() }.orEmpty()
-                        toolBlocks.isNotEmpty() -> "发起工具调用：${toolBlocks.joinToString(", ")}"
-                        reasoning.isNotBlank() -> "思考：${reasoning.lineSequence().firstOrNull().orEmpty()}"
+                        text.isNotBlank() -> firstNonBlankLine(text)
+                        toolBlocks.isNotEmpty() -> "发起工具调用：${toolBlocks.joinToString(", ")}".take(96)
+                        reasoning.isNotBlank() -> "思考：${firstNonBlankLine(reasoning)}".take(96)
                         else -> "模型响应"
-                    }.take(96)
+                    }
                     val status = if (jbool(data, "interrupted")) "interrupted" else "completed"
                     slots += TimelineSlot.Fixed(
                         Record(
@@ -446,7 +464,7 @@ object TrajectoryModel {
                             inputDetail = "",
                             thinkingDetail = reasoning,
                             outputDetail = text,
-                            rawJson = data.toString(),
+                            rawEventData = data,
                         ),
                     )
                     lastEventTime = e.time
@@ -470,7 +488,7 @@ object TrajectoryModel {
                             parentCallId = "",
                             arguments = args,
                             startedAtMs = e.time,
-                            rawJson = data.toString(),
+                            rawEventData = data,
                         )
                         slots += TimelineSlot.ToolSlot(created)
                         created
@@ -502,7 +520,7 @@ object TrajectoryModel {
                             parentCallId = "",
                             arguments = "",
                             startedAtMs = e.time,
-                            rawJson = data.toString(),
+                            rawEventData = data,
                         )
                         slots += TimelineSlot.ToolSlot(created)
                         created
@@ -520,7 +538,7 @@ object TrajectoryModel {
                         isErr -> "failed"
                         else -> "succeeded"
                     }
-                    rec.rawJson = data.toString()
+                    rec.rawEventData = data
                     lastEventTime = e.time
                 }
                 "tool/ptc-dispatch-start" -> {
@@ -542,7 +560,7 @@ object TrajectoryModel {
                             parentCallId = parentId,
                             arguments = args,
                             startedAtMs = e.time,
-                            rawJson = data.toString(),
+                            rawEventData = data,
                         )
                         slots += TimelineSlot.ToolSlot(created)
                         created
@@ -569,7 +587,7 @@ object TrajectoryModel {
                             parentCallId = parentId,
                             arguments = args,
                             startedAtMs = e.time,
-                            rawJson = data.toString(),
+                            rawEventData = data,
                         )
                         slots += TimelineSlot.ToolSlot(created)
                         created
@@ -580,7 +598,7 @@ object TrajectoryModel {
                     rec.outputDetail = extractBlocksText(data)
                     rec.errorMessage = jstr(errObj, "message") ?: jstr(errObj, "code") ?: ""
                     rec.status = if (isErr) "failed" else "succeeded"
-                    rec.rawJson = data.toString()
+                    rec.rawEventData = data
                     lastEventTime = e.time
                 }
                 "compaction/start" -> {
@@ -591,7 +609,7 @@ object TrajectoryModel {
                         seq = e.seq,
                         turn = currentTurn,
                         startedAtMs = e.time,
-                        rawJson = data.toString(),
+                        rawEventData = data,
                     )
                     compactionMap[cid] = created
                     slots += TimelineSlot.CompactionSlot(created)
@@ -603,7 +621,7 @@ object TrajectoryModel {
                     cmp.summary = jstr(data, "summary") ?: ""
                     cmp.compactedCount = jint(data, "compactedCount") ?: jint(data, "items") ?: 0
                     cmp.tokens = jint(data, "estimatedTokens") ?: jint(data, "tokens") ?: 0
-                    cmp.rawJson = data.toString()
+                    cmp.rawEventData = data
                 }
                 "compaction/end" -> {
                     val cid = jstr(data, "compactionId") ?: continue
@@ -646,7 +664,7 @@ object TrajectoryModel {
                                 thinkingDetail = "",
                                 outputDetail = "",
                                 errorMessage = errMsg,
-                                rawJson = data.toString(),
+                                rawEventData = data,
                             ),
                         )
                     }
@@ -776,7 +794,7 @@ object TrajectoryModel {
                         callId = cid,
                         parentCallId = parentId,
                         errorMessage = item.toolErrorMessage,
-                        rawJson = item.toolMeta?.toString().orEmpty(),
+                        rawEventData = item.toolMeta,
                     )
                     for (sub in item.subCalls) {
                         appendItem(sub, parentId = cid)
@@ -945,6 +963,25 @@ object TrajectoryModel {
             if (v != null) return v
         }
         return null
+    }
+
+    private fun firstNonBlankLine(text: String, maxChars: Int = 96): String {
+        if (text.isEmpty()) return ""
+        val len = text.length
+        var start = 0
+        while (start < len) {
+            var end = text.indexOf('\n', start)
+            if (end < 0) end = len
+            var s = start
+            var e = end
+            while (s < e && text[s].isWhitespace()) s++
+            while (e > s && text[e - 1].isWhitespace()) e--
+            if (e > s) {
+                return if (e - s > maxChars) text.substring(s, s + maxChars) else text.substring(s, e)
+            }
+            start = end + 1
+        }
+        return ""
     }
 
     private fun jstr(o: JsonObject?, key: String): String? =

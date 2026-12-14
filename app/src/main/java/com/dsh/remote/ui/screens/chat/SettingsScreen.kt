@@ -40,6 +40,7 @@ import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.automirrored.filled.ViewQuilt
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.AutoAwesome
+import androidx.compose.material.icons.filled.BatterySaver
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Computer
@@ -262,6 +263,8 @@ internal fun SettingsScreen(
     onUpdateStartupSessionMode: (String) -> Unit = {},
     onToggleLanBridge: (Boolean) -> Unit = {},
     lanBridgeEnabled: Boolean = false,
+    onToggleLocalDshPowerSave: (Boolean) -> Unit = {},
+    localDshPowerSave: Boolean = false,
     onResetKnownHosts: () -> Unit = {},
     knownHostsCount: Int = 0,
     onOpenKeyManager: (() -> Unit)? = null,
@@ -279,6 +282,7 @@ internal fun SettingsScreen(
     onSignOutAccount: () -> Unit = {},
     onRestartGateway: () -> Unit = {},
     onCheckDshUpdate: () -> Unit = {},
+    onOpenDshRelease: (version: String) -> Unit = {},
     onToggleUserPlugin: (pluginId: String, enabled: Boolean) -> Unit = { _, _ -> },
     onToggleInventoryPlugin: (entryId: String, moduleName: String, enabled: Boolean) -> Unit = { _, _, _ -> },
     onInstallUserPlugin: (packageSpec: String, preferredRegistry: String?) -> Unit = { _, _ -> },
@@ -943,7 +947,10 @@ internal fun SettingsScreen(
                             SearchSettingEntry("手机通知", "任务完成、中断、报错、审批与提问提醒", Icons.Filled.Notifications, iconAmberBg, iconAmberTint, "通知 推送 提醒 审批 提问 报错 中断 完成 后台 保活") {
                                 currentPage = SettingsPage.NOTIFICATIONS
                             },
-                            SearchSettingEntry("系统与存储", "启动页面、语言、对话日志与本地缓存", Icons.Filled.Language, iconSlateBg, iconSlateTint, "系统 启动 新建 上次退出 页面 语言 中文 英文 日志 缓存 密钥 ssh") {
+                            SearchSettingEntry("省电模式（本机 DSH）", if (localDshPowerSave) "已开启 · 退出或划掉 App 自动停止本机 DSH" else "默认关闭 · 退出或划掉 App 保持后台运行", Icons.Filled.BatterySaver, Color(0xFF10B981).copy(alpha = 0.14f), Color(0xFF10B981), "省电 电池 本机 dsh 后台 退出 划掉 停止 保活") {
+                                currentPage = SettingsPage.SYSTEM
+                            },
+                            SearchSettingEntry("系统与存储", "启动页面、语言、省电模式、对话日志与本地缓存", Icons.Filled.Language, iconSlateBg, iconSlateTint, "系统 启动 新建 上次退出 页面 语言 中文 英文 日志 缓存 密钥 ssh 省电 本机 dsh 后台 退出 划掉") {
                                 currentPage = SettingsPage.SYSTEM
                             },
                         ).filter {
@@ -1150,6 +1157,53 @@ internal fun SettingsScreen(
                                     },
                                     onClick = { currentPage = SettingsPage.NOTIFICATIONS },
                                 )
+                                SettingsRowDivider()
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clickable { onToggleLocalDshPowerSave(!localDshPowerSave) }
+                                        .padding(horizontal = 16.dp, vertical = 12.dp),
+                                ) {
+                                    Box(
+                                        contentAlignment = Alignment.Center,
+                                        modifier = Modifier
+                                            .size(30.dp)
+                                            .clip(RoundedCornerShape(8.dp))
+                                            .background(Color(0xFF10B981).copy(alpha = 0.14f)),
+                                    ) {
+                                        Icon(
+                                            Icons.Filled.BatterySaver,
+                                            contentDescription = null,
+                                            tint = Color(0xFF10B981),
+                                            modifier = Modifier.size(17.dp),
+                                        )
+                                    }
+                                    Spacer(Modifier.width(12.dp))
+                                    Column(Modifier.weight(1f)) {
+                                        Text("省电模式", fontSize = 15.sp, fontWeight = FontWeight.Medium, color = TextWhite)
+                                        Spacer(Modifier.height(2.dp))
+                                        Text(
+                                            text = if (localDshPowerSave) {
+                                                "已开启 · 切后台保活，退出或划掉 App 自动停止本机 DSH"
+                                            } else {
+                                                "默认关闭 · 退出或划掉 App 后本机 DSH 后台继续运行"
+                                            },
+                                            fontSize = 11.5.sp,
+                                            lineHeight = 15.sp,
+                                            color = TextGray,
+                                        )
+                                    }
+                                    Spacer(Modifier.width(8.dp))
+                                    Switch(
+                                        checked = localDshPowerSave,
+                                        onCheckedChange = onToggleLocalDshPowerSave,
+                                        colors = SwitchDefaults.colors(
+                                            checkedThumbColor = Color.White,
+                                            checkedTrackColor = LinkBlue,
+                                        ),
+                                    )
+                                }
                                 SettingsRowDivider()
                                 SettingsNavRow(
                                     icon = Icons.Filled.Language,
@@ -2079,7 +2133,16 @@ internal fun SettingsScreen(
                                     border = BorderStroke(1.dp, LinkBlue.copy(alpha = 0.35f)),
                                     modifier = Modifier
                                         .clip(RoundedCornerShape(10.dp))
-                                        .clickable(enabled = dsh.dshUpdateState != "checking", onClick = onCheckDshUpdate),
+                                        .clickable(
+                                            enabled = dsh.dshUpdateState != "checking",
+                                            onClick = {
+                                                if (dsh.dshUpdateState == "available") {
+                                                    onOpenDshRelease(dsh.dshLatestVersion.orEmpty())
+                                                } else {
+                                                    onCheckDshUpdate()
+                                                }
+                                            },
+                                        ),
                                 ) {
                                     Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)) {
                                         if (dsh.dshUpdateState == "checking") {
@@ -2125,6 +2188,16 @@ internal fun SettingsScreen(
                                     }
                                 }
                             }
+                        }
+                    }
+                    item(key = "sub-eng-local-power") {
+                        SettingsCard(title = "本机 DSH 后台运行") {
+                            SettingSwitchRow(
+                                title = "省电模式",
+                                subtitle = "默认关闭（退出或划掉 App 时本机 DSH 后台继续运行）；开启后切后台保活，划掉 App 卡片或退出时自动优雅停止本机 DSH 及 PRoot/Node 子进程",
+                                checked = localDshPowerSave,
+                                onCheckedChange = onToggleLocalDshPowerSave,
+                            )
                         }
                     }
                 }
@@ -2560,6 +2633,13 @@ internal fun SettingsScreen(
                                 subtitle = if (dsh.cacheUsageText.isNotBlank()) "已占用 ${dsh.cacheUsageText}，断网或重启后快速恢复卡片与历史" else "快速恢复会话历史与未处理卡片",
                                 checked = dsh.cacheEnabled,
                                 onCheckedChange = onToggleCache,
+                            )
+                            HorizontalDivider(Modifier.padding(vertical = 12.dp), color = BorderLight.copy(alpha = 0.6f))
+                            SettingSwitchRow(
+                                title = "本机 DSH 省电模式",
+                                subtitle = "默认关闭（退出或划掉 App 保持本机 DSH 后台运行）；开启后退出或划掉后台 App 时自动停止本机 DSH",
+                                checked = localDshPowerSave,
+                                onCheckedChange = onToggleLocalDshPowerSave,
                             )
                             HorizontalDivider(Modifier.padding(vertical = 12.dp), color = BorderLight.copy(alpha = 0.6f))
                             SettingSwitchRow(

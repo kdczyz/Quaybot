@@ -550,3 +550,120 @@ internal fun BotModeModels.BotRoomInfo.enrichMembers(
         memberIds = if (memberIds.isNotEmpty()) memberIds else ids,
     )
 }
+
+// ---- 群头像堆叠（最多 4 个 BOT 形象） ----
+
+/** 群头像堆叠最多显示的 BOT 数量。 */
+internal const val MAX_GROUP_STACK_AVATARS = 4
+
+/** 群内单个成员的展示信息（供侧边栏群头像与群聊顶部悬浮堆叠形象共用）。 */
+internal data class RoomMemberAvatar(
+    val id: String,
+    val name: String,
+    val prefs: BotAvatarPrefs,
+    val isSpeaking: Boolean = false,
+)
+
+/**
+ * 群头像堆叠槽位（归一化到 [0f, 1f] 正方形容器坐标）：
+ * - [centerX] / [centerY]：子形象中心点比例
+ * - [sizeFraction]：子形象边长占容器边长的比例
+ * - [zIndex]：堆叠层级（越大越靠前）
+ */
+internal data class GroupAvatarSlot(
+    val centerX: Float,
+    val centerY: Float,
+    val sizeFraction: Float,
+    val zIndex: Float,
+)
+
+/**
+ * 按群内展示人数（0~4，超过 4 按 4 截断）计算每个子 BOT 形象在正方形容器中的堆叠布局。
+ * 所有子形象边界均严格落在 [0, 1] 内且眼睛区域不互相遮挡。
+ */
+internal fun computeGroupAvatarSlots(count: Int): List<GroupAvatarSlot> = when {
+    count <= 0 -> emptyList()
+    count == 1 -> listOf(
+        GroupAvatarSlot(centerX = 0.50f, centerY = 0.50f, sizeFraction = 1.00f, zIndex = 0f),
+    )
+    count == 2 -> listOf(
+        GroupAvatarSlot(centerX = 0.34f, centerY = 0.38f, sizeFraction = 0.68f, zIndex = 0f),
+        GroupAvatarSlot(centerX = 0.66f, centerY = 0.62f, sizeFraction = 0.68f, zIndex = 1f),
+    )
+    count == 3 -> listOf(
+        GroupAvatarSlot(centerX = 0.50f, centerY = 0.30f, sizeFraction = 0.60f, zIndex = 0f),
+        GroupAvatarSlot(centerX = 0.30f, centerY = 0.66f, sizeFraction = 0.60f, zIndex = 1f),
+        GroupAvatarSlot(centerX = 0.70f, centerY = 0.66f, sizeFraction = 0.60f, zIndex = 2f),
+    )
+    else -> listOf(
+        GroupAvatarSlot(centerX = 0.31f, centerY = 0.31f, sizeFraction = 0.58f, zIndex = 0f),
+        GroupAvatarSlot(centerX = 0.69f, centerY = 0.31f, sizeFraction = 0.58f, zIndex = 1f),
+        GroupAvatarSlot(centerX = 0.31f, centerY = 0.69f, sizeFraction = 0.58f, zIndex = 2f),
+        GroupAvatarSlot(centerX = 0.69f, centerY = 0.69f, sizeFraction = 0.58f, zIndex = 3f),
+    )
+}
+
+/**
+ * 解析群内用于堆叠头像的成员形象列表（最多 [maxCount] 个，默认 4 个）。
+ * - 优先读取全局 BOT 名单中最新的形象配置，其次成员快照，最后按 botId 确定性兜底；
+ * - [prioritizeSpeaker] 为 true（群聊顶部悬浮形象）且成员数超过上限时，若当前发言 BOT 未在前 [maxCount] 位，
+ *   会替换最后一位以确保正在发言的 BOT 始终可见。
+ */
+internal fun BotModeModels.BotRoomInfo.resolveGroupAvatars(
+    bots: List<BotModeModels.BotInfo>,
+    maxCount: Int = MAX_GROUP_STACK_AVATARS,
+    prioritizeSpeaker: Boolean = false,
+): List<RoomMemberAvatar> {
+    val limit = maxCount.coerceAtLeast(0)
+    if (limit == 0) return emptyList()
+
+    val orderedIds = (if (memberIds.isNotEmpty()) memberIds else members.map { it.id })
+        .filter { it.isNotBlank() }
+        .distinct()
+    if (orderedIds.isEmpty()) return emptyList()
+
+    val memberById = members.associateBy { it.id }
+    val botById = bots.associateBy { it.id }
+    val speakingSet = if (running) {
+        buildSet {
+            if (currentSpeakerId.isNotBlank()) add(currentSpeakerId)
+            speakingBotIds.filter { it.isNotBlank() }.forEach { add(it) }
+        }
+    } else {
+        emptySet()
+    }
+
+    val allResolved = orderedIds.map { id ->
+        val member = memberById[id]
+        val bot = botById[id]
+        val prefs = bot?.avatar?.toPrefs()
+            ?: member?.avatar?.toPrefs()
+            ?: bot?.effectiveAvatarPrefs()
+            ?: member?.effectiveAvatarPrefs()
+            ?: deterministicFallbackAvatar(id, color)
+        val name = bot?.name?.takeIf { it.isNotBlank() }
+            ?: member?.name?.takeIf { it.isNotBlank() }
+            ?: id
+        RoomMemberAvatar(
+            id = id,
+            name = name,
+            prefs = prefs,
+            isSpeaking = id in speakingSet,
+        )
+    }
+
+    if (allResolved.size <= limit) return allResolved
+
+    val head = allResolved.take(limit).toMutableList()
+    if (prioritizeSpeaker) {
+        val activeSpeakerId = currentSpeakerId.takeIf { it.isNotBlank() }
+            ?: speakingBotIds.firstOrNull { it.isNotBlank() }
+        if (activeSpeakerId != null && head.none { it.id == activeSpeakerId }) {
+            val speakerItem = allResolved.firstOrNull { it.id == activeSpeakerId }
+            if (speakerItem != null) {
+                head[head.lastIndex] = speakerItem
+            }
+        }
+    }
+    return head
+}

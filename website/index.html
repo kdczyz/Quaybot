@@ -1,0 +1,263 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="theme-color" content="#07090d" />
+  <meta name="description" content="QuayBot 是面向远端 AI Agent 编排的原生 Android 客户端，把 DSH 桌面级控制面装进你的手机。" />
+  <meta property="og:title" content="QuayBot · 把远端 Agent 带在身边" />
+  <meta property="og:description" content="SSH 零暴露隧道、Remote Gateway、多 BOT 协作与实时宿主机监控。" />
+  <meta property="og:image" content="/assets/shot-dark.png" />
+  <meta property="og:type" content="website" />
+  <link rel="icon" type="image/png" href="/assets/logo.png" />
+  <link rel="stylesheet" href="/styles.css" />
+  <title>QuayBot · 把远端 Agent 带在身边</title>
+</head>
+<body>
+  <a class="skip-link" href="#main">跳到主要内容</a>
+  <header class="site-header" data-header>
+    <a class="brand" href="#top" aria-label="QuayBot 首页">
+      <span class="brand-mark"><img src="/assets/logo.png" alt="" /></span>
+      <span class="brand-name">QuayBot</span>
+    </a>
+    <nav class="desktop-nav" aria-label="主导航">
+      <a href="#product">产品</a>
+      <a href="#demo">实机演示</a>
+      <a href="#connect">连接方式</a>
+      <a href="#security">安全模型</a>
+    </nav>
+    <div class="header-actions">
+      <button class="icon-button" type="button" data-theme-toggle aria-label="切换界面主题" title="切换主题">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20.5 15.3A8.2 8.2 0 0 1 8.7 3.5a8.25 8.25 0 1 0 11.8 11.8Z" /></svg>
+      </button>
+      <a class="header-cta" href="#download">下载 Android 版 <span aria-hidden="true">↗</span></a>
+      <button class="menu-button" type="button" data-menu-toggle aria-expanded="false" aria-controls="mobile-menu" aria-label="打开导航菜单">
+        <span></span><span></span>
+      </button>
+    </div>
+    <div class="mobile-menu" id="mobile-menu" data-mobile-menu>
+      <a href="#product">产品</a>
+      <a href="#demo">实机演示</a>
+      <a href="#connect">连接方式</a>
+      <a href="#security">安全模型</a>
+      <a class="mobile-menu-cta" href="#download">下载 Android 版 <span aria-hidden="true">↗</span></a>
+    </div>
+  </header>
+
+  <main id="main">
+    <section class="hero section-shell" id="top" aria-labelledby="hero-title">
+      <div class="hero-copy reveal">
+        <p class="eyebrow"><span class="live-dot"></span> Native Android control surface for DSH</p>
+        <h1 id="hero-title">把远端 Agent<br /><em>带在身边</em></h1>
+        <p class="hero-lead">QuayBot 把桌面级的 AI Agent 控制面装进原生 Android。离开电脑之后，任务仍然可见，工具调用仍然可控，连接始终不必暴露公网端口。</p>
+        <div class="hero-actions">
+          <a class="button button-primary" href="#demo">查看实机演示 <span aria-hidden="true">↓</span></a>
+          <a class="button button-quiet" href="https://github.com/kdczyz/Quaybot/releases" target="_blank" rel="noreferrer">前往 GitHub <span aria-hidden="true">↗</span></a>
+        </div>
+        <div class="hero-meta" aria-label="项目基础信息">
+          <span>Android 8.0+</span><i></i><span>Kotlin 2.0.20</span><i></i><span>MIT License</span>
+        </div>
+      </div>
+      <div class="hero-visual reveal reveal-delay-1">
+        <div class="visual-grid" aria-hidden="true"></div>
+        <div class="orbit orbit-a" aria-hidden="true"></div>
+        <div class="orbit orbit-b" aria-hidden="true"></div>
+        <div class="phone-display" data-phone-display>
+          <div class="phone-topbar"><span>9:41</span><span class="phone-status"><i></i><i></i><i></i></span></div>
+          <img id="hero-shot" src="/assets/shot-dark.png" alt="QuayBot 会话界面实机截图" />
+          <div class="phone-homebar" aria-hidden="true"></div>
+        </div>
+        <div class="float-card float-card-top"><span class="float-icon green">↗</span><span><b>连接保持</b><small>127.0.0.1 回环转发</small></span></div>
+        <div class="float-card float-card-bottom"><span class="float-icon blue">✦</span><span><b>Agent working</b><small>轨迹实时同步中</small></span></div>
+        <button class="screen-toggle" type="button" data-screen-toggle><span class="screen-toggle-dot"></span>切换深浅主题</button>
+      </div>
+    </section>
+
+    <section class="signal-strip" aria-label="QuayBot 核心关键词">
+      <div class="signal-track">
+        <span>实时介入</span><b>✦</b><span>轨迹可见</span><b>✦</b><span>连接不暴露</span><b>✦</b><span>原生 Android</span><b>✦</b><span>实时介入</span><b>✦</b><span>轨迹可见</span><b>✦</b><span>连接不暴露</span><b>✦</b>
+      </div>
+    </section>
+
+    <section class="tagline-section section-shell" id="product" aria-labelledby="tagline-title">
+      <div class="section-kicker reveal">01 / 远程控制面</div>
+      <h2 class="tagline-title" id="tagline-title" data-word-reveal>
+        <span>你不在电脑前，</span><br /><span>任务也不会离开视线。</span>
+      </h2>
+      <p class="tagline-note reveal">它不是把网页缩小到手机上，而是为长任务、工具调用与远端主机重新组织了一套原生触控体验。</p>
+    </section>
+
+    <section class="feature-section section-shell" aria-labelledby="feature-title">
+      <div class="section-heading reveal">
+        <p class="section-kicker">02 / 让复杂过程保持清晰</p>
+        <h2 id="feature-title">从一句指令，到<br /><span>每一个可审查的步骤。</span></h2>
+        <p>流式回复、思考强度、工具轨迹和代码 Diff 被整理成一条可以随时介入的实时工作流。</p>
+      </div>
+      <div class="feature-layout feature-layout-first">
+        <div class="feature-copy reveal">
+          <div class="number-badge">01</div>
+          <h3>把 Agent 的过程变成可读的现场</h3>
+          <p>你可以看到它正在调用什么工具，审查哪一段变更，决定继续、停止，或者在运行中插入新的方向。</p>
+          <ul class="check-list">
+            <li><span>✓</span>流式回复与思考强度</li>
+            <li><span>✓</span>工具调用轨迹与代码 Diff</li>
+            <li><span>✓</span>插话、排队与一键停止</li>
+          </ul>
+        </div>
+        <figure class="media-card media-card-large reveal reveal-delay-1">
+          <img src="/assets/assets-traces.png" alt="QuayBot 工具调用轨迹与任务过程界面" loading="lazy" />
+          <figcaption><span>Live trajectory</span><span>原生 Compose 界面资产</span></figcaption>
+        </figure>
+      </div>
+
+      <div class="feature-layout feature-layout-reverse">
+        <figure class="media-card media-card-table reveal">
+          <img src="/assets/assets-table.png" alt="QuayBot 宿主机监控表格和指标界面" loading="lazy" />
+          <figcaption><span>Host monitor</span><span>CPU · Memory · Token</span></figcaption>
+        </figure>
+        <div class="feature-copy reveal reveal-delay-1">
+          <div class="number-badge">02</div>
+          <h3>把远端工作站带进手机侧栏</h3>
+          <p>实时系统指标、任务时间线与远端桌面预览集中在同一个控制面里，熄屏后也能依靠前台保活及时收到通知。</p>
+          <a class="text-link" href="#connect">了解连接方式 <span aria-hidden="true">→</span></a>
+        </div>
+      </div>
+    </section>
+
+    <section class="demo-section section-shell" id="demo" aria-labelledby="demo-title">
+      <div class="section-heading demo-heading reveal">
+        <div>
+          <p class="section-kicker">03 / 实机演示</p>
+          <h2 id="demo-title">不是概念图，<br /><span>是项目里已经存在的界面。</span></h2>
+        </div>
+        <p>以下展示直接复用 QuayBot 仓库里的真实截图与原始 HTML 预览。Android Compose 源码保持原样，官网只负责把它清楚地展示出来。</p>
+      </div>
+      <div class="demo-console reveal">
+        <div class="demo-console-top">
+          <div class="demo-console-label"><span class="console-dot"></span><span>QuayBot / source preview</span></div>
+          <div class="demo-console-actions"><span></span><span></span><span></span></div>
+        </div>
+        <div class="demo-console-body">
+          <aside class="demo-sidebar" aria-label="演示切换">
+            <p>ORIGINAL UI</p>
+            <button class="demo-tab is-active" type="button" data-demo="demos/bot-settings-redesign-preview.html" data-demo-title="BOT 设置 · 原始 HTML 预览"><span>01</span>BOT 设置</button>
+            <button class="demo-tab" type="button" data-demo="demos/bot-vault-redesign-preview.html" data-demo-title="BOT 密码箱 · 原始 HTML 预览"><span>02</span>密码箱</button>
+            <button class="demo-tab" type="button" data-demo="demos/attachment-bubble-preview.html" data-demo-title="附件气泡 · 原始 HTML 预览"><span>03</span>附件气泡</button>
+            <div class="demo-sidebar-note"><span class="tiny-pulse"></span><span>iframe 直接载入<br />仓库现有预览文件</span></div>
+          </aside>
+          <div class="demo-viewport">
+            <div class="demo-viewport-head"><span data-demo-title>BOT 设置 · 原始 HTML 预览</span><a href="demos/bot-settings-redesign-preview.html" target="_blank" rel="noreferrer" data-demo-open>打开原始文件 ↗</a></div>
+            <div class="demo-frame-wrap"><iframe title="QuayBot 原始 UI 预览" data-demo-frame src="demos/bot-settings-redesign-preview.html"></iframe><div class="frame-mask" aria-hidden="true"></div></div>
+          </div>
+        </div>
+      </div>
+      <div class="demo-footnote reveal"><span class="footnote-mark">i</span><p>展示层没有重构 Android 前端，也没有把浏览器版本伪装成原生运行。它只是将现有项目素材和预览原味嵌入官网，方便你在下载前先感受真实界面。</p></div>
+    </section>
+
+    <section class="connection-section section-shell" id="connect" aria-labelledby="connect-title">
+      <div class="section-heading reveal">
+        <p class="section-kicker">04 / 两条连接路径</p>
+        <h2 id="connect-title">安全不是一句口号，<br /><span>是连接方式的选择。</span></h2>
+      </div>
+      <div class="connection-grid">
+        <article class="connection-card connection-card-primary reveal">
+          <div class="card-topline"><span class="card-index">A</span><span class="card-status">推荐 · 零暴露</span></div>
+          <h3>SSH 托管隧道</h3>
+          <p>适合家用主机、NAT 后工作站和不想暴露公网端口的场景。JSch 建立 SSH 会话，本地回环转发把 DSH 安全带到手机。</p>
+          <div class="connection-diagram" aria-label="SSH 托管隧道连接示意图"><span>QuayBot</span><i>127.0.0.1</i><span>DSH host</span></div>
+          <ul class="mini-list"><li><span>01</span>自动探测并拉起 dsh web</li><li><span>02</span>五项诊断逐一确认</li><li><span>03</span>指数退避自动重连</li></ul>
+        </article>
+        <article class="connection-card reveal reveal-delay-1">
+          <div class="card-topline"><span class="card-index">B</span><span class="card-status card-status-muted">可选 · TLS</span></div>
+          <h3>Remote Gateway</h3>
+          <p>适合已有反向代理或内网 TLS 部署的场景。通过 HTTP 与 WebSocket 多路复用直连网关，启动 token 只兑换 cookie，不落盘。</p>
+          <div class="connection-diagram gateway-diagram" aria-label="Remote Gateway 连接示意图"><span>QuayBot</span><i>TLS / WS</i><span>Gateway</span></div>
+          <ul class="mini-list"><li><span>01</span>Host Fence 保护边界</li><li><span>02</span>token 只在内存中使用</li><li><span>03</span>多个主机自由切换</li></ul>
+        </article>
+      </div>
+    </section>
+
+    <section class="capability-section section-shell" aria-labelledby="capability-title">
+      <div class="section-heading reveal">
+        <p class="section-kicker">05 / 一个控制面，多个远端现场</p>
+        <h2 id="capability-title">让 Agent、主机和产物<br /><span>在同一张桌面上相遇。</span></h2>
+      </div>
+      <div class="capability-grid">
+        <article class="capability-card capability-card-bot reveal">
+          <div class="capability-top"><span class="capability-icon">✦</span><span>BOT TEAM</span></div>
+          <h3>多 BOT 团队协作</h3>
+          <p>角色指令、群聊协同和独立模型绑定，围绕同一个远端任务自然分工。</p>
+          <img src="/assets/assets-bot-avatar-moods.png" alt="QuayBot 动态 Bot 形象画廊" loading="lazy" />
+        </article>
+        <article class="capability-card capability-card-artifact reveal reveal-delay-1">
+          <div class="capability-top"><span class="capability-icon">↗</span><span>DELIVERABLES</span></div>
+          <h3>产物收发不丢上下文</h3>
+          <p>文本、Markdown、代码与图片在线预览，单文件下载，必要时一键打包导出 ZIP。</p>
+          <img src="/assets/assets-tool-card.png" alt="QuayBot 产物卡片界面" loading="lazy" />
+        </article>
+        <article class="capability-card capability-card-avatar reveal reveal-delay-2">
+          <div class="capability-top"><span class="capability-icon">◌</span><span>NATIVE AVATAR</span></div>
+          <h3>状态会自己说话</h3>
+          <p>原生 Canvas 绘制的 Bot 形象，会随 idle、thinking、working、waiting 等状态自然变化。</p>
+          <img src="/assets/assets-bot-avatar-grok.png" alt="QuayBot 原生动态 Bot 形象" loading="lazy" />
+        </article>
+      </div>
+    </section>
+
+    <section class="security-section section-shell" id="security" aria-labelledby="security-title">
+      <div class="security-copy reveal">
+        <p class="section-kicker">06 / Security by default</p>
+        <h2 id="security-title">让凭据留在<br /><span>应该留在的地方。</span></h2>
+        <p>QuayBot 的安全模型从设备存储、SSH 主机信任到离线富文本渲染逐层收紧。你可以把它当作一个远程控制面，而不是一扇新的公网入口。</p>
+        <a class="text-link" href="https://github.com/kdczyz/Quaybot#安全模型" target="_blank" rel="noreferrer">查看完整安全模型 <span aria-hidden="true">↗</span></a>
+      </div>
+      <div class="security-panel reveal reveal-delay-1">
+        <div class="security-panel-header"><span>SECURITY / DEFAULT</span><span class="security-lock">⌁</span></div>
+        <div class="security-row"><span class="security-key">STORE</span><strong>Android Keystore</strong><span class="security-value">AES256 GCM</span></div>
+        <div class="security-row"><span class="security-key">HOST</span><strong>TOFU known_hosts</strong><span class="security-value">固定主机密钥</span></div>
+        <div class="security-row"><span class="security-key">SECRET</span><strong>secret_*</strong><span class="security-value">仅内存使用</span></div>
+        <div class="security-row"><span class="security-key">RENDER</span><strong>Markdown · Mermaid · KaTeX</strong><span class="security-value">离线内置</span></div>
+        <div class="security-row"><span class="security-key">NETWORK</span><strong>127.0.0.1 forward</strong><span class="security-value">不暴露端口</span></div>
+      </div>
+    </section>
+
+    <section class="steps-section section-shell" aria-labelledby="steps-title">
+      <div class="section-heading reveal">
+        <p class="section-kicker">07 / 从安装到掌控</p>
+        <h2 id="steps-title">三步，把你的工作站<br /><span>带到手机上。</span></h2>
+      </div>
+      <div class="steps-grid">
+        <article class="step reveal"><span>01</span><h3>安装 QuayBot</h3><p>支持 Android 8.0 及以上版本，源码和构建流程公开可查。</p></article>
+        <article class="step reveal reveal-delay-1"><span>02</span><h3>添加 DSH 网关</h3><p>选择 SSH 或 Remote Gateway，完成逐项连接诊断。</p></article>
+        <article class="step reveal reveal-delay-2"><span>03</span><h3>开始远程协作</h3><p>回到会话页，跟踪 Agent，审批工具，接收产物和通知。</p></article>
+      </div>
+    </section>
+
+    <section class="faq-section section-shell" aria-labelledby="faq-title">
+      <div class="faq-intro reveal"><p class="section-kicker">08 / 需要知道的事</p><h2 id="faq-title">在开始之前，<br /><span>先把边界说清楚。</span></h2></div>
+      <div class="faq-list reveal reveal-delay-1">
+        <details open><summary>QuayBot 是什么？<span>+</span></summary><p>QuayBot 是一个面向远端 DeepSeek Harness 的原生 Android 客户端。它提供会话控制、BOT 团队、虚拟屏、宿主机监控和产物收发能力。</p></details>
+        <details><summary>它会要求我暴露公网端口吗？<span>+</span></summary><p>SSH 托管隧道模式不需要暴露公网端口，流量通过 SSH 连接和本地回环转发进入远端 DSH。Remote Gateway 模式则适合已有 TLS 反向代理的部署。</p></details>
+        <details><summary>官网里的演示是真实界面吗？<span>+</span></summary><p>是。官网复用了仓库内的真实 Android UI 截图和现有 HTML 预览文件。浏览器展示层不会把 Compose 源码重构成另一套前端。</p></details>
+        <details><summary>我需要先部署 DSH 吗？<span>+</span></summary><p>需要。QuayBot 用来连接你自有或已获明确授权的 DSH 主机，项目 README 和 server 目录提供了部署与连接文档。</p></details>
+      </div>
+    </section>
+
+    <section class="download-section section-shell" id="download" aria-labelledby="download-title">
+      <div class="download-panel reveal">
+        <div class="download-mark"><img src="/assets/logo.png" alt="QuayBot" /></div>
+        <div class="download-copy"><p class="section-kicker">OPEN SOURCE · NATIVE ANDROID</p><h2 id="download-title">下一次离开电脑，<br /><span>也别离开你的 Agent。</span></h2><p>从源码开始了解 QuayBot，或直接下载最新 Android 构建。</p></div>
+        <div class="download-actions"><a class="button button-primary" href="https://github.com/kdczyz/Quaybot/releases" target="_blank" rel="noreferrer">下载最新版本 <span aria-hidden="true">↗</span></a><a class="button button-quiet" href="https://github.com/kdczyz/Quaybot" target="_blank" rel="noreferrer">查看源代码 <span aria-hidden="true">↗</span></a></div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer section-shell">
+    <div class="footer-brand"><span class="brand-mark"><img src="/assets/logo.png" alt="" /></span><span>QuayBot</span></div>
+    <p>面向远端 AI Agent 编排的开源原生 Android 客户端。</p>
+    <div class="footer-links"><a href="https://github.com/kdczyz/Quaybot" target="_blank" rel="noreferrer">GitHub</a><a href="https://github.com/kdczyz/Quaybot/blob/main/LICENSE" target="_blank" rel="noreferrer">MIT License</a><a href="https://github.com/kdczyz/Quaybot#快速开始" target="_blank" rel="noreferrer">快速开始</a></div>
+    <p class="footer-note">© 2026 QuayBot. Use only with hosts you own or are authorized to access.</p>
+  </footer>
+  <script src="/app.js" defer></script>
+</body>
+</html>

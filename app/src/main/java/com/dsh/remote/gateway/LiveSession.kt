@@ -4369,42 +4369,66 @@ class LiveSession(
     }
 
     /**
+     * 「检查更新」专用的 registry 查询客户端，与网关 RPC 通道分离。
+     *
+     * 网关的 `pluginManager/inspect` 只服务声明了 `dsh.bundle` 的组合包：
+     * 它对注册表包读到此包「没有 dsh.bundle」就直接回 `refused/not-a-bundle`。
+     * `@deepseek-ai/dsh` 是 CLI 引擎包、没有 `dsh.bundle`，因此走 inspect 永远查不到版本。
+     * 这里改为手机端直接读取 npm registry 的 `/latest` 元数据拿版本号。
+     */
+    private val updateCheckClient: okhttp3.OkHttpClient by lazy {
+        okhttp3.OkHttpClient.Builder()
+            .followRedirects(true)
+            .followSslRedirects(true)
+            .build()
+    }
+
+    /**
      * 查询 DSH 引擎在注册表上的最新稳定版本（供设置页「检查更新」按钮使用）。
      *
-     * 走网关宿主机的 `pluginManager/inspect`，由宿主机执行 `pnpm view @deepseek-ai/dsh version`，
-     * 手机端只发一条 RPC：因此版本判定跟随网关宿主机的网络与镜像，不会因手机网络环境取到过期结果。
-     * `@deepseek-ai/dsh` 本身不在 profile 依赖里，`inspect` 会按普通 registry 包解析并返回 `version`。
-     * 旧网关没有该端点或注册表网络异常时返回 [Result.failure]，调用方展示可读原因即可。
+     * 手机端直连 npm registry 读取 `@deepseek-ai/dsh` 的 `latest` 版本元数据：
+     * 先问 npmmirror（国内更快且通常可达），失败再回退 npmjs 官方源。
+     * 作用域包名在 URL 里编码成 `@scope%2fname`。
+     * 两个源都取不到时返回 [Result.failure]，调用方展示可读原因即可。
      */
-    suspend fun checkDshLatestVersion(timeoutMs: Long = 25_000): Result<String> {
-        if (!::rpc.isInitialized) {
-            return Result.failure(IllegalStateException("RPC 尚未就绪"))
-        }
-        val res = runCatching {
-            rpc.call(
-                "pluginManager/inspect",
-                buildJsonObject { put("spec", "@deepseek-ai/dsh") },
-                timeoutMs = timeoutMs,
-            )
-        }.getOrElse { return Result.failure(it) }
-        return when (res.str("status")) {
-            "accepted" -> {
-                val version = res.str("version")?.takeIf { it.isNotBlank() && it != "null" }
-                if (version != null) Result.success(version)
-                else Result.failure(IllegalStateException("网关未返回版本号"))
+    suspend fun checkDshLatestVersion(timeoutMs: Long = 25_000): Result<String> = withContext(Dispatchers.IO) {
+        val encodedName = "@deepseek-ai%2Fdsh"
+        val registries = listOf(
+            "https://registry.npmmirror.com/$encodedName/latest",
+            "https://registry.npmjs.org/$encodedName/latest",
+        )
+        val client = updateCheckClient.newBuilder()
+            .connectTimeout(timeoutMs.coerceAtMost(10_000L), java.util.concurrent.TimeUnit.MILLISECONDS)
+            .readTimeout(timeoutMs, java.util.concurrent.TimeUnit.MILLISECONDS)
+            .callTimeout(timeoutMs, java.util.concurrent.TimeUnit.MILLISECONDS)
+            .build()
+        val errors = mutableListOf<String>()
+        for (url in registries) {
+            val host = url.substringAfter("//").substringBefore('/')
+            val req = okhttp3.Request.Builder().url(url).header("Accept", "application/json").build()
+            val res: okhttp3.Response? = try {
+                client.newCall(req).execute()
+            } catch (t: Throwable) {
+                errors += "$host 连接失败：${t.message.orEmpty()}"
+                null
             }
-            "refused" -> {
-                val problem = res.str("problem")
-                val reason = res.str("reason")?.trim()?.takeIf { it.isNotBlank() }
-                val hint = when (problem) {
-                    "network", "timeout" -> "网关访问包仓库网络失败"
-                    "not-found" -> "网关在源仓库中未找到 @deepseek-ai/dsh"
-                    else -> "网关无法解析 @deepseek-ai/dsh 的最新版本"
+            if (res == null) continue
+            res.use { r ->
+                val body = r.body?.string().orEmpty()
+                if (!r.isSuccessful) {
+                    errors += "$host 返回 HTTP ${r.code}"
+                    return@use
                 }
-                Result.failure(IllegalStateException(if (reason.isNullOrBlank()) hint else "$hint：$reason"))
+                val version = runCatching {
+                    json.parseToJsonElement(body).jsonObject["version"]?.jsonPrimitive?.content
+                }.getOrNull()
+                if (!version.isNullOrBlank() && version != "null") {
+                    return@withContext Result.success(version)
+                }
+                errors += "$host 未返回版本号"
             }
-            else -> Result.failure(IllegalStateException("网关不支持版本查询（DSH 版本过旧）"))
         }
+        Result.failure(IllegalStateException(errors.joinToString("；").ifBlank { "检查更新失败" }))
     }
 
     /**
@@ -5506,6 +5530,55 @@ class LiveSession(
                 "$parentPath/$name"
             }
         }
+    }
+
+    /**
+     * 确保全新 DSH 宿主上存在官方「默认工作区」（`default-workspace`）。
+     *
+     * - 若宿主已登记至少一个工作区：优先返回 `default-workspace`（否则返回首个工作区）；
+     * - 若工作区表为空：优先调用官方 `workspace/initializeDefault`，若宿主因缺少 XDG 或已标记
+     *   `initialized: true` 返回空，则按官方目录约定 `<hostHome>/Documents/deepseek-harness/default-workspace`
+     *   调用 `workspace/create` 幂等注册默认工作区，避免全新本机 DSH 只落入「未分组」。
+     */
+    suspend fun ensureDefaultWorkspace(): WorkspaceFolder? = withContext(Dispatchers.IO) {
+        if (!::rpc.isInitialized) return@withContext null
+        // 给 workspace/follow 基线帧一点同步时间，避免已有工作区却重复初始化
+        if (hostWorkspaceState.workspaces.isEmpty()) {
+            repeat(8) {
+                if (hostWorkspaceState.workspaces.isNotEmpty()) return@repeat
+                kotlinx.coroutines.delay(150)
+            }
+        }
+        val existing = hostWorkspaceState.workspaces
+        if (existing.isNotEmpty()) {
+            return@withContext existing.firstOrNull { it.title == "default-workspace" } ?: existing.first()
+        }
+
+        // 1) 优先走 DSH 官方首次启动初始化 RPC
+        val initialized = runCatching {
+            val v = rpc.call("workspace/initializeDefault", JsonObject(emptyMap()))
+            (v["workspace"] as? JsonObject)?.let(::parseWorkspaceFolder)
+        }.getOrNull()
+        if (initialized != null) {
+            upsertHostWorkspace(initialized)
+            return@withContext initialized
+        }
+
+        // 2) 兜底：若 workspace/initializeDefault 返回空（如 workspace.json 已被置为 initialized:true 但列表为空），
+        //    按官方路径约定在宿主 home 下注册 default-workspace。
+        val home = hostHome.trimEnd('/')
+        if (home.isBlank()) return@withContext null
+        val defaultPath = "$home/Documents/deepseek-harness/default-workspace"
+        return@withContext createWorkspace(defaultPath).getOrNull()
+    }
+
+    private fun upsertHostWorkspace(folder: WorkspaceFolder) {
+        val cur = hostWorkspaceState.workspaces.toMutableList()
+        val idx = cur.indexOfFirst { it.workspaceId == folder.workspaceId }
+        if (idx >= 0) cur[idx] = folder else cur.add(0, folder)
+        hostWorkspaceState = hostWorkspaceState.copy(workspaces = cur)
+        publishWorkspaceState()
+        catalogDirtyTrigger()
     }
 
     /** 基于宿主机目录新建工作区（`workspace/create`）。 */

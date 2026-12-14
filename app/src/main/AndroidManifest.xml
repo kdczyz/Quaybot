@@ -19,6 +19,7 @@
 
     <application
         android:allowBackup="false"
+        android:extractNativeLibs="true"
         android:icon="@mipmap/ic_launcher"
         android:roundIcon="@mipmap/ic_launcher_round"
         android:label="@string/app_name"
@@ -52,6 +53,12 @@
         <service
             android:name=".notify.DshKeepAliveService"
             android:exported="false"
+            android:foregroundServiceType="remoteMessaging" />
+        <!-- 本机自托管 DSH 守护前台服务：默认 stopWithTask=false，关闭省电模式时划掉 App 不停服 -->
+        <service
+            android:name=".localdsh.LocalDshService"
+            android:exported="false"
+            android:stopWithTask="false"
             android:foregroundServiceType="remoteMessaging" />
         <!-- 流体云动作回调：仅本应用 PendingIntent 触发，不对外导出 -->
         <receiver

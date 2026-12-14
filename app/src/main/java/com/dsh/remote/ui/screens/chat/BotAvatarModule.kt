@@ -121,12 +121,20 @@ internal fun BotAvatarModule(
     overridePrefs: BotAvatarPrefs? = null,
     remoteBotId: String? = null,
     remoteBotName: String? = null,
+    /** 群聊房间 ID（非空时作用域按房间隔离，避免发言者切换时重置顶部堆叠形象状态）。 */
+    roomId: String? = null,
+    /** 群聊成员形象列表（非空时顶部展示最多 4 个 BOT 形象的堆叠组合）。 */
+    groupAvatars: List<RoomMemberAvatar> = emptyList(),
     remoteSyncing: Boolean = false,
     remoteCatalog: BotModeModels.BotAvatarCatalogInfo? = null,
     onSaveRemotePrefs: ((BotAvatarPrefs) -> Unit)? = null,
     onRandomizeRemote: (() -> Unit)? = null,
 ) {
-    val avatarScopeKey = if (isBotMode) "bot:${remoteBotId ?: "empty"}" else "standard"
+    val avatarScopeKey = when {
+        !isBotMode -> "standard"
+        !roomId.isNullOrBlank() -> "room:$roomId"
+        else -> "bot:${remoteBotId ?: "empty"}"
+    }
     // 悬浮形象档位：无档隐藏形象本体，小/中/大分别 1x / 1.5x / 2x。
     // 未显式传入时读上层 CompositionLocal 共享状态，保证全 App 档位一致。
     val resolvedSizeState = sizeState ?: LocalBotAvatarSizeState.current
@@ -292,12 +300,22 @@ internal fun BotAvatarModule(
                 contentAlignment = Alignment.Center,
             ) {
                 key(avatarScopeKey) {
-                    BotAvatarView(
-                        prefs = prefs,
-                        stateKey = displayState.key,
-                        lockedMood = null,
-                        modifier = Modifier.fillMaxSize(),
-                    )
+                    if (isBotMode && groupAvatars.isNotEmpty()) {
+                        BotGroupStackedAvatar(
+                            members = groupAvatars,
+                            stateKey = displayState.key,
+                            animated = true,
+                            outlineColor = BgBlack,
+                            modifier = Modifier.fillMaxSize(),
+                        )
+                    } else {
+                        BotAvatarView(
+                            prefs = prefs,
+                            stateKey = displayState.key,
+                            lockedMood = null,
+                            modifier = Modifier.fillMaxSize(),
+                        )
+                    }
                 }
             }
         }
