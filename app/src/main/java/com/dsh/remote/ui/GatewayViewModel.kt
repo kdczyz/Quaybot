@@ -494,11 +494,119 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
         val publisher = IslandPublisher(app, viewModelScope, source)
         islandPublisher = publisher
 
+        // 绑定悬浮窗控机会话归属解析器：精准定位哪一个会话正在调用 mcp__android__* 工具
+        com.dsh.remote.device.DeviceControlOverlay.sessionOwnerResolver = {
+            val curLive = activeLive
+            if (curLive == null) {
+                null
+            } else {
+                val curSid = curLive.sessionId
+                val sessions = curLive.sessionsFlow.value
+                val titleOf: (String) -> String = { sid ->
+                    sessions.firstOrNull { it.sessionId == sid }?.title.orEmpty()
+                }
+                val hasActiveAndroidTool = curLive.itemsFlow.value.any { item ->
+                    item.kind == com.dsh.remote.gateway.ChatTranscript.Kind.Tool &&
+                        item.tool?.name?.startsWith("mcp__android__") == true &&
+                        (item.toolStatus == com.dsh.remote.gateway.ChatTranscript.ToolStatus.RUNNING ||
+                            item.toolStatus == com.dsh.remote.gateway.ChatTranscript.ToolStatus.STREAMING)
+                }
+                val existingOwner = com.dsh.remote.device.DeviceControlOverlay.controllingSessionId()
+                val existingStillRunning = !existingOwner.isNullOrBlank() &&
+                    sessions.any { it.sessionId == existingOwner && it.running }
+                val runningSessions = sessions.filter { it.running }
+                val resolvedSid = when {
+                    hasActiveAndroidTool && curSid.isNotBlank() -> curSid
+                    existingStillRunning -> existingOwner!!
+                    runningSessions.size == 1 -> runningSessions.first().sessionId
+                    curLive.runningFlow.value && curSid.isNotBlank() -> curSid
+                    !existingOwner.isNullOrBlank() -> existingOwner
+                    else -> curSid.takeIf { it.isNotBlank() }
+                }
+                resolvedSid?.let { sid ->
+                    com.dsh.remote.device.DeviceControlOverlay.SessionRef(sid, titleOf(sid))
+                }
+            }
+        }
+
+        // 绑定悬浮急停按钮回调：仅精准终止持有手机操控权的会话（绝不误杀其他并发 Agent 会话）
+        com.dsh.remote.device.DeviceControlOverlay.onEmergencyStopListener = { controllingSid ->
+            if (!controllingSid.isNullOrBlank()) {
+                viewModelScope.launch(Dispatchers.IO) {
+                    runCatching { activeLive?.cancelSessionById(controllingSid) }
+                }
+            }
+        }
+
+        // 绑定悬浮恢复按钮回调：解除急停后自动向原控机会话发送「请继续完成未完成的操作」
+        com.dsh.remote.device.DeviceControlOverlay.onResumeControlListener = { controllingSid, continueText ->
+            if (controllingSid.isNotBlank() && continueText.isNotBlank()) {
+                viewModelScope.launch(Dispatchers.IO) {
+                    runCatching { activeLive?.sendPromptToSession(controllingSid, continueText) }
+                }
+            }
+        }
+
         // 运行 / 审批 / 卡片 / token / 当前会话 id 变化 → 决定穿透或合并刷新
         islandCollectJob = viewModelScope.launch(Dispatchers.IO) {
             launch {
+                // 仅同步「持有手机操控权的会话」最新 Agent 回复到悬浮窗，多 Agent 并发绝不串台
+                var lastPushMs = 0L
+                live.itemsFlow.collect { items ->
+                    val sid = live.sessionId
+                    if (sid.isBlank()) return@collect
+                    val sessionTitle = live.sessionsFlow.value.firstOrNull { it.sessionId == sid }?.title.orEmpty()
+
+                    // 一旦观测到本会话正在调用 mcp__android__* 工具，立即锁定本会话为手机操控权归属
+                    val activeAndroidTool = items.lastOrNull {
+                        it.kind == com.dsh.remote.gateway.ChatTranscript.Kind.Tool &&
+                            it.tool?.name?.startsWith("mcp__android__") == true &&
+                            (it.toolStatus == com.dsh.remote.gateway.ChatTranscript.ToolStatus.RUNNING ||
+                                it.toolStatus == com.dsh.remote.gateway.ChatTranscript.ToolStatus.STREAMING)
+                    }
+                    if (activeAndroidTool != null) {
+                        com.dsh.remote.device.DeviceControlOverlay.bindControllingSession(sid, sessionTitle)
+                    }
+
+                    // 严格会话隔离：非控机会话的回复与工具状态绝不写入悬浮窗
+                    if (com.dsh.remote.device.DeviceControlOverlay.controllingSessionId() != sid) {
+                        return@collect
+                    }
+
+                    val now = System.currentTimeMillis()
+                    val latestAssistant = items.lastOrNull {
+                        it.kind == com.dsh.remote.gateway.ChatTranscript.Kind.Assistant &&
+                            (it.text.isNotBlank() || it.reasoning.isNotBlank())
+                    }
+                    val isStreaming = latestAssistant?.streaming == true
+                    if (isStreaming && now - lastPushMs < 120L) return@collect
+                    lastPushMs = now
+                    val replyText = latestAssistant?.text?.takeIf { it.isNotBlank() }
+                        ?: latestAssistant?.reasoning?.takeIf { it.isNotBlank() }?.let { "思考中：$it" }
+                        ?: ""
+                    val runningTool = activeAndroidTool?.tool?.name?.removePrefix("mcp__android__")
+                    com.dsh.remote.device.DeviceControlOverlay.updateAgentProgress(
+                        sourceSessionId = sid,
+                        replyText = replyText,
+                        streaming = isStreaming,
+                        running = live.runningFlow.value,
+                        activeToolLabel = runningTool,
+                        sessionTitle = sessionTitle,
+                    )
+                }
+            }
+            launch {
                 var first = true
-                live.runningFlow.collect {
+                live.runningFlow.collect { running ->
+                    val sid = live.sessionId
+                    if (sid.isNotBlank() && com.dsh.remote.device.DeviceControlOverlay.controllingSessionId() == sid) {
+                        com.dsh.remote.device.DeviceControlOverlay.updateAgentProgress(
+                            sourceSessionId = sid,
+                            replyText = com.dsh.remote.device.DeviceControlOverlay.latestAgentReply(),
+                            streaming = running,
+                            running = running,
+                        )
+                    }
                     if (first) { first = false; return@collect }
                     publisher.flushNow()
                 }
@@ -523,9 +631,20 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
                 }
             }
             launch {
-                // sessionsFlow 变化：多任务计数 / today
+                // sessionsFlow 变化：多任务计数 / today + 同步后台控机会话运行态（切去聊别的会话也能准确收起）
                 var first = true
-                live.sessionsFlow.collect {
+                live.sessionsFlow.collect { sessions ->
+                    val ownerSid = com.dsh.remote.device.DeviceControlOverlay.controllingSessionId()
+                    if (!ownerSid.isNullOrBlank() && ownerSid != live.sessionId) {
+                        val ownerSummary = sessions.firstOrNull { it.sessionId == ownerSid }
+                        if (ownerSummary != null) {
+                            com.dsh.remote.device.DeviceControlOverlay.updateControllingSessionRunning(
+                                sourceSessionId = ownerSid,
+                                running = ownerSummary.running,
+                                sessionTitle = ownerSummary.title,
+                            )
+                        }
+                    }
                     if (first) { first = false; return@collect }
                     publisher.scheduleMerge()
                 }
@@ -2122,6 +2241,7 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
     fun onAppResumed() {
         val app = getApplication<Application>()
         DshNotificationManager.isAppInForeground = true
+        com.dsh.remote.device.DeviceControlOverlay.setAppInForeground(app, true)
         islandPublisher?.setForeground(true, activeLive?.sessionId.orEmpty())
         refreshNotificationPermission()
         DshKeepAliveService.stop(app)
@@ -2149,6 +2269,7 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
     fun onAppBackgrounded() {
         val app = getApplication<Application>()
         DshNotificationManager.isAppInForeground = false
+        com.dsh.remote.device.DeviceControlOverlay.setAppInForeground(app, false)
         islandPublisher?.setForeground(false, activeLive?.sessionId.orEmpty())
         islandPublisher?.setDevice(
             _lastEntry?.name.orEmpty(),

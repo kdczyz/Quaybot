@@ -137,18 +137,25 @@ object LocalDshProot {
 
         // 3) 兼容不可读的 /proc 文件
         prepareProcCompatFiles(paths.procCompatDir)
+
+        // 4) 写入 Android MCP Server overlay patch（通过 --patch 注入，不污染用户自己的 cordis.patch.yml）
+        runCatching {
+            paths.androidMcpPatchHostFile.parentFile?.mkdirs()
+            paths.androidMcpPatchHostFile.writeText(com.dsh.remote.device.AndroidMcpHandler.buildDshMcpPatchYaml())
+        }
     }
 
-    /** 构造执行容器内命令的 [ProcessBuilder]（自动应用 seccomp 探针加速）。 */
+    /** 构造执行容器内命令的 [ProcessBuilder]（自动应用 seccomp 探针加速，可选挂载 /sdcard）。 */
     fun buildProcess(
         paths: LocalDshPaths,
         commandInGuest: List<String>,
         workingDirInGuest: String = "/root/workspace",
         extraGuestEnv: Map<String, String> = emptyMap(),
         forceDisableSeccomp: Boolean = false,
+        mountSdcard: Boolean = false,
     ): ProcessBuilder {
         val disableSeccomp = forceDisableSeccomp || !isSeccompSupported(paths)
-        return buildProcessInternal(paths, commandInGuest, workingDirInGuest, extraGuestEnv, disableSeccomp)
+        return buildProcessInternal(paths, commandInGuest, workingDirInGuest, extraGuestEnv, disableSeccomp, mountSdcard)
     }
 
     private fun buildProcessInternal(
@@ -157,6 +164,7 @@ object LocalDshProot {
         workingDirInGuest: String,
         extraGuestEnv: Map<String, String>,
         disableSeccomp: Boolean,
+        mountSdcard: Boolean = false,
     ): ProcessBuilder {
         require(paths.hasNativeProotAssets()) {
             "缺少 PRoot 原生运行库（${paths.nativeLibDir.absolutePath}）"
@@ -173,6 +181,15 @@ object LocalDshProot {
         args += listOf("-b", "/proc")
         args += listOf("-b", "/sys")
         args += listOf("-b", "${paths.prootTmpDir.absolutePath}:/dev/shm")
+
+        // 当用户已授予「所有文件访问权限」时，将手机共享存储直接挂载到容器 /sdcard
+        if (mountSdcard) {
+            val sdcardHost = File("/storage/emulated/0")
+            if (sdcardHost.isDirectory && sdcardHost.canRead()) {
+                File(paths.rootfsDir, "sdcard").mkdirs()
+                args += listOf("-b", "${sdcardHost.absolutePath}:/sdcard")
+            }
+        }
 
         // 对 Android SELinux 阻止读取的 /proc 节点挂载合成兼容文件
         for (item in PROC_COMPAT_BINDINGS) {

@@ -119,6 +119,8 @@ class MainActivity : ComponentActivity() {
         // 组合函数体里绝不能写 Compose 状态（DshTheme.palette 是全局 snapshot state），
         // 否则系统深色/浅色切换触发重组时会出现「组合期状态被并发修改」，表现为 App 闪退。
         DshTheme.apply(vm.uiPrefs, isSystemDarkNow())
+        com.dsh.remote.device.DeviceControlOverlay.setAppearancePreference(vm.uiPrefs.appearance)
+        com.dsh.remote.device.DeviceControlOverlay.setAppInForeground(this, true)
 
         setContent {
             // 跟随系统：uiMode 已声明在 AndroidManifest 的 configChanges 中，
@@ -128,7 +130,10 @@ class MainActivity : ComponentActivity() {
             val prefs = vm.uiPrefs
             // 组合提交后再把调色板写回全局状态：BgBlack / TextWhite / SurfaceWhite 等颜色读取点
             // 下一帧统一换色，既有确定顺序，也不会在组合期改状态（组合期写状态正是闪退的根因）。
-            SideEffect { DshTheme.apply(prefs, sysDark) }
+            SideEffect {
+                DshTheme.apply(prefs, sysDark)
+                com.dsh.remote.device.DeviceControlOverlay.setAppearancePreference(prefs.appearance)
+            }
             // MaterialTheme 与自绘颜色都只读这一份全局调色板，换肤因此是一次原子翻转，
             // 不会出现「背景已变深、文字还是浅色」的中间帧。
             val palette = DshTheme.palette

@@ -2,6 +2,10 @@ package com.dsh.remote.localdsh
 
 import android.content.Context
 import android.util.Log
+import com.dsh.remote.device.AndroidMcpHandler
+import com.dsh.remote.device.DeviceControlOverlay
+import com.dsh.remote.device.DevicePermissionManager
+import com.dsh.remote.device.LocalDeviceBridge
 import com.dsh.remote.ssh.RemoteShell
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
@@ -134,20 +138,46 @@ object LocalDshRuntime {
             } else {
                 "/usr/local/lib/node_modules/@deepseek-ai/dsh/lib/bin.js"
             }
+            val bridgeEp = runCatching { LocalDeviceBridge.ensureStarted(appContext) }.getOrNull()
+            val canMountSdcard = DevicePermissionManager.isAllFilesAccessGranted(appContext)
+            val attachAndroidMcp = bridgeEp != null &&
+                paths.hasDshMcpClientPlugin() &&
+                paths.androidMcpPatchHostFile.isFile
+            val bridgeEnv = buildMap {
+                if (bridgeEp != null) {
+                    put("QUAYBOT_DEVICE_BRIDGE_URL", bridgeEp.baseUrl)
+                    put("QUAYBOT_DEVICE_BRIDGE_TOKEN", bridgeEp.token)
+                }
+                if (canMountSdcard) {
+                    put("QUAYBOT_SDCARD_MOUNTED", "1")
+                }
+            }
+            val guestCmd = buildList {
+                add("/usr/local/bin/node")
+                add(dshEntry)
+                add("web")
+                if (attachAndroidMcp) {
+                    add("--patch")
+                    add(AndroidMcpHandler.GUEST_PATCH_PATH)
+                }
+                add("--host")
+                add("127.0.0.1")
+                add("--port")
+                add(desiredPort.toString())
+                add("--no-open")
+            }
             val pb = LocalDshProot.buildProcess(
                 paths = paths,
-                commandInGuest = listOf(
-                    "/usr/local/bin/node",
-                    dshEntry,
-                    "web",
-                    "--host", "127.0.0.1",
-                    "--port", desiredPort.toString(),
-                    "--no-open",
-                ),
+                commandInGuest = guestCmd,
                 workingDirInGuest = "/root/Documents/deepseek-harness/default-workspace",
+                extraGuestEnv = bridgeEnv,
+                mountSdcard = canMountSdcard,
             )
 
-            appendLog("启动命令: node $dshEntry web --host 127.0.0.1 --port $desiredPort --no-open")
+            appendLog(
+                "启动命令: ${guestCmd.drop(1).joinToString(" ")} " +
+                    "(AndroidMCP=${if (attachAndroidMcp) "on" else "off"}, sdcard=${if (canMountSdcard) "on" else "off"})",
+            )
             val proc = pb.start()
             process = proc
 
@@ -259,6 +289,8 @@ object LocalDshRuntime {
             logWriter = null
         }
         _state.value = RuntimeState.Stopped
+        DeviceControlOverlay.hideOverlay()
+        LocalDeviceBridge.stop()
         LocalDshService.stop(appContext)
     }
 

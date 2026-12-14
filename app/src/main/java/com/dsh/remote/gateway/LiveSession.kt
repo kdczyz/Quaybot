@@ -3102,11 +3102,15 @@ class LiveSession(
         }
     }
 
-    /** Fetch the model catalog (session/modelCatalog, no args). */
+    /** 当前已探测生效的模型目录 RPC 端点：DSH 0.3+ 为 `models/catalog`，旧版 0.2.x 回退 `session/modelCatalog`。 */
+    @Volatile
+    private var modelCatalogEndpoint: String = MODEL_CATALOG_V3
+
+    /** Fetch the model catalog (`models/catalog` on DSH 0.3+, fallback `session/modelCatalog` on DSH 0.2.x). */
     suspend fun fetchModelCatalog(): Boolean {
         if (!::rpc.isInitialized) return false
         return runCatching {
-            val v = rpc.call("session/modelCatalog", buildJsonObject {})
+            val v = callModelCatalogWithFallback()
             val groups = v["groups"] as? JsonArray ?: return false
             val options = mutableListOf<ModelOption>()
             for (g in groups) {
@@ -3144,9 +3148,9 @@ class LiveSession(
                 }
             }
             val def = v["default"] as? JsonObject
-            val dProvider = def.str("provider")
-            val dModel = def.str("model")
-            val dEffort = def.str("reasoningEffort")
+            val dProvider = def.str("provider")?.takeIf { it.isNotBlank() }
+            val dModel = def.str("model")?.takeIf { it.isNotBlank() }
+            val dEffort = def.str("reasoningEffort")?.takeIf { it.isNotBlank() }
             if (dProvider != null && dModel != null) {
                 val match = options.firstOrNull { it.provider == dProvider && it.modelId == dModel }
                 val defSel = ModelSelection(
@@ -3176,6 +3180,25 @@ class LiveSession(
             lastModelError = e.message ?: e.javaClass.simpleName
             false
         }
+    }
+
+    private suspend fun callModelCatalogWithFallback(): JsonObject {
+        val candidates = modelCatalogCandidates(modelCatalogEndpoint)
+        var lastError: Throwable? = null
+        for ((idx, endpoint) in candidates.withIndex()) {
+            try {
+                val res = rpc.call(endpoint, buildJsonObject {})
+                modelCatalogEndpoint = endpoint
+                return res
+            } catch (e: Throwable) {
+                lastError = e
+                val hasNext = idx < candidates.lastIndex
+                if (!hasNext || !isHttp404Error(e)) {
+                    throw e
+                }
+            }
+        }
+        throw lastError ?: IllegalStateException("模型目录请求失败")
     }
 
     /** Switch the session model (session/selectModel). Returns true on success. */
@@ -6535,6 +6558,65 @@ class LiveSession(
         }, timeoutMs = 15_000)
     }
 
+    /**
+     * 按精确 [targetSessionId] 终止指定会话（急停专用：绝不误伤当前 UI 打开的其他并发会话）。
+     */
+    suspend fun cancelSessionById(targetSessionId: String): Result<Unit> = withContext(Dispatchers.IO) {
+        val sid = targetSessionId.trim()
+        if (sid.isBlank() || !::rpc.isInitialized) {
+            return@withContext Result.failure(IllegalStateException("目标会话无效或会话尚未就绪"))
+        }
+        if (sid == sessionId) {
+            return@withContext cancelOptimistic()
+        }
+        runCatching {
+            rpc.call("session/cancel", buildJsonObject {
+                put("request", buildJsonObject { put("sessionId", sid) })
+            }, timeoutMs = 15_000)
+            Unit
+        }
+    }
+
+    /**
+     * 向精确 [targetSessionId] 发送文本续做指令（急停恢复专用）：
+     * - 若就是当前打开的会话，复用完整 `prompt()` 链路展示用户气泡并流式跟踪；
+     * - 若在后台运行，直接向该会话发 `session/prompt`，不打扰用户当前正在查看的其他会话。
+     */
+    suspend fun sendPromptToSession(targetSessionId: String, text: String): Result<Unit> = withContext(Dispatchers.IO) {
+        val sid = targetSessionId.trim()
+        val content = text.trim()
+        if (sid.isBlank() || content.isEmpty() || !::rpc.isInitialized) {
+            return@withContext Result.failure(IllegalStateException("目标会话无效或连接尚未就绪"))
+        }
+        if (sid == sessionId) {
+            return@withContext runCatching {
+                prompt(content)
+                Unit
+            }
+        }
+        runCatching {
+            val reqId = "req-${seq.incrementAndGet()}-${UUID.randomUUID()}"
+            rpc.call(
+                "session/prompt",
+                buildJsonObject {
+                    put("request", buildJsonObject {
+                        put("requestId", reqId)
+                        put("sessionId", sid)
+                        put("mode", "queue")
+                        put("content", buildJsonArray {
+                            add(buildJsonObject {
+                                put("type", "text")
+                                put("text", content)
+                            })
+                        })
+                    })
+                },
+                retryOnTransportError = false,
+            )
+            Unit
+        }
+    }
+
     /** 本地先行终止会话：立即切换 UI 为停止状态，第一时间同步服务端；失败时恢复真值并返回错误。 */
     suspend fun cancelOptimistic(): Result<Unit> = withContext(Dispatchers.IO) {
         val sid = sessionId
@@ -7064,6 +7146,24 @@ class LiveSession(
     }
 
     companion object {
+        internal const val MODEL_CATALOG_V3 = "models/catalog"
+        internal const val MODEL_CATALOG_LEGACY = "session/modelCatalog"
+
+        /** 返回模型目录 RPC 候选端点顺序：先尝试当前偏好端点，404 时再尝试另一版本端点。 */
+        internal fun modelCatalogCandidates(preferred: String): List<String> =
+            if (preferred == MODEL_CATALOG_LEGACY) {
+                listOf(MODEL_CATALOG_LEGACY, MODEL_CATALOG_V3)
+            } else {
+                listOf(MODEL_CATALOG_V3, MODEL_CATALOG_LEGACY)
+            }
+
+        /** 判断 RPC 失败是否属于服务端未注册该端点的 HTTP 404 错误。 */
+        internal fun isHttp404Error(error: Throwable): Boolean {
+            val msg = error.message.orEmpty()
+            return msg.contains("HTTP 404", ignoreCase = true) ||
+                (msg.contains("404") && msg.contains("not found", ignoreCase = true))
+        }
+
         /**
          * DSH 内置预设 id。网关 `agentPresets/list` 不区分内置/自定义，
          * 这里只用于选择器上的「自定义」徽标，不参与可用性判断。

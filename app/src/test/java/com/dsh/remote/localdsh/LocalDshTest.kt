@@ -243,6 +243,26 @@ class LocalDshTest {
         assertFalse(LocalDshBundle.isNewerVersion("0.2.2-rc.1", "0.2.2-rc.5"))
     }
 
+    @Test
+    fun `device permissions snapshot counts core and runtime grants accurately`() {
+        val empty = com.dsh.remote.device.DevicePermissionsSnapshot(exactAlarmAllowed = false)
+        assertEquals(0, empty.coreGrantedCount)
+        assertEquals(0, empty.runtimeGrantedCount)
+        assertEquals(16, empty.totalCount)
+
+        val partial = com.dsh.remote.device.DevicePermissionsSnapshot(
+            accessibilityEnabled = true,
+            allFilesAccess = true,
+            ignoreBatteryOptimizations = true,
+            exactAlarmAllowed = true,
+            cameraGranted = true,
+            microphoneGranted = true,
+        )
+        assertEquals(4, partial.coreGrantedCount)
+        assertEquals(2, partial.runtimeGrantedCount)
+        assertEquals(6, partial.totalGrantedCount)
+    }
+
     private fun writeTarEntry(os: OutputStream, name: String, type: Char, payload: ByteArray, mode: Int) {
         val header = ByteArray(512)
         name.toByteArray(Charsets.UTF_8).copyInto(header, 0)

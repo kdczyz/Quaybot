@@ -48,6 +48,16 @@ class LocalDshPaths(
         get() = File(rootfsDir, "usr/local/lib/node_modules/@deepseek-ai/dsh/package.json")
     val dshEntryJsHostFile: File
         get() = File(rootfsDir, "usr/local/lib/node_modules/@deepseek-ai/dsh/lib/bin.js")
+    /** QuayBot 自动生成的 Android MCP overlay patch 文件（对应容器内 `/root/.dsh/quaybot-android-mcp.patch.yml`）。 */
+    val androidMcpPatchHostFile: File
+        get() = File(dshHomeDir, "quaybot-android-mcp.patch.yml")
+
+    /** 检查当前已安装的 DSH 是否包含 `@deepseek-ai/dsh-mcp-client` 插件（支持自动注入 Android MCP）。 */
+    fun hasDshMcpClientPlugin(): Boolean {
+        val nested = File(rootfsDir, "usr/local/lib/node_modules/@deepseek-ai/dsh/node_modules/@deepseek-ai/dsh-mcp-client")
+        val hoisted = File(rootfsDir, "usr/local/lib/node_modules/@deepseek-ai/dsh-mcp-client")
+        return nested.isDirectory || hoisted.isDirectory
+    }
 
     /** nativeLibraryDir 中的 PRoot 原生二进制文件。 */
     val prootBin: File get() = File(nativeLibDir, "libproot.so")

@@ -65,6 +65,7 @@ import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Remove
 import androidx.compose.material.icons.filled.RestartAlt
 import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.Security
 import androidx.compose.material.icons.filled.Shield
 import androidx.compose.material.icons.filled.Speed
 import androidx.compose.material.icons.filled.Storage
@@ -197,6 +198,7 @@ private enum class SettingsPage(val title: String) {
     USER_PLUGINS("插件"),
     PRESETS("Agent 预设"),
     NOTIFICATIONS("手机通知"),
+    DEVICE_PERMISSIONS("权限设置"),
     SYSTEM("系统与存储"),
 }
 
@@ -359,6 +361,9 @@ internal fun SettingsScreen(
     val iconPurpleTint = if (isLight) Color(0xFF6D28D9) else Color(0xFFB79CFF)
     val iconSlateBg = if (isLight) Color(0xFFE9EBEE) else Color(0xFF2A2E39)
     val iconSlateTint = if (isLight) Color(0xFF4B5563) else Color(0xFFB0B7C6)
+    val iconGreenBg = if (isLight) Color(0xFFD1FAE5) else Color(0xFF133329)
+    val iconGreenTint = if (isLight) Color(0xFF059669) else Color(0xFF34D399)
+    val (devicePermSnapshot, refreshDevicePerms) = rememberDevicePermissionsSnapshot()
 
     // ---- 公共弹窗 ----
     if (confirmDisconnect) {
@@ -947,10 +952,17 @@ internal fun SettingsScreen(
                             SearchSettingEntry("手机通知", "任务完成、中断、报错、审批与提问提醒", Icons.Filled.Notifications, iconAmberBg, iconAmberTint, "通知 推送 提醒 审批 提问 报错 中断 完成 后台 保活") {
                                 currentPage = SettingsPage.NOTIFICATIONS
                             },
-                            SearchSettingEntry("省电模式（本机 DSH）", if (localDshPowerSave) "已开启 · 退出或划掉 App 自动停止本机 DSH" else "默认关闭 · 退出或划掉 App 保持后台运行", Icons.Filled.BatterySaver, Color(0xFF10B981).copy(alpha = 0.14f), Color(0xFF10B981), "省电 电池 本机 dsh 后台 退出 划掉 停止 保活") {
-                                currentPage = SettingsPage.SYSTEM
+                            SearchSettingEntry(
+                                "权限设置（省电模式 / 手机全部授权）",
+                                "省电模式、无障碍控制、所有文件、悬浮窗、通知读取与常用硬件权限",
+                                Icons.Filled.Security,
+                                iconGreenBg,
+                                iconGreenTint,
+                                "权限 省电 电池 无障碍 控制 手机 所有文件 sdcard 悬浮窗 通知读取 应用使用 闹钟 相机 麦克风 定位 通讯录 日历 短信 蓝牙 shizuku 无线调试 本机 dsh 后台 退出 划掉",
+                            ) {
+                                currentPage = SettingsPage.DEVICE_PERMISSIONS
                             },
-                            SearchSettingEntry("系统与存储", "启动页面、语言、省电模式、对话日志与本地缓存", Icons.Filled.Language, iconSlateBg, iconSlateTint, "系统 启动 新建 上次退出 页面 语言 中文 英文 日志 缓存 密钥 ssh 省电 本机 dsh 后台 退出 划掉") {
+                            SearchSettingEntry("系统与存储", "启动页面、语言、对话日志与本地缓存", Icons.Filled.Language, iconSlateBg, iconSlateTint, "系统 启动 新建 上次退出 页面 语言 中文 英文 日志 缓存 密钥 ssh") {
                                 currentPage = SettingsPage.SYSTEM
                             },
                         ).filter {
@@ -1158,52 +1170,20 @@ internal fun SettingsScreen(
                                     onClick = { currentPage = SettingsPage.NOTIFICATIONS },
                                 )
                                 SettingsRowDivider()
-                                Row(
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .clickable { onToggleLocalDshPowerSave(!localDshPowerSave) }
-                                        .padding(horizontal = 16.dp, vertical = 12.dp),
-                                ) {
-                                    Box(
-                                        contentAlignment = Alignment.Center,
-                                        modifier = Modifier
-                                            .size(30.dp)
-                                            .clip(RoundedCornerShape(8.dp))
-                                            .background(Color(0xFF10B981).copy(alpha = 0.14f)),
-                                    ) {
-                                        Icon(
-                                            Icons.Filled.BatterySaver,
-                                            contentDescription = null,
-                                            tint = Color(0xFF10B981),
-                                            modifier = Modifier.size(17.dp),
-                                        )
-                                    }
-                                    Spacer(Modifier.width(12.dp))
-                                    Column(Modifier.weight(1f)) {
-                                        Text("省电模式", fontSize = 15.sp, fontWeight = FontWeight.Medium, color = TextWhite)
-                                        Spacer(Modifier.height(2.dp))
-                                        Text(
-                                            text = if (localDshPowerSave) {
-                                                "已开启 · 切后台保活，退出或划掉 App 自动停止本机 DSH"
-                                            } else {
-                                                "默认关闭 · 退出或划掉 App 后本机 DSH 后台继续运行"
-                                            },
-                                            fontSize = 11.5.sp,
-                                            lineHeight = 15.sp,
-                                            color = TextGray,
-                                        )
-                                    }
-                                    Spacer(Modifier.width(8.dp))
-                                    Switch(
-                                        checked = localDshPowerSave,
-                                        onCheckedChange = onToggleLocalDshPowerSave,
-                                        colors = SwitchDefaults.colors(
-                                            checkedThumbColor = Color.White,
-                                            checkedTrackColor = LinkBlue,
-                                        ),
-                                    )
-                                }
+                                SettingsNavRow(
+                                    icon = Icons.Filled.Security,
+                                    iconBg = iconGreenBg,
+                                    iconTint = iconGreenTint,
+                                    title = "权限设置",
+                                    trailingText = buildString {
+                                        if (localDshPowerSave) append("省电开 · ")
+                                        append("已授 ${devicePermSnapshot.totalGrantedCount}/${devicePermSnapshot.totalCount}")
+                                    },
+                                    onClick = {
+                                        refreshDevicePerms()
+                                        currentPage = SettingsPage.DEVICE_PERMISSIONS
+                                    },
+                                )
                                 SettingsRowDivider()
                                 SettingsNavRow(
                                     icon = Icons.Filled.Language,
@@ -2482,6 +2462,16 @@ internal fun SettingsScreen(
                             }
                         }
                     }
+                }
+
+                // ==================== 二级页：权限设置（省电模式 + 手机非 Root 全部权限） ====================
+                SettingsPage.DEVICE_PERMISSIONS -> {
+                    devicePermissionsSettingsItems(
+                        snapshot = devicePermSnapshot,
+                        onRefresh = refreshDevicePerms,
+                        localDshPowerSave = localDshPowerSave,
+                        onToggleLocalDshPowerSave = onToggleLocalDshPowerSave,
+                    )
                 }
 
                 // ==================== 二级页：系统与存储 ====================
