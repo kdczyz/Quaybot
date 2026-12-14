@@ -38,6 +38,7 @@ class LocalDshPaths(
     val rootfsReadyMarker: File get() = File(stateDir, ".rootfs-ready")
     val nodeReadyMarker: File get() = File(stateDir, ".node-ready")
     val dshReadyMarker: File get() = File(stateDir, ".dsh-ready")
+    val seccompProbeMarker: File get() = File(stateDir, ".seccomp-probe")
 
     /** 容器内 Node.js 可执行文件在宿主文件系统中的真实位置。 */
     val nodeBinaryHostFile: File get() = File(rootfsDir, "usr/local/bin/node")

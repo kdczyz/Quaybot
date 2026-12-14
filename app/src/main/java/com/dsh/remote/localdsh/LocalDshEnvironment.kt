@@ -5,6 +5,9 @@ import android.os.StatFs
 import com.dsh.remote.net.GatewayHttpClient
 import com.dsh.remote.net.MemoryCookieJar
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
@@ -24,6 +27,10 @@ data class LocalDshMeta(
     val nodeVersion: String = "",
     val dshVersion: String = "",
     val preferredPort: Int = DEFAULT_LOCAL_DSH_PORT,
+    /** 分层基础包版本（Ubuntu + Node.js 组合标识，用于判断是否需要增量更新基础层）。 */
+    val baseVersion: String = "",
+    /** 安装来源："bundle"（预构建整包极速装）或 "npm"（官方 npm 源回退装）。 */
+    val installSource: String = "npm",
 ) {
     companion object {
         const val DEFAULT_LOCAL_DSH_PORT = 3080
@@ -154,22 +161,27 @@ object LocalDshEnvironment {
 
         val managedInstalled = isManagedInstalled(paths)
 
-        // 2) 若本机 127.0.0.1 已有外部 DSH 网关在运行，优先发现它（但当本 App 已装好托管环境时，直接走托管更免密顺畅）
+        // 2) 若本机 127.0.0.1 已有外部 DSH 网关在运行，并发快速扫描发现（耗时压缩至单次超时以内）
         if (!managedInstalled) {
             val portsToScan = buildList {
                 if (preferredPort in 1024..65535) add(preferredPort)
                 EXTERNAL_PROBE_PORTS.forEach { if (it !in this) add(it) }
             }
-            for (port in portsToScan) {
-                val probed = probeExternalDsh(port)
-                if (probed != null) {
-                    return@withContext LocalDshDetectionResult.ExternalRunning(
-                        port = port,
-                        url = "http://127.0.0.1:$port",
-                        needsToken = probed == GatewayHttpClient.HttpLegResult.NEEDS_TOKEN,
-                        managedAlsoInstalled = false,
-                    )
-                }
+            val found = coroutineScope {
+                portsToScan.map { port ->
+                    async(Dispatchers.IO) {
+                        probeExternalDsh(port)?.let { port to it }
+                    }
+                }.awaitAll().firstOrNull { it != null }
+            }
+            if (found != null) {
+                val (port, probed) = found
+                return@withContext LocalDshDetectionResult.ExternalRunning(
+                    port = port,
+                    url = "http://127.0.0.1:$port",
+                    needsToken = probed == GatewayHttpClient.HttpLegResult.NEEDS_TOKEN,
+                    managedAlsoInstalled = false,
+                )
             }
         }
 

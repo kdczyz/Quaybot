@@ -3224,14 +3224,18 @@ private fun EmbeddedSidebarSettings(
         onRestartGateway = { vm.restartGateway() },
         onCheckDshUpdate = { vm.checkDshUpdate() },
         onOpenDshRelease = { version: String ->
-            runCatching {
-                // 版本号只用于日志占位；GitHub release 的 tag 命名不保证与 npm 版本一致，
-                // 因此统一打开 releases 列表页，避免拼出不存在的 tag 导致 404。
-                val url = "https://github.com/deepseek-ai/deepseek-harness/releases"
-                val intent = android.content.Intent(android.content.Intent.ACTION_VIEW, android.net.Uri.parse(url)).apply {
-                    addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
+            if (vm.isActiveLocalManagedDsh) {
+                vm.performLocalDshUpdate()
+            } else {
+                runCatching {
+                    // 版本号只用于日志占位；GitHub release 的 tag 命名不保证与 npm 版本一致，
+                    // 因此统一打开 releases 列表页，避免拼出不存在的 tag 导致 404。
+                    val url = "https://github.com/deepseek-ai/deepseek-harness/releases"
+                    val intent = android.content.Intent(android.content.Intent.ACTION_VIEW, android.net.Uri.parse(url)).apply {
+                        addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
+                    }
+                    settingsContext.startActivity(intent)
                 }
-                settingsContext.startActivity(intent)
             }
         },
         onToggleUserPlugin = { id, enabled -> vm.toggleUserPlugin(id, enabled) },

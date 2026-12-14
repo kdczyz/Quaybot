@@ -8,6 +8,7 @@ import android.content.Context
 object LocalDshPrefs {
     const val PREF_FILE = "dsh-remote"
     const val KEY_POWER_SAVE = "local_dsh_power_save"
+    const val KEY_BUNDLE_MIRROR = "local_dsh_bundle_mirror_base"
 
     /**
      * 省电模式（默认关闭 = false）：
@@ -22,6 +23,18 @@ object LocalDshPrefs {
         context.getSharedPreferences(PREF_FILE, Context.MODE_PRIVATE)
             .edit()
             .putBoolean(KEY_POWER_SAVE, enabled)
+            .apply()
+    }
+
+    /** 用户可选配置的预构建整包加速源基址（留空时自动走大陆多镜像源 + GitHub Releases 直链）。 */
+    fun getBundleMirrorBase(context: Context): String =
+        context.getSharedPreferences(PREF_FILE, Context.MODE_PRIVATE)
+            .getString(KEY_BUNDLE_MIRROR, "").orEmpty().trim()
+
+    fun setBundleMirrorBase(context: Context, url: String) {
+        context.getSharedPreferences(PREF_FILE, Context.MODE_PRIVATE)
+            .edit()
+            .putString(KEY_BUNDLE_MIRROR, url.trim())
             .apply()
     }
 

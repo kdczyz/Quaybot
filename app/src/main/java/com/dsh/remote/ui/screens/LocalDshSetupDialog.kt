@@ -721,15 +721,22 @@ fun EditLocalDshDialog(
     var externalToken by remember { mutableStateOf(entry.launchToken) }
     var showLogs by remember { mutableStateOf(false) }
     var confirmUninstall by remember { mutableStateOf(false) }
+    var showMirrorConfig by remember { mutableStateOf(false) }
+    var mirrorInput by remember { mutableStateOf(vm.localDshBundleMirror) }
     var diskUsageMb by remember { mutableStateOf<String?>(null) }
     var installedVersion by remember { mutableStateOf("") }
+    var installSource by remember { mutableStateOf("") }
+    var checkingUpdate by remember { mutableStateOf(false) }
+    var updateCheckError by remember { mutableStateOf("") }
+    val editScope = rememberCoroutineScope()
 
     val isExternal = entry.localDshMode == "external"
 
-    LaunchedEffect(Unit) {
+    LaunchedEffect(vm.localDshUpdating) {
         withContext(Dispatchers.IO) {
             val paths = LocalDshPaths.from(context)
             installedVersion = LocalDshEnvironment.readInstalledDshVersion(paths)
+            installSource = LocalDshMeta.read(paths.metaFile)?.installSource.orEmpty()
             val bytes = paths.estimateDiskUsageBytes()
             diskUsageMb = if (bytes > 0) LocalDshInstaller.formatMb(bytes) else "0 MB"
         }
@@ -773,7 +780,9 @@ fun EditLocalDshDialog(
                         text = buildString {
                             append("版本：")
                             append(installedVersion.ifBlank { "未安装" })
-                            diskUsageMb?.let { append(" · 占用空间：$it") }
+                            if (installSource == "bundle") append("（预构建整包）")
+                            else if (installSource == "npm") append("（官方源）")
+                            diskUsageMb?.let { append(" · 占用：$it") }
                         },
                         fontSize = 11.5.sp,
                         color = TextGray,
@@ -842,6 +851,137 @@ fun EditLocalDshDialog(
                         checked = vm.localDshPowerSave,
                         onCheckedChange = { vm.updateLocalDshPowerSave(it) },
                     )
+                }
+            }
+            Spacer(Modifier.height(10.dp))
+            // 无损增量更新卡片（不触碰会话/配置/工作区，失败自动回滚）
+            val checkInfo = vm.localDshUpdateCheck
+            Surface(
+                shape = RoundedCornerShape(12.dp),
+                color = ChipBg,
+                border = BorderStroke(1.dp, if (checkInfo?.hasUpdate == true) LinkBlue.copy(alpha = 0.5f) else BorderLight),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+                        Column(Modifier.weight(1f)) {
+                            Text("本机 DSH 无损增量更新", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = TextWhite)
+                            Spacer(Modifier.height(2.dp))
+                            Text(
+                                text = when {
+                                    vm.localDshUpdating -> vm.localDshUpdateProgressText.ifBlank { "正在更新…" }
+                                    checkingUpdate -> "正在检查上游最新版…"
+                                    updateCheckError.isNotBlank() -> updateCheckError
+                                    checkInfo?.hasUpdate == true -> buildString {
+                                        append("发现新版 v${checkInfo.latestVersion}")
+                                        if (checkInfo.downloadSizeBytes > 0) {
+                                            append("（增量 ${LocalDshInstaller.formatMb(checkInfo.downloadSizeBytes)}）")
+                                        }
+                                        append(" · 保留全部数据，失败自动回滚")
+                                    }
+                                    checkInfo != null -> "已是最新版本（v${checkInfo.currentVersion.ifBlank { installedVersion }}）"
+                                    else -> "仅更新引擎层，保留全部会话、模型配置与工作区，失败自动回滚"
+                                },
+                                fontSize = 11.sp,
+                                lineHeight = 15.sp,
+                                color = if (updateCheckError.isNotBlank()) Color(0xFFDC2626) else TextGray,
+                            )
+                        }
+                    }
+                    if (vm.localDshUpdating) {
+                        val frac = vm.localDshUpdateFraction
+                        if (frac != null) {
+                            LinearProgressIndicator(
+                                progress = { frac },
+                                color = LinkBlue,
+                                trackColor = BorderLight,
+                                modifier = Modifier.fillMaxWidth().height(5.dp).clip(RoundedCornerShape(999.dp)),
+                            )
+                        } else {
+                            LinearProgressIndicator(
+                                color = LinkBlue,
+                                trackColor = BorderLight,
+                                modifier = Modifier.fillMaxWidth().height(5.dp).clip(RoundedCornerShape(999.dp)),
+                            )
+                        }
+                    } else {
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                            OutlinedButton(
+                                enabled = !checkingUpdate,
+                                onClick = {
+                                    checkingUpdate = true
+                                    updateCheckError = ""
+                                    vm.checkLocalDshUpdate { res ->
+                                        checkingUpdate = false
+                                        res.onFailure { err ->
+                                            updateCheckError = err.message ?: "检查更新失败"
+                                        }
+                                    }
+                                },
+                                shape = RoundedCornerShape(10.dp),
+                                border = BorderStroke(1.dp, BorderLight),
+                                modifier = Modifier.weight(1f).height(38.dp),
+                            ) {
+                                Text(if (checkingUpdate) "检查中…" else "检查更新", color = TextWhite, fontSize = 12.sp)
+                            }
+                            if (checkInfo?.hasUpdate == true) {
+                                Button(
+                                    onClick = { vm.performLocalDshUpdate() },
+                                    colors = ButtonDefaults.buttonColors(containerColor = LinkBlue),
+                                    shape = RoundedCornerShape(10.dp),
+                                    modifier = Modifier.weight(1.2f).height(38.dp),
+                                ) {
+                                    Text("立即更新到 v${checkInfo.latestVersion}", color = Color.White, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            Spacer(Modifier.height(8.dp))
+            // 可选自定义整包加速镜像源
+            Surface(
+                shape = RoundedCornerShape(12.dp),
+                color = ChipBg.copy(alpha = 0.65f),
+                border = BorderStroke(1.dp, BorderLight.copy(alpha = 0.7f)),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Column(Modifier.padding(horizontal = 12.dp, vertical = 9.dp)) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.fillMaxWidth().clickable { showMirrorConfig = !showMirrorConfig },
+                    ) {
+                        Text("高级：预构建整包加速源（默认大陆镜像）", fontSize = 12.sp, color = TextGray, modifier = Modifier.weight(1f))
+                        Icon(
+                            if (showMirrorConfig) Icons.Filled.KeyboardArrowUp else Icons.Filled.KeyboardArrowDown,
+                            contentDescription = null,
+                            tint = TextGray,
+                            modifier = Modifier.size(18.dp),
+                        )
+                    }
+                    if (showMirrorConfig) {
+                        Spacer(Modifier.height(8.dp))
+                        OutlinedTextField(
+                            value = mirrorInput,
+                            onValueChange = { mirrorInput = it },
+                            label = { Text("自定义加速镜像基址（可选）") },
+                            placeholder = { Text("留空自动走大陆多镜像源，失败回退方案 A") },
+                            singleLine = true,
+                            shape = RoundedCornerShape(12.dp),
+                            colors = inputColors,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                        Spacer(Modifier.height(6.dp))
+                        OutlinedButton(
+                            onClick = {
+                                vm.updateLocalDshBundleMirror(mirrorInput)
+                                android.widget.Toast.makeText(context, "已保存加速源配置", android.widget.Toast.LENGTH_SHORT).show()
+                            },
+                            shape = RoundedCornerShape(10.dp),
+                            border = BorderStroke(1.dp, LinkBlue.copy(alpha = 0.5f)),
+                            modifier = Modifier.fillMaxWidth().height(36.dp),
+                        ) { Text("保存加速源", color = LinkBlue, fontSize = 12.sp) }
+                    }
                 }
             }
             Spacer(Modifier.height(10.dp))

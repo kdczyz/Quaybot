@@ -1616,6 +1616,7 @@ class LiveSession(
     private val workspaceDeleteIntent = LocalFirstOverlay<String, Boolean>()
     @Volatile private var hostWorkspaceState = WorkspaceState()
     @Volatile private var hostSessions: List<SessionSummary> = emptyList()
+    private val workspaceBaselineReceived = CompletableDeferred<Unit>()
 
     private fun publishWorkspaceState() {
         _workspaceState.value = mergeWorkspaceOverlay(
@@ -4986,6 +4987,7 @@ class LiveSession(
                     archivedIds = v.stringArray("archivedSessionIds").toSet(),
                     pinnedIds = v.stringArray("pinnedSessionIds"),
                 )
+                workspaceBaselineReceived.complete(Unit)
                 publishWorkspaceState()
                 _catalogDirty.tryEmit(Unit)
             }
@@ -5542,12 +5544,9 @@ class LiveSession(
      */
     suspend fun ensureDefaultWorkspace(): WorkspaceFolder? = withContext(Dispatchers.IO) {
         if (!::rpc.isInitialized) return@withContext null
-        // 给 workspace/follow 基线帧一点同步时间，避免已有工作区却重复初始化
-        if (hostWorkspaceState.workspaces.isEmpty()) {
-            repeat(8) {
-                if (hostWorkspaceState.workspaces.isNotEmpty()) return@repeat
-                kotlinx.coroutines.delay(150)
-            }
+        // 事件驱动等待 workspace/follow 首帧基线到达（通常 <50ms），避免固定 1.2s 空等
+        if (!workspaceBaselineReceived.isCompleted && hostWorkspaceState.workspaces.isEmpty()) {
+            withTimeoutOrNull(1_200L) { workspaceBaselineReceived.await() }
         }
         val existing = hostWorkspaceState.workspaces
         if (existing.isNotEmpty()) {

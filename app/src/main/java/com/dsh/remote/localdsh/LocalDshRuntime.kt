@@ -3,19 +3,21 @@ package com.dsh.remote.localdsh
 import android.content.Context
 import android.util.Log
 import com.dsh.remote.ssh.RemoteShell
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import java.io.BufferedReader
+import java.io.BufferedWriter
 import java.io.File
+import java.io.FileWriter
 import java.io.IOException
 import java.io.InputStreamReader
 import java.util.ArrayDeque
-import java.util.concurrent.atomic.AtomicReference
 
 /**
  * 本机自托管 DSH 进程管理器（单实例进程池）。
@@ -60,6 +62,9 @@ object LocalDshRuntime {
 
     @Volatile
     private var outputThread: Thread? = null
+
+    @Volatile
+    private var logWriter: BufferedWriter? = null
 
     private val _state = MutableStateFlow<RuntimeState>(RuntimeState.Stopped)
     val state: StateFlow<RuntimeState> = _state
@@ -118,8 +123,11 @@ object LocalDshRuntime {
             _state.value = RuntimeState.Starting(startMsg)
             onDetail(startMsg)
 
-            synchronized(logLock) { recentLogs.clear() }
-            runCatching { paths.webLogFile.writeText("") }
+            synchronized(logLock) {
+                recentLogs.clear()
+                runCatching { logWriter?.close() }
+                logWriter = runCatching { BufferedWriter(FileWriter(paths.webLogFile, false)) }.getOrNull()
+            }
 
             val dshEntry = if (paths.dshBinHostFile.exists()) {
                 "/usr/local/bin/dsh"
@@ -139,21 +147,22 @@ object LocalDshRuntime {
                 workingDirInGuest = "/root/Documents/deepseek-harness/default-workspace",
             )
 
-            appendLog(paths, "启动命令: node $dshEntry web --host 127.0.0.1 --port $desiredPort --no-open")
+            appendLog("启动命令: node $dshEntry web --host 127.0.0.1 --port $desiredPort --no-open")
             val proc = pb.start()
             process = proc
 
-            val discoveredEndpoint = AtomicReference<Endpoint?>(null)
+            // 事件驱动即时唤醒：读到启动 URL 行 0ms 放行，消除 200ms 轮询延迟
+            val readyDeferred = CompletableDeferred<Endpoint>()
             val readerThread = Thread({
                 try {
                     BufferedReader(InputStreamReader(proc.inputStream)).use { reader ->
                         while (true) {
                             val line = reader.readLine() ?: break
                             val redacted = RemoteShell.redactTokens(line)
-                            appendLog(paths, redacted)
-                            if (discoveredEndpoint.get() == null) {
+                            appendLog(redacted)
+                            if (!readyDeferred.isCompleted) {
                                 parseLaunchEndpoint(line)?.let { ep ->
-                                    discoveredEndpoint.compareAndSet(null, ep)
+                                    readyDeferred.complete(ep)
                                 }
                             }
                         }
@@ -161,6 +170,10 @@ object LocalDshRuntime {
                 } catch (e: Exception) {
                     Log.w(TAG, "log reader ended: ${e.message}")
                 } finally {
+                    val exitedCode = runCatching { proc.waitFor() }.getOrDefault(-1)
+                    if (!readyDeferred.isCompleted) {
+                        readyDeferred.completeExceptionally(ProcessExitedEarlyException(exitedCode))
+                    }
                     if (process === proc) {
                         currentEndpoint = null
                         _state.value = RuntimeState.Stopped
@@ -173,27 +186,23 @@ object LocalDshRuntime {
             }
             outputThread = readerThread
 
-            val deadline = System.currentTimeMillis() + START_TIMEOUT_MS
-            while (System.currentTimeMillis() < deadline) {
-                val found = discoveredEndpoint.get()
-                if (found != null) {
-                    currentEndpoint = found
-                    _state.value = RuntimeState.Running(found.port)
-                    LocalDshService.startOrUpdate(appContext, found.port)
-                    onDetail("本机 DSH 已就绪（127.0.0.1:${found.port}）")
-                    return@withLock found
-                }
-                if (!proc.isAlive) {
-                    // 等日志读取线程把进程退出前最后几行 stderr 吐完
-                    runCatching { readerThread.join(1_500L) }
-                    val code = runCatching { proc.exitValue() }.getOrDefault(-1)
-                    val summary = formatStartupFailureSummary(paths, code, getRecentLogs())
-                    appendLog(paths, "--- 诊断摘要 ---")
-                    summary.lines().forEach { appendLog(paths, it) }
-                    _state.value = RuntimeState.Error(summary)
-                    throw IOException(summary)
-                }
-                delay(200L)
+            val found = try {
+                withTimeoutOrNull(START_TIMEOUT_MS) { readyDeferred.await() }
+            } catch (ex: ProcessExitedEarlyException) {
+                runCatching { readerThread.join(1_500L) }
+                val summary = formatStartupFailureSummary(paths, ex.exitCode, getRecentLogs())
+                appendLog("--- 诊断摘要 ---")
+                summary.lines().forEach { appendLog(it) }
+                _state.value = RuntimeState.Error(summary)
+                throw IOException(summary)
+            }
+
+            if (found != null) {
+                currentEndpoint = found
+                _state.value = RuntimeState.Running(found.port)
+                LocalDshService.startOrUpdate(appContext, found.port)
+                onDetail("本机 DSH 已就绪（127.0.0.1:${found.port}）")
+                return@withLock found
             }
 
             // 超时清理
@@ -245,9 +254,15 @@ object LocalDshRuntime {
             }
         }
         outputThread = null
+        synchronized(logLock) {
+            runCatching { logWriter?.close() }
+            logWriter = null
+        }
         _state.value = RuntimeState.Stopped
         LocalDshService.stop(appContext)
     }
+
+    private class ProcessExitedEarlyException(val exitCode: Int) : Exception()
 
     private fun extractPid(proc: Process): Int? = runCatching {
         val field = proc.javaClass.getDeclaredField("pid")
@@ -281,12 +296,18 @@ object LocalDshRuntime {
         result.toList()
     }.getOrDefault(emptyList())
 
-    private fun appendLog(paths: LocalDshPaths, line: String) {
+    private fun appendLog(line: String) {
         synchronized(logLock) {
             if (recentLogs.size >= MAX_LOG_LINES) recentLogs.removeFirst()
             recentLogs.addLast(line)
+            runCatching {
+                logWriter?.apply {
+                    write(line)
+                    newLine()
+                    flush()
+                }
+            }
         }
-        runCatching { paths.webLogFile.appendText("$line\n") }
     }
 
     /** 从 `dsh web` 启动行提取端口与 token（忽略 ANSI 转义码）。 */

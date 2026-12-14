@@ -54,6 +54,8 @@ import com.dsh.remote.localdsh.LocalDshInstaller
 import com.dsh.remote.localdsh.LocalDshMeta
 import com.dsh.remote.localdsh.LocalDshPrefs
 import com.dsh.remote.localdsh.LocalDshRuntime
+import com.dsh.remote.localdsh.LocalDshUpdateCheckResult
+import com.dsh.remote.localdsh.LocalDshUpdateSource
 import com.dsh.remote.net.E2eSession
 import com.dsh.remote.net.GatewayHttpClient
 import com.dsh.remote.net.MemoryCookieJar
@@ -134,6 +136,21 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
      */
     var localDshPowerSave by mutableStateOf(LocalDshPrefs.isPowerSaveEnabled(app))
         private set
+
+    /** 本机 DSH 预构建整包自定义加速镜像基址（留空时自动走大陆多镜像源 + GitHub Releases）。 */
+    var localDshBundleMirror by mutableStateOf(LocalDshPrefs.getBundleMirrorBase(app))
+        private set
+
+    /** 本机 DSH 无损增量更新运行态。 */
+    var localDshUpdating by mutableStateOf(false)
+        private set
+    var localDshUpdateProgressText by mutableStateOf("")
+        private set
+    var localDshUpdateFraction by mutableStateOf<Float?>(null)
+        private set
+    var localDshUpdateCheck by mutableStateOf<LocalDshUpdateCheckResult?>(null)
+        private set
+    private var localDshUpdateJob: Job? = null
 
     /** 手机原生系统通知偏好设置（默认全开，实时持久化）。 */
     var notificationPrefs by mutableStateOf(DshNotificationManager.loadPrefs(app))
@@ -544,6 +561,99 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
         if (localDshPowerSave == enabled) return
         localDshPowerSave = enabled
         LocalDshPrefs.setPowerSaveEnabled(getApplication(), enabled)
+    }
+
+    fun updateLocalDshBundleMirror(url: String) {
+        val clean = url.trim()
+        if (localDshBundleMirror == clean) return
+        localDshBundleMirror = clean
+        LocalDshPrefs.setBundleMirrorBase(getApplication(), clean)
+    }
+
+    val isActiveLocalManagedDsh: Boolean
+        get() = _lastEntry?.kind == ConnectionKind.LOCAL && _lastEntry?.localDshMode != "external"
+
+    /** 独立检查本机 DSH 是否有可用更新（不依赖当前活跃主机是否是本机 DSH）。 */
+    fun checkLocalDshUpdate(onResult: (Result<LocalDshUpdateCheckResult>) -> Unit = {}) {
+        dshUpdateJob?.cancel()
+        dshUpdateState = "checking"
+        dshUpdateError = null
+        dshUpdateJob = viewModelScope.launch(Dispatchers.IO) {
+            val res = LocalDshInstaller.checkUpdate(getApplication())
+            withContext(Dispatchers.Main) {
+                res.onSuccess { info ->
+                    localDshUpdateCheck = info
+                    dshLatestVersion = info.latestVersion
+                    dshUpdateState = if (info.hasUpdate) "available" else "upToDate"
+                }.onFailure { err ->
+                    dshUpdateState = "error"
+                    dshUpdateError = err.message?.takeIf { it.isNotBlank() } ?: "检查更新失败"
+                }
+                onResult(res)
+            }
+        }
+    }
+
+    /** 执行本机 DSH 无损增量更新（失败自动回滚旧版，成功后自动重启并重连当前会话）。 */
+    fun performLocalDshUpdate(onDone: () -> Unit = {}) {
+        if (localDshUpdating) return
+        localDshUpdateJob?.cancel()
+        localDshUpdating = true
+        localDshUpdateProgressText = "正在准备本机 DSH 无损增量更新…"
+        localDshUpdateFraction = 0.05f
+        localDshUpdateJob = viewModelScope.launch(Dispatchers.IO) {
+            try {
+                val outcome = LocalDshInstaller.updateEngine(
+                    context = getApplication(),
+                    onProgress = { p ->
+                        viewModelScope.launch(Dispatchers.Main) {
+                            localDshUpdateProgressText = p.detail
+                            localDshUpdateFraction = p.fraction
+                        }
+                    },
+                )
+                withContext(Dispatchers.Main) {
+                    localDshUpdating = false
+                    localDshUpdateProgressText = ""
+                    localDshUpdateFraction = null
+                    dshLatestVersion = outcome.meta.dshVersion
+                    dshUpdateState = "upToDate"
+                    localDshUpdateCheck = LocalDshUpdateCheckResult(
+                        currentVersion = outcome.meta.dshVersion,
+                        latestVersion = outcome.meta.dshVersion,
+                        hasUpdate = false,
+                        source = outcome.source,
+                    )
+                    val srcText = if (outcome.source == LocalDshUpdateSource.BUNDLE) "预构建增量包" else "官方 npm 源"
+                    actionMessage = "本机 DSH 已无损更新至 v${outcome.meta.dshVersion}（$srcText），正在重连…"
+                    actionUndo = null
+                    onDone()
+                    val localEntry = _lastEntry?.takeIf { it.kind == ConnectionKind.LOCAL && it.localDshMode != "external" }
+                        ?: registry.entries.firstOrNull { it.kind == ConnectionKind.LOCAL && it.localDshMode != "external" }
+                    if (localEntry != null) {
+                        closeActiveOnly()
+                        connectAndChat(localEntry, freshSession = false, forceRestart = true)
+                    }
+                }
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                withContext(Dispatchers.Main) {
+                    localDshUpdating = false
+                    localDshUpdateProgressText = ""
+                    localDshUpdateFraction = null
+                }
+                throw e
+            } catch (e: Exception) {
+                withContext(Dispatchers.Main) {
+                    localDshUpdating = false
+                    localDshUpdateProgressText = ""
+                    localDshUpdateFraction = null
+                    dshUpdateState = "error"
+                    dshUpdateError = e.message ?: "更新失败"
+                    actionMessage = e.message ?: "本机 DSH 更新失败（已自动回滚旧版）"
+                    actionUndo = null
+                }
+            }
+        }
     }
 
     /** 已固定（TOFU）的 SSH 主机密钥条目数。 */
@@ -1504,6 +1614,25 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
      */
     fun checkDshUpdate() {
         if (dshUpdateState == "checking") return
+        if (isActiveLocalManagedDsh) {
+            dshUpdateJob?.cancel()
+            dshUpdateState = "checking"
+            dshUpdateError = null
+            dshUpdateJob = viewModelScope.launch(Dispatchers.IO) {
+                val res = LocalDshInstaller.checkUpdate(getApplication())
+                withContext(Dispatchers.Main) {
+                    res.onSuccess { info ->
+                        localDshUpdateCheck = info
+                        dshLatestVersion = info.latestVersion
+                        dshUpdateState = if (info.hasUpdate) "available" else "upToDate"
+                    }.onFailure { err ->
+                        dshUpdateState = "error"
+                        dshUpdateError = err.message?.takeIf { it.isNotBlank() } ?: "检查更新失败"
+                    }
+                }
+            }
+            return
+        }
         val live = activeLive
         if (live == null) {
             dshUpdateState = "error"

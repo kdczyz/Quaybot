@@ -186,6 +186,63 @@ class LocalDshTest {
         assertTrue(LocalDshPrefs.shouldStopOnAppExit(true))
     }
 
+    @Test
+    fun `bundle mirror candidates prioritize custom mirror then china mirrors then github`() {
+        val urls = LocalDshBundle.candidateUrlsForAsset(
+            fileName = "local-dsh-engine-arm64-v8a.tar.gz",
+            customMirrorBase = "https://cdn.example.com/dsh/",
+        )
+        assertEquals("https://cdn.example.com/dsh/local-dsh-engine-arm64-v8a.tar.gz", urls.first())
+        assertTrue(urls.any { it.startsWith("https://gh-proxy.com/https://github.com/kdczyz/Quaybot/releases/download/local-dsh-latest/") })
+        assertEquals(
+            "https://github.com/kdczyz/Quaybot/releases/download/local-dsh-latest/local-dsh-engine-arm64-v8a.tar.gz",
+            urls.last(),
+        )
+
+        val templated = LocalDshBundle.candidateUrlsForAsset(
+            fileName = "manifest.json",
+            customMirrorBase = "https://proxy.my.dev/?target={url}",
+        )
+        assertEquals(
+            "https://proxy.my.dev/?target=https://github.com/kdczyz/Quaybot/releases/download/local-dsh-latest/manifest.json",
+            templated.first(),
+        )
+    }
+
+    @Test
+    fun `bundle manifest parsing, sha256 verification and semver compare`() {
+        val raw = """
+            {
+              "schemaVersion": 1,
+              "dshVersion": "0.3.0-rc.1",
+              "baseVersion": "ubuntu24.04.5-v24.24.0",
+              "ubuntuVersion": "24.04.5",
+              "nodeVersion": "v24.24.0",
+              "abis": {
+                "arm64-v8a": {
+                  "base": { "file": "local-dsh-base-arm64-v8a.tar.gz", "sha256": "aaa", "size": 100 },
+                  "engine": { "file": "local-dsh-engine-arm64-v8a.tar.gz", "sha256": "bbb", "size": 200 }
+                }
+              }
+            }
+        """.trimIndent()
+        val m = LocalDshBundle.parseManifest(raw)
+        assertNotNull(m)
+        assertEquals("0.3.0-rc.1", m!!.dshVersion)
+        assertEquals("local-dsh-engine-arm64-v8a.tar.gz", m.abis["arm64-v8a"]?.engine?.file)
+
+        val f = File(tmp.root, "hash-test.bin").apply { writeText("quaybot-dsh") }
+        val digest = LocalDshBundle.sha256Hex(f)
+        assertEquals(64, digest.length)
+        assertTrue(LocalDshBundle.verifySha256(f, digest))
+        assertFalse(LocalDshBundle.verifySha256(f, "0".repeat(64)))
+
+        assertTrue(LocalDshBundle.isNewerVersion("0.3.0-rc.1", "0.2.2-rc.5"))
+        assertTrue(LocalDshBundle.isNewerVersion("0.3.0", "0.3.0-rc.1"))
+        assertFalse(LocalDshBundle.isNewerVersion("0.2.2-rc.5", "0.2.2-rc.5"))
+        assertFalse(LocalDshBundle.isNewerVersion("0.2.2-rc.1", "0.2.2-rc.5"))
+    }
+
     private fun writeTarEntry(os: OutputStream, name: String, type: Char, payload: ByteArray, mode: Int) {
         val header = ByteArray(512)
         name.toByteArray(Charsets.UTF_8).copyInto(header, 0)
