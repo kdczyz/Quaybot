@@ -185,6 +185,34 @@ object QuayRemoteModels {
         return HostsResult(true, email, gatewayUrl, hosts, null)
     }
 
+    /** `/api/account/hosts/:hostId` 删除设备的结果；成功时 `hosts` 是删除后剩余的账号设备。 */
+    fun parseDeleteHostResponse(raw: String?, httpCode: Int = 200): HostsResult {
+        val parsed = parseHostsResponse(raw)
+        if (httpCode in 200..299 && parsed.ok) return parsed
+        val obj = runCatching { json.parseToJsonElement(raw.orEmpty()) as? JsonObject }.getOrNull()
+        val code = obj?.get("error")?.jsonPrimitive?.content.orEmpty()
+        val serverMessage = obj?.get("message")?.jsonPrimitive?.content.orEmpty()
+        val error = when (code) {
+            "account_session_required" -> "登录会话已过期，请重新登录"
+            "host_id_required" -> "缺少设备 ID"
+            "invalid_json" -> "请求格式错误"
+            "account_disabled" -> "该账号已被禁用"
+            "host_not_found" -> "设备不存在或不属于当前账号"
+            "account_not_found" -> "账号不存在"
+            "method_not_allowed" -> "当前网关服务尚未升级删除接口"
+            "primary_host" -> "当前网关仅支持旧移除接口，主设备 remote1 暂时无法移除"
+            "last_host" -> "当前网关仅支持旧移除接口，最后一台设备暂时无法移除"
+            else -> serverMessage.ifBlank { parsed.error ?: code.ifBlank { "删除设备失败" } }
+        }
+        return HostsResult(
+            ok = false,
+            email = parsed.email,
+            gatewayUrl = parsed.gatewayUrl,
+            hosts = emptyList(),
+            error = error,
+        )
+    }
+
     /**
      * 从 WebView 的 Cookie 串（形如 `a=1; dsh_hub_user=exp.xxx.yyy; b=2`）中取出会话令牌。
      * 只取值，不做解密；令牌本身由中转网关签名校验。
@@ -233,6 +261,15 @@ object QuayRemoteModels {
                 !u.startsWith("$base/ping", ignoreCase = true) &&
                 !u.startsWith("$base/healthz", ignoreCase = true))
     }
+
+    /**
+     * 解析网关条目对应的 QuayRemote hostId：优先使用绑定保存的 accountHostId，
+     * 旧条目没有该字段时再从设备入口 URL 反推。
+     */
+    fun hostIdForEntry(accountHostId: String?, url: String?, baseUrl: String): String =
+        accountHostId.orEmpty().trim().trim('/').ifBlank {
+            extractHostIdFromUrl(baseUrl, url).orEmpty()
+        }
 
     /** 从设备入口 URL 解析出 hostId，用于把浏览器当前地址映射回某台设备。 */
     fun extractHostIdFromUrl(baseUrl: String, url: String?): String? {

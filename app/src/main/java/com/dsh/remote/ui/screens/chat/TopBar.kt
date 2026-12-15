@@ -33,6 +33,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -67,6 +68,13 @@ internal fun ReplicaTopBar(
             modifier = Modifier
                 .align(Alignment.CenterStart)
                 .size(42.dp)
+                .shadow(
+                    elevation = 6.dp,
+                    shape = CircleShape,
+                    clip = false,
+                    ambientColor = Color(0xFF6B7280).copy(alpha = 0.38f),
+                    spotColor = Color(0xFF6B7280).copy(alpha = 0.52f),
+                )
                 .clip(CircleShape)
                 .background(SurfaceWhite),
         ) {
@@ -135,6 +143,13 @@ internal fun ReplicaTopBar(
             modifier = Modifier
                 .align(Alignment.CenterEnd)
                 .size(42.dp)
+                .shadow(
+                    elevation = 6.dp,
+                    shape = CircleShape,
+                    clip = false,
+                    ambientColor = Color(0xFF6B7280).copy(alpha = 0.38f),
+                    spotColor = Color(0xFF6B7280).copy(alpha = 0.52f),
+                )
                 .clip(CircleShape)
                 .background(SurfaceWhite),
         ) {

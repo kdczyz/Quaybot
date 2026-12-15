@@ -6392,7 +6392,11 @@ class LiveSession(
 
     /**
      * 远程下载交付产物文件的完整原始字节（支持代码/文档/压缩包/图片等任意文件）：
-     * 首选官方 `workspaceFiles/readBytes` 二进制 RPC；失败且存在 SSH 隧道时自动降级为 SSH 读取。
+     * - 先用 `workspaceFiles/stat` 取文件大小；超过 1 MiB 的大文件按 `range` 窗口
+     *   （每次 1 MiB，低于 Host 默认单窗口上限 2 MiB）分块读取再拼接，
+     *   绕开整文件 `readBytes` 的 32 MiB 上限（超限报 `workspace-file/too-large`）；
+     * - 小文件或 stat 不可用时仍走整文件 `readBytes`；
+     * - 失败且存在 SSH 隧道时自动降级为 SSH 读取。
      */
     suspend fun downloadDeliverableBytes(
         path: String,
@@ -6404,18 +6408,55 @@ class LiveSession(
             val normalizedPath = normalizeHostImagePath(path)
             if (normalizedPath.isBlank()) throw IllegalArgumentException("文件路径为空")
             val rpcRes = runCatching {
-                val (_, attachments) = rpc.callBinary(
-                    "workspaceFiles/readBytes",
-                    buildJsonObject {
+                val total = runCatching {
+                    rpc.call("workspaceFiles/stat", buildJsonObject {
                         put("workspaceFileScopeId", sid)
                         put("path", normalizedPath)
-                        put("options", buildJsonObject {})
-                    },
-                    timeoutMs = 60_000,
-                    onProgress = onProgress,
-                )
-                attachments.values.firstOrNull()
-                    ?: throw IllegalStateException("服务端未返回文件内容")
+                    }).long("bytes")
+                }.getOrNull()
+                if (total != null && total > DOWNLOAD_CHUNK_BYTES) {
+                    if (total > Int.MAX_VALUE) throw IllegalStateException("文件过大（${total} 字节）")
+                    val out = java.io.ByteArrayOutputStream(total.toInt())
+                    for ((offset, len) in downloadChunkRanges(total)) {
+                        val chunkProgress: (suspend (Long, Long) -> Unit)? =
+                            if (onProgress == null) null
+                            else { received, _ -> onProgress(offset + received, total) }
+                        val (_, parts) = rpc.callBinary(
+                            "workspaceFiles/readBytes",
+                            buildJsonObject {
+                                put("workspaceFileScopeId", sid)
+                                put("path", normalizedPath)
+                                put("options", buildJsonObject {
+                                    put("range", buildJsonObject {
+                                        put("offset", offset)
+                                        put("length", len)
+                                    })
+                                })
+                            },
+                            timeoutMs = 60_000,
+                            onProgress = chunkProgress,
+                        )
+                        val data = parts.values.firstOrNull()
+                            ?: throw IllegalStateException("服务端未返回文件内容")
+                        if (data.isEmpty()) throw IllegalStateException("分段读取返回空数据（offset=$offset）")
+                        out.write(data)
+                        onProgress?.invoke(offset + data.size, total)
+                    }
+                    out.toByteArray()
+                } else {
+                    val (_, attachments) = rpc.callBinary(
+                        "workspaceFiles/readBytes",
+                        buildJsonObject {
+                            put("workspaceFileScopeId", sid)
+                            put("path", normalizedPath)
+                            put("options", buildJsonObject {})
+                        },
+                        timeoutMs = 60_000,
+                        onProgress = onProgress,
+                    )
+                    attachments.values.firstOrNull()
+                        ?: throw IllegalStateException("服务端未返回文件内容")
+                }
             }
             if (rpcRes.isSuccess) {
                 return@runCatching rpcRes.getOrThrow()
@@ -7164,6 +7205,22 @@ class LiveSession(
     }
 
     companion object {
+        /** 交付文件分段下载的单窗口字节数：1 MiB，低于 Host `workspaceFiles` 默认 maxBytes（2 MiB）。 */
+        internal const val DOWNLOAD_CHUNK_BYTES = 1024L * 1024L
+
+        /** 按 [DOWNLOAD_CHUNK_BYTES] 把 [total] 字节切成 (offset, length) 窗口，末段按剩余字节截断。 */
+        internal fun downloadChunkRanges(total: Long): List<Pair<Long, Long>> {
+            if (total <= 0L) return emptyList()
+            val ranges = ArrayList<Pair<Long, Long>>(((total + DOWNLOAD_CHUNK_BYTES - 1) / DOWNLOAD_CHUNK_BYTES).toInt())
+            var offset = 0L
+            while (offset < total) {
+                val len = minOf(DOWNLOAD_CHUNK_BYTES, total - offset)
+                ranges.add(offset to len)
+                offset += len
+            }
+            return ranges
+        }
+
         internal const val MODEL_CATALOG_V3 = "models/catalog"
         internal const val MODEL_CATALOG_LEGACY = "session/modelCatalog"
 

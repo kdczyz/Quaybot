@@ -66,7 +66,10 @@ internal fun resolveComposerRunning(
 data class ReplicaAccount(
     val name: String,
     val subtitle: String,
-    val status: String = "已连接",
+    /** 展示文案：远程 DSH 网关服务「在线」或「不在线」。 */
+    val status: String = "在线",
+    /** 远程 DSH 网关服务是否在线，与当前 App 是否已连接到它无关。 */
+    val online: Boolean = status == "在线",
     // 连接类型：主机面板据此只给 GATEWAY 主机显示二维码入口
     val kind: ConnectionKind = ConnectionKind.SSH,
 )

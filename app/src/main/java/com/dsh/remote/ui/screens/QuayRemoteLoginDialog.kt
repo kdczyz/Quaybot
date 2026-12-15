@@ -75,8 +75,11 @@ fun QuayRemoteLoginDialog(
     var hosts by remember { mutableStateOf<List<QuayRemoteModels.Host>>(emptyList()) }
     var busy by remember { mutableStateOf(false) }
     var ticketingHost by remember { mutableStateOf("") }
+    var deletingHost by remember { mutableStateOf("") }
+    var deleteTarget by remember { mutableStateOf<QuayRemoteModels.Host?>(null) }
     var message by remember { mutableStateOf("") }
     var githubCode by remember { mutableStateOf("") }
+    var changingPassword by remember { mutableStateOf(false) }
 
     val inputColors = androidx.compose.material3.OutlinedTextFieldDefaults.colors(
         focusedTextColor = TextWhite, unfocusedTextColor = TextWhite,
@@ -89,6 +92,7 @@ fun QuayRemoteLoginDialog(
 
     fun switchMode(next: AuthMode) {
         mode = next
+        changingPassword = false
         message = ""
         codeSent = false
         code = ""
@@ -119,6 +123,36 @@ fun QuayRemoteLoginDialog(
         return false
     }
 
+    suspend fun deleteHost(target: QuayRemoteModels.Host) {
+        deletingHost = target.hostId
+        message = ""
+        val result = client.deleteHost(sessionCookie, target.hostId)
+        deletingHost = ""
+        if (result.ok) {
+            // 新接口返回剩余设备；旧 revoke 回退成功但列表拉取失败时，至少把当前行从本地列表移除。
+            hosts = if (result.hosts.isNotEmpty()) {
+                result.hosts
+            } else {
+                hosts.filterNot { it.hostId.equals(target.hostId, ignoreCase = true) }
+            }
+            message = ""
+            vm?.refreshRemoteGatewayStatus()
+            onSessionChanged()
+            return
+        }
+        if (result.error?.contains("会话", ignoreCase = true) == true ||
+            result.error?.contains("account_session", ignoreCase = true) == true
+        ) {
+            loggedIn = false
+            sessionCookie = ""
+            hosts = emptyList()
+            accountStore.clear()
+            vm?.refreshQuayAccountSession()
+            onSessionChanged()
+        }
+        message = result.error ?: "删除设备失败"
+    }
+
     /** 拿到登录会话（Set-Cookie）后统一落盘 + 拉设备。 */
     suspend fun acceptLogin(result: QuayRemoteModels.LoginResult): Boolean {
         if (!result.ok) {
@@ -139,6 +173,7 @@ fun QuayRemoteLoginDialog(
         sessionCookie = cookie
         password = ""
         code = ""
+        changingPassword = false
         return loadHosts(cookie)
     }
 
@@ -236,12 +271,21 @@ fun QuayRemoteLoginDialog(
             Spacer(Modifier.height(14.dp))
 
             if (!loggedIn) {
-                // 三态切换：登录 / 注册 / 找回
-                Surface(shape = RoundedCornerShape(12.dp), color = ChipBg, border = BorderStroke(1.dp, BorderLight), modifier = Modifier.fillMaxWidth()) {
-                    Row(Modifier.fillMaxWidth().padding(3.dp), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                        AuthTab("登录", mode == AuthMode.LOGIN, Modifier.weight(1f)) { switchMode(AuthMode.LOGIN) }
-                        AuthTab("注册", mode == AuthMode.REGISTER, Modifier.weight(1f)) { switchMode(AuthMode.REGISTER) }
-                        AuthTab("找回密码", mode == AuthMode.RESET, Modifier.weight(1f)) { switchMode(AuthMode.RESET) }
+                if (changingPassword) {
+                    Text("修改密码", fontSize = 15.sp, fontWeight = FontWeight.SemiBold, color = TextWhite)
+                    Spacer(Modifier.height(3.dp))
+                    Text(
+                        "验证码将发送到 ${email.ifBlank { "当前账号邮箱" }}，验证后使用新密码重新登录。",
+                        fontSize = 12.sp, lineHeight = 17.sp, color = TextGray,
+                    )
+                } else {
+                    // 三态切换：登录 / 注册 / 找回
+                    Surface(shape = RoundedCornerShape(12.dp), color = ChipBg, border = BorderStroke(1.dp, BorderLight), modifier = Modifier.fillMaxWidth()) {
+                        Row(Modifier.fillMaxWidth().padding(3.dp), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                            AuthTab("登录", mode == AuthMode.LOGIN, Modifier.weight(1f)) { switchMode(AuthMode.LOGIN) }
+                            AuthTab("注册", mode == AuthMode.REGISTER, Modifier.weight(1f)) { switchMode(AuthMode.REGISTER) }
+                            AuthTab("找回密码", mode == AuthMode.RESET, Modifier.weight(1f)) { switchMode(AuthMode.RESET) }
+                        }
                     }
                 }
                 Spacer(Modifier.height(12.dp))
@@ -340,7 +384,11 @@ fun QuayRemoteLoginDialog(
                         modifier = Modifier.weight(1.4f).height(46.dp),
                     ) {
                         if (busy) CircularProgressIndicator(color = Color.White, modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
-                        else Text(when (mode) { AuthMode.LOGIN -> "登录"; AuthMode.REGISTER -> "注册"; AuthMode.RESET -> "重置密码" }, color = Color.White, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+                        else Text(when (mode) {
+                            AuthMode.LOGIN -> "登录"
+                            AuthMode.REGISTER -> "注册"
+                            AuthMode.RESET -> if (changingPassword) "确认修改" else "重置密码"
+                        }, color = Color.White, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
                     }
                 }
                 // GitHub 登录
@@ -414,8 +462,12 @@ fun QuayRemoteLoginDialog(
                     Spacer(Modifier.height(8.dp))
                     LazyColumn(Modifier.fillMaxWidth().heightIn(max = 360.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         items(hosts, key = { it.hostId }) { host ->
+                            val rowEnabled = ticketingHost.isBlank() && deletingHost.isBlank()
                             QuayRemoteDeviceRow(
-                                host = host, connecting = ticketingHost == host.hostId, enabled = ticketingHost.isBlank(),
+                                host = host,
+                                connecting = ticketingHost == host.hostId,
+                                deleting = deletingHost == host.hostId,
+                                enabled = rowEnabled,
                                 onClick = {
                                     scope.launch {
                                         ticketingHost = host.hostId
@@ -426,6 +478,7 @@ fun QuayRemoteLoginDialog(
                                         else message = result.error ?: "获取免密票据失败"
                                     }
                                 },
+                                onDelete = { deleteTarget = host },
                             )
                         }
                     }
@@ -438,6 +491,7 @@ fun QuayRemoteLoginDialog(
                 Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
                     OutlinedButton(
                         onClick = { scope.launch { loadHosts(sessionCookie) } },
+                        enabled = deletingHost.isBlank() && ticketingHost.isBlank(),
                         shape = RoundedCornerShape(12.dp), border = BorderStroke(1.dp, BorderLight),
                         modifier = Modifier.weight(1f).height(42.dp),
                     ) {
@@ -447,17 +501,70 @@ fun QuayRemoteLoginDialog(
                     }
                     OutlinedButton(
                         onClick = {
-                            accountStore.clear()
-                            vm?.refreshQuayAccountSession()
-                            onSessionChanged()
-                            sessionCookie = ""; email = ""; hosts = emptyList(); loggedIn = false; message = ""
+                            changingPassword = true
+                            loggedIn = false
+                            mode = AuthMode.RESET
+                            password = ""
+                            confirmPassword = ""
+                            code = ""
+                            codeSent = false
+                            message = ""
                         },
                         shape = RoundedCornerShape(12.dp), border = BorderStroke(1.dp, BorderLight),
                         modifier = Modifier.weight(1f).height(42.dp),
-                    ) { Text("退出账号", color = Color(0xFFDC2626), fontSize = 12.5.sp) }
+                    ) { Text("修改密码", color = LinkBlue, fontSize = 12.5.sp) }
                 }
+                Spacer(Modifier.height(8.dp))
+                OutlinedButton(
+                    onClick = {
+                        accountStore.clear()
+                        vm?.refreshQuayAccountSession()
+                        onSessionChanged()
+                        mode = AuthMode.LOGIN
+                        changingPassword = false
+                        sessionCookie = ""; email = ""; hosts = emptyList(); loggedIn = false; message = ""
+                    },
+                    shape = RoundedCornerShape(12.dp),
+                    border = BorderStroke(1.dp, Color(0xFFDC2626).copy(alpha = 0.35f)),
+                    modifier = Modifier.fillMaxWidth().height(42.dp),
+                ) { Text("退出登录", color = Color(0xFFDC2626), fontSize = 12.5.sp) }
             }
         }
+    }
+
+    deleteTarget?.let { target ->
+        AlertDialog(
+            onDismissRequest = { if (deletingHost.isBlank()) deleteTarget = null },
+            containerColor = SurfaceWhite,
+            titleContentColor = TextWhite,
+            title = {
+                Text(
+                    "删除「${target.displayName.ifBlank { target.hostId }}」？",
+                    fontSize = 17.sp,
+                    fontWeight = FontWeight.SemiBold,
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    enabled = deletingHost.isBlank(),
+                    onClick = {
+                        val removing = target
+                        deleteTarget = null
+                        scope.launch { deleteHost(removing) }
+                    },
+                ) {
+                    Text("删除", color = Color(0xFFDC2626), fontWeight = FontWeight.SemiBold)
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    enabled = deletingHost.isBlank(),
+                    onClick = { deleteTarget = null },
+                ) {
+                    Text("取消", color = TextGray)
+                }
+            },
+        )
     }
 
 }
@@ -473,10 +580,19 @@ private fun AuthTab(label: String, selected: Boolean, modifier: Modifier = Modif
 }
 
 @Composable
-private fun QuayRemoteDeviceRow(host: QuayRemoteModels.Host, connecting: Boolean = false, enabled: Boolean = true, onClick: () -> Unit) {
+private fun QuayRemoteDeviceRow(
+    host: QuayRemoteModels.Host,
+    connecting: Boolean = false,
+    deleting: Boolean = false,
+    enabled: Boolean = true,
+    onClick: () -> Unit,
+    onDelete: () -> Unit = {},
+) {
+    val danger = Color(0xFFDC2626)
     Surface(
         shape = RoundedCornerShape(14.dp), color = ChipBg, border = BorderStroke(1.dp, BorderLight),
-        modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(14.dp)).clickable(enabled = enabled, onClick = onClick),
+        modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(14.dp))
+            .clickable(enabled = enabled && !deleting, onClick = onClick),
     ) {
         Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp)) {
             Box(contentAlignment = Alignment.Center, modifier = Modifier.size(38.dp).clip(CircleShape).background(LinkBlue.copy(alpha = 0.18f))) {
@@ -497,6 +613,26 @@ private fun QuayRemoteDeviceRow(host: QuayRemoteModels.Host, connecting: Boolean
                     Box(Modifier.size(8.dp).clip(CircleShape).background(onlineColor))
                     Spacer(Modifier.width(5.dp))
                     Text(if (host.online) "在线" else "离线", fontSize = 11.5.sp, color = onlineColor)
+                }
+            }
+            Spacer(Modifier.width(8.dp))
+            Box(
+                contentAlignment = Alignment.Center,
+                modifier = Modifier
+                    .size(32.dp)
+                    .clip(CircleShape)
+                    .background(danger.copy(alpha = 0.1f))
+                    .clickable(enabled = enabled && !deleting, onClick = onDelete),
+            ) {
+                if (deleting) {
+                    CircularProgressIndicator(color = danger, modifier = Modifier.size(15.dp), strokeWidth = 2.dp)
+                } else {
+                    Icon(
+                        imageVector = QuayRemoteIcons.Trash,
+                        contentDescription = "删除设备",
+                        tint = danger,
+                        modifier = Modifier.size(17.dp),
+                    )
                 }
             }
         }

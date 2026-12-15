@@ -7,11 +7,13 @@ import org.junit.Test
 class SidebarSettleTest {
 
     private val width = 1000f
+    private val screenWidth = 1220f
     private fun target(
         current: Float,
         velocity: Float = 0f,
         start: Float = 0f,
         lock: Int = 0,
+        allowFullscreen: Boolean = false,
     ) = resolveSidebarTargetPx(
         currentPx = current,
         velocityPx = velocity,
@@ -19,6 +21,8 @@ class SidebarSettleTest {
         sideLock = lock,
         sidebarWidthPx = width,
         rightSidebarWidthPx = width,
+        screenWidthPx = screenWidth,
+        allowFullscreen = allowFullscreen,
     )
 
     @Test
@@ -63,5 +67,119 @@ class SidebarSettleTest {
         // 从右栏起手同样只能回中间页或留在右栏
         assertEquals(0f, target(current = -200f, velocity = 800f, start = -width), 0f)
         assertEquals(-width, target(current = -800f, velocity = -500f, start = -width), 0f)
+    }
+
+    @Test
+    fun sidebar_reveal_fraction_is_mutually_exclusive_between_left_and_right() {
+        // 居中收起：左右都为 0
+        assertEquals(0f, resolveSidebarRevealFraction(0f, width, isRightSide = false), 0f)
+        assertEquals(0f, resolveSidebarRevealFraction(0f, width, isRightSide = true), 0f)
+        // 打开左侧栏（正向偏移）：仅左栏展开，右栏恒为 0（绝不叠在左栏上）
+        assertEquals(0.5f, resolveSidebarRevealFraction(500f, width, isRightSide = false), 1e-4f)
+        assertEquals(0f, resolveSidebarRevealFraction(500f, width, isRightSide = true), 0f)
+        assertEquals(1f, resolveSidebarRevealFraction(width, width, isRightSide = false), 0f)
+        assertEquals(0f, resolveSidebarRevealFraction(width, width, isRightSide = true), 0f)
+        // 打开右侧栏（负向偏移）：仅右栏展开，左栏恒为 0
+        assertEquals(0f, resolveSidebarRevealFraction(-500f, width, isRightSide = false), 0f)
+        assertEquals(0.5f, resolveSidebarRevealFraction(-500f, width, isRightSide = true), 1e-4f)
+        assertEquals(0f, resolveSidebarRevealFraction(-width, width, isRightSide = false), 0f)
+        assertEquals(1f, resolveSidebarRevealFraction(-width, width, isRightSide = true), 0f)
+    }
+
+    @Test
+    fun closing_one_sidebar_allows_immediate_swipe_to_opposite_sidebar() {
+        // 左栏已触发关闭（showLeft=false），即使动画还剩 +30px 尾巴，向左划立刻按中间页起手锁定右栏（-1）
+        val startRight = resolveSwipeStartState(
+            showLeft = false,
+            showRight = false,
+            currentOffsetPx = 30f,
+            swipeDirection = -1,
+        )
+        assertEquals(0f, startRight.startOffsetPx, 0f)
+        assertEquals(-1, startRight.sideLock)
+        // 带残余 +30px 向左快速甩动，直接打开右栏，而不是被吸回 0
+        assertEquals(
+            -width,
+            target(current = 30f, velocity = -800f, start = startRight.startOffsetPx, lock = startRight.sideLock),
+            0f,
+        )
+
+        // 右栏已触发关闭（showRight=false），即使动画还剩 -30px 尾巴，向右划立刻锁定左栏（+1）并能直接甩开
+        val startLeft = resolveSwipeStartState(
+            showLeft = false,
+            showRight = false,
+            currentOffsetPx = -30f,
+            swipeDirection = 1,
+        )
+        assertEquals(0f, startLeft.startOffsetPx, 0f)
+        assertEquals(1, startLeft.sideLock)
+        assertEquals(
+            width,
+            target(current = -30f, velocity = 800f, start = startLeft.startOffsetPx, lock = startLeft.sideLock),
+            0f,
+        )
+
+        // 左栏仍明确处于打开态时起手：仍锁死在左栏侧，单次不松手不会误滑穿到右栏
+        val fromOpenLeft = resolveSwipeStartState(
+            showLeft = true,
+            showRight = false,
+            currentOffsetPx = width,
+            swipeDirection = -1,
+        )
+        assertEquals(1, fromOpenLeft.sideLock)
+        assertEquals(
+            0f,
+            target(current = 200f, velocity = -800f, start = fromOpenLeft.startOffsetPx, lock = fromOpenLeft.sideLock),
+            0f,
+        )
+    }
+
+    @Test
+    fun second_drag_from_open_sidebar_expands_to_fullscreen_on_both_sides() {
+        // 首次从中间页展开：allowFullscreen=false，再怎么甩也只停在常规 82%（不误进全屏）
+        val fromClosedLeft = resolveSwipeStartState(showLeft = false, showRight = false, currentOffsetPx = 0f, swipeDirection = 1)
+        assertEquals(false, fromClosedLeft.allowFullscreen)
+        assertEquals(width, target(current = 600f, velocity = 1200f, start = 0f, lock = 1, allowFullscreen = false), 0f)
+        assertEquals(-width, target(current = -600f, velocity = -1200f, start = 0f, lock = -1, allowFullscreen = false), 0f)
+
+        // 左栏已展开后再次拖拽：allowFullscreen=true
+        val fromOpenLeft = resolveSwipeStartState(showLeft = true, showRight = false, currentOffsetPx = width, swipeDirection = 1)
+        assertEquals(true, fromOpenLeft.allowFullscreen)
+        // 向右甩直接进全屏
+        assertEquals(screenWidth, target(current = width + 20f, velocity = 600f, start = width, lock = 1, allowFullscreen = true), 0f)
+        // 慢拖过 45% 阈值进全屏，未过回常规 82%
+        val fsThreshold = resolveSidebarFullscreenThresholdPx(width, screenWidth)
+        assertEquals(screenWidth, target(current = fsThreshold + 5f, velocity = 0f, start = width, lock = 1, allowFullscreen = true), 0f)
+        assertEquals(width, target(current = fsThreshold - 10f, velocity = 0f, start = width, lock = 1, allowFullscreen = true), 0f)
+        // 从左栏全屏向左轻甩先退回常规 82%，甩过 82% 直接关回 0
+        assertEquals(width, target(current = screenWidth - 40f, velocity = -600f, start = screenWidth, lock = 1, allowFullscreen = true), 0f)
+        assertEquals(0f, target(current = width - 80f, velocity = -600f, start = screenWidth, lock = 1, allowFullscreen = true), 0f)
+
+        // 右栏完全对称
+        val fromOpenRight = resolveSwipeStartState(showLeft = false, showRight = true, currentOffsetPx = -width, swipeDirection = -1)
+        assertEquals(true, fromOpenRight.allowFullscreen)
+        assertEquals(-screenWidth, target(current = -width - 20f, velocity = -600f, start = -width, lock = -1, allowFullscreen = true), 0f)
+        assertEquals(-screenWidth, target(current = -fsThreshold - 5f, velocity = 0f, start = -width, lock = -1, allowFullscreen = true), 0f)
+        assertEquals(-width, target(current = -fsThreshold + 10f, velocity = 0f, start = -width, lock = -1, allowFullscreen = true), 0f)
+        assertEquals(-width, target(current = -screenWidth + 40f, velocity = 600f, start = -screenWidth, lock = -1, allowFullscreen = true), 0f)
+        assertEquals(0f, target(current = -width + 80f, velocity = 600f, start = -screenWidth, lock = -1, allowFullscreen = true), 0f)
+
+        // 全屏宽度插值函数：常规区间恒为 0，进入全屏区间线性 0..1，且左右互斥
+        assertEquals(0f, resolveSidebarFullscreenFraction(width, width, screenWidth, isRightSide = false), 0f)
+        assertEquals(0.5f, resolveSidebarFullscreenFraction(width + (screenWidth - width) * 0.5f, width, screenWidth, isRightSide = false), 1e-4f)
+        assertEquals(1f, resolveSidebarFullscreenFraction(screenWidth, width, screenWidth, isRightSide = false), 0f)
+        assertEquals(0f, resolveSidebarFullscreenFraction(screenWidth, width, screenWidth, isRightSide = true), 0f)
+        assertEquals(1f, resolveSidebarFullscreenFraction(-screenWidth, width, screenWidth, isRightSide = true), 0f)
+        assertEquals(0f, resolveSidebarFullscreenFraction(-screenWidth, width, screenWidth, isRightSide = false), 0f)
+    }
+
+    @Test
+    fun page_progress_follows_absolute_sidebar_offset_for_dim_and_corner_radius() {
+        assertEquals(0f, resolveSidebarPageFraction(0f, width), 0f)
+        assertEquals(0.5f, resolveSidebarPageFraction(500f, width), 1e-4f)
+        assertEquals(0.5f, resolveSidebarPageFraction(-500f, width), 1e-4f)
+        assertEquals(1f, resolveSidebarPageFraction(width + 200f, width), 0f)
+        assertEquals(1f, resolveSidebarPageFraction(-width - 200f, width), 0f)
+        assertEquals(0f, resolveSidebarPageFraction(500f, 0f), 0f)
     }
 }

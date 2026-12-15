@@ -137,6 +137,36 @@ class QuayRemoteModelsTest {
     }
 
     @Test
+    fun parseDeleteHostResponse_successReturnsRemainingHostsAndErrorsAreFriendly() {
+        val ok = QuayRemoteModels.parseDeleteHostResponse(
+            """{"ok":true,"hostId":"del-a/remote2","deleted":true,"hosts":[{"hostId":"del-a/remote1","online":false}]}""",
+        )
+        assertTrue(ok.ok)
+        assertEquals(listOf("del-a/remote1"), ok.hosts.map { it.hostId })
+
+        val session = QuayRemoteModels.parseDeleteHostResponse(
+            """{"ok":false,"error":"account_session_required","message":"请先登录"}""",
+            httpCode = 401,
+        )
+        assertFalse(session.ok)
+        assertEquals("登录会话已过期，请重新登录", session.error)
+    }
+
+    @Test
+    fun hostIdForEntry_prefersBoundHostAndFallsBackToEntryUrl() {
+        val base = "https://quaybot.cc.cd"
+        assertEquals(
+            "1206047395/remote1",
+            QuayRemoteModels.hostIdForEntry("", "$base/1206047395/remote1", base),
+        )
+        assertEquals(
+            "bound/remote9",
+            QuayRemoteModels.hostIdForEntry("bound/remote9", "https://other.example/device", base),
+        )
+        assertEquals("", QuayRemoteModels.hostIdForEntry("", "https://other.example/device", base))
+    }
+
+    @Test
     fun authAndDevicesUrls_areStable() {
         assertEquals("https://quaybot.cc.cd/auth", QuayRemoteModels.authUrl("quaybot.cc.cd"))
         assertEquals("https://quaybot.cc.cd/devices", QuayRemoteModels.devicesUrl("quaybot.cc.cd"))

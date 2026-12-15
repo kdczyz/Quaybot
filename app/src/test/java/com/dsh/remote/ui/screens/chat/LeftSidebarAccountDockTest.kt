@@ -32,13 +32,15 @@ class LeftSidebarAccountDockTest {
         ReplicaAccount(
             name = "arm",
             subtitle = "https://quaybot.cc.cd/1206047395/remote1",
-            status = "已连接",
+            status = "在线",
+            online = true,
             kind = ConnectionKind.GATEWAY,
         ),
         ReplicaAccount(
             name = "work-pc",
             subtitle = "root@192.168.1.24:22",
-            status = "未连接",
+            status = "不在线",
+            online = false,
             kind = ConnectionKind.SSH,
         ),
     )
@@ -82,28 +84,29 @@ class LeftSidebarAccountDockTest {
             )
         }
 
-        // 最下方展开按钮显示登录的 Remote 账号 + 当前连接设备状态，且展开态右侧露出「云端 / 退出」
+        // 最下方展开按钮显示登录的 Remote 账号 + 当前连接设备状态；展开态右侧只露出云端图标按钮
         composeRule.onNodeWithText("1206047395@qq.com").assertIsDisplayed()
-        composeRule.onNodeWithText("arm · 已连接").assertIsDisplayed()
-        composeRule.onNodeWithText("云端").assertIsDisplayed()
-        composeRule.onNodeWithText("退出").assertIsDisplayed()
+        composeRule.onNodeWithText("arm · 在线").assertIsDisplayed()
+        composeRule.onNodeWithContentDescription("云端设备与账号").assertIsDisplayed()
+        composeRule.onNodeWithText("云端").assertDoesNotExist()
+        composeRule.onNodeWithText("退出").assertDoesNotExist()
 
         // 展开区域纯展示所添加和连接的设备及添加按钮
         composeRule.onNodeWithText("连接设备 (2)").assertIsDisplayed()
         composeRule.onNodeWithText("arm").assertIsDisplayed()
         composeRule.onNodeWithText("work-pc").assertIsDisplayed()
-        composeRule.onNodeWithText("添加设备").assertIsDisplayed()
+        composeRule.onNodeWithText("不在线").assertIsDisplayed()
+        composeRule.onNodeWithContentDescription("添加设备").assertIsDisplayed()
+        composeRule.onNodeWithText("添加设备").assertDoesNotExist()
 
         composeRule.onNodeWithText("work-pc").performClick()
         assertEquals(1, selectedIdx)
 
-        composeRule.onNodeWithText("云端").performClick()
+        composeRule.onNodeWithContentDescription("云端设备与账号").performClick()
         assertTrue(loginClicked)
+        assertEquals(false, signOutClicked)
 
-        composeRule.onNodeWithText("退出").performClick()
-        assertTrue(signOutClicked)
-
-        composeRule.onNodeWithText("添加设备").performClick()
+        composeRule.onNodeWithContentDescription("添加设备").performClick()
         assertTrue(addClicked)
 
         composeRule.onNodeWithContentDescription("设备二维码").performClick()
@@ -142,7 +145,8 @@ class LeftSidebarAccountDockTest {
         }
 
         composeRule.onNodeWithText("1206047395@qq.com").assertIsDisplayed()
-        composeRule.onNodeWithText("arm · 已连接").assertIsDisplayed()
+        composeRule.onNodeWithText("arm · 在线").assertIsDisplayed()
+        composeRule.onNodeWithContentDescription("云端设备与账号").assertDoesNotExist()
         composeRule.onNodeWithText("云端").assertDoesNotExist()
         composeRule.onNodeWithText("退出").assertDoesNotExist()
     }
@@ -179,9 +183,48 @@ class LeftSidebarAccountDockTest {
         }
 
         composeRule.onNodeWithText("Remote 未登录").assertIsDisplayed()
-        composeRule.onNodeWithText("arm · 已连接").assertIsDisplayed()
-        composeRule.onNodeWithText("登录").assertIsDisplayed()
-        composeRule.onNodeWithText("登录").performClick()
+        composeRule.onNodeWithText("arm · 在线").assertIsDisplayed()
+        composeRule.onNodeWithContentDescription("登录 Remote").assertIsDisplayed()
+        composeRule.onNodeWithText("登录").assertDoesNotExist()
+        composeRule.onNodeWithContentDescription("登录 Remote").performClick()
         assertTrue(loginClicked)
+    }
+
+    @Test
+    fun expandedDevicePanelShowsModeSwitchOnLeftAndTextlessAddOnRight() {
+        var selectedMode: ChatMode? = null
+
+        composeRule.setContent {
+            ReplicaLeftSidebar(
+                selectedMode = ChatMode.HARNESS,
+                onModeToggle = {},
+                onSelectMode = { selectedMode = it },
+                onSessionClick = {},
+                onSessionPinToggle = {},
+                onSessionRename = { _, _ -> },
+                onSessionFork = {},
+                onSessionArchive = {},
+                onNewSession = {},
+                onCloseSidebar = {},
+                folders = emptyList(),
+                currentSessionId = "",
+                onFolderToggle = {},
+                accountPanelExpanded = true,
+                onAccountToggle = {},
+                accounts = sampleDevices,
+                selectedAccount = 0,
+                onAccountSelect = {},
+                onAddConnection = {},
+                onSettingsClick = {},
+            )
+        }
+
+        composeRule.onNodeWithText("标准").assertIsDisplayed()
+        composeRule.onNodeWithText("BOT").assertIsDisplayed()
+        composeRule.onNodeWithText("添加设备").assertDoesNotExist()
+        composeRule.onNodeWithContentDescription("添加设备").assertIsDisplayed()
+
+        composeRule.onNodeWithText("BOT").performClick()
+        assertEquals(ChatMode.BOT, selectedMode)
     }
 }

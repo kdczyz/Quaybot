@@ -637,7 +637,7 @@ internal fun BotVirtualScreenSidebar(
     // 虚拟屏帧率上限（60 / 30 / 15）：同为网关全局设置，切换后推流侧即时生效
     screenFrameRate: Int = 30,
     onSetScreenFrameRate: (Int) -> Unit = {},
-    // Windows WSL2 / macOS MicroVM 镜像测速与一键启用状态
+    // Windows WSL2 镜像测速与一键启用状态（macOS MicroVM 不展示测速模块）
     mirrorProbing: Boolean = false,
     vmSetupBusy: Boolean = false,
     onProbeMirrors: () -> Unit = {},
@@ -716,7 +716,7 @@ internal fun BotVirtualScreenSidebar(
     val isFrozen = screen?.isFrozen == true
     val provisioningActive = screenGateway.vmProvisioning?.isActive == true
 
-    // Windows WSL2 / macOS MicroVM 首次拉取镜像或启动网关期间自动高频刷新，实时显示下载百分比进度
+    // Windows WSL2 首次拉取镜像或启动网关期间自动高频刷新，实时显示下载百分比进度
     LaunchedEffect(screenGateway.starting, provisioningActive, vmSetupBusy, sidebarPresence) {
         if (!screenGateway.starting && !provisioningActive && !vmSetupBusy) return@LaunchedEffect
         while (isActive) {
@@ -3427,7 +3427,8 @@ private fun formatVmEta(etaSec: Int?): String {
 }
 
 /**
- * Windows WSL2 / macOS MicroVM 虚拟屏底座状态、实时镜像下载百分比进度与镜像源延迟测速面板。
+ * Windows WSL2 虚拟屏底座状态、实时镜像下载百分比进度与镜像源延迟测速面板。
+ * macOS MicroVM 不再展示该模块（底座标题、镜像测速、下载进度一并移除）。
  */
 @Composable
 private fun VmProvisioningAndMirrorsSection(
@@ -3437,6 +3438,8 @@ private fun VmProvisioningAndMirrorsSection(
     onProbeMirrors: () -> Unit,
     onSetupVm: () -> Unit,
 ) {
+    // macOS MicroVM 直接隐藏整个镜像测速/底座模块
+    if (screenGateway.backend == "macos-vz-microvm") return
     val prov = screenGateway.vmProvisioning
     val mirrors = screenGateway.effectiveMirrors
     val showProv = prov != null && (prov.isActive || prov.phase == "reboot_required" || (prov.phase == "error" && prov.error.isNotBlank()))
@@ -3560,7 +3563,6 @@ private fun VmProvisioningAndMirrorsSection(
             Text(
                 text = when {
                     screenGateway.isWindowsWsl2 -> "Windows WSL2 底座"
-                    screenGateway.backend == "macos-vz-microvm" -> "macOS MicroVM 底座"
                     else -> "镜像源延迟测速"
                 },
                 color = TextGray,

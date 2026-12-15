@@ -378,7 +378,8 @@ class E2eWebSocket(
         stopHeartbeat()
         val ws = socket
         val session = activeSession
-        if (closed.compareAndSet(false, true)) {
+        val notifyClosed = closed.compareAndSet(false, true)
+        if (notifyClosed) {
             if (ws != null && session != null) {
                 runCatching {
                     val ctrl = """{"t":"close"}""".toByteArray(Charsets.UTF_8)
@@ -390,6 +391,11 @@ class E2eWebSocket(
         }
         socket = null
         heartbeatScope.cancel()
+        // 本地主动关闭也必须产生终态回调。OkHttp 的 onClosed 不保证在 close() 后触发，
+        // 缺失它会让 DshMux.reconnectLoop 永远卡在 collectorDone.await()，后续重连全部失效。
+        if (notifyClosed) {
+            runCatching { listener.onClosed(code, reason) }
+        }
     }
 
     companion object {

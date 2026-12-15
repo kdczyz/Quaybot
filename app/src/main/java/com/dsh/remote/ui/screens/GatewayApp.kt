@@ -5,6 +5,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
@@ -31,6 +32,7 @@ import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material3.*
 import androidx.activity.compose.BackHandler
 import androidx.compose.runtime.*
+import androidx.compose.runtime.movableContentOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -40,6 +42,7 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
@@ -71,6 +74,8 @@ import com.dsh.remote.ui.screens.chat.deriveBotSidebarPalette
 import com.dsh.remote.ui.screens.chat.ChatLoadingSkeleton
 import com.dsh.remote.ui.screens.chat.ChatMode
 import com.dsh.remote.ui.screens.chat.ChatReplicaActions
+import com.dsh.remote.ui.screens.chat.ChatReplicaDataSource
+import com.dsh.remote.ui.screens.chat.BotAvatarSizeState
 import com.dsh.remote.ui.screens.chat.resolveComposerRunning
 import com.dsh.remote.ui.screens.chat.ChatReplicaUiState
 import com.dsh.remote.ui.screens.chat.ChipBg
@@ -98,6 +103,28 @@ import kotlinx.coroutines.launch
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+
+/**
+ * ChatReplicaScreen 的宿主参数。用 movableContentOf 在「连接中」与「已连接」两个分支之间
+ * 移动同一份界面组合，侧栏开合、设置子页、账号面板等本地页面状态才不会在加载完成时被重建回会话页。
+ */
+private class ChatReplicaHostParams(
+    val state: ChatReplicaUiState,
+    val actions: ChatReplicaActions,
+    val dataSource: ChatReplicaDataSource,
+    val sizeState: BotAvatarSizeState,
+    val leftSidebarSettingsContent: (@Composable (onClose: () -> Unit) -> Unit),
+    val rightSidebarContent: (@Composable () -> Unit)?,
+    val rightSidebarBackdropTop: Color?,
+    val rightSidebarBackdropBottom: Color?,
+    val messageContent: @Composable (LazyListState, Dp) -> Unit,
+)
+
+/** 内嵌设置页的实时数据；内容 lambda 用稳定引用读取它，加载完成只刷新数据、不重建设置子页。 */
+private data class SidebarSettingsHostParams(
+    val dsh: DshSettingsUiState,
+    val disconnectAfterClose: Boolean,
+)
 
 /**
  * 网关注册表主界面（学 Hermes Desktop Settings → Gateways）：
@@ -132,12 +159,58 @@ fun GatewayApp(vm: GatewayViewModel = viewModel()) {
     /** 主机面板里点二维码按钮的目标主机（Gateway 类型）。 */
     var qrEntry by remember { mutableStateOf<GatewayEntry?>(null) }
     var showKeyManager by remember { mutableStateOf(false) }
+    // 设置页与账号面板的展开状态跨越「加载中 ↔ 已连接」两个界面分支共享：
+    // 加载期间点开的页面在连接完成后必须原地保留。
     var showSettings by remember { mutableStateOf(false) }
-    var showListSettings by remember { mutableStateOf(false) }
+    var accountPanelExpanded by remember { mutableStateOf(false) }
+    // 左右侧栏是否展开也提升到宿主层：即使主界面在加载分支切换时被重新挂载，也保持用户刚打开的页面。
+    var leftSidebarOpen by remember { mutableStateOf(false) }
+    var rightSidebarOpen by remember { mutableStateOf(false) }
     var showModelPicker by remember { mutableStateOf(false) }
     var showPermissionPicker by remember { mutableStateOf(false) }
     var showFeedbackDialog by remember { mutableStateOf(false) }
     var editingEntry by remember { mutableStateOf<GatewayEntry?>(null) }
+
+    // 同一个 movableContent 实例在加载分支与已连接分支之间搬运主界面，保留 ChatReplicaScreen 内部状态。
+    val chatReplicaHost = remember {
+        movableContentOf<ChatReplicaHostParams> { p ->
+            ChatReplicaScreen(
+                state = p.state,
+                actions = p.actions,
+                dataSource = p.dataSource,
+                sizeState = p.sizeState,
+                leftSidebarSettingsContent = p.leftSidebarSettingsContent,
+                rightSidebarContent = p.rightSidebarContent,
+                rightSidebarBackdropTop = p.rightSidebarBackdropTop,
+                rightSidebarBackdropBottom = p.rightSidebarBackdropBottom,
+                onLeftSidebarVisibilityChanged = { leftSidebarOpen = it },
+                onRightSidebarVisibilityChanged = { rightSidebarOpen = it },
+                messageContent = p.messageContent,
+            )
+        }
+    }
+    val sidebarSettingsHost = remember { mutableStateOf<SidebarSettingsHostParams?>(null) }
+    // 设置内容用稳定 lambda，只读取最新宿主数据；加载切到已连接时不会重置设置页当前子页。
+    val sidebarSettingsContent: @Composable (onClose: () -> Unit) -> Unit = remember {
+        { onClose ->
+            val host = sidebarSettingsHost.value
+            if (host != null) {
+                EmbeddedSidebarSettings(
+                    vm = vm,
+                    dsh = host.dsh,
+                    onClose = onClose,
+                    onDisconnect = {
+                        onClose()
+                        if (host.disconnectAfterClose) vm.disconnectAndReturn()
+                    },
+                    onOpenKeyManager = { showKeyManager = true },
+                    onDiscoverModels = { ns, prov, url, api, key ->
+                        vm.discoverProviderModels(ns, prov, url, api, key)
+                    },
+                )
+            }
+        }
+    }
 
     var cameraOutputUri by remember { mutableStateOf<android.net.Uri?>(null) }
     var botScreenUploadBotId by remember { mutableStateOf<String?>(null) }
@@ -389,7 +462,8 @@ fun GatewayApp(vm: GatewayViewModel = viewModel()) {
         // 它们是会话级的临时暂存，绝不能把上一个会话没发出去的文字/照片带到新会话，更不能误发。
         LaunchedEffect(live, sessionId, vm.selectedMode, vm.activeBotId, vm.activeRoomId) {
             input = ""
-            vm.clearPendingAttachments()
+            // 加载期已点发送的附件要留给待发队列，不能在这里被新会话的清理逻辑先删掉。
+            if (!vm.hasQueuedComposerInput()) vm.clearPendingAttachments()
         }
         // 指令因缺参数失败时，VM 回填 `/名称 ` 到输入框（浮层点选 → 补参 → 回车即可发送）。
         // 按 live 重启：重连换新 LiveSession 后要重新捕获当前的 input state 引用。
@@ -414,7 +488,6 @@ fun GatewayApp(vm: GatewayViewModel = viewModel()) {
                 vm.registry.entries.indexOfFirst { it.name == vm.activeEntryName }.coerceAtLeast(0)
             )
         }
-        var accountPanelExpanded by remember(live) { mutableStateOf(false) }
         val liveSessions by live.sessionsFlow.collectAsState()
         var summaries by remember(live) { mutableStateOf(live.sessionsFlow.value) }
         var sessionsVersion by remember(live) { mutableStateOf(0) }
@@ -591,10 +664,10 @@ fun GatewayApp(vm: GatewayViewModel = viewModel()) {
             )
             out
         }
-        // 账号状态用 LiveSession 的真实状态（“ready: …”→已连接、“重连中…”→重新连接中），
-        // 不再写死“已连接”/“重新连接中”
-        val accounts = remember(vm.registry, liveStatus) {
+        // 设备状态只表示远端 DSH 网关服务是否在线，不表示本机当前是否连着它。
+        val accounts = remember(vm.registry, liveStatus, vm.remoteGatewayOnline, vm.quayAccountSession) {
             vm.registry.entries.map { e ->
+                val online = vm.isRemoteGatewayOnline(e)
                 ReplicaAccount(
                     name = e.name,
                     subtitle = when (e.kind) {
@@ -603,17 +676,8 @@ fun GatewayApp(vm: GatewayViewModel = viewModel()) {
                         ConnectionKind.GATEWAY -> e.url
                     },
                     kind = e.kind,
-                    status = if (e.name == vm.activeEntryName) {
-                        when {
-                            liveStatus.startsWith("ready") -> "已连接"
-                            liveStatus.contains("断开") || liveStatus.contains("网络") -> "连接断开"
-                            liveStatus.contains("重连") -> "重新连接中"
-                            liveStatus == "closed" -> "未连接"
-                            liveStatus == "connecting" -> "连接中…"
-                            liveStatus.contains("超时") || liveStatus.contains("失败") -> "连接异常"
-                            else -> liveStatus
-                        }
-                    } else "未连接",
+                    status = if (online) "在线" else "不在线",
+                    online = online,
                 )
             }
         }
@@ -827,7 +891,10 @@ fun GatewayApp(vm: GatewayViewModel = viewModel()) {
                         vm.archiveSession(sessionId, title)
                     }
                 }
-                override fun onAccountToggle() { accountPanelExpanded = !accountPanelExpanded }
+                override fun onAccountToggle() {
+                    accountPanelExpanded = !accountPanelExpanded
+                    if (accountPanelExpanded) vm.refreshRemoteGatewayStatus()
+                }
                 override fun onAccountCollapse() { accountPanelExpanded = false }
                 override fun onAccountSelect(index: Int) {
                     selectedAccount = index
@@ -996,6 +1063,8 @@ fun GatewayApp(vm: GatewayViewModel = viewModel()) {
         val sessionListLoading = summaries.isEmpty() && (vm.connectionBannerBusy || vm.switchingSessionId != null)
         val state = ChatReplicaUiState(
             input = input,
+            showLeftSidebar = leftSidebarOpen,
+            showRightSidebar = rightSidebarOpen,
             selectedMode = selectedMode,
             accounts = accounts,
             selectedAccount = selectedAccount,
@@ -1082,37 +1151,34 @@ fun GatewayApp(vm: GatewayViewModel = viewModel()) {
                 null
             }
         }
-        // 消息区与轨迹侧栏分别按需订阅 live.itemsFlow 与 live.usageFlow：流式吐字期间不再牵动顶栏/左栏/输入栏重组
-        ChatReplicaScreen(
-            state = state,
-            actions = actions,
-            dataSource = dataSource,
-            sizeState = botAvatarSizeState,
-            rightSidebarBackdropTop = botSidebarBackdropPalette?.backgroundTop,
-            rightSidebarBackdropBottom = botSidebarBackdropPalette?.backgroundBottom,
-            leftSidebarSettingsContent = { onClose ->
-                EmbeddedSidebarSettings(
+        // 设置页数据随连接状态刷新，但内容组合位置保持不变，加载完成后不会把设置子页弹回首页。
+        SideEffect {
+            sidebarSettingsHost.value = SidebarSettingsHostParams(
+                dsh = dshUi(
                     vm = vm,
-                    dsh = dshUi(
-                        vm = vm,
-                        modelCatalog = modelCatalog,
-                        currentModel = currentModel,
-                        defaultModel = defaultModel,
-                        permission = permission,
-                        permissionCatalog = permissionCatalog,
-                        liveStatus = liveStatus,
-                        sessionId = live.sessionId,
-                        sessionCwd = live.sessionCwd,
-                    ),
-                    onClose = onClose,
-                    onDisconnect = { onClose(); vm.disconnectAndReturn() },
-                    onOpenKeyManager = { showKeyManager = true },
-                    onDiscoverModels = { ns, prov, url, api, key ->
-                        vm.discoverProviderModels(ns, prov, url, api, key)
-                    },
-                )
-            },
-            rightSidebarContent = {
+                    modelCatalog = modelCatalog,
+                    currentModel = currentModel,
+                    defaultModel = defaultModel,
+                    permission = permission,
+                    permissionCatalog = permissionCatalog,
+                    liveStatus = liveStatus,
+                    sessionId = live.sessionId,
+                    sessionCwd = live.sessionCwd,
+                ),
+                disconnectAfterClose = true,
+            )
+        }
+        // 消息区与轨迹侧栏分别按需订阅 live.itemsFlow 与 live.usageFlow：流式吐字期间不再牵动顶栏/左栏/输入栏重组
+        chatReplicaHost(
+            ChatReplicaHostParams(
+                state = state,
+                actions = actions,
+                dataSource = dataSource,
+                sizeState = botAvatarSizeState,
+                leftSidebarSettingsContent = sidebarSettingsContent,
+                rightSidebarBackdropTop = botSidebarBackdropPalette?.backgroundTop,
+                rightSidebarBackdropBottom = botSidebarBackdropPalette?.backgroundBottom,
+                rightSidebarContent = {
                 val usage by live.usageFlow.collectAsState()
                 val traceRevision by live.transcript.durableVersion.collectAsState()
                 val sidebarMotion = LocalSidebarMoving.current
@@ -1239,7 +1305,7 @@ fun GatewayApp(vm: GatewayViewModel = viewModel()) {
                     )
                 }
             },
-        ) { listState, bottomPadding ->
+                messageContent = { listState, bottomPadding ->
             val workspaceChoices = remember(workspaceState, summaries, live.sessionCwd) {
                 val out = linkedMapOf<String, String>()
                 for (ws in workspaceState.workspaces) {
@@ -1337,7 +1403,9 @@ fun GatewayApp(vm: GatewayViewModel = viewModel()) {
                 onForkSession = { vm.forkSession(live.sessionId) },
                 onAssistantActionNotice = { msg -> vm.showToast(msg) },
             )
-        }
+                },
+            ),
+        )
         // 权限选择器：BOT 模式走 BOT 审批策略，普通模式走服务端 permissionPresets/catalog
         if (showPermissionPicker) {
             if (selectedMode == ChatMode.BOT && activeBot != null) {
@@ -1471,11 +1539,10 @@ fun GatewayApp(vm: GatewayViewModel = viewModel()) {
 
     // 尚未完成建连（冷启动自动重连中 / 重试 / 无设备）：同样直接停留在主聊天界面，设置仍在左侧边栏内原位替换展开
     var offlineInput by remember { mutableStateOf("") }
-    var offlineMode by remember { mutableStateOf(ChatMode.HARNESS) }
-    var offlineAccountExpanded by remember { mutableStateOf(false) }
     val selectedIdx = vm.registry.entries.indexOfFirst { it.name == vm.activeEntryName }.coerceAtLeast(0)
-    val offlineAccounts = remember(vm.registry, vm.activeEntryName, vm.connectionBannerBusy, vm.connectionBannerError) {
+    val offlineAccounts = remember(vm.registry, vm.remoteGatewayOnline, vm.quayAccountSession) {
         vm.registry.entries.map { e ->
+            val online = vm.isRemoteGatewayOnline(e)
             ReplicaAccount(
                 name = e.name,
                 subtitle = when (e.kind) {
@@ -1484,13 +1551,8 @@ fun GatewayApp(vm: GatewayViewModel = viewModel()) {
                     ConnectionKind.GATEWAY -> e.url
                 },
                 kind = e.kind,
-                status = if (e.name == vm.activeEntryName) {
-                    when {
-                        vm.connectionBannerBusy -> "正在连接中"
-                        vm.connectionBannerError -> "连接失败"
-                        else -> "未连接"
-                    }
-                } else "未连接",
+                status = if (online) "在线" else "不在线",
+                online = online,
             )
         }
     }
@@ -1512,50 +1574,58 @@ fun GatewayApp(vm: GatewayViewModel = viewModel()) {
             override fun onNameClick() {}
             override fun onInputChange(text: String) { offlineInput = text }
             override fun onSend(text: String) {
-                vm.retryConnection()
+                // 加载期发送不重启连接、不吞消息：先记下输入，首个会话打开后由 ViewModel 派发。
+                if (!vm.queueComposerInputForAfterLoad(text)) return
                 offlineInput = ""
+                if (vm.connectionBannerError || (!vm.connectionBannerBusy && vm.activeLive == null)) {
+                    vm.retryConnection()
+                }
             }
-            override fun onModeToggle() { offlineMode = offlineMode.toggle() }
-            override fun onSelectMode(mode: ChatMode) { offlineMode = mode }
+            override fun onModeToggle() { vm.toggleChatMode() }
+            override fun onSelectMode(mode: ChatMode) { vm.setChatMode(mode) }
             override fun onRefreshBotMode() { vm.retryConnection() }
             override fun onInstallBotPlugin() { vm.retryConnection() }
-            override fun onNewSession() { offlineAccountExpanded = false }
-            override fun onCloseSidebar() { offlineAccountExpanded = false }
+            override fun onNewSession() {
+                accountPanelExpanded = false
+                // 加载中也能新建：ViewModel 记录这条意图，连上后优先于自动恢复旧会话执行。
+                vm.startNewSession()
+            }
+            override fun onCloseSidebar() { accountPanelExpanded = false }
             override fun onFolderToggle(folderId: String) {}
-            override fun onSessionClick(sessionId: String) { offlineAccountExpanded = false }
+            override fun onSessionClick(sessionId: String) { accountPanelExpanded = false }
             override fun onSessionPinToggle(sessionId: String) {}
             override fun onSessionRename(sessionId: String, title: String) {}
             override fun onSessionFork(sessionId: String) {}
             override fun onSessionArchive(sessionId: String) {}
-            override fun onAccountToggle() { offlineAccountExpanded = !offlineAccountExpanded }
-            override fun onAccountCollapse() { offlineAccountExpanded = false }
+            override fun onAccountToggle() { accountPanelExpanded = !accountPanelExpanded }
+            override fun onAccountCollapse() { accountPanelExpanded = false }
             override fun onAccountSelect(index: Int) {
-                offlineAccountExpanded = false
+                accountPanelExpanded = false
                 vm.registry.entries.getOrNull(index)?.let { vm.switchHost(it) }
             }
             override fun onAccountEdit(index: Int) {
-                offlineAccountExpanded = false
+                accountPanelExpanded = false
                 editingEntry = vm.registry.entries.getOrNull(index)
             }
             override fun onAccountShowQr(index: Int) {
-                offlineAccountExpanded = false
+                accountPanelExpanded = false
                 qrEntry = vm.registry.entries.getOrNull(index)
             }
             override fun onAccountLogin() {
-                offlineAccountExpanded = false
+                accountPanelExpanded = false
                 showQuayRemote = true
             }
             override fun onAccountSignOut() { vm.signOutQuayAccount() }
             override fun onAddConnection() {
-                offlineAccountExpanded = false
+                accountPanelExpanded = false
                 showAddHostMenu = true
             }
             override fun onSettingsClick() {
-                offlineAccountExpanded = false
-                showListSettings = !showListSettings
+                accountPanelExpanded = false
+                showSettings = !showSettings
             }
             override fun onCloseSettings() {
-                showListSettings = false
+                showSettings = false
             }
             override fun onPickAlbum() { launchAlbum() }
             override fun onTakePhoto() { launchCamera() }
@@ -1572,10 +1642,12 @@ fun GatewayApp(vm: GatewayViewModel = viewModel()) {
     }
     val offlineState = ChatReplicaUiState(
         input = offlineInput,
-        selectedMode = offlineMode,
+        showLeftSidebar = leftSidebarOpen,
+        showRightSidebar = rightSidebarOpen,
+        selectedMode = vm.selectedMode,
         accounts = offlineAccounts,
         selectedAccount = selectedIdx,
-        accountPanelExpanded = offlineAccountExpanded,
+        accountPanelExpanded = accountPanelExpanded,
         folders = emptyList(),
         rightSidebarTab = vm.rightSidebarTab,
         currentModelName = "选择模型",
@@ -1585,7 +1657,7 @@ fun GatewayApp(vm: GatewayViewModel = viewModel()) {
         connectionBannerSuccess = vm.connectionBannerSuccess,
         connectionBannerError = vm.connectionBannerError,
         sessionListLoading = vm.connectionBannerBusy,
-        leftSidebarSettingsOpen = showListSettings,
+        leftSidebarSettingsOpen = showSettings,
         pendingAttachments = vm.pendingAttachments,
         botAvatarSignals = BotAvatarSignals(
             waiting = vm.connectionBannerBusy,
@@ -1598,40 +1670,40 @@ fun GatewayApp(vm: GatewayViewModel = viewModel()) {
         pendingActionLabel = vm.pendingActionLabel,
     )
     val offlinePermission by vm.permission.collectAsState()
-    val offlineBackdropPalette = remember(offlineMode, com.dsh.remote.ui.screens.chat.DshTheme.isLight) {
-        if (offlineMode == ChatMode.BOT) {
+    val offlineBackdropPalette = remember(vm.selectedMode, com.dsh.remote.ui.screens.chat.DshTheme.isLight) {
+        if (vm.selectedMode == ChatMode.BOT) {
             deriveBotSidebarPalette("#2563EB", com.dsh.remote.ui.screens.chat.DshTheme.isLight)
         } else {
             null
         }
     }
-    com.dsh.remote.ui.screens.ChatReplicaScreen(
-        state = offlineState,
-        actions = offlineActions,
-        dataSource = offlineDataSource,
-        sizeState = botAvatarSizeState,
-        rightSidebarBackdropTop = offlineBackdropPalette?.backgroundTop,
-        rightSidebarBackdropBottom = offlineBackdropPalette?.backgroundBottom,
-        leftSidebarSettingsContent = { onClose ->
-            EmbeddedSidebarSettings(
+    // 加载阶段同样更新设置页数据，主界面与设置页组合由 movableContent 保持，连上后不回到会话页。
+    SideEffect {
+        sidebarSettingsHost.value = SidebarSettingsHostParams(
+            dsh = dshUi(
                 vm = vm,
-                dsh = dshUi(
-                    vm = vm,
-                    modelCatalog = null,
-                    currentModel = null,
-                    defaultModel = null,
-                    permission = offlinePermission,
-                    permissionCatalog = emptyList(),
-                    liveStatus = if (vm.connectionBannerBusy) "连接中" else "未连接",
-                    sessionId = "",
-                    sessionCwd = "",
-                ),
-                onClose = onClose,
-                onDisconnect = onClose,
-                onOpenKeyManager = { showKeyManager = true },
-            )
-        },
-        rightSidebarContent = if (offlineMode == ChatMode.BOT) {
+                modelCatalog = null,
+                currentModel = null,
+                defaultModel = null,
+                permission = offlinePermission,
+                permissionCatalog = emptyList(),
+                liveStatus = if (vm.connectionBannerBusy) "连接中" else "未连接",
+                sessionId = "",
+                sessionCwd = "",
+            ),
+            disconnectAfterClose = false,
+        )
+    }
+    chatReplicaHost(
+        ChatReplicaHostParams(
+            state = offlineState,
+            actions = offlineActions,
+            dataSource = offlineDataSource,
+            sizeState = botAvatarSizeState,
+            leftSidebarSettingsContent = sidebarSettingsContent,
+            rightSidebarBackdropTop = offlineBackdropPalette?.backgroundTop,
+            rightSidebarBackdropBottom = offlineBackdropPalette?.backgroundBottom,
+            rightSidebarContent = if (vm.selectedMode == ChatMode.BOT) {
             {
                 BotVirtualScreenSidebar(
                     bot = null,
@@ -1669,7 +1741,7 @@ fun GatewayApp(vm: GatewayViewModel = viewModel()) {
                 )
             }
         } else null,
-    ) { _, bottomPadding ->
+            messageContent = { _, bottomPadding ->
         // 链接主机就是「加载」：正在连接中 / 正在准备会话，一律铺扫光骨架屏 ——
         // 灰块按真实会话摆位（助手回复的左侧头像 + 多行正文、工具行、右侧用户气泡），
         // 上面整块盖一条半透明的光，1500ms 匀速从左到右扫过、循环不止。
@@ -1708,7 +1780,9 @@ fun GatewayApp(vm: GatewayViewModel = viewModel()) {
                 )
             }
         }
-    }
+            },
+        ),
+    )
 }
 
 @Composable

@@ -142,6 +142,83 @@ class QuayRemoteClient(
         }
     }
 
+    private data class RawReply(val code: Int, val body: String)
+
+    private fun executeJsonRequest(
+        method: String,
+        url: String,
+        sessionCookie: String,
+        jsonBody: String? = null,
+    ): RawReply {
+        val builder = Request.Builder()
+            .url(url)
+            .header("Cookie", sessionCookie)
+            .header("Accept", "application/json")
+            .header("User-Agent", "QuayBot")
+        if (jsonBody != null) {
+            builder.header("Content-Type", "application/json")
+                .method(method, jsonBody.toRequestBody("application/json".toMediaType()))
+        } else {
+            builder.method(method, null)
+        }
+        return client.newCall(builder.build()).execute().use { resp ->
+            RawReply(resp.code, resp.body?.string().orEmpty())
+        }
+    }
+
+    /**
+     * 删除账号名下的设备。
+     *
+     * 新网关支持 `DELETE /api/account/hosts?hostId=...`；
+     * 尚未升级的线上网关对该方法返回 405 method_not_allowed，此时回退到旧的
+     * `POST /api/account/hosts/revoke`（同一账号下移除设备，主设备/最后一台仍受旧接口限制）。
+     */
+    suspend fun deleteHost(sessionCookie: String, hostId: String): QuayRemoteModels.HostsResult =
+        withContext(Dispatchers.IO) {
+            val token = QuayRemoteModels.parseSessionCookie(sessionCookie)
+                ?: return@withContext QuayRemoteModels.HostsResult(
+                    false, "", "", emptyList(), "登录会话已过期，请重新登录",
+                )
+            val cleanHostId = hostId.trim().trim('/')
+            if (cleanHostId.isBlank()) {
+                return@withContext QuayRemoteModels.HostsResult(
+                    false, "", "", emptyList(), "缺少设备 ID",
+                )
+            }
+            val encodedHostId = java.net.URLEncoder.encode(cleanHostId, "UTF-8").replace("+", "%20")
+            val deleteUrl =
+                "${QuayRemoteModels.normalizeBaseUrl(baseUrl)}/api/account/hosts?hostId=$encodedHostId"
+            runCatching {
+                val deleted = executeJsonRequest("DELETE", deleteUrl, sessionCookie)
+                val parsed = QuayRemoteModels.parseDeleteHostResponse(deleted.body, deleted.code)
+                if (parsed.ok) return@runCatching parsed
+
+                val methodUnsupported = deleted.code == 405 ||
+                    deleted.body.contains("method_not_allowed", ignoreCase = true)
+                if (!methodUnsupported) return@runCatching parsed
+
+                val revokeUrl = "${QuayRemoteModels.normalizeBaseUrl(baseUrl)}/api/account/hosts/revoke"
+                val payload = kotlinx.serialization.json.buildJsonObject {
+                    put("hostId", kotlinx.serialization.json.JsonPrimitive(cleanHostId))
+                }.toString()
+                val revoked = executeJsonRequest("POST", revokeUrl, sessionCookie, payload)
+                val revokeParsed = QuayRemoteModels.parseDeleteHostResponse(revoked.body, revoked.code)
+                if (revokeParsed.ok) {
+                    // 旧接口成功响应不带 hosts，重新拉取一次；拉取失败时由 UI 移除当前行兜底。
+                    val latest = fetchHosts(sessionCookie)
+                    if (latest.ok) latest else QuayRemoteModels.HostsResult(
+                        ok = true, email = "", gatewayUrl = "", hosts = emptyList(), error = null,
+                    )
+                } else {
+                    revokeParsed
+                }
+            }.getOrElse { e ->
+                QuayRemoteModels.HostsResult(
+                    false, "", "", emptyList(), e.message ?: "删除设备失败",
+                )
+            }
+        }
+
     /**
      * 拉取账号下的设备列表。
      * @param sessionCookie 形如 `dsh_hub_user=<token>` 的完整 Cookie 串（可含其它 Cookie）

@@ -99,6 +99,16 @@ import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 
+private const val CHAT_MODE_PREF_KEY = "chat_mode"
+
+/** 解析持久化模式：兼容枚举名（BOT / HARNESS）与旧标签（bot / harness），无效值回落到标准模式。 */
+internal fun parseSavedChatMode(raw: String?): ChatMode =
+    raw?.let { saved ->
+        ChatMode.entries.firstOrNull {
+            it.name.equals(saved, ignoreCase = true) || it.label.equals(saved, ignoreCase = true)
+        }
+    } ?: ChatMode.HARNESS
+
 class GatewayViewModel(app: Application) : AndroidViewModel(app) {
     private val store = SecureGatewayStore(app)
     private val quayAccountStore = com.dsh.remote.quayremote.QuayRemoteAccountStore(app)
@@ -109,12 +119,72 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
     var quayAccountSession by mutableStateOf(quayAccountStore.load())
         private set
 
+    /**
+     * 账号下各宿主机远程网关服务的在线状态（key = hostId 小写）。
+     * 数据来自 QuayRemote `/api/account/hosts` 的 online 字段，而不是本机是否连着该设备。
+     */
+    var remoteGatewayOnline by mutableStateOf<Map<String, Boolean>>(emptyMap())
+        private set
+    private var remoteGatewayPollJob: Job? = null
+
+    /** 立即拉取一次远程网关在线状态，随后每 15 秒刷新；退出账号时停掉。 */
+    fun refreshRemoteGatewayStatus() {
+        // 每次展开设备面板 / 回到前台都丢弃旧轮询，立刻重新请求，避免展示过期的在线状态。
+        remoteGatewayPollJob?.cancel()
+        remoteGatewayPollJob = null
+        val session = quayAccountStore.load()
+        if (!session.isLoggedIn) {
+            remoteGatewayOnline = emptyMap()
+            return
+        }
+        remoteGatewayPollJob = viewModelScope.launch {
+            while (isActive) {
+                val current = quayAccountStore.load()
+                if (!current.isLoggedIn) {
+                    remoteGatewayOnline = emptyMap()
+                    break
+                }
+                val result = com.dsh.remote.quayremote.QuayRemoteClient(current.baseUrl)
+                    .fetchHosts(current.sessionCookie)
+                if (result.ok && quayAccountSession.sessionCookie == current.sessionCookie) {
+                    val latest = result.hosts.associate {
+                        it.hostId.trim().lowercase() to it.online
+                    }
+                    if (latest != remoteGatewayOnline) remoteGatewayOnline = latest
+                }
+                delay(15_000)
+            }
+        }
+    }
+
+    /** 某台已添加设备的 DSH 远程网关服务是否在线（不表示当前 App 已连上它）。 */
+    fun isRemoteGatewayOnline(entry: GatewayEntry): Boolean {
+        val live = activeLive
+        if (live?.entryId == entry.id && live.status.value.startsWith("ready", ignoreCase = true)) {
+            return true
+        }
+        val hostId = com.dsh.remote.quayremote.QuayRemoteModels.hostIdForEntry(
+            accountHostId = entry.accountHostId,
+            url = entry.url,
+            baseUrl = quayAccountSession.baseUrl,
+        ).lowercase()
+        if (hostId.isNotBlank()) remoteGatewayOnline[hostId]?.let { return it }
+        return false
+    }
+
     fun refreshQuayAccountSession() {
-        quayAccountSession = quayAccountStore.load()
+        val previousCookie = quayAccountSession.sessionCookie
+        val next = quayAccountStore.load()
+        quayAccountSession = next
+        if (next.sessionCookie != previousCookie) remoteGatewayOnline = emptyMap()
+        refreshRemoteGatewayStatus()
     }
 
     fun signOutQuayAccount() {
         quayAccountStore.clear()
+        remoteGatewayPollJob?.cancel()
+        remoteGatewayPollJob = null
+        remoteGatewayOnline = emptyMap()
         quayAccountSession = com.dsh.remote.quayremote.QuayRemoteAccountStore.Session()
         actionMessage = "已退出 Remote 账号"
         actionUndo = null
@@ -163,6 +233,8 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
     private var notificationCollectJob: Job? = null
     private var sessionTrackJob: Job? = null
     private var connectionStateJob: Job? = null
+    /** 手动点顶部重连后，若 10s 内仍未 READY，重新把横幅切回可点击的失败态。 */
+    private var manualReconnectBannerJob: Job? = null
     @Volatile private var pendingNotificationSessionId: String? = null
 
     // ── 系统网络状态监听（Wi-Fi ↔ 4G/5G 切换、断网恢复毫秒级感知） ──
@@ -201,6 +273,7 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
                     if (!changed) return
                     android.util.Log.i("DshVM", "network available/switched (handle=$handle)")
                     val live = activeLive
+                    refreshRemoteGatewayStatus()
                     if (live != null) {
                         live.onNetworkChanged()
                     } else if (!connectionBannerBusy && _lastEntry != null && inChat) {
@@ -277,6 +350,8 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
                         disconnectBannerJob = null
                         escalateErrorJob?.cancel()
                         escalateErrorJob = null
+                        manualReconnectBannerJob?.cancel()
+                        manualReconnectBannerJob = null
                         if (showedDisconnect) {
                             showedDisconnect = false
                             withContext(Dispatchers.Main) {
@@ -290,6 +365,8 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
                     com.dsh.remote.net.DshMux.State.CLOSED -> {
                         disconnectBannerJob?.cancel()
                         escalateErrorJob?.cancel()
+                        manualReconnectBannerJob?.cancel()
+                        manualReconnectBannerJob = null
                     }
                     else -> Unit
                 }
@@ -1150,6 +1227,8 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
         prefs.edit().putString("lastEntryId", entry.id).apply()
         inChat = true
         connectJob = viewModelScope.launch(kotlinx.coroutines.Dispatchers.IO) {
+            // 本次自动恢复开始时的用户导航代号；期间用户点新建/切会话/切模式后，自动恢复不再抢页面。
+            val navGenAtConnect = sessionNavigationGeneration
             try {
                 // 账号免密重连续票：一次性 ticket 10 分钟后过期且不可复用。
                 // 未显式传 ticket 但条目关联了 QuayRemote 账号设备时，用加密保存的账号会话现场换票，
@@ -1618,16 +1697,54 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
                         live.openSession(notifSid, onLocalReady = { connectingStatus = null })
                     } ?: false
                     if (openedTarget && live.sessionId.isNotBlank()) {
+                        // 通知目标优先于加载期间的普通导航意图，避免它在下次连接时又冒出来。
+                        pendingNewSessionRequest = null
+                        pendingHistoricalSessionId = null
+                        sessionNavigationGeneration++
                         prefs.edit().putString("lastSessionId_${entry.id}", live.sessionId).apply()
                         refreshPermission()
+                        flushQueuedComposerInput()
                         return@launch
                     }
                 }
 
+                // 加载完成前用户点下的导航意图优先于自动恢复：直接执行用户最后的选择。
+                pendingNewSessionRequest?.let { queued ->
+                    pendingNewSessionRequest = null
+                    connectingStatus = null
+                    startNewSessionWithOptions(queued.cwd, queued.workspaceId, queued.agentPreset)
+                    return@launch
+                }
+                pendingHistoricalSessionId?.let { queuedSid ->
+                    pendingHistoricalSessionId = null
+                    connectingStatus = null
+                    openHistorical(queuedSid)
+                    return@launch
+                }
+                // 加载中已切到 BOT：交给 BOT 目录/会话流程，绝不再自动打开普通会话把用户拉回去。
+                if (selectedMode == ChatMode.BOT) {
+                    connectingStatus = null
+                    startBotModePolling()
+                    refreshBotMode(autoOpenFirstBot = true)
+                    refreshBotModels(force = false)
+                    refreshBotAvatarCatalog()
+                    refreshBotAvatars()
+                    refreshBotArtifacts()
+                    return@launch
+                }
+                if (navGenAtConnect != sessionNavigationGeneration) {
+                    // 用户已经通过其它入口发起了新的会话操作，交给那个操作收尾。
+                    connectingStatus = null
+                    return@launch
+                }
                 val defaultWs = if (entry.kind == ConnectionKind.LOCAL || live.workspaceState.value.workspaces.isEmpty()) {
                     runCatching { live.ensureDefaultWorkspace() }.getOrNull()
                 } else {
                     live.workspaceState.value.workspaces.firstOrNull { it.title == "default-workspace" }
+                }
+                if (navGenAtConnect != sessionNavigationGeneration) {
+                    connectingStatus = null
+                    return@launch
                 }
 
                 val savedSid = prefs.getString("lastSessionId_${entry.id}", null)
@@ -1643,9 +1760,14 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
                             agentPreset = activePreset,
                         )
                     } ?: false
+                    if (navGenAtConnect != sessionNavigationGeneration) {
+                        connectingStatus = null
+                        return@launch
+                    }
                     if (openedNew && live.sessionId.isNotBlank()) {
                         prefs.edit().putString("lastSessionId_${entry.id}", live.sessionId).apply()
                         refreshPermission()
+                        flushQueuedComposerInput()
                     } else {
                         android.util.Log.w("DshVM", "connectAndChat: freshSession openSession failed status=${live.status.value}")
                         showErrorBanner("会话加载超时，点击重试")
@@ -1658,12 +1780,17 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
                         val openedCached = withTimeoutOrNull(45_000) {
                             live.openSession(savedSid, onLocalReady = { connectingStatus = null })
                         } ?: false
+                        if (navGenAtConnect != sessionNavigationGeneration) {
+                            connectingStatus = null
+                            return@launch
+                        }
                         val hasAssistantReply = live.itemsFlow.value.any {
                             it.kind == com.dsh.remote.gateway.ChatTranscript.Kind.Assistant
                         }
                         if (openedCached && live.sessionId.isNotBlank() && hasAssistantReply) {
                             openedValid = true
                             refreshPermission()
+                            flushQueuedComposerInput()
                         }
                     }
                     if (!openedValid) {
@@ -1675,6 +1802,10 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
                             list = runCatching { live.listSessions() }
                                 .onFailure { e -> android.util.Log.w("DshVM", "listSessions #2 failed: ${e.message}") }
                                 .getOrDefault(emptyList())
+                        }
+                        if (navGenAtConnect != sessionNavigationGeneration) {
+                            connectingStatus = null
+                            return@launch
                         }
                         val archivedIds = live.workspaceState.value.archivedIds
                         val activeList = list.filter { it.sessionId !in archivedIds }
@@ -1695,9 +1826,14 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
                                 onLocalReady = { connectingStatus = null },
                             )
                         } ?: false
+                        if (navGenAtConnect != sessionNavigationGeneration) {
+                            connectingStatus = null
+                            return@launch
+                        }
                         if (opened && live.sessionId.isNotBlank()) {
                             prefs.edit().putString("lastSessionId_${entry.id}", live.sessionId).apply()
                             refreshPermission()
+                            flushQueuedComposerInput()
                         } else {
                             android.util.Log.w("DshVM", "connectAndChat: openSession failed targetSid=$targetSid status=${live.status.value}")
                             showErrorBanner("会话加载失败，点击重试")
@@ -2138,6 +2274,7 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
 
     init {
         inChat = true
+        refreshRemoteGatewayStatus()
         val lastId = prefs.getString("lastEntryId", null)
         val entry = registry.entries.firstOrNull { it.id == lastId } ?: registry.entries.firstOrNull()
         if (entry != null) {
@@ -2174,6 +2311,8 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
         sessionTrackJob = null
         connectionStateJob?.cancel()
         connectionStateJob = null
+        manualReconnectBannerJob?.cancel()
+        manualReconnectBannerJob = null
         islandCollectJob?.cancel()
         islandCollectJob = null
         islandPublisher?.stop()
@@ -2191,6 +2330,11 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
     /** 切换主机：不退回网关列表，直接重连目标主机并沿用启动会话策略。 */
     fun switchHost(entry: GatewayEntry, accountTicket: String = "") {
         if (activeLive?.entryId == entry.id) return
+        // 换主机后旧的会话导航意图失效，新主机按自己的恢复策略进入。
+        pendingNewSessionRequest = null
+        pendingHistoricalSessionId = null
+        queuedComposerInput = null
+        sessionNavigationGeneration++
         closeActiveOnly()
         connectAndChat(entry, freshSession = startupSessionMode == "new", accountTicket = accountTicket)
     }
@@ -2210,8 +2354,17 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
     fun forceReconnectActive() {
         val live = activeLive
         if (live != null) {
+            manualReconnectBannerJob?.cancel()
             showConnectingBanner("正在重新连接网关…")
             live.forceReconnectNow()
+            // muxState 往往已经停在 RECONNECTING，再次 forceReconnect 不会产生新的 StateFlow 发射；
+            // 若这里不自行兜底，横幅会永远停在「正在重新连接网关…」，失败后也无法再点。
+            manualReconnectBannerJob = viewModelScope.launch {
+                delay(10_000)
+                if (activeLive === live && live.muxState.value != com.dsh.remote.net.DshMux.State.READY) {
+                    showErrorBanner("网关已断开，自动重连中（点击立即重试）")
+                }
+            }
         } else {
             retryConnection()
         }
@@ -2245,6 +2398,11 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
     fun disconnectAndReturn() {
         showPicker = false
         connectingStatus = null
+        // 手动断开时撤销未执行的加载期导航意图，避免下次连接突然新建/跳转会话。
+        pendingNewSessionRequest = null
+        pendingHistoricalSessionId = null
+        queuedComposerInput = null
+        sessionNavigationGeneration++
         clearPendingAttachments()
         closeActiveOnly()
         bannerDismissJob?.cancel()
@@ -2267,6 +2425,7 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
     private var resumeJob: kotlinx.coroutines.Job? = null
     fun onAppResumed() {
         val app = getApplication<Application>()
+        refreshRemoteGatewayStatus()
         DshNotificationManager.isAppInForeground = true
         com.dsh.remote.device.DeviceControlOverlay.setAppInForeground(app, true)
         islandPublisher?.setForeground(true, activeLive?.sessionId.orEmpty())
@@ -3804,6 +3963,8 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
         notificationCollectJob?.cancel()
         sessionTrackJob?.cancel()
         connectionStateJob?.cancel()
+        manualReconnectBannerJob?.cancel()
+        manualReconnectBannerJob = null
         islandCollectJob?.cancel()
         // 退出 App：保留岛（前台服务常驻），仅停止内存收集
         islandPublisher?.detach()
@@ -3820,8 +3981,71 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
     /** 正在切换到的会话 id：点下行立刻高亮+转圈（先反馈），切完/失败后清掉 */
     var switchingSessionId by mutableStateOf<String?>(null)
         private set
-    fun openHistorical(sessionId: String) {
+
+    private data class PendingNewSessionRequest(
+        val cwd: String?,
+        val workspaceId: String?,
+        val agentPreset: String?,
+    )
+
+    /**
+     * 加载完成前用户点下的页面意图。连接流程必须先消费它们，自动恢复旧会话要让位于用户操作。
+     * [sessionNavigationGeneration] 每次用户切/新建会话或切换模式自增，用于让正在进行的自动恢复失效。
+     */
+    private var pendingNewSessionRequest: PendingNewSessionRequest? = null
+    private var pendingHistoricalSessionId: String? = null
+    private var sessionNavigationGeneration = 0L
+    /** 加载期间点了发送：先留在本地，等首个目标会话真正打开后再派发，不重启连接也不吞输入。 */
+    private var queuedComposerInput: String? = null
+
+    fun hasQueuedComposerInput(): Boolean = queuedComposerInput != null
+
+    fun queueComposerInputForAfterLoad(rawText: String): Boolean {
+        if (activeLive != null) return false
+        if (rawText.trim().isEmpty() && stagedAttachments.isEmpty()) return false
+        queuedComposerInput = rawText
+        return true
+    }
+
+    private fun flushQueuedComposerInput() {
+        val text = queuedComposerInput ?: return
         val live = activeLive ?: return
+        if (switchingSessionId != null) return
+        val ready = if (selectedMode == ChatMode.BOT) {
+            val bot = activeBot() ?: return
+            live.sessionId.isNotBlank() && live.sessionId == bot.sessionId
+        } else {
+            live.sessionId.isNotBlank()
+        }
+        if (!ready) return
+        queuedComposerInput = null
+        // `/model` 这类纯客户端弹窗指令没有可用的 UI 回调，不直接派发；回填到输入框让用户确认，
+        // 避免加载期点发送后指令被静默吞掉。
+        if (text.trim().startsWith("/") &&
+            SlashDispatch.classify(text.trim(), live.commandNames(), live.skillNames()).route == SlashRoute.LOCAL_UI
+        ) {
+            _composerDraft.value = text.trim()
+            return
+        }
+        val sent = if (selectedMode == ChatMode.BOT) {
+            sendBotMessage(text, {}, {}, {}, {}, modeOverride = null)
+        } else {
+            sendComposerInput(text, {}, {}, {}, {}, modeOverride = null)
+        }
+        if (!sent) queuedComposerInput = text
+    }
+
+    fun openHistorical(sessionId: String) {
+        sessionNavigationGeneration++
+        val live = activeLive
+        if (live == null) {
+            // 冷启动/重连中仍可先记下用户要打开的会话，连上后直接打开，不吃回自动恢复结果。
+            pendingHistoricalSessionId = sessionId
+            pendingNewSessionRequest = null
+            return
+        }
+        pendingHistoricalSessionId = null
+        pendingNewSessionRequest = null
         showPicker = false
         // 已在当前会话且内容非空：无需重置重建，仅后台静默确保链路健康
         if (sessionId == live.sessionId && live.itemsFlow.value.isNotEmpty() && switchingSessionId == null) {
@@ -3862,6 +4086,7 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
                 } else {
                     prefs.edit().putString("lastSessionId_${live.entryId}", sessionId).apply()
                     refreshPermission()
+                    flushQueuedComposerInput()
                 }
             } catch (e: kotlinx.coroutines.CancellationException) {
                 throw e
@@ -4175,7 +4400,15 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
 
     /** 新建会话并进入聊天（可选指定工作区目录/工作区 id 与预设，默认沿用已选预设）。 */
     fun startNewSessionWithOptions(cwd: String? = null, workspaceId: String? = null, agentPreset: String? = null) {
-        val live = activeLive ?: return
+        sessionNavigationGeneration++
+        pendingHistoricalSessionId = null
+        val live = activeLive
+        if (live == null) {
+            // 加载中点击新建：记录意图，连上后优先建新会话，不再自动打开上次会话。
+            pendingNewSessionRequest = PendingNewSessionRequest(cwd, workspaceId, agentPreset)
+            return
+        }
+        pendingNewSessionRequest = null
         showPicker = false
         clearPendingAttachments()
         switchJob?.cancel()
@@ -4218,6 +4451,7 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
                 } else if (live.sessionId.isNotBlank()) {
                     prefs.edit().putString("lastSessionId_${live.entryId}", live.sessionId).apply()
                     refreshPermission()
+                    flushQueuedComposerInput()
                 }
             } catch (e: kotlinx.coroutines.CancellationException) {
                 throw e
@@ -4846,7 +5080,10 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
     // BOT 模式（通过 DSH 网关 /botmode/api/* 转发控制、消息与虚拟屏幕）
     // =========================================================================
 
-    var selectedMode by mutableStateOf(ChatMode.HARNESS)
+    // 上次退出时的模式（BOT / 标准）持久化：进程重启后直接恢复；切换主机时也沿用该模式
+    var selectedMode by mutableStateOf(
+        parseSavedChatMode(prefs.getString(CHAT_MODE_PREF_KEY, null))
+    )
         private set
     var botModeState by mutableStateOf<BotModeModels.BotModeSnapshot?>(null)
         private set
@@ -5144,7 +5381,7 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
         botModelSyncJob = null
         botPluginProbeJob?.cancel()
         botPluginProbeJob = null
-        selectedMode = ChatMode.HARNESS
+        // 注意：selectedMode 是跨主机/跨重启保留的用户页面偏好，不随单次连接关闭而重置
         botModeState = null
         botModeLoading = false
         botModeError = null
@@ -5192,6 +5429,10 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
 
     fun setChatMode(mode: ChatMode) {
         if (selectedMode == mode) return
+        // 切模式是用户更新的页面意图：正在进行的自动恢复/队列中的旧会话操作必须让位。
+        sessionNavigationGeneration++
+        pendingNewSessionRequest = null
+        pendingHistoricalSessionId = null
         val live = activeLive
         if (mode == ChatMode.BOT) {
             if (live != null) {
@@ -5221,6 +5462,8 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
                 openHistorical(restoreSid)
             }
         }
+        // 记住用户选择：退出重进 / 切换服务器主机后继续保持该模式
+        prefs.edit().putString(CHAT_MODE_PREF_KEY, mode.name).apply()
     }
 
     fun toggleChatMode() {
@@ -6070,6 +6313,7 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
                     switchingSessionId = null
                     if (ok) {
                         refreshPermission()
+                        flushQueuedComposerInput()
                         withContext(Dispatchers.Main) {
                             val latest = botModeState?.bots?.firstOrNull { it.id == bot.id } ?: bot
                             syncLiveModelProjectionForBot(latest)

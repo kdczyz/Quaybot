@@ -1,0 +1,345 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>权限设置 · 极简重构预览</title>
+<style>
+  :root{
+    --bg:#F5F6F7; --card:#FFFFFF; --text:#1F2329; --muted:#6B7280;
+    --line:rgba(224,227,234,.75); --hairline:rgba(224,227,234,.55);
+    --chip:#F3F5F8; --blue:#0A7CFF; --icon:rgba(31,35,41,.72);
+    --track:#F3F5F8; --thumb-off:#6B7280; --dot-on:rgba(31,35,41,.8); --icon-strong:rgba(31,35,41,.86); --icon-tile:rgba(31,35,41,.76);
+    --status-ok:#22C55E;
+  }
+  @media (prefers-color-scheme: dark){
+    :root{
+      --bg:#141519; --card:#1E2026; --text:#ECEEF4; --muted:#9AA0AE;
+      --line:rgba(47,51,62,.75); --hairline:rgba(47,51,62,.55);
+      --chip:#272A33; --blue:#4C9AFF; --icon:rgba(236,238,244,.72);
+      --track:#272A33; --thumb-off:#9AA0AE; --dot-on:rgba(236,238,244,.8); --icon-strong:rgba(236,238,244,.86); --icon-tile:rgba(236,238,244,.76);
+    }
+  }
+  *{box-sizing:border-box;}
+  html,body{margin:0;padding:0;background:var(--bg);}
+  body{
+    width:393px; min-height:100vh; color:var(--text);
+    font-family:-apple-system,BlinkMacSystemFont,"SF Pro Text","PingFang SC","Hiragino Sans GB","Helvetica Neue",Arial,sans-serif;
+    -webkit-font-smoothing:antialiased; text-rendering:optimizeLegibility;
+  }
+  .page{width:393px;padding-bottom:30px;background:var(--bg);}
+  .statusbar{
+    height:32px;padding:0 24px;display:flex;align-items:center;justify-content:space-between;
+    font-size:13px;font-weight:600;letter-spacing:.1px;
+  }
+  .statusbar .right{display:flex;align-items:center;gap:6px;}
+  .sig{display:flex;align-items:flex-end;gap:1.5px;height:10px;}
+  .sig i{display:block;width:2.5px;border-radius:1px;background:var(--text);}
+  .sig i:nth-child(1){height:4px}.sig i:nth-child(2){height:6px}.sig i:nth-child(3){height:8px}.sig i:nth-child(4){height:10px}
+  .battery{width:22px;height:11px;border:1.4px solid var(--text);border-radius:3px;position:relative;display:inline-block;}
+  .battery::before{content:"";position:absolute;left:1.5px;top:1.5px;bottom:1.5px;right:5px;border-radius:1px;background:var(--text);}
+  .battery::after{content:"";position:absolute;right:-3.5px;top:3px;width:2px;height:4px;border-radius:0 1px 1px 0;background:var(--text);opacity:.55;}
+  .topbar{display:flex;align-items:center;gap:10px;padding:6px 16px 12px;}
+  .back{
+    width:38px;height:38px;flex:none;border-radius:50%;border:1px solid var(--line);background:var(--card);
+    display:grid;place-items:center;color:var(--text);
+  }
+  .back svg{width:18px;height:18px;fill:none;stroke:currentColor;stroke-width:2.2;stroke-linecap:round;stroke-linejoin:round;}
+  h1{flex:1;margin:0;font-size:21px;line-height:28px;font-weight:700;letter-spacing:-.2px;}
+  .sync{
+    display:flex;align-items:center;gap:5px;flex:none;padding:6px 10px;border:1px solid var(--line);
+    border-radius:999px;background:var(--card);font-size:11.5px;color:var(--muted);
+  }
+  .sync-dot{width:6px;height:6px;border-radius:50%;background:var(--status-ok);}
+  main{padding:2px 16px 0;display:flex;flex-direction:column;gap:14px;}
+  .stack{display:flex;flex-direction:column;gap:10px;}
+
+  /* 授权概览 */
+  .summary{background:var(--card);border:1px solid var(--line);border-radius:22px;padding:20px;}
+  .summary-label{font-size:12px;line-height:17px;font-weight:500;color:var(--muted);}
+  .summary-head{display:flex;align-items:center;gap:12px;}
+  .summary-main{flex:1;min-width:0;}
+  .count-line{display:flex;align-items:flex-end;margin-top:4px;}
+  .count{font-size:38px;line-height:40px;font-weight:600;letter-spacing:-1px;font-variant-numeric:tabular-nums;}
+  .count-total{font-size:13px;line-height:18px;color:var(--muted);margin-left:6px;padding-bottom:6px;}
+  .refresh{width:40px;height:40px;flex:none;border-radius:50%;background:var(--chip);display:grid;place-items:center;color:var(--icon);}
+  .refresh svg{width:19px;height:19px;}
+  .progress{height:4px;border-radius:999px;background:var(--track);margin-top:14px;overflow:hidden;}
+  .progress i{display:block;height:100%;width:87.5%;border-radius:999px;background:var(--text);}
+  .meta{display:flex;align-items:center;gap:7px;margin-top:11px;font-size:11.5px;line-height:16px;color:var(--muted);}
+  .meta-dot{width:6px;height:6px;flex:none;border-radius:50%;background:var(--dot-on);}
+
+  /* 分组与卡片 */
+  .group{display:flex;flex-direction:column;}
+  .section-head{display:flex;align-items:center;justify-content:space-between;gap:12px;margin:0 2px 8px;}
+  .section-title{font-size:12.5px;line-height:18px;font-weight:500;color:var(--muted);}
+  .section-detail{font-size:11.5px;line-height:16px;color:var(--muted);opacity:.78;white-space:nowrap;}
+  .card{background:var(--card);border:1px solid var(--line);border-radius:20px;padding:0 16px;}
+  .card.pad{padding-top:16px;padding-bottom:16px;}
+  .row{display:flex;align-items:center;gap:12px;padding:13px 0;}
+  .tile{width:40px;height:40px;flex:none;border-radius:13px;background:var(--chip);display:grid;place-items:center;}
+  .tile .ico{width:22px;height:22px;color:var(--icon-tile);}
+  .ico{
+    width:22px;height:22px;flex:none;color:var(--icon);fill:none;stroke:currentColor;
+    stroke-width:2.05;stroke-linecap:round;stroke-linejoin:round;
+  }
+  .row-main{flex:1;min-width:0;}
+  .row-title{font-size:14px;line-height:20px;font-weight:500;color:var(--text);}
+  .row-desc{font-size:11.5px;line-height:17px;color:var(--muted);margin-top:2px;}
+  .row-trail{display:flex;align-items:center;gap:2px;flex:none;white-space:nowrap;font-size:11.5px;font-weight:500;color:var(--muted);}
+  .row-trail .chev{width:15px;height:15px;opacity:.42;}
+  .row.attention .row-trail{color:var(--blue);}
+  .row.attention .row-trail .chev{opacity:.68;}
+  .divider{height:1px;background:var(--hairline);margin-left:52px;}
+
+  /* 开关 */
+  .switch{width:52px;height:32px;flex:none;border-radius:999px;background:var(--chip);border:2px solid var(--line);position:relative;}
+  .switch .knob{position:absolute;left:6px;top:6px;width:16px;height:16px;border-radius:50%;background:var(--thumb-off);}
+  .switch.on{background:var(--text);border-color:var(--text);}
+  .switch.on .knob{left:3px;top:3px;width:22px;height:22px;background:var(--card);}
+
+  /* 运行时权限清单 */
+  .runtime-grid{display:grid;grid-template-columns:1fr 1fr;column-gap:8px;row-gap:12px;}
+  .runtime-item{display:flex;align-items:center;gap:7px;min-width:0;font-size:12.5px;line-height:18px;white-space:nowrap;}
+  .runtime-item svg{width:17px;height:17px;flex:none;}
+  .runtime-item.on{color:var(--text);font-weight:500;}
+  .runtime-item.on svg{color:var(--icon-strong);}
+  .runtime-item.off{color:var(--muted);font-weight:400;}
+  .runtime-item.off svg{color:var(--muted);opacity:.5;}
+  .card-divider{height:1px;background:var(--hairline);margin:14px 0 12px;}
+  .note{font-size:11.5px;line-height:17px;color:var(--muted);}
+
+  /* 按钮 */
+  .btnrow{display:flex;gap:8px;margin-top:14px;}
+  .btn{
+    height:42px;border-radius:12px;border:1px solid transparent;padding:0 8px;
+    display:flex;align-items:center;justify-content:center;white-space:nowrap;
+    font-family:inherit;font-size:12.5px;font-weight:600;line-height:18px;background:none;color:var(--text);
+  }
+  .btn.primary{flex:1.25;background:var(--text);color:var(--card);}
+  .btn.secondary{flex:.9;border-color:var(--line);font-weight:500;}
+  .btn.neutral{flex:1;background:var(--chip);height:40px;font-size:12px;}
+  .btn.ghost{flex:1;border-color:var(--line);height:40px;font-weight:500;font-size:12px;}
+</style>
+</head>
+<body>
+<!-- 全部为 24×24、1.6 描边、圆角端点的单色 SVG 线条图标 -->
+<svg width="0" height="0" style="position:absolute;overflow:hidden" aria-hidden="true">
+  <defs>
+    <symbol id="i-back" viewBox="0 0 24 24"><path d="M14.8 6.3 9.1 12l5.7 5.7"/></symbol>
+    <symbol id="i-refresh" viewBox="0 0 24 24"><path d="M21 4.5V10h-5.5" stroke-width="2.15"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L21 10" stroke-width="2.15"/></symbol>
+    <symbol id="i-chevron" viewBox="0 0 24 24"><path d="M9.7 6.8 14.9 12l-5.2 5.2" stroke-width="2.4"/></symbol>
+    <symbol id="i-battery" viewBox="0 0 24 24"><path d="M5.5 6.8h11a3 3 0 0 1 3 3v4.4a3 3 0 0 1-3 3h-11a3 3 0 0 1-3-3V9.8a3 3 0 0 1 3-3z"/><path d="M21.6 10.4v3.2"/><path d="M12.1 8.2c.3-.6 1.2-.4 1.2.3v2.1h1.5c.7 0 1 .8.6 1.3l-3.4 4.2c-.4.5-1.2.1-1.1-.5l.3-2.1H9.7c-.7 0-1-.8-.6-1.3z" fill="currentColor" stroke="none"/></symbol>
+    <symbol id="i-leaf" viewBox="0 0 24 24"><path d="M18.8 4.8C19.5 12.2 15.3 18 8.2 18.6c-1.6.1-3-.2-4.2-.9C3.9 10.9 8 5.5 15.1 5c1.3-.2 2.5-.2 3.7-.2z" fill="currentColor"/><path d="M4.4 20.2c1.1-4 3.7-7.5 7.5-10"/></symbol>
+    <symbol id="i-accessibility" viewBox="0 0 24 24"><path d="M12 3.1a2.05 2.05 0 1 0 0 4.1 2.05 2.05 0 0 0 0-4.1z" fill="currentColor" stroke="none"/><path d="M4.8 8.3c4.6 1.3 9.8 1.3 14.4 0" stroke-width="2.25"/><path d="M12 9.5v5.3" stroke-width="2.25"/><path d="M12 14.8 8.8 20.1" stroke-width="2.25"/><path d="M12 14.8l3.2 5.3" stroke-width="2.25"/></symbol>
+    <symbol id="i-folder" viewBox="0 0 24 24"><path d="M3 8.2a2.8 2.8 0 0 1 2.8-2.8h3.4c.7 0 1.3.3 1.8.8l1 1.2h6.2A2.8 2.8 0 0 1 21 10.2v6a2.8 2.8 0 0 1-2.8 2.8H5.8A2.8 2.8 0 0 1 3 16.2z"/></symbol>
+    <symbol id="i-overlay" viewBox="0 0 24 24"><path d="M7 4.5h10A3.5 3.5 0 0 1 20.5 8v7a3.5 3.5 0 0 1-3.5 3.5H7A3.5 3.5 0 0 1 3.5 15V8A3.5 3.5 0 0 1 7 4.5z"/><path d="M11.2 11h6.6a2 2 0 0 1 2 2v2.2a2 2 0 0 1-2 2h-6.6a2 2 0 0 1-2-2V13a2 2 0 0 1 2-2z" fill="currentColor" stroke="none"/></symbol>
+    <symbol id="i-bell" viewBox="0 0 24 24"><path d="M18 9.4a6 6 0 0 0-12 0c0 5.3-2.2 5.8-2.2 7 0 .7.5 1.2 1.2 1.2h14c.7 0 1.2-.5 1.2-1.2 0-1.2-2.2-1.7-2.2-7z"/><path d="M12 19.6a1.45 1.45 0 1 0 0 2.9 1.45 1.45 0 0 0 0-2.9z" fill="currentColor" stroke="none"/></symbol>
+    <symbol id="i-chart" viewBox="0 0 24 24"><path d="M6.5 11.5a2.2 2.2 0 0 1 2.2 2.2v4.5a2.2 2.2 0 0 1-4.4 0v-4.5a2.2 2.2 0 0 1 2.2-2.2z" fill="currentColor" stroke="none"/><path d="M12 4.5a2.3 2.3 0 0 1 2.3 2.3v11.3a2.3 2.3 0 0 1-4.6 0V6.8A2.3 2.3 0 0 1 12 4.5z" fill="currentColor" stroke="none"/><path d="M17.5 8.9a2.2 2.2 0 0 1 2.2 2.2v7.1a2.2 2.2 0 0 1-4.4 0v-7.1a2.2 2.2 0 0 1 2.2-2.2z" fill="currentColor" stroke="none"/></symbol>
+    <symbol id="i-sliders" viewBox="0 0 24 24"><path d="M4 7.2h5" stroke-width="2.15"/><path d="M15 7.2h5" stroke-width="2.15"/><path d="M4 12h3" stroke-width="2.15"/><path d="M13 12h7" stroke-width="2.15"/><path d="M4 16.8h8" stroke-width="2.15"/><path d="M18 16.8h2" stroke-width="2.15"/><path d="M12 4.6a2.6 2.6 0 1 0 0 5.2 2.6 2.6 0 0 0 0-5.2z" fill="currentColor" stroke="none"/><path d="M10 9.4a2.6 2.6 0 1 0 0 5.2 2.6 2.6 0 0 0 0-5.2z" fill="currentColor" stroke="none"/><path d="M15 14.2a2.6 2.6 0 1 0 0 5.2 2.6 2.6 0 0 0 0-5.2z" fill="currentColor" stroke="none"/></symbol>
+    <symbol id="i-install" viewBox="0 0 24 24"><path d="M12 4v10.4" stroke-width="2.25"/><path d="M8 10.6l4 4 4-4" stroke-width="2.25"/><path d="M4 16.6v1.7A2.7 2.7 0 0 0 6.7 21h10.6a2.7 2.7 0 0 0 2.7-2.7v-1.7" stroke-width="2.25"/></symbol>
+    <symbol id="i-alarm" viewBox="0 0 24 24"><path d="M12 5.4a7.1 7.1 0 1 0 0 14.2 7.1 7.1 0 0 0 0-14.2z" stroke-width="2.25"/><path d="M12 9.2v3.7l2.5 1.6" stroke-width="2.25"/><path d="M5.2 5 3 7.2" stroke-width="2.25"/><path d="M18.8 5 21 7.2" stroke-width="2.25"/></symbol>
+    <symbol id="i-check-circle" viewBox="0 0 24 24"><path fill-rule="evenodd" d="M12 2.4a9.6 9.6 0 1 0 0 19.2 9.6 9.6 0 0 0 0-19.2z M8.6 11.1 10.6 13.1 15.7 7.9 17.3 9.5 10.6 16.3 7 12.7z" fill="currentColor" stroke="none"/></symbol>
+    <symbol id="i-circle" viewBox="0 0 24 24"><path d="M12 3.3a8.7 8.7 0 1 0 0 17.4 8.7 8.7 0 0 0 0-17.4z" stroke-width="2.15"/></symbol>
+    <symbol id="i-terminal" viewBox="0 0 24 24"><path d="M5 5.2h14a2.7 2.7 0 0 1 2.7 2.7v8.2a2.7 2.7 0 0 1-2.7 2.7H5a2.7 2.7 0 0 1-2.7-2.7V7.9A2.7 2.7 0 0 1 5 5.2z"/><path d="M7 9.2 9.8 12 7 14.8"/><path d="M12.6 15h4.4"/></symbol>
+  </defs>
+</svg>
+
+<div class="page">
+  <div class="statusbar">
+    <span>12:07</span>
+    <span class="right">
+      <span class="sig"><i></i><i></i><i></i><i></i></span>
+      <span class="battery"></span>
+    </span>
+  </div>
+
+  <header class="topbar">
+    <span class="back"><svg viewBox="0 0 24 24"><use href="#i-back"/></svg></span>
+    <h1>权限设置</h1>
+    <span class="sync"><span class="sync-dot"></span>已同步</span>
+  </header>
+
+  <main>
+    <!-- 授权概览 -->
+    <div class="summary">
+      <div class="summary-head">
+        <div class="summary-main">
+          <div class="summary-label">非 Root 权限中心</div>
+          <div class="count-line">
+            <span class="count">14</span>
+            <span class="count-total">/ 16 项已授权</span>
+          </div>
+        </div>
+        <span class="refresh"><svg class="ico" viewBox="0 0 24 24"><use href="#i-refresh"/></svg></span>
+      </div>
+      <div class="progress"><i></i></div>
+      <div class="meta"><span class="meta-dot"></span>Android MCP · 12 个工具 · 运行中</div>
+    </div>
+
+    <!-- 省电与后台 -->
+    <section class="group">
+      <div class="section-head">
+        <span class="section-title">省电与后台</span>
+        <span class="section-detail">2 / 2</span>
+      </div>
+      <div class="card">
+        <div class="row">
+          <span class="tile"><svg class="ico" viewBox="0 0 24 24"><use href="#i-battery"/></svg></span>
+          <div class="row-main">
+            <div class="row-title">省电模式</div>
+            <div class="row-desc">已开启 · 切后台继续保活，划掉卡片或退出时自动停止本机 DSH 及 PRoot / Node 子进程</div>
+          </div>
+          <span class="switch on"><span class="knob"></span></span>
+        </div>
+        <div class="divider"></div>
+        <div class="row">
+          <span class="tile"><svg class="ico" viewBox="0 0 24 24"><use href="#i-leaf"/></svg></span>
+          <div class="row-main">
+            <div class="row-title">忽略电池优化</div>
+            <div class="row-desc">加入后台白名单，防止系统 Doze 省电机制冻结本机 DSH 进程与定时任务</div>
+          </div>
+          <div class="row-trail">已放行<svg class="chev"><use href="#i-chevron"/></svg></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 控制与交互 -->
+    <section class="group">
+      <div class="section-head">
+        <span class="section-title">控制与交互</span>
+        <span class="section-detail">4 / 5</span>
+      </div>
+      <div class="card">
+        <div class="row attention">
+          <span class="tile"><svg class="ico" viewBox="0 0 24 24"><use href="#i-accessibility"/></svg></span>
+          <div class="row-main">
+            <div class="row-title">无障碍控制</div>
+            <div class="row-desc">推荐优先开启 · 读取屏幕控件树并执行点击、滑动、输入与截屏，已直连本机 DSH 设备桥接</div>
+          </div>
+          <div class="row-trail">去开启<svg class="chev"><use href="#i-chevron"/></svg></div>
+        </div>
+        <div class="divider"></div>
+        <div class="row">
+          <span class="tile"><svg class="ico" viewBox="0 0 24 24"><use href="#i-overlay"/></svg></span>
+          <div class="row-main">
+            <div class="row-title">悬浮窗权限</div>
+            <div class="row-desc">允许在其他应用上层显示执行状态、急停或人工接管面板，并辅助后台拉起</div>
+          </div>
+          <div class="row-trail">已授权<svg class="chev"><use href="#i-chevron"/></svg></div>
+        </div>
+        <div class="divider"></div>
+        <div class="row">
+          <span class="tile"><svg class="ico" viewBox="0 0 24 24"><use href="#i-bell"/></svg></span>
+          <div class="row-main">
+            <div class="row-title">通知读取</div>
+            <div class="row-desc">后端直连 · 无需下拉通知栏，通过 MCP 直接读取验证码、聊天与日程通知摘要</div>
+          </div>
+          <div class="row-trail">已开启<svg class="chev"><use href="#i-chevron"/></svg></div>
+        </div>
+        <div class="divider"></div>
+        <div class="row">
+          <span class="tile"><svg class="ico" viewBox="0 0 24 24"><use href="#i-chart"/></svg></span>
+          <div class="row-main">
+            <div class="row-title">应用使用情况</div>
+            <div class="row-desc">后端直连 · 通过 MCP 查询各应用今日 / 近期使用时长与最近打开记录，无需翻看系统统计页</div>
+          </div>
+          <div class="row-trail">已授权<svg class="chev"><use href="#i-chevron"/></svg></div>
+        </div>
+        <div class="divider"></div>
+        <div class="row">
+          <span class="tile"><svg class="ico" viewBox="0 0 24 24"><use href="#i-sliders"/></svg></span>
+          <div class="row-main">
+            <div class="row-title">修改系统设置</div>
+            <div class="row-desc">后端直连 · 通过 MCP 调整屏幕亮度、自动亮度、自动旋转、息屏时长与音量 / 响铃模式，无需进入设置页</div>
+          </div>
+          <div class="row-trail">已授权<svg class="chev"><use href="#i-chevron"/></svg></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 文件、安装与定时 -->
+    <section class="group">
+      <div class="section-head">
+        <span class="section-title">文件、安装与定时</span>
+        <span class="section-detail">3 / 3</span>
+      </div>
+      <div class="card">
+        <div class="row">
+          <span class="tile"><svg class="ico" viewBox="0 0 24 24"><use href="#i-folder"/></svg></span>
+          <div class="row-main">
+            <div class="row-title">所有文件访问</div>
+            <div class="row-desc">/sdcard 后端直连 · 授权后 MCP 可直接读写相册、下载与文档，并自动挂载到容器 /sdcard</div>
+          </div>
+          <div class="row-trail">已授权<svg class="chev"><use href="#i-chevron"/></svg></div>
+        </div>
+        <div class="divider"></div>
+        <div class="row">
+          <span class="tile"><svg class="ico" viewBox="0 0 24 24"><use href="#i-install"/></svg></span>
+          <div class="row-main">
+            <div class="row-title">安装未知来源应用</div>
+            <div class="row-desc">允许调起系统软件包安装器，安装下载或生成的 APK</div>
+          </div>
+          <div class="row-trail">已授权<svg class="chev"><use href="#i-chevron"/></svg></div>
+        </div>
+        <div class="divider"></div>
+        <div class="row">
+          <span class="tile"><svg class="ico" viewBox="0 0 24 24"><use href="#i-alarm"/></svg></span>
+          <div class="row-main">
+            <div class="row-title">精确闹钟与定时触发</div>
+            <div class="row-desc">保证本机 DSH 的定时任务与例程在息屏休眠时准时唤醒执行</div>
+          </div>
+          <div class="row-trail">已授权<svg class="chev"><use href="#i-chevron"/></svg></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 硬件与个人数据 -->
+    <section class="group">
+      <div class="section-head">
+        <span class="section-title">硬件与个人数据</span>
+        <span class="section-detail">6 / 7 已授权</span>
+      </div>
+      <div class="card pad">
+        <div class="runtime-grid">
+          <div class="runtime-item on"><svg class="ico" viewBox="0 0 24 24"><use href="#i-check-circle"/></svg>相机</div>
+          <div class="runtime-item on"><svg class="ico" viewBox="0 0 24 24"><use href="#i-check-circle"/></svg>麦克风</div>
+          <div class="runtime-item on"><svg class="ico" viewBox="0 0 24 24"><use href="#i-check-circle"/></svg>精确定位</div>
+          <div class="runtime-item on"><svg class="ico" viewBox="0 0 24 24"><use href="#i-check-circle"/></svg>通讯录</div>
+          <div class="runtime-item off"><svg class="ico" viewBox="0 0 24 24"><use href="#i-circle"/></svg>日历</div>
+          <div class="runtime-item on"><svg class="ico" viewBox="0 0 24 24"><use href="#i-check-circle"/></svg>短信</div>
+          <div class="runtime-item on"><svg class="ico" viewBox="0 0 24 24"><use href="#i-check-circle"/></svg>蓝牙 / 附近设备</div>
+        </div>
+        <div class="card-divider"></div>
+        <div class="note">包含相机、麦克风、定位、通讯录、日历、短信与蓝牙 / 附近设备。点击「一键申请」将依次弹窗授权；若曾选择「不再询问」，请到系统应用权限页手动开启。</div>
+        <div class="btnrow">
+          <button class="btn primary">一键申请全部权限</button>
+          <button class="btn secondary">系统详情</button>
+        </div>
+      </div>
+    </section>
+
+    <!-- 进阶能力 -->
+    <section class="group">
+      <div class="section-head">
+        <span class="section-title">进阶能力</span>
+        <span class="section-detail">非 Root 上限</span>
+      </div>
+      <div class="card pad">
+        <div class="row" style="padding:0">
+          <span class="tile"><svg class="ico" viewBox="0 0 24 24"><use href="#i-terminal"/></svg></span>
+          <div class="row-main">
+            <div class="row-title">无线调试 + Shizuku</div>
+            <div class="row-desc" style="margin-top:3px">Android 11+ 免电脑开启无线调试并配合 Shizuku，可在非 Root 下获得 ADB shell（UID 2000）权限，解锁静默装卸 APK、读写 Android/data、dumpsys 与后台虚拟副屏。</div>
+          </div>
+        </div>
+        <div class="btnrow">
+          <button class="btn neutral">Shizuku 官网</button>
+          <button class="btn ghost">系统设置 · 开发者</button>
+        </div>
+      </div>
+    </section>
+  </main>
+</div>
+</body>
+</html>

@@ -115,25 +115,25 @@ android {
 }
 
 // ── 统一打包产物目录 ───────────────────────────────────────────────
-// 任意变体 assemble 完成后，把 APK 自动收进项目根 dist/，命名 QuayBot-<versionName>-<buildType>.apk。
-// 不依赖 AGP 内部 API：直接从 build/outputs/apk 收集，改目录名即改文件名。
+// 任意变体 assemble 完成后，只把本次编译对应的 APK 收进项目根 dist/，命名 QuayBot-<versionName>-<buildType>.apk，
+// 避免单编某个变体时误把其他变体残留的旧 APK 套上当前版本号一起拷进 dist/。
 val distDir = rootProject.layout.projectDirectory.dir("dist")
 
-tasks.register<Copy>("collectApks") {
-    from(layout.buildDirectory.dir("outputs/apk")) {
-        include("**/*.apk")
-        includeEmptyDirs = false
-        eachFile {
-            val buildType = relativePath.pathString.substringBefore('/')
-            relativePath = org.gradle.api.file.RelativePath(true, "QuayBot-$appVersionName-$buildType.apk")
+listOf("debug", "full", "release", "devlog").forEach { buildType ->
+    val cap = buildType.replaceFirstChar { it.uppercaseChar() }
+    val collectTaskName = "collect${cap}Apk"
+    tasks.register<Copy>(collectTaskName) {
+        from(layout.buildDirectory.dir("outputs/apk/$buildType")) {
+            include("*.apk")
+            includeEmptyDirs = false
+            eachFile {
+                relativePath = org.gradle.api.file.RelativePath(true, "QuayBot-$appVersionName-$buildType.apk")
+            }
         }
+        into(distDir)
     }
-    into(distDir)
-}
-
-listOf("assembleDebug", "assembleFull", "assembleRelease", "assembleDevlog").forEach { assembleName ->
-    tasks.matching { it.name == assembleName }.configureEach {
-        finalizedBy("collectApks")
+    tasks.matching { it.name == "assemble$cap" }.configureEach {
+        finalizedBy(collectTaskName)
     }
 }
 

@@ -13,6 +13,7 @@ import okhttp3.Response
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * DSH Web 网关的 WebSocket 腿。
@@ -59,6 +60,16 @@ class GatewayWebSocket(
     private var socket: WebSocket? = null
     private var e2eSocket: E2eWebSocket? = null
 
+    /** 终态事件只发一次：即使底层 OkHttp/E2E 关闭回调缺失或迟到，DshMux 的采集协程也必须能退出。 */
+    private val terminalEmitted = AtomicBoolean(false)
+
+    private fun emitTerminal(event: WsEvent) {
+        if (terminalEmitted.compareAndSet(false, true)) {
+            isOpen = false
+            emit(event)
+        }
+    }
+
     /** 链路是否处于打开态：onClosed/onFailure/close 都会翻成 false。
      *  DshMux 与前台自愈据此判断是否需要强制重连（不必等 15s ping 探测）。 */
     @Volatile var isOpen: Boolean = false
@@ -93,14 +104,12 @@ class GatewayWebSocket(
                         emit(WsEvent.Text(text))
                     }
                     override fun onClosed(code: Int, reason: String) {
-                        isOpen = false
                         android.util.Log.i("DshWs", "e2e ws closed code=$code reason=$reason")
-                        emit(WsEvent.Closed(code, reason))
+                        emitTerminal(WsEvent.Closed(code, reason))
                     }
                     override fun onFailure(error: Throwable, response: Response?) {
-                        isOpen = false
                         android.util.Log.e("DshWs", "e2e ws failure: ${error.javaClass.simpleName}: ${error.message} respCode=${response?.code}", error)
-                        emit(WsEvent.Failed(error))
+                        emitTerminal(WsEvent.Failed(error))
                     }
                 },
             )
@@ -121,14 +130,12 @@ class GatewayWebSocket(
                 emit(WsEvent.Text(text))
             }
             override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
-                isOpen = false
                 android.util.Log.i("DshWs", "ws closed code=$code reason=$reason")
-                emit(WsEvent.Closed(code, reason))
+                emitTerminal(WsEvent.Closed(code, reason))
             }
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
-                isOpen = false
                 android.util.Log.e("DshWs", "ws failure: ${t.javaClass.simpleName}: ${t.message} respCode=${response?.code} respMsg=${response?.message}", t)
-                emit(WsEvent.Failed(t))
+                emitTerminal(WsEvent.Failed(t))
             }
         })
         socket = ws
@@ -139,10 +146,15 @@ class GatewayWebSocket(
 
     fun close() {
         isOpen = false
-        runCatching { e2eSocket?.close(1000, "client-close") }
+        val bridge = e2eSocket
+        val plain = socket
         e2eSocket = null
-        runCatching { socket?.close(1000, "client-close") }
         socket = null
+        // E2eWebSocket.close 会同步回调 onClosed；明文 WS 的 onClosed 可能异步/永不回调。
+        // 这里不依赖底层回调，直接补发一次幂等终态，保证 DshMux 的 connectOnce 一定能退出。
+        runCatching { bridge?.close(1000, "client-close") }
+        runCatching { plain?.close(1000, "client-close") }
+        emitTerminal(WsEvent.Closed(1000, "client-close"))
         // 不 shutdown executorService：client 可能被后续请求共享；连接池随空闲自动回收
     }
 

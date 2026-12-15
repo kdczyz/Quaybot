@@ -20,6 +20,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -763,6 +764,8 @@ internal fun ReplicaRightSidebar(
         modifier = modifier
             .fillMaxWidth(0.84f)
             .fillMaxHeight()
+            // 由右侧栏自身统一避开状态栏，确保所有调用方（含 GatewayApp 自定义侧栏）都不会被状态栏遮挡
+            .statusBarsPadding()
             .navigationBarsPadding()
             .background(Color.Transparent)
             .padding(start = 14.dp, end = 12.dp, top = 8.dp, bottom = 10.dp),
