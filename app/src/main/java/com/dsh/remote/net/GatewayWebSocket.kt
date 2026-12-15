@@ -94,6 +94,7 @@ class GatewayWebSocket(
                     }
                     override fun onClosed(code: Int, reason: String) {
                         isOpen = false
+                        android.util.Log.i("DshWs", "e2e ws closed code=$code reason=$reason")
                         emit(WsEvent.Closed(code, reason))
                     }
                     override fun onFailure(error: Throwable, response: Response?) {
@@ -121,6 +122,7 @@ class GatewayWebSocket(
             }
             override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
                 isOpen = false
+                android.util.Log.i("DshWs", "ws closed code=$code reason=$reason")
                 emit(WsEvent.Closed(code, reason))
             }
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {

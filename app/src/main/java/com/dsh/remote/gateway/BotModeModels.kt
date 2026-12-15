@@ -45,11 +45,11 @@ object BotModeModels {
      * 本地 `BotAvatarPrefs` 1:1 字段对齐的 12 字段形象契约。
      */
     data class BotAvatarConfig(
-        val avatarId: String = "mochi",
+        val avatarId: String = "shape-sphere",
         val customJson: String = "",
         val color: String = "#ff8a1f",
         val eyeColor: String = "#1b1b1b",
-        val material: String = "flat",
+        val material: String = "clay",
         val clay: Boolean = true,
         val yaw: Float = 0f,
         val pitch: Float = 0f,

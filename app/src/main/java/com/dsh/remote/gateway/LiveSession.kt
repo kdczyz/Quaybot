@@ -2357,6 +2357,9 @@ class LiveSession(
     fun forceReconnectNow() {
         if (sessionClosed || !::mux.isInitialized) return
         _status.value = "重连中…"
+        // 手动重连必须拿到「干净会话」：先失效当前 E2EE sid，让 beforeReconnect 走完整握手，
+        // 而不是复用可能已坏的密钥/序号域（旧行为下重连会一直绑在坏会话上）。
+        runCatching { e2eSession?.invalidate() }
         mux.forceReconnect(refreshUnderlyingLink = true)
         scope.launch {
             if (awaitReady(15_000) && !sessionClosed) {
@@ -2437,6 +2440,9 @@ class LiveSession(
                     activeFollowMuxGen = -1
                 }
                 if (!first.isCompleted) {
+                    // 关键留痕：首帧未到就 end/error 时，必须把宿主返回的 error 原文打出来。
+                    // 之前这里只 catch 不记录，导致「BOT 会话打不开」只能看到 timeout，看不到真正原因。
+                    android.util.Log.w("DshLive", "follow stream ended before first frame sid=$sid err=$err")
                     first.completeExceptionally(
                         IllegalStateException("follow stream ended: ${err?.get("error") ?: "no snapshot"}")
                     )
@@ -2465,11 +2471,18 @@ class LiveSession(
             }
         }
         followJobs += job
+        val startedAt = System.currentTimeMillis()
         val snap = runCatching { withTimeoutOrNull(timeoutMs) { first.await() } }.getOrNull()
         if (snap == null && gen == followGeneration.get()) {
             job.cancel()
             followJobs.remove(job)
             activeFollowMuxGen = -1
+            // 留痕：这次超时是「流没给首帧」还是「mux 世代已换」，直接决定下一步该不该动链路
+            android.util.Log.w(
+                "DshLive",
+                "openFollowStream timeout sid=$sid waited=${System.currentTimeMillis() - startedAt}ms " +
+                    "muxState=${mux.state.value} muxGen=${mux.generation.value?.number ?: -1} gen=$gen/${followGeneration.get()}",
+            )
         }
         return snap
     }
@@ -2531,9 +2544,10 @@ class LiveSession(
                 if (hasActiveHealthyFollow(sid)) return@launch
             }
             if (!sessionClosed && !sessionOpening && sessionId == sid && !hasActiveHealthyFollow(sid)) {
-                android.util.Log.w("DshLive", "follow recovery failed twice for $sid, forcing mux reconnect")
+                android.util.Log.w("DshLive", "follow recovery failed twice for $sid, rebuilding mux transport (no link refresh)")
                 if (::mux.isInitialized) {
-                    mux.forceReconnect(refreshUnderlyingLink = true)
+                    // 同上：会话流恢复失败只重建传输，不重做 E2EE 绑定（那会把整条链路打断）。
+                    mux.forceReconnect(refreshUnderlyingLink = false)
                 }
             }
         }
@@ -2809,11 +2823,15 @@ class LiveSession(
                     if (!transcript.hasSeed) _status.value = "重连中…(第${attempt}次)"
                     kotlinx.coroutines.delay(retryDelayMs)
                     retryDelayMs *= 2
-                    // 若首轮在当前通道超时，第 2/3 次强制重建 mux 传输实例（新 LanMuxSocket / WebSocket），避免在卡死通道上空转
-                    if (::mux.isInitialized) {
-                        mux.forceReconnect(refreshUnderlyingLink = true)
+                    // 关键修复：follow 流超时是「会话级」问题，绝不能升级成「链路级」重建。
+                    // 旧行为在这里 forceReconnect(refreshUnderlyingLink=true) → 重做 E2EE 握手 + 新 bind +
+                    // 关掉健康的 mux WS，用户看到的就是「一进 BOT 就断连」，且每次都要重启 App 才恢复。
+                    // 现在：mux 健康就只重试 follow；只有 mux 本身不健康时才重建传输，且不刷新底层链路/不换 sid。
+                    if (::mux.isInitialized && !mux.isHealthy()) {
+                        android.util.Log.w("DshLive", "follow retry attempt=$attempt: mux unhealthy, rebuilding transport only")
+                        mux.forceReconnect(refreshUnderlyingLink = false)
                     } else {
-                        runCatching { refreshLink?.invoke() }
+                        android.util.Log.i("DshLive", "follow retry attempt=$attempt: mux healthy, retrying follow without link rebuild")
                     }
                 }
                 if (superseded(myGen)) return false

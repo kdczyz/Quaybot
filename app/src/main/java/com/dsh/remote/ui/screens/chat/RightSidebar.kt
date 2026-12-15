@@ -85,6 +85,7 @@ import com.dsh.remote.gateway.ChatTranscript
 import com.dsh.remote.gateway.LiveSession
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -537,7 +538,8 @@ internal fun ReplicaRightSidebar(
     sessionCwd: String = "",
     onFetchGatewaySystemStats: (suspend () -> Result<DeviceSystemStats>)? = null,
 ) {
-    val sidebarMoving = com.dsh.remote.ui.screens.LocalSidebarMoving.current
+    val sidebarMotion = com.dsh.remote.ui.screens.LocalSidebarMoving.current
+    val sidebarPresence = com.dsh.remote.ui.screens.LocalSidebarPresence.current
     var ledger by remember { mutableStateOf(TrajectoryModel.build(emptyList(), emptyList())) }
     var perf by remember {
         mutableStateOf(
@@ -566,9 +568,18 @@ internal fun ReplicaRightSidebar(
         cacheHitText,
         totalText,
         activeContextWindow,
-        sidebarMoving,
+        sidebarMotion,
+        sidebarPresence,
     ) {
-        if (sidebarMoving && ledger.records.isNotEmpty()) return@LaunchedEffect
+        // 侧边栏收起（常驻挂载）时不做轨迹重建，等重新展开后再继续
+        if (!sidebarPresence.rightVisible) {
+            androidx.compose.runtime.snapshotFlow { sidebarPresence.rightVisible }.first { it }
+        }
+        if (sidebarMotion.moving && ledger.records.isNotEmpty()) {
+            // 拖动期间冻结轨迹重建；松手后继续本次计算（不靠重组重启 effect）
+            androidx.compose.runtime.snapshotFlow { sidebarMotion.moving }
+                .first { !it }
+        }
         val now = System.currentTimeMillis()
         val elapsed = now - lastComputeAt
         if (ledger.records.isNotEmpty() && elapsed in 1..300) {
@@ -878,7 +889,7 @@ internal fun ReplicaRightSidebar(
                                 isExpanded = isExpanded,
                                 isHighlighted = highlightedRecordId == rec.id,
                                 expandToolInline = expandToolsInline,
-                                allowPulseAnimation = !sidebarMoving,
+                                allowPulseAnimation = !com.dsh.remote.ui.screens.LocalSidebarMoving.current.moving,
                                 onToggleExpand = onToggleRecordExpand,
                             )
                         }
@@ -1280,18 +1291,19 @@ private fun PerformanceUsageTab(
     onFetchGatewaySystemStats: (suspend () -> Result<DeviceSystemStats>)? = null,
     modifier: Modifier = Modifier,
 ) {
-    val sidebarMoving = com.dsh.remote.ui.screens.LocalSidebarMoving.current
+    val sidebarMotion = com.dsh.remote.ui.screens.LocalSidebarMoving.current
+    val sidebarPresence = com.dsh.remote.ui.screens.LocalSidebarPresence.current
     var deviceStats by remember(onFetchGatewaySystemStats) { mutableStateOf<DeviceSystemStats?>(null) }
     var statsError by remember(onFetchGatewaySystemStats) { mutableStateOf<String?>(null) }
 
-    LaunchedEffect(onFetchGatewaySystemStats, sidebarMoving) {
+    LaunchedEffect(onFetchGatewaySystemStats, sidebarMotion, sidebarPresence) {
         if (onFetchGatewaySystemStats == null) {
             deviceStats = null
             statsError = null
             return@LaunchedEffect
         }
         while (isActive) {
-            if (!sidebarMoving) {
+            if (!sidebarMotion.moving && sidebarPresence.rightVisible) {
                 onFetchGatewaySystemStats()
                     .onSuccess { stats ->
                         deviceStats = stats

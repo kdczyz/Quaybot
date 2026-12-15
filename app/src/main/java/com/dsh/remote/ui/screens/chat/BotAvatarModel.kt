@@ -95,6 +95,18 @@ internal fun moodFor(state: AvatarState, s: BotAvatarSignals): AvatarMood = when
     else -> AvatarMood.NEUTRAL
 }
 
+/**
+ * 材质归一化：对齐 Image-bot 的 Material = clay / plush / flat。
+ * 兼容旧版本地存储里的 "fluffy"（毛绒）与中文别名；未知值回退 [fallback]。
+ */
+internal fun normalizeMaterial(raw: String?, fallback: String = "clay"): String =
+    when (raw?.trim()?.lowercase()) {
+        "clay", "黏土", "橡皮泥" -> "clay"
+        "plush", "fluffy", "毛绒" -> "plush"
+        "flat", "平面", "扁平" -> "flat"
+        else -> fallback
+    }
+
 /** 校验 #rgb / #rrggbb；同时排除纯黑等无效"默认黑"值。 */
 internal fun isValidHex(hex: String): Boolean =
     hex.trim().matches(Regex("^#([0-9a-fA-F]{3}|[0-9a-fA-F]{6})$"))
@@ -106,10 +118,10 @@ data class BotAvatarPrefs(
     val customJson: String = "",
     val color: String = BotAvatarCatalog.DEFAULT_COLOR,
     val eyeColor: String = BotAvatarCatalog.DEFAULT_EYE_COLOR,
-    /** "flat" | "fluffy" */
-    val material: String = "flat",
-    /** 橡皮泥质感（左上高光 + 右下内阴影，参考 Image-bot clay.ts）。 */
-    val clay: Boolean = false,
+    /** Image-bot 材质："clay"（黏土）| "flat"（平面）| "plush"（毛绒）。 */
+    val material: String = "clay",
+    /** 旧契约兼容字段：等价于 material != "flat"（黏土/毛绒都为 true）。 */
+    val clay: Boolean = true,
     /** 手动 3D 转动：绕 Y 轴（弧度）。 */
     val yaw: Float = 0f,
     /** 手动 3D 转动：绕 X 轴（弧度）。 */
@@ -223,14 +235,23 @@ internal class BotAvatarStore(context: Context) {
         val id = sp.getString("avatarId", BotAvatarCatalog.DEFAULT_ID) ?: BotAvatarCatalog.DEFAULT_ID
         val savedColor = sp.getString("color", BotAvatarCatalog.DEFAULT_COLOR) ?: BotAvatarCatalog.DEFAULT_COLOR
         val savedEye = sp.getString("eyeColor", BotAvatarCatalog.DEFAULT_EYE_COLOR) ?: BotAvatarCatalog.DEFAULT_EYE_COLOR
+        // 迁移旧偏好：旧 UI 用独立 clay 开关控制黏土，material 只有 flat/fluffy。
+        // 旧数据里 clay=true 时实际显示的是黏土，因此优先保留这个可见结果。
+        val savedMaterial = sp.getString("material", null)
+        val savedClay = sp.getBoolean("clay", false)
+        val material = when {
+            normalizeMaterial(savedMaterial, "") == "plush" -> "plush"
+            savedClay -> "clay"
+            else -> normalizeMaterial(savedMaterial, "clay")
+        }
         return BotAvatarPrefs(
             // 迁移：旧版存过已删除的 neko/hermes 等 id，或颜色被写成纯黑导致"默认黑色"，统一回落默认值。
             avatarId = if (BotAvatarCatalog.byId.containsKey(id)) id else BotAvatarCatalog.DEFAULT_ID,
             customJson = sp.getString("customJson", "") ?: "",
             color = if (isValidHex(savedColor)) savedColor else BotAvatarCatalog.DEFAULT_COLOR,
             eyeColor = if (isValidHex(savedEye)) savedEye else BotAvatarCatalog.DEFAULT_EYE_COLOR,
-            material = sp.getString("material", "flat") ?: "flat",
-            clay = sp.getBoolean("clay", false),
+            material = material,
+            clay = material != "flat",
             yaw = sp.getFloat("yaw", 0f),
             pitch = sp.getFloat("pitch", 0f),
             orbit = sp.getBoolean("orbit", false),
@@ -246,8 +267,8 @@ internal class BotAvatarStore(context: Context) {
             .putString("customJson", p.customJson)
             .putString("color", p.color)
             .putString("eyeColor", p.eyeColor)
-            .putString("material", p.material)
-            .putBoolean("clay", p.clay)
+            .putString("material", normalizeMaterial(p.material, if (p.clay) "clay" else "flat"))
+            .putBoolean("clay", normalizeMaterial(p.material, if (p.clay) "clay" else "flat") != "flat")
             .putFloat("yaw", p.yaw)
             .putFloat("pitch", p.pitch)
             .putBoolean("orbit", p.orbit)
@@ -278,8 +299,11 @@ internal class BotAvatarPrefsState internal constructor(
     fun setCustomJson(json: String) = update { it.copy(customJson = json) }
     fun setColor(hex: String) = update { it.copy(color = hex) }
     fun setEyeColor(hex: String) = update { it.copy(eyeColor = hex) }
-    fun setMaterial(m: String) = update { it.copy(material = m) }
-    fun setClay(on: Boolean) = update { it.copy(clay = on) }
+    fun setMaterial(m: String) {
+        val material = normalizeMaterial(m, "clay")
+        update { it.copy(material = material, clay = material != "flat") }
+    }
+    fun setClay(on: Boolean) = setMaterial(if (on) "clay" else "flat")
     fun setOrbit(on: Boolean) = update { it.copy(orbit = on) }
     fun setBadge(on: Boolean) = update { it.copy(badge = on) }
     fun setView(yaw: Float, pitch: Float) = update {
@@ -300,13 +324,14 @@ internal fun rememberBotAvatarPrefsState(): BotAvatarPrefsState {
 /** 远端 12 字段形象契约 -> 本地渲染模型 [BotAvatarPrefs]。 */
 internal fun BotModeModels.BotAvatarConfig.toPrefs(): BotAvatarPrefs {
     val n = BotModeClient.normalizeAvatar(this)
+    val material = normalizeMaterial(n.material, if (n.clay) "clay" else "flat")
     return BotAvatarPrefs(
         avatarId = if (BotAvatarCatalog.byId.containsKey(n.avatarId)) n.avatarId else BotAvatarCatalog.DEFAULT_ID,
         customJson = n.customJson,
         color = n.color,
         eyeColor = n.eyeColor,
-        material = n.material,
-        clay = n.clay,
+        material = material,
+        clay = material != "flat",
         yaw = n.yaw,
         pitch = n.pitch,
         orbit = n.orbit,
@@ -379,6 +404,7 @@ internal fun deterministicFallbackAvatar(botId: String, colorHex: String): BotAv
         avatarId = pickedId,
         color = normColor,
         eyeColor = BotModeClient.autoEyeColorFor(normColor),
+        material = "clay",
         clay = true,
     )
 }

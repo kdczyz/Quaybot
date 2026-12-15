@@ -67,6 +67,7 @@ import com.dsh.remote.ui.screens.chat.chatContentTopPadding
 import com.dsh.remote.ui.screens.chat.BotAvatarSignals
 import com.dsh.remote.ui.screens.chat.BotSettingsScreen
 import com.dsh.remote.ui.screens.chat.BotVirtualScreenSidebar
+import com.dsh.remote.ui.screens.chat.deriveBotSidebarPalette
 import com.dsh.remote.ui.screens.chat.ChatLoadingSkeleton
 import com.dsh.remote.ui.screens.chat.ChatMode
 import com.dsh.remote.ui.screens.chat.ChatReplicaActions
@@ -92,6 +93,7 @@ import com.dsh.remote.ui.screens.chat.TextWhite
 import com.dsh.remote.ui.screens.chat.TrajectoryModel
 import com.dsh.remote.ui.screens.chat.computePerformanceUsage
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -1065,12 +1067,29 @@ fun GatewayApp(vm: GatewayViewModel = viewModel()) {
             accountSignedIn = vm.quayAccountSession.isLoggedIn,
             pendingActionLabel = vm.pendingActionLabel,
         )
+        // BOT 模式右侧边栏展开时，根背板同步使用当前 BOT 的专属配色（与侧边栏同一套色板）。
+        val botSidebarBackdropPalette = remember(
+            selectedMode,
+            activeBot?.id,
+            activeBot?.color,
+            activeBot?.avatar,
+            com.dsh.remote.ui.screens.chat.DshTheme.isLight,
+        ) {
+            if (selectedMode == ChatMode.BOT) {
+                val avatarColor = activeBot?.effectiveAvatarPrefs()?.color ?: activeBot?.color ?: "#2563EB"
+                deriveBotSidebarPalette(avatarColor, com.dsh.remote.ui.screens.chat.DshTheme.isLight)
+            } else {
+                null
+            }
+        }
         // 消息区与轨迹侧栏分别按需订阅 live.itemsFlow 与 live.usageFlow：流式吐字期间不再牵动顶栏/左栏/输入栏重组
         ChatReplicaScreen(
             state = state,
             actions = actions,
             dataSource = dataSource,
             sizeState = botAvatarSizeState,
+            rightSidebarBackdropTop = botSidebarBackdropPalette?.backgroundTop,
+            rightSidebarBackdropBottom = botSidebarBackdropPalette?.backgroundBottom,
             leftSidebarSettingsContent = { onClose ->
                 EmbeddedSidebarSettings(
                     vm = vm,
@@ -1096,7 +1115,8 @@ fun GatewayApp(vm: GatewayViewModel = viewModel()) {
             rightSidebarContent = {
                 val usage by live.usageFlow.collectAsState()
                 val traceRevision by live.transcript.durableVersion.collectAsState()
-                val sidebarMoving = LocalSidebarMoving.current
+                val sidebarMotion = LocalSidebarMoving.current
+                val sidebarPresence = LocalSidebarPresence.current
                 var traceEvents by remember(live, sessionId) {
                     mutableStateOf<List<com.dsh.remote.gateway.ChatTranscript.Event>>(emptyList())
                 }
@@ -1104,8 +1124,12 @@ fun GatewayApp(vm: GatewayViewModel = viewModel()) {
                     mutableStateOf<List<com.dsh.remote.gateway.ChatTranscript.ChatItem>>(emptyList())
                 }
                 // 纯 assistant-stream 文本 delta 不增加 durableVersion：右侧栏打开时也不复制全量原始日志。
-                LaunchedEffect(traceRevision, sessionId, sidebarMoving) {
-                    if (sidebarMoving && traceEvents.isNotEmpty()) return@LaunchedEffect
+                LaunchedEffect(traceRevision, sessionId, sidebarMotion, sidebarPresence) {
+                    // 侧边栏收起（常驻挂载）时不做全量快照复制，等重新展开再继续
+                    if (!sidebarPresence.rightVisible) {
+                        androidx.compose.runtime.snapshotFlow { sidebarPresence.rightVisible }.first { it }
+                    }
+                    if (sidebarMotion.moving && traceEvents.isNotEmpty()) return@LaunchedEffect
                     val snapshot = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
                         live.rawEventsSnapshot() to live.itemsFlow.value
                     }
@@ -1124,56 +1148,10 @@ fun GatewayApp(vm: GatewayViewModel = viewModel()) {
                 if (selectedMode == ChatMode.BOT) {
                     val screensMap = botModeState?.screens.orEmpty()
                     val activeScreen = activeBot?.let { screensMap[it.id] }
-                    val botContextWindow = remember(activeBot?.model, modelCatalog, activeContextWindow) {
-                        val bm = activeBot?.model
-                        if (bm != null && bm.isCustom) {
-                            modelCatalog?.firstOrNull { it.provider == bm.provider && it.modelId == bm.model }?.contextWindow
-                                ?: activeContextWindow
-                        } else {
-                            activeContextWindow
-                        }
-                    }
-                    var botPerf by remember(live, sessionId, activeBot?.id) {
-                        mutableStateOf(
-                            computePerformanceUsage(
-                                ledger = TrajectoryModel.build(emptyList(), emptyList()),
-                                events = emptyList(),
-                                items = emptyList(),
-                                usage = usage,
-                                turnsFallback = usage?.turns ?: (summaries.firstOrNull { it.sessionId == sessionId }?.turns ?: 0),
-                                stepsFallback = usage?.steps ?: traceItemsList.size,
-                                speedTextFallback = usage?.speedText,
-                                cacheHitTextFallback = usage?.cacheHitText,
-                                totalTextFallback = usage?.totalText,
-                                activeContextWindow = botContextWindow,
-                            ),
-                        )
-                    }
-                    LaunchedEffect(traceEvents, traceItemsList, usage, botContextWindow, sessionId, sidebarMoving) {
-                        if (sidebarMoving) return@LaunchedEffect
-                        botPerf = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
-                            val ledger = TrajectoryModel.build(traceEvents, traceItemsList)
-                            computePerformanceUsage(
-                                ledger = ledger,
-                                events = traceEvents,
-                                items = traceItemsList,
-                                usage = usage,
-                                turnsFallback = usage?.turns ?: (summaries.firstOrNull { it.sessionId == sessionId }?.turns ?: 0),
-                                stepsFallback = usage?.steps ?: traceItemsList.size,
-                                speedTextFallback = usage?.speedText,
-                                cacheHitTextFallback = usage?.cacheHitText,
-                                totalTextFallback = usage?.totalText,
-                                activeContextWindow = botContextWindow,
-                            )
-                        }
-                    }
                     BotVirtualScreenSidebar(
                         bot = activeBot,
                         screen = activeScreen,
                         screenGateway = botModeState?.screenGateway ?: BotModeModels.BotScreenGatewayInfo(),
-                        perf = botPerf,
-                        hostLabel = vm.activeEntryName,
-                        hostRemoteUrl = live.remoteBaseUrl ?: live.hostHeader,
                         onFetchGatewaySystemStats = fetchGatewayStats,
                         onPingGateway = pingGateway,
                         routines = botModeState?.routines.orEmpty(),
@@ -1187,6 +1165,7 @@ fun GatewayApp(vm: GatewayViewModel = viewModel()) {
                         openScreenWs = { botId, onFrame, onState, onError -> vm.openBotScreenWs(botId, onFrame, onState, onError) },
                         onCloseScreenWs = { vm.closeBotScreenWs() },
                         onStartScreen = { vm.startBotScreen(it) },
+                        onStopScreen = { vm.stopBotScreen(it) },
                         onFreezeScreen = { vm.freezeBotScreen(it) },
                         onThawScreen = { vm.thawBotScreen(it) },
                         onTakeoverScreen = { vm.takeoverBotScreen(it) },
@@ -1619,11 +1598,20 @@ fun GatewayApp(vm: GatewayViewModel = viewModel()) {
         pendingActionLabel = vm.pendingActionLabel,
     )
     val offlinePermission by vm.permission.collectAsState()
+    val offlineBackdropPalette = remember(offlineMode, com.dsh.remote.ui.screens.chat.DshTheme.isLight) {
+        if (offlineMode == ChatMode.BOT) {
+            deriveBotSidebarPalette("#2563EB", com.dsh.remote.ui.screens.chat.DshTheme.isLight)
+        } else {
+            null
+        }
+    }
     com.dsh.remote.ui.screens.ChatReplicaScreen(
         state = offlineState,
         actions = offlineActions,
         dataSource = offlineDataSource,
         sizeState = botAvatarSizeState,
+        rightSidebarBackdropTop = offlineBackdropPalette?.backgroundTop,
+        rightSidebarBackdropBottom = offlineBackdropPalette?.backgroundBottom,
         leftSidebarSettingsContent = { onClose ->
             EmbeddedSidebarSettings(
                 vm = vm,
@@ -3074,6 +3062,7 @@ private fun blackNekoAvatarPrefs(): com.dsh.remote.ui.screens.chat.BotAvatarPref
         avatarId = "neko",
         color = "#111111",
         eyeColor = "#FFFFFF",
+        material = "flat",
         clay = false,
     )
 

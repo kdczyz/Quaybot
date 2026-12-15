@@ -2184,7 +2184,7 @@ class BotModeClient(private val rpc: DshRpc) {
     }
 
     companion object {
-        const val DEFAULT_AVATAR_ID = "mochi"
+        const val DEFAULT_AVATAR_ID = "shape-sphere"
         const val DEFAULT_AVATAR_COLOR = "#ff8a1f"
         const val DEFAULT_AVATAR_EYE_COLOR = "#1b1b1b"
         const val MAX_CUSTOM_JSON_BYTES = 32 * 1024
@@ -2220,17 +2220,22 @@ class BotModeClient(private val rpc: DshRpc) {
             return normalizeScreenFrameRate(raw)
         }
 
+        /** 与 Image-bot 当前内置形象一一对应：SHAPES（sphere/star）+ gallery（ghost/guardian/neko/orbiter/spark）。 */
         private val BUILTIN_AVATAR_IDS = setOf(
-            "droid", "ghost", "grok-pod", "guardian", "mecha",
-            "mochi", "neko", "orbiter", "relay", "spark",
-            "shape-blob", "shape-capsule", "shape-circle", "shape-cloud", "shape-droplet",
-            "shape-hexagon", "shape-sphere", "shape-squircle", "shape-star",
+            "ghost", "guardian", "neko", "orbiter", "spark",
+            "shape-sphere", "shape-star",
         )
 
-        private val SHAPE_SHORTHANDS = setOf(
-            "blob", "capsule", "circle", "cloud", "droplet",
-            "hexagon", "sphere", "squircle", "star",
-        )
+        private val SHAPE_SHORTHANDS = setOf("sphere", "star")
+
+        /** Image-bot 材质：clay 黏土 / plush 毛绒 / flat 平面（兼容旧值 fluffy）。 */
+        private fun normalizeMaterial(raw: String?, fallback: String): String =
+            when (raw?.trim()?.lowercase()) {
+                "clay", "黏土", "橡皮泥" -> "clay"
+                "plush", "fluffy", "毛绒" -> "plush"
+                "flat", "平面", "扁平" -> "flat"
+                else -> fallback
+            }
 
         private val HEX3_REGEX = Regex("^#([0-9a-fA-F]{3})$")
         private val HEX6_REGEX = Regex("^#([0-9a-fA-F]{6})$")
@@ -2270,7 +2275,15 @@ class BotModeClient(private val rpc: DshRpc) {
             val baseFallback = normalizeHexColor(fallbackColor, DEFAULT_AVATAR_COLOR)
             val color = normalizeHexColor(avatar.color, baseFallback)
             val eyeColor = normalizeHexColor(avatar.eyeColor, autoEyeColorFor(color))
-            val material = if (avatar.material.trim().equals("fluffy", ignoreCase = true)) "fluffy" else "flat"
+            // 兼容旧网关：旧协议只认 flat/fluffy，黏土被存成 material=flat + clay=true。
+            // 新协议直接认 clay/plush/flat；旧值 fluffy 映射为 plush。
+            val rawMaterial = normalizeMaterial(avatar.material, "")
+            val material = when (rawMaterial) {
+                "plush" -> "plush"
+                "clay" -> "clay"
+                "flat" -> if (avatar.clay) "clay" else "flat"
+                else -> if (avatar.clay) "clay" else "flat"
+            }
             val yaw = roundDecimals(avatar.yaw.coerceIn(-0.9f, 0.9f), 4)
             val pitch = roundDecimals(avatar.pitch.coerceIn(-0.6f, 0.6f), 4)
             val depth = roundDecimals(avatar.depth.coerceIn(0f, 14f), 2)
@@ -2282,7 +2295,7 @@ class BotModeClient(private val rpc: DshRpc) {
                 color = color,
                 eyeColor = eyeColor,
                 material = material,
-                clay = avatar.clay,
+                clay = material != "flat",
                 yaw = yaw,
                 pitch = pitch,
                 orbit = avatar.orbit,
@@ -2306,13 +2319,21 @@ class BotModeClient(private val rpc: DshRpc) {
                 "red", "blue", "true", "1" -> true
                 else -> false
             }
+            val rawMaterial = (obj["material"] as? JsonPrimitive)?.content
+            val rawClay = (obj["clay"] as? JsonPrimitive)?.booleanOrNull
+            val material = when (normalizeMaterial(rawMaterial, "")) {
+                "plush" -> "plush"
+                "clay" -> "clay"
+                "flat" -> if (rawClay == true) "clay" else "flat"
+                else -> if (rawClay == false) "flat" else "clay"
+            }
             val rawAvatar = BotModeModels.BotAvatarConfig(
                 avatarId = (obj["avatarId"] as? JsonPrimitive)?.content ?: DEFAULT_AVATAR_ID,
                 customJson = (obj["customJson"] as? JsonPrimitive)?.content.orEmpty(),
                 color = color,
                 eyeColor = eyeColor,
-                material = (obj["material"] as? JsonPrimitive)?.content ?: "flat",
-                clay = (obj["clay"] as? JsonPrimitive)?.booleanOrNull ?: true,
+                material = material,
+                clay = material != "flat",
                 yaw = (obj["yaw"] as? JsonPrimitive)?.floatOrNull ?: 0f,
                 pitch = (obj["pitch"] as? JsonPrimitive)?.floatOrNull ?: 0f,
                 orbit = (obj["orbit"] as? JsonPrimitive)?.booleanOrNull ?: false,
@@ -2330,8 +2351,10 @@ class BotModeClient(private val rpc: DshRpc) {
                 put("customJson", n.customJson)
                 put("color", n.color)
                 put("eyeColor", n.eyeColor)
-                put("material", n.material)
-                put("clay", n.clay)
+                // 线上协议保持向后兼容：旧网关只接受 flat/fluffy，且用 clay 布尔表达黏土。
+                // 新网关同时兼容这套旧编码（fluffy -> plush，flat+clay=true -> clay）。
+                put("material", if (n.material == "plush") "fluffy" else "flat")
+                put("clay", n.material != "flat")
                 put("yaw", n.yaw.toDouble())
                 put("pitch", n.pitch.toDouble())
                 put("orbit", n.orbit)

@@ -647,14 +647,18 @@ internal fun BotAvatarCustomizerDialog(
                         },
                     contentAlignment = Alignment.Center,
                 ) {
+                    val previewMaterial = normalizeMaterial(prefs.material, if (prefs.clay) "clay" else "flat")
                     Box(
                         modifier = Modifier
                             .size(140.dp)
-                            .graphicsLayer {
-                                rotationY = Math.toDegrees(dragYaw.toDouble()).toFloat()
-                                rotationX = Math.toDegrees(dragPitch.toDouble()).toFloat()
-                                cameraDistance = 14f * density
-                            },
+                            .then(
+                                // 黏土/毛绒由 GLES 着色器做真 3D 转动，不能再叠一层 graphicsLayer 伪 3D 旋转。
+                                if (previewMaterial == "flat") Modifier.graphicsLayer {
+                                    rotationY = Math.toDegrees(dragYaw.toDouble()).toFloat()
+                                    rotationX = Math.toDegrees(dragPitch.toDouble()).toFloat()
+                                    cameraDistance = 14f * density
+                                } else Modifier,
+                            ),
                     ) {
                         BotAvatarView(
                             prefs = prefs,
@@ -797,18 +801,28 @@ internal fun BotAvatarCustomizerDialog(
                 Spacer(Modifier.height(14.dp))
                 SectionLabel("材质 / 体积 / 视线")
                 Spacer(Modifier.height(8.dp))
+                val material = normalizeMaterial(prefs.material, if (prefs.clay) "clay" else "flat")
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    ChoiceChip("平面", prefs.material == "flat") { updateImmediate { it.copy(material = "flat") } }
-                    ChoiceChip("毛绒", prefs.material == "fluffy") { updateImmediate { it.copy(material = "fluffy") } }
-                }
-                Spacer(Modifier.height(6.dp))
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Column(Modifier.weight(1f)) {
-                        Text("橡皮泥质感", fontSize = 13.sp, color = TextWhite)
-                        Text("左上高光 + 右下内阴影（参考 Image-bot）", fontSize = 11.sp, color = TextGray)
+                    ChoiceChip("平面", material == "flat") {
+                        updateImmediate { it.copy(material = "flat", clay = false) }
                     }
-                    Switch(checked = prefs.clay, onCheckedChange = { on -> updateImmediate { it.copy(clay = on) } })
+                    ChoiceChip("黏土", material == "clay") {
+                        updateImmediate { it.copy(material = "clay", clay = true) }
+                    }
+                    ChoiceChip("毛绒", material == "plush") {
+                        updateImmediate { it.copy(material = "plush", clay = true) }
+                    }
                 }
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    text = when (material) {
+                        "clay" -> "黏土：左上柔和高光 + 右下内阴影（Image-bot clay）"
+                        "plush" -> "毛绒：绒毛边缘 + 纤维颗粒 + 漫射高光（Image-bot plush）"
+                        else -> "平面：纯色填充，无高光/阴影/纹理（Image-bot flat）"
+                    },
+                    fontSize = 11.sp,
+                    color = TextGray,
+                )
                 Spacer(Modifier.height(6.dp))
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text("体积 ${prefs.depth.toInt()}", fontSize = 12.5.sp, color = TextGray, modifier = Modifier.width(72.dp))

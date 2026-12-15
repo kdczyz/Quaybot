@@ -68,6 +68,8 @@ class DshMux(
     private val e2eSession: E2eSession? = null,
 ) {
     companion object {
+        /** 链路恢复的硬性上限：超过即按失败处理，交给 reconnectLoop 退避重试。 */
+        const val LINK_REFRESH_TIMEOUT_MS = 10_000L
         const val EVENTS = "\$events"
         val json = Json { ignoreUnknownKeys = true }
     }
@@ -172,6 +174,7 @@ class DshMux(
         if (closed) return
         if (isHealthy()) return
         if (_state.value == State.READY && !activeSocketOpen()) {
+            android.util.Log.i("DshMux", "false READY detected (socket closed while state=READY), forcing reconnect")
             forceReconnect()
             return
         }
@@ -289,10 +292,26 @@ class DshMux(
         val needRefresh = genCounter > 0 || attempt > 0 || forceLinkRefresh
         if (needRefresh) {
             forceLinkRefresh = false
-            if (beforeReconnect?.invoke() == false) {
-                android.util.Log.w("DshMux", "beforeReconnect failed, retry later")
-                _state.value = State.RECONNECTING
-                return false
+            val hook = beforeReconnect
+            if (hook != null) {
+                // 关键：链路恢复（SSH 重连 + 重新兑换/重绑 E2EE）里含阻塞式 HTTP 握手。
+                // 不设上限时，一次卡死会把整个顺序重连循环钉住 45s 以上，表现为「点重连没反应」。
+                val startedAt = System.currentTimeMillis()
+                val ok = try {
+                    kotlinx.coroutines.withTimeoutOrNull(LINK_REFRESH_TIMEOUT_MS) { hook() } ?: false
+                } catch (e: kotlinx.coroutines.CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    android.util.Log.w("DshMux", "beforeReconnect threw: ${e.javaClass.simpleName}: ${e.message}")
+                    false
+                }
+                val cost = System.currentTimeMillis() - startedAt
+                if (!ok) {
+                    android.util.Log.w("DshMux", "beforeReconnect failed after ${cost}ms, retry later")
+                    _state.value = State.RECONNECTING
+                    return false
+                }
+                android.util.Log.i("DshMux", "beforeReconnect ok in ${cost}ms")
             }
         }
         _state.value = State.CONNECTING

@@ -8,7 +8,7 @@ plugins {
 }
 
 // 版本号单一来源：改这里即可，defaultConfig 与 dist 产物命名同时生效
-val appVersionName = "0.52.1"
+val appVersionName = "0.52.3"
 
 // release 签名：优先读项目根目录 keystore.properties（不入库），缺失时回退 debug 签名。
 // keystore.properties 示例：
@@ -31,8 +31,10 @@ android {
         applicationId = "com.dsh.remote"
         minSdk = 26
         targetSdk = 34
-        versionCode = 53
+        versionCode = 55
         versionName = appVersionName
+        // 日志采集版才把它置 true（见 devlog 构建类型），正式/测试包恒为 false。
+        buildConfigField("boolean", "DEV_LOG", "false")
     }
 
     lint {
@@ -62,6 +64,16 @@ android {
             }
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
         }
+        // 「日志采集版」：debug 能力 + 自动把 logcat 回传宿主（DEV_LOG=true）。
+        // 只用于现场排障，绝不用于分发。
+        create("devlog") {
+            initWith(getByName("debug"))
+            // 不换 applicationId：采集版要覆盖安装到同一个包上，直接沿用已配置的主机与会话，
+            // 否则现场还得重新添加主机，反而增加变量。
+            versionNameSuffix = "-devlog"
+            buildConfigField("boolean", "DEV_LOG", "true")
+            matchingFallbacks += listOf("debug")
+        }
         // 「完整包」：release 配置但不做 R8 混淆/资源压缩，单包全量功能，便于排查与直装
         create("full") {
             initWith(getByName("release"))
@@ -84,6 +96,7 @@ android {
     }
     buildFeatures {
         compose = true
+        buildConfig = true
     }
     testOptions {
         unitTests.isIncludeAndroidResources = true
@@ -118,7 +131,7 @@ tasks.register<Copy>("collectApks") {
     into(distDir)
 }
 
-listOf("assembleDebug", "assembleFull", "assembleRelease").forEach { assembleName ->
+listOf("assembleDebug", "assembleFull", "assembleRelease", "assembleDevlog").forEach { assembleName ->
     tasks.matching { it.name == assembleName }.configureEach {
         finalizedBy("collectApks")
     }

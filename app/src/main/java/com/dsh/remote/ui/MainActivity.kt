@@ -14,7 +14,10 @@ import androidx.compose.foundation.Indication
 import androidx.compose.foundation.IndicationNodeFactory
 import androidx.compose.foundation.interaction.InteractionSource
 import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.remember
 import androidx.compose.ui.graphics.drawscope.ContentDrawScope
 import androidx.compose.ui.node.DelegatableNode
 import androidx.compose.ui.node.DrawModifierNode
@@ -34,6 +37,8 @@ import com.dsh.remote.notify.DshNotificationManager
 import com.dsh.remote.ssh.KnownHostsStore
 import com.dsh.remote.ui.screens.GatewayApp
 import com.dsh.remote.ui.screens.chat.DshTheme
+import com.dsh.remote.ui.screens.chat.FullscreenOverlayController
+import com.dsh.remote.ui.screens.chat.LocalFullscreenOverlayController
 import com.dsh.remote.ui.screens.chat.ThinkingEffectPrefs
 
 /** 空点击反馈：不绘制任何按压效果，用于全局取消灰色涟漪。 */
@@ -83,6 +88,9 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         // 冒烟闪退诊断：未捕获异常完整堆栈落盘到 files/crash/，下次闪退可直接读取定位。
         CrashLogger.install(applicationContext)
+        // 开发者包专用：把 logcat 实时回传开发机（仅 debuggable 构建生效，正式包为空操作）。
+        // 端点可用 `adb shell am start -e devlog_endpoint http://IP:8799 ...` 覆盖。
+        com.dsh.remote.dev.DevLogUploader.startIfEnabled(this, intent)
         SshKeyStore.init(this)
         SshKeyStore.cleanupTemps()
         KnownHostsStore.init(this)
@@ -141,11 +149,19 @@ class MainActivity : ComponentActivity() {
             LaunchedEffect(palette.isLight) { applySystemBarAppearance(palette.isLight) }
             val colorScheme = if (palette.isLight) lightColorScheme() else darkColorScheme()
             MaterialTheme(colorScheme = colorScheme) {
+                val fullscreenOverlayController = remember { FullscreenOverlayController() }
                 // 全局取消灰色点击涟漪反馈：切换主机、按钮、列表等所有可点击组件统一无 ripple。
-                // 自实现空 Indication：不绘制任何按压效果，覆盖 Material3 默认的灰块涟漪。
-                CompositionLocalProvider(LocalIndication provides NoRippleIndication) {
-                    Surface {
-                        GatewayApp(vm = vm)
+                // 同时提供根级全屏浮层宿主，让 BOT 虚拟屏全屏直接渲染在 Activity 的 edge-to-edge
+                // 物理全屏窗口上，横竖屏均以纯黑边 100% 铺满整个屏幕。
+                CompositionLocalProvider(
+                    LocalIndication provides NoRippleIndication,
+                    LocalFullscreenOverlayController provides fullscreenOverlayController,
+                ) {
+                    Box(modifier = Modifier.fillMaxSize()) {
+                        Surface(modifier = Modifier.fillMaxSize()) {
+                            GatewayApp(vm = vm)
+                        }
+                        fullscreenOverlayController.content?.invoke()
                     }
                 }
             }

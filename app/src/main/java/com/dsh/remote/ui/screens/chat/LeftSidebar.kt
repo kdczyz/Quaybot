@@ -842,7 +842,6 @@ internal fun ReplicaLeftSidebar(
                             }
                         }
                         val sections = botModeState?.sections.orEmpty()
-                        val screensMap = botModeState?.screens.orEmpty()
 
                         // BOT 列表：无分组标题、无「BOT 团队 / 群聊 / 新建群 / 暂无群聊」标签、无刷新按钮。
                         // 刷新改为在顶部下拉触发，覆盖加载/错误/空态/列表所有状态。
@@ -1046,15 +1045,13 @@ internal fun ReplicaLeftSidebar(
                                     LazyColumn(
                                         state = botListState,
                                         modifier = Modifier.fillMaxSize(),
-                                        verticalArrangement = Arrangement.spacedBy(6.dp),
-                                        contentPadding = PaddingValues(top = 4.dp, bottom = 92.dp),
+                                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                                        contentPadding = PaddingValues(top = 6.dp, bottom = 92.dp),
                                     ) {
                                         items(displayBots, key = { it.id }) { bot ->
                                             BotSidebarRow(
                                                 bot = bot,
-                                                screen = screensMap[bot.id],
                                                 isActive = activeRoomId == null && bot.id == activeBotId,
-                                                isSwitching = bot.sessionId.isNotBlank() && bot.sessionId == switchingSessionId,
                                                 onClick = {
                                                     searchOpen = false
                                                     onSelectBot(bot.id)
@@ -2725,108 +2722,41 @@ private fun WorkspaceActionCardDialog(
 @Composable
 private fun BotSidebarRow(
     bot: com.dsh.remote.gateway.BotModeModels.BotInfo,
-    screen: com.dsh.remote.gateway.BotModeModels.BotScreenStatus?,
     isActive: Boolean,
-    isSwitching: Boolean,
     onClick: () -> Unit,
     onLongClick: () -> Unit,
 ) {
-    val bgColor = if (isActive) LinkBlue.copy(alpha = if (DshTheme.isLight) 0.10f else 0.16f) else SurfaceWhite
-    val borderColor = if (isActive) LinkBlue.copy(alpha = 0.36f) else BorderLight.copy(alpha = 0.65f)
-    val avatarColor = parseBotColor(bot.color)
-    val preview = when {
-        bot.lastError.isNotBlank() -> "错误：${bot.lastError.trim()}"
-        else -> com.dsh.remote.ui.md.InjectedContext.strip(bot.lastReply).trim()
-            .ifBlank { bot.role.trim().ifBlank { "暂无消息" } }
-    }
-    val previewColor = if (bot.lastError.isNotBlank()) Color(0xFFEF4444) else TextGray
-    val scrDotColor = when {
-        screen == null || !screen.isRunning -> null
-        screen.isFrozen -> Color(0xFF60A5FA)
-        screen.needsHuman -> Color(0xFFF59E0B)
-        else -> Color(0xFF22C55E)
-    }
-
-    val cardShape = RoundedCornerShape(15.dp)
+    val rowShape = RoundedCornerShape(16.dp)
     Row(
         verticalAlignment = Alignment.CenterVertically,
         modifier = Modifier
             .fillMaxWidth()
-            .clip(cardShape)
-            .background(bgColor)
-            .border(width = if (isActive) 1.dp else 0.75.dp, color = borderColor, shape = cardShape)
+            .clip(rowShape)
+            .background(if (isActive) BubbleGray else Color.Transparent)
             .combinedClickable(onClick = onClick, onLongClick = onLongClick)
-            .padding(horizontal = 11.dp, vertical = 10.dp),
+            .padding(horizontal = 12.dp, vertical = 11.dp),
     ) {
         Box(
             contentAlignment = Alignment.Center,
-            modifier = Modifier.size(36.dp),
+            modifier = Modifier.size(44.dp),
         ) {
             BotAvatarView(
                 prefs = bot.effectiveAvatarPrefs(),
                 stateKey = if (bot.running) "working" else "idle",
                 animated = false,
-                modifier = Modifier.size(36.dp),
+                modifier = Modifier.size(44.dp),
             )
         }
-        Spacer(Modifier.width(10.dp))
-        Column(modifier = Modifier.weight(1f)) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Text(
-                    text = bot.name,
-                    color = if (isActive) TextWhite else TextWhite.copy(alpha = 0.92f),
-                    fontSize = 14.5.sp,
-                    fontWeight = if (isActive) FontWeight.SemiBold else FontWeight.Medium,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f, fill = false),
-                )
-                if (bot.role.isNotBlank()) {
-                    Spacer(Modifier.width(6.dp))
-                    Text(
-                        text = bot.role,
-                        color = LinkBlue.copy(alpha = 0.85f),
-                        fontSize = 11.sp,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                }
-            }
-            Spacer(Modifier.height(2.dp))
-            Text(
-                text = preview,
-                color = previewColor,
-                fontSize = 12.sp,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
-        }
-        if (isSwitching) {
-            Spacer(Modifier.width(6.dp))
-            CircularProgressIndicator(
-                modifier = Modifier.size(14.dp),
-                strokeWidth = 2.dp,
-                color = LinkBlue,
-            )
-        }
-        if (bot.running) {
-            Spacer(Modifier.width(6.dp))
-            Box(
-                modifier = Modifier
-                    .size(7.dp)
-                    .clip(CircleShape)
-                    .background(Color(0xFF3B82F6)),
-            )
-        }
-        if (scrDotColor != null) {
-            Spacer(Modifier.width(5.dp))
-            Box(
-                modifier = Modifier
-                    .size(7.dp)
-                    .clip(CircleShape)
-                    .background(scrDotColor),
-            )
-        }
+        Spacer(Modifier.width(12.dp))
+        Text(
+            text = bot.name,
+            color = TextWhite,
+            fontSize = 16.5.sp,
+            fontWeight = if (isActive) FontWeight.Bold else FontWeight.SemiBold,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f),
+        )
     }
 }
 
@@ -2891,103 +2821,58 @@ private fun RoomSidebarRow(
     onClick: () -> Unit,
     onLongClick: () -> Unit,
 ) {
-    val bgColor = if (isActive) LinkBlue.copy(alpha = if (DshTheme.isLight) 0.10f else 0.16f) else SurfaceWhite
-    val borderColor = if (isActive) LinkBlue.copy(alpha = 0.36f) else BorderLight.copy(alpha = 0.65f)
     val avatarColor = parseBotColor(room.color)
     val groupAvatars = remember(room, allBots) { room.resolveGroupAvatars(allBots) }
-    val lastMsg = room.transcript.lastOrNull()?.let { msg ->
-        val speaker = msg.botName.ifBlank { if (msg.kind == "user") "我" else "系统" }
-        "$speaker: ${com.dsh.remote.ui.md.InjectedContext.strip(msg.text).trim()}"
-    }
-    val memberSummary = room.members.joinToString("、") { it.name }.ifBlank { "${room.memberIds.size} 位成员" }
-    val preview = lastMsg ?: room.purpose.trim().ifBlank { memberSummary }
-
-    val cardShape = RoundedCornerShape(15.dp)
+    val rowShape = RoundedCornerShape(16.dp)
     Row(
         verticalAlignment = Alignment.CenterVertically,
         modifier = Modifier
             .fillMaxWidth()
-            .clip(cardShape)
-            .background(bgColor)
-            .border(width = if (isActive) 1.dp else 0.75.dp, color = borderColor, shape = cardShape)
+            .clip(rowShape)
+            .background(if (isActive) BubbleGray else Color.Transparent)
             .combinedClickable(onClick = onClick, onLongClick = onLongClick)
-            .padding(horizontal = 11.dp, vertical = 10.dp),
+            .padding(horizontal = 12.dp, vertical = 11.dp),
     ) {
         if (groupAvatars.isNotEmpty()) {
             Box(
                 contentAlignment = Alignment.Center,
-                modifier = Modifier.size(36.dp),
+                modifier = Modifier.size(44.dp),
             ) {
                 BotGroupStackedAvatar(
                     members = groupAvatars,
                     stateKey = if (room.running) "working" else "idle",
                     animated = false,
-                    outlineColor = SurfaceWhite,
-                    modifier = Modifier.size(36.dp),
+                    outlineColor = BgBlack,
+                    modifier = Modifier.size(44.dp),
                 )
             }
         } else {
             Box(
                 contentAlignment = Alignment.Center,
                 modifier = Modifier
-                    .size(36.dp)
-                    .clip(RoundedCornerShape(10.dp))
+                    .size(44.dp)
+                    .clip(RoundedCornerShape(12.dp))
                     .background(avatarColor.copy(alpha = 0.22f))
-                    .border(1.dp, avatarColor.copy(alpha = 0.65f), RoundedCornerShape(10.dp)),
+                    .border(1.dp, avatarColor.copy(alpha = 0.65f), RoundedCornerShape(12.dp)),
             ) {
                 Text(
                     text = room.name.take(1).uppercase(),
                     color = avatarColor,
-                    fontSize = 14.sp,
+                    fontSize = 17.sp,
                     fontWeight = FontWeight.Bold,
                 )
             }
         }
-        Spacer(Modifier.width(10.dp))
-        Column(modifier = Modifier.weight(1f)) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Text(
-                    text = room.name,
-                    color = if (isActive) TextWhite else TextWhite.copy(alpha = 0.92f),
-                    fontSize = 14.5.sp,
-                    fontWeight = if (isActive) FontWeight.SemiBold else FontWeight.Medium,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f, fill = false),
-                )
-                Spacer(Modifier.width(6.dp))
-                Text(
-                    text = "${room.memberIds.size}人",
-                    color = TextGray,
-                    fontSize = 11.sp,
-                )
-            }
-            Spacer(Modifier.height(2.dp))
-            Text(
-                text = preview,
-                color = TextGray,
-                fontSize = 12.sp,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
-        }
-        if (room.running) {
-            Spacer(Modifier.width(6.dp))
-            Box(
-                modifier = Modifier
-                    .size(7.dp)
-                    .clip(CircleShape)
-                    .background(Color(0xFF3B82F6)),
-            )
-        } else if (room.needsYou) {
-            Spacer(Modifier.width(6.dp))
-            Box(
-                modifier = Modifier
-                    .size(7.dp)
-                    .clip(CircleShape)
-                    .background(Color(0xFFF59E0B)),
-            )
-        }
+        Spacer(Modifier.width(12.dp))
+        Text(
+            text = room.name,
+            color = TextWhite,
+            fontSize = 16.5.sp,
+            fontWeight = if (isActive) FontWeight.Bold else FontWeight.SemiBold,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f),
+        )
     }
 }
 

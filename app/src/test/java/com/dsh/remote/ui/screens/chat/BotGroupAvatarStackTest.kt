@@ -92,7 +92,7 @@ class BotGroupAvatarStackTest {
     @Test
     fun resolve_group_avatars_prefers_live_bot_avatar_then_member_then_fallback() {
         val bots = listOf(
-            bot("b1", name = "最新名字", avatarId = "droid", color = "#112233"),
+            bot("b1", name = "最新名字", avatarId = "guardian", color = "#112233"),
             bot("b2", name = "无头像BOT", avatarId = null, color = "#445566"),
         )
         val room = BotModeModels.BotRoomInfo(
@@ -109,7 +109,7 @@ class BotGroupAvatarStackTest {
         assertEquals(3, resolved.size)
         // b1: 优先使用全局 BOT 名单中最新头像与名称
         assertEquals("最新名字", resolved[0].name)
-        assertEquals("droid", resolved[0].prefs.avatarId)
+        assertEquals("guardian", resolved[0].prefs.avatarId)
         assertEquals("#112233", resolved[0].prefs.color)
         // b2: 全局 BOT 缺头像时退化到成员快照头像
         assertEquals("spark", resolved[1].prefs.avatarId)

@@ -235,6 +235,10 @@ class E2eWebSocket(
                     val opened = try {
                         session.openS2c(rawFrame)
                     } catch (e: Throwable) {
+                        // 解密/重放窗口失败 = 该 sid 的密钥或序号域已不可用，继续复用只会让
+                        // 每次重连都绑在坏会话上（「手动重连无效、只能重启 App」的根因之一）。
+                        android.util.Log.w("DshWs", "E2EE WS decrypt failed on sid=${bound.sid}: ${e.message}, invalidating session")
+                        runCatching { e2eSession.invalidate(bound.sid) }
                         failAndClose(webSocket, IOException("E2EE WS decrypt failed: ${e.message}", e))
                         return
                     }

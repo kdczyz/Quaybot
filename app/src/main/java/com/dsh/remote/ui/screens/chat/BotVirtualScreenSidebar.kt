@@ -15,7 +15,10 @@ import android.widget.EditText
 import android.text.Editable
 import android.text.InputType
 import android.text.TextWatcher
+import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.BorderStroke
@@ -41,6 +44,7 @@ import androidx.compose.foundation.layout.displayCutout
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.isImeVisible
+import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.wrapContentWidth
 import androidx.compose.foundation.horizontalScroll
@@ -55,6 +59,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.filled.Archive
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.DesktopWindows
@@ -66,6 +71,7 @@ import androidx.compose.material.icons.filled.MoreHoriz
 import androidx.compose.material.icons.filled.PanTool
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Schedule
 import androidx.compose.material.icons.filled.ScreenRotation
 import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.filled.Terminal
@@ -80,6 +86,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
@@ -88,6 +95,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
@@ -98,9 +106,12 @@ import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Fill
 import androidx.compose.ui.graphics.drawscope.Stroke
@@ -108,10 +119,12 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.TextRange
@@ -134,7 +147,10 @@ import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import com.dsh.remote.gateway.BotModeModels
 import com.dsh.remote.gateway.Dsh1
+import androidx.compose.runtime.snapshotFlow
 import com.dsh.remote.ui.screens.LocalSidebarMoving
+import com.dsh.remote.ui.screens.LocalSidebarPresence
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.awaitCancellation
@@ -361,8 +377,80 @@ internal object CutoutAvoidance {
         }
     }
 
+    /**
+     * 全屏 HUD 避让安全区（横竖屏通用，纯像素计算）：
+     * - 竖屏隐藏状态栏后 `statusBarTop` 会归零，此时必须以系统 `displayCutout` 安全内边距与挖孔底边为下限，
+     *   保证顶部按钮条始终落在摄像头挖孔下方；
+     * - 横屏时（无论正向横屏摄像头在左，还是反向横屏摄像头在右），同步结合 `safeInsetLeft/Right` 与
+     *   `boundingRects`，保证左侧竖排工具轨及底部快捷条彻底避让摄像头挖孔与屏幕圆角。
+     */
+    data class FullscreenHudInsetsPx(
+        val start: Int,
+        val top: Int,
+        val end: Int,
+        val bottom: Int,
+    )
+
+    fun resolveFullscreenHudInsetsPx(
+        screenWidth: Int,
+        screenHeight: Int,
+        safeInsetLeft: Int,
+        safeInsetTop: Int,
+        safeInsetRight: Int,
+        safeInsetBottom: Int,
+        statusBarTop: Int = 0,
+        boundingRects: List<ScreenCutout> = emptyList(),
+        gapPx: Int = GAP_PX,
+    ): FullscreenHudInsetsPx {
+        val w = screenWidth.coerceAtLeast(1)
+        val h = screenHeight.coerceAtLeast(1)
+        var maxTop = maxOf(safeInsetTop.coerceAtLeast(0), statusBarTop.coerceAtLeast(0))
+        var maxLeft = safeInsetLeft.coerceAtLeast(0)
+        var maxRight = safeInsetRight.coerceAtLeast(0)
+        var maxBottom = safeInsetBottom.coerceAtLeast(0)
+        for (rect in boundingRects) {
+            if (!rect.isPresent) continue
+            // 顶部边缘挖孔（竖屏打孔/刘海）
+            if (rect.top <= h / 4 && rect.bottom > 0 && rect.bottom <= h / 3) {
+                maxTop = maxOf(maxTop, rect.bottom)
+            }
+            // 左侧边缘挖孔（横屏 90° 摄像头在左）
+            if (rect.left <= w / 4 && rect.right > 0 && rect.right <= w / 3) {
+                maxLeft = maxOf(maxLeft, rect.right)
+            }
+            // 右侧边缘挖孔（反向横屏 270° 摄像头在右）
+            if (rect.right >= w * 3 / 4 && rect.left < w && (w - rect.left) <= w / 3) {
+                maxRight = maxOf(maxRight, (w - rect.left).coerceAtLeast(0))
+            }
+            // 底部边缘挖孔
+            if (rect.bottom >= h * 3 / 4 && rect.top < h && (h - rect.top) <= h / 3) {
+                maxBottom = maxOf(maxBottom, (h - rect.top).coerceAtLeast(0))
+            }
+        }
+        val g = gapPx.coerceAtLeast(0)
+        return FullscreenHudInsetsPx(
+            start = if (maxLeft > 0) maxLeft + g else g,
+            top = if (maxTop > 0) maxTop + g else g,
+            end = if (maxRight > 0) maxRight + g else g,
+            bottom = if (maxBottom > 0) maxBottom + g else g,
+        )
+    }
+
     private const val GAP_PX = 8
 }
+
+/**
+ * 根级全屏浮层宿主控制器（挂载在 MainActivity 根 Box，共享 edge-to-edge 物理全屏窗口）。
+ *
+ * 为什么不用 Compose Dialog：Android 11~15 部分 OEM 系统上 Dialog 独立窗口会被状态栏/导航栏/挖孔
+ * 强行 inset，导致横竖屏全屏虚拟屏四周露白边。挂在 Activity 根级 Box 直接绘制到物理屏幕四边，
+ * 配合隐藏系统栏 + LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS，才能 100% 用纯黑边铺满整块屏幕。
+ */
+internal class FullscreenOverlayController {
+    var content by mutableStateOf<(@Composable () -> Unit)?>(null)
+}
+
+internal val LocalFullscreenOverlayController = staticCompositionLocalOf<FullscreenOverlayController?> { null }
 
 private enum class FullscreenGestureMode {
     NONE,
@@ -382,6 +470,97 @@ private enum class PointerVisualState {
     DRAGGING,
 }
 
+/**
+ * BOT 模式右侧边栏的专属配色：取 BOT 形象主体色作为色相来源，
+ * 再拉开明度差（浅色模式用浅色同色系、深色模式用深色同色系），
+ * 保证侧边栏与 BOT 形象属于同一色系、同时能明显区分开形象与背景。
+ */
+internal data class BotSidebarPalette(
+    val accent: Color,
+    val backgroundTop: Color,
+    val backgroundBottom: Color,
+    val surface: Color,
+    val chip: Color,
+    val border: Color,
+    val screenBorder: Color,
+)
+
+private fun parseBotTintHex(hex: String, fallback: Color): Color {
+    val clean = hex.trim().removePrefix("#")
+    val expanded = when (clean.length) {
+        3 -> clean.map { "$it$it" }.joinToString("")
+        6 -> clean
+        else -> return fallback
+    }
+    return runCatching { Color(("FF$expanded").toLong(16)) }.getOrDefault(fallback)
+}
+
+private fun mixBotTint(a: Color, b: Color, t: Float): Color {
+    val x = t.coerceIn(0f, 1f)
+    return Color(
+        red = a.red + (b.red - a.red) * x,
+        green = a.green + (b.green - a.green) * x,
+        blue = a.blue + (b.blue - a.blue) * x,
+        alpha = 1f,
+    )
+}
+
+private fun colorLuminance(c: Color): Float = 0.2126f * c.red + 0.7152f * c.green + 0.0722f * c.blue
+
+/** 纯函数：按 BOT 形象色与深浅主题推导侧边栏配色，便于单测验证「同色系且可区分」。 */
+internal fun deriveBotSidebarPalette(avatarColorHex: String, isLight: Boolean): BotSidebarPalette {
+    val defaultAccent = if (isLight) Color(0xFF0A7CFF) else Color(0xFF4C9AFF)
+    val accent = parseBotTintHex(avatarColorHex, defaultAccent)
+    val lum = colorLuminance(accent)
+    return if (isLight) {
+        // 浅色主题：同色系浅底；形象本身很浅（白/瓷白）时压深背景，避免白形象融进白背景。
+        val base = if (lum > 0.78f) {
+            val deepened = mixBotTint(accent, Color(0xFF4A4640), 0.34f)
+            mixBotTint(deepened, Color.White, 0.30f)
+        } else {
+            mixBotTint(accent, Color.White, 0.84f)
+        }
+        val bgTop = if (lum > 0.78f) base else mixBotTint(base, Color.White, 0.35f)
+        val bgBottom = if (lum > 0.78f) mixBotTint(base, Color(0xFF4A4640), 0.04f) else mixBotTint(accent, Color.White, 0.78f)
+        BotSidebarPalette(
+            accent = accent,
+            backgroundTop = bgTop,
+            backgroundBottom = bgBottom,
+            surface = mixBotTint(accent, Color.White, 0.95f),
+            chip = mixBotTint(accent, Color.White, 0.89f),
+            border = mixBotTint(accent, Color.White, 0.58f).copy(alpha = 0.55f),
+            screenBorder = mixBotTint(accent, Color.White, 0.58f),
+        )
+    } else {
+        // 深色主题：同色系深底（参考图里黄形象 + 暖棕底）；形象本身很暗（黑曜石）时抬亮背景，
+        // 避免深色形象贴在同样深色的背景上看不清轮廓。
+        val baseDark = Color(0xFF121318)
+        val bgTop: Color
+        val bgBottom: Color
+        if (lum < 0.16f) {
+            val lifted = mixBotTint(Color(0xFF4C505C), accent, 0.28f)
+            bgTop = lifted
+            bgBottom = mixBotTint(lifted, Color.Black, 0.12f)
+        } else {
+            bgTop = mixBotTint(baseDark, accent, 0.20f)
+            bgBottom = mixBotTint(baseDark, accent, 0.13f)
+        }
+        BotSidebarPalette(
+            accent = accent,
+            backgroundTop = bgTop,
+            backgroundBottom = bgBottom,
+            surface = mixBotTint(bgTop, Color.White, 0.06f),
+            chip = mixBotTint(bgTop, Color.White, 0.105f),
+            border = accent.copy(alpha = 0.26f),
+            screenBorder = mixBotTint(bgBottom, Color.White, 0.16f),
+        )
+    }
+}
+
+/** 侧边栏主操作按钮文案：虚拟屏运行中显示「停止」，未运行时显示「启动」。 */
+internal fun botSidebarPrimaryActionLabel(isScreenRunning: Boolean): String =
+    if (isScreenRunning) "停止" else "启动"
+
 /** 判断退出虚拟屏全屏时是否需要自动发送交还控制权指令（纯函数，便于单测）。 */
 internal fun shouldReleaseTakeoverOnFullscreenExit(
     localTakenOver: Boolean,
@@ -391,11 +570,11 @@ internal fun shouldReleaseTakeoverOnFullscreenExit(
 ): Boolean = !alreadyReleased && !userManuallyReleased && (localTakenOver || serverTakenOver)
 
 /**
- * BOT 模式右侧边栏：一页紧凑呈现四大核心模块：
- * 1. 实时虚拟屏模块（预览 +「全屏」与「终端」快捷按钮；仅全屏点「接管」后开放触控，退出全屏自动交还接管）
- * 2. 当前 BOT 上下文已用模块
- * 3. 当前 BOT Token 用量模块
- * 4. 网关宿主机系统信息模块（CPU / 内存 / 磁盘 / 开机时长与电脑启动时间）
+ * BOT 模式右侧边栏（参考移动端个人主页结构重构）：
+ * 1. 顶部居中展示 BOT 形象、名字与在线状态（右上角保留产物入口与刷新）
+ * 2. 虚拟屏幕预览（未启动可点击启动，运行中可点击进入全屏）
+ * 3. 「终端」「启动 / 停止」操作行：虚拟屏运行中时启动切换为停止
+ * 4. 主机信息三宫格（CPU / 内存 / 磁盘）与运行时长，对应参考图的「邮件 / 电话 / 支付」栏位
  */
 @Composable
 internal fun BotVirtualScreenSidebar(
@@ -403,9 +582,6 @@ internal fun BotVirtualScreenSidebar(
     bot: BotModeModels.BotInfo?,
     screen: BotModeModels.BotScreenStatus?,
     screenGateway: BotModeModels.BotScreenGatewayInfo,
-    perf: PerformanceUsageSummary? = null,
-    hostLabel: String = "",
-    hostRemoteUrl: String? = null,
     onFetchGatewaySystemStats: (suspend () -> Result<DeviceSystemStats>)? = null,
     onPingGateway: (suspend () -> Long?)? = null,
     routines: List<BotModeModels.BotRoutine> = emptyList(),
@@ -421,6 +597,7 @@ internal fun BotVirtualScreenSidebar(
     openScreenWs: ((botId: String, onFrame: (com.dsh.remote.gateway.Dsh1.Frame) -> Unit, onState: (Boolean) -> Unit, onError: (String) -> Unit) -> Boolean)? = null,
     onCloseScreenWs: () -> Unit = {},
     onStartScreen: (String) -> Unit,
+    onStopScreen: (String) -> Unit = {},
     onFreezeScreen: (String) -> Unit = {},
     onThawScreen: (String) -> Unit = {},
     onTakeoverScreen: (String) -> Unit,
@@ -466,8 +643,16 @@ internal fun BotVirtualScreenSidebar(
     onProbeMirrors: () -> Unit = {},
     onSetupVm: () -> Unit = {},
 ) {
-    val sidebarMoving = LocalSidebarMoving.current
+    val sidebarMotion = LocalSidebarMoving.current
+    val sidebarPresence = LocalSidebarPresence.current
     val scope = rememberCoroutineScope()
+    val sidebarIsLight = DshTheme.isLight
+    val sidebarAvatarColor = remember(bot?.id, bot?.color, bot?.avatar) {
+        bot?.effectiveAvatarPrefs()?.color ?: bot?.color ?: "#2563EB"
+    }
+    val sidebarPalette = remember(sidebarAvatarColor, sidebarIsLight) {
+        deriveBotSidebarPalette(sidebarAvatarColor, sidebarIsLight)
+    }
 
     var previewBitmap by remember(bot?.id) { mutableStateOf<ImageBitmap?>(null) }
     /** 当前实际使用的画面通道，显示在「更多」菜单：设置是否生效，先看走的是哪条通道 */
@@ -492,14 +677,14 @@ internal fun BotVirtualScreenSidebar(
     var gatewayStats by remember(onFetchGatewaySystemStats) { mutableStateOf<DeviceSystemStats?>(null) }
     var gatewayStatsError by remember(onFetchGatewaySystemStats) { mutableStateOf<String?>(null) }
 
-    LaunchedEffect(onFetchGatewaySystemStats, sidebarMoving, refreshNonce) {
+    LaunchedEffect(onFetchGatewaySystemStats, sidebarMotion, sidebarPresence, refreshNonce) {
         if (onFetchGatewaySystemStats == null) {
             gatewayStats = null
             gatewayStatsError = null
             return@LaunchedEffect
         }
         while (isActive) {
-            if (!sidebarMoving) {
+            if (!sidebarMotion.moving && sidebarPresence.rightVisible) {
                 val startedNs = System.nanoTime()
                 onFetchGatewaySystemStats()
                     .onSuccess { stats ->
@@ -532,11 +717,11 @@ internal fun BotVirtualScreenSidebar(
     val provisioningActive = screenGateway.vmProvisioning?.isActive == true
 
     // Windows WSL2 / macOS MicroVM 首次拉取镜像或启动网关期间自动高频刷新，实时显示下载百分比进度
-    LaunchedEffect(screenGateway.starting, provisioningActive, vmSetupBusy) {
+    LaunchedEffect(screenGateway.starting, provisioningActive, vmSetupBusy, sidebarPresence) {
         if (!screenGateway.starting && !provisioningActive && !vmSetupBusy) return@LaunchedEffect
         while (isActive) {
             delay(1_000L)
-            onRefreshBotMode()
+            if (sidebarPresence.rightVisible) onRefreshBotMode()
         }
     }
 
@@ -556,13 +741,19 @@ internal fun BotVirtualScreenSidebar(
     // 虚拟屏取帧：WS 双向流 > HTTP 脏块流 > 整帧轮询。
     // 关键：key 里不含 refreshNonce / sidebarMoving / fullscreenOpen —— 输入与侧栏滑动不再触发
     // 取流协程重建（重建=断流重连=黑屏等待），这是"操作不跟手"的主因之一。
-    LaunchedEffect(bot?.id, isRunning, isFrozen, streamNonce) {
-        val targetBot = bot ?: return@LaunchedEffect
+    LaunchedEffect(bot?.id, isRunning, isFrozen, streamNonce, sidebarPresence) {
+        // UI 常驻挂载；侧边栏收起时立即取消取流并关闭 WS，展开后再恢复。
+        snapshotFlow { sidebarPresence.rightVisible }.collectLatest { visible ->
+        if (!visible) {
+            onCloseScreenWs()
+            return@collectLatest
+        }
+        val targetBot = bot ?: return@collectLatest
         // 只有「明确拿到状态且说 STOPPED」才停止取帧。状态请求失败（screen == null）时不能停，
         // 否则会永久停在「正在获取画面…」——此前就是因为 healthy 字段根本不存在而踩了这个坑。
         if (!isRunning && screen != null && screenState == "STOPPED") {
             previewBitmap = null
-            return@LaunchedEffect
+            return@collectLatest
         }
 
         // 帧处理：单一 Compositor 复用 + 实时帧率统计。三条取帧路径共用，避免重复分配。
@@ -629,7 +820,7 @@ internal fun BotVirtualScreenSidebar(
                 previewWarmJob.cancel()
                 if (wsFrames > 0) {
                     awaitCancellation()
-                    return@LaunchedEffect
+                    return@collectLatest
                 }
                 streamDiag = "WS 无帧，回退 HTTP"
                 onCloseScreenWs()
@@ -693,7 +884,7 @@ internal fun BotVirtualScreenSidebar(
                 delay(800L)
             }
         }
-        if (streamGotFrame) return@LaunchedEffect
+        if (streamGotFrame) return@collectLatest
         // ② 回退：整帧轮询
         // 解码侧开销控制：RGB_565（桌面帧无 alpha，比默认 ARGB_8888 省一半内存），
         // 并按“尺寸 + 内容哈希”跳过完全相同的帧——静止桌面时不再每 200ms 全帧解码一次。
@@ -748,6 +939,7 @@ internal fun BotVirtualScreenSidebar(
             val pollIntervalMs = (1000L / screenFrameRate.coerceIn(5, 60)).coerceAtLeast(16L)
             delay(if (fullscreenOpen) maxOf(120L, pollIntervalMs) else 500L)
         }
+        }
     }
 
     val burstRefresh: () -> Unit = {
@@ -758,324 +950,109 @@ internal fun BotVirtualScreenSidebar(
         }
     }
 
-    val effectivePerf = perf ?: PerformanceUsageSummary(
-        turns = 0,
-        steps = 0,
-        modelMs = 0L,
-        toolMs = 0L,
-        avgTtftMs = null,
-        speedText = null,
-        cacheHitPercent = null,
-        totalTokens = 0L,
-        uncachedInputTokens = 0L,
-        cacheReadTokens = 0L,
-        cacheWriteTokens = 0L,
-        outputTokens = 0L,
-        contextUsedTokens = 0L,
-        contextWindowTokens = 1_048_576L,
-        compactionPercent = 0,
-        systemPromptTokens = 0L,
-        toolDefTokens = 0L,
-        conversationTokens = 0L,
-    )
-
-    // 一页紧凑排版：实时虚拟屏 + 上下文已用 + Token 用量 + 主机信息（根据屏幕大小自适应，超小屏保底可滚动）
-    val fontScale = androidx.compose.ui.platform.LocalDensity.current.fontScale
-    BoxWithConstraints(
+    Box(
         modifier = modifier
             .fillMaxWidth(0.84f)
             .fillMaxHeight()
-            .navigationBarsPadding(),
+            .background(
+                Brush.verticalGradient(
+                    colors = listOf(sidebarPalette.backgroundTop, sidebarPalette.backgroundBottom),
+                ),
+            ),
     ) {
-        // 扣除虚拟屏卡片大致高度后计算下方三张用量卡的自适应密度档位
-        val botUsageSpec = computeUsageLayoutSpec(
-            availHeightDp = (maxHeight.value - 200f).coerceAtLeast(320f),
-            availWidthDp = maxWidth.value,
-            fontScale = fontScale,
-        )
         Column(
-            verticalArrangement = Arrangement.spacedBy(botUsageSpec.cardGapDp.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp),
             modifier = Modifier
                 .fillMaxSize()
+                .statusBarsPadding()
+                .navigationBarsPadding()
                 .verticalScroll(rememberScrollState())
-                .padding(start = 10.dp, end = 14.dp, top = 8.dp, bottom = 8.dp),
+                .padding(start = 10.dp, end = 14.dp, top = 10.dp, bottom = 20.dp),
         ) {
-        if (bot == null) {
-            Surface(
-                shape = RoundedCornerShape(16.dp),
-                color = SurfaceWhite.copy(alpha = 0.94f),
-                border = BorderStroke(1.dp, BorderLight.copy(alpha = 0.6f)),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .wrapContentHeight(),
-            ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 14.dp),
-                ) {
-                    Icon(
-                        imageVector = Icons.Filled.DesktopWindows,
-                        contentDescription = null,
-                        tint = LinkBlue,
-                        modifier = Modifier.size(26.dp),
-                    )
-                    Spacer(Modifier.width(12.dp))
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text("虚拟屏幕", color = TextWhite, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
-                        Spacer(Modifier.height(2.dp))
-                        Text(
-                            text = "在左侧选择一个 BOT，即可实时预览并全屏操控它的专属虚拟桌面。",
-                            color = TextGray,
-                            fontSize = 11.5.sp,
-                            lineHeight = 16.sp,
-                        )
-                    }
+            if (bot == null) {
+                BotSidebarEmptyCard(palette = sidebarPalette)
+            } else {
+                val statusDotColor = when {
+                    provisioningActive || screenGateway.starting -> Color(0xFF3B82F6)
+                    !isRunning -> TextGray
+                    isFrozen -> Color(0xFF60A5FA)
+                    screenState == "HUMAN_TAKEOVER" -> Color(0xFFF59E0B)
+                    screenState == "NEED_HUMAN" -> Color(0xFFF59E0B)
+                    else -> Color(0xFF22C55E)
                 }
-            }
-        } else {
-            val statusDotColor = when {
-                provisioningActive || screenGateway.starting -> Color(0xFF3B82F6)
-                !isRunning -> TextGray
-                isFrozen -> Color(0xFF60A5FA)
-                screenState == "HUMAN_TAKEOVER" -> Color(0xFFF59E0B)
-                screenState == "NEED_HUMAN" -> Color(0xFFF59E0B)
-                else -> Color(0xFF22C55E)
-            }
-            val provPct = screenGateway.vmProvisioning?.percent
-            val statusLabel = when {
-                provisioningActive && provPct != null -> "准备中 ${"%.0f".format(provPct.coerceIn(0.0, 100.0))}%"
-                provisioningActive || screenGateway.starting -> "启动底座中…"
-                !isRunning -> "未启动"
-                isFrozen -> "已冻结"
-                screenState == "HUMAN_TAKEOVER" -> "人工接管中"
-                screenState == "NEED_HUMAN" -> "等待人工接管"
-                else -> "在线"
-            }
-
-            Surface(
-                shape = RoundedCornerShape(16.dp),
-                color = SurfaceWhite.copy(alpha = 0.96f),
-                border = BorderStroke(1.dp, BorderLight.copy(alpha = 0.65f)),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .wrapContentHeight(),
-            ) {
-                Column(modifier = Modifier.fillMaxWidth()) {
-                    // 极简顶栏：Bot 名称 + 在线状态 + 刷新
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(start = 10.dp, end = 4.dp, top = 7.dp, bottom = 6.dp),
-                    ) {
-                        Box(
-                            contentAlignment = Alignment.Center,
-                            modifier = Modifier.size(26.dp),
-                        ) {
-                            BotAvatarView(
-                                prefs = bot.effectiveAvatarPrefs(),
-                                stateKey = if (bot.running) "working" else "idle",
-                                animated = false,
-                                modifier = Modifier.size(26.dp),
-                            )
-                        }
-                        Spacer(Modifier.width(8.dp))
-                        Column(modifier = Modifier.weight(1f)) {
-                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                Text(
-                                    text = bot.name,
-                                    color = TextWhite,
-                                    fontSize = 13.sp,
-                                    fontWeight = FontWeight.SemiBold,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                    modifier = Modifier.weight(1f, fill = false),
-                                )
-                                Spacer(Modifier.width(6.dp))
-                                Box(
-                                    modifier = Modifier
-                                        .size(6.dp)
-                                        .clip(CircleShape)
-                                        .background(statusDotColor),
-                                )
-                                Spacer(Modifier.width(4.dp))
-                                Text(
-                                    text = statusLabel,
-                                    color = TextGray,
-                                    fontSize = 10.5.sp,
-                                    maxLines = 1,
-                                )
-                                if (screenGateway.backendBadge.isNotBlank()) {
-                                    Spacer(Modifier.width(5.dp))
-                                    Box(
-                                        modifier = Modifier
-                                            .clip(RoundedCornerShape(4.dp))
-                                            .background(Color(0xFF3B82F6).copy(alpha = 0.12f))
-                                            .padding(horizontal = 4.dp, vertical = 1.dp),
-                                    ) {
-                                        Text(
-                                            text = screenGateway.backendBadge,
-                                            color = Color(0xFF2563EB),
-                                            fontSize = 9.sp,
-                                            fontWeight = FontWeight.Medium,
-                                            maxLines = 1,
-                                        )
-                                    }
-                                }
+                val provPct = screenGateway.vmProvisioning?.percent
+                val statusLabel = when {
+                    provisioningActive && provPct != null -> "准备中 ${"%.0f".format(provPct.coerceIn(0.0, 100.0))}%"
+                    provisioningActive || screenGateway.starting -> "启动底座中…"
+                    !isRunning -> "未启动"
+                    isFrozen -> "已冻结"
+                    screenState == "HUMAN_TAKEOVER" -> "人工接管中"
+                    screenState == "NEED_HUMAN" -> "等待人工接管"
+                    else -> "在线"
+                }
+                val botArtifactCount = remember(artifacts, bot.id) {
+                    artifacts.count { it.botId.isBlank() || it.botId == bot.id }
+                }
+                BotSidebarProfileHeader(
+                    bot = bot,
+                    palette = sidebarPalette,
+                    statusDotColor = statusDotColor,
+                    statusLabel = statusLabel,
+                    artifactCount = botArtifactCount,
+                    onOpenArtifacts = { artifactsSheetOpen = true },
+                    onRefresh = {
+                        onRefreshBotMode()
+                        refreshNonce++
+                    },
+                )
+                BotSidebarVirtualScreenSection(
+                    bot = bot,
+                    palette = sidebarPalette,
+                    screenGateway = screenGateway,
+                    isRunning = isRunning,
+                    isFrozen = isFrozen,
+                    previewBitmap = previewBitmap,
+                    screenWidth = screenWidth,
+                    screenHeight = screenHeight,
+                    pointerX = pointerX,
+                    pointerY = pointerY,
+                    localCursorX = localCursorX,
+                    localCursorY = localCursorY,
+                    actionBusy = actionBusy,
+                    errorMessage = errorMessage,
+                    mirrorProbing = mirrorProbing,
+                    vmSetupBusy = vmSetupBusy,
+                    onStartScreen = { onStartScreen(bot.id) },
+                    onStopScreen = { onStopScreen(bot.id) },
+                    onExpandFullscreen = { if (isRunning) fullscreenOpen = true },
+                    onProbeMirrors = onProbeMirrors,
+                    onSetupVm = onSetupVm,
+                    onTerminalClick = {
+                        if (!isRunning) {
+                            onStartScreen(bot.id)
+                            scope.launch {
+                                delay(900)
+                                onSendScreenInput(bot.id, buildJsonObject {
+                                    put("kind", "open_app")
+                                    put("app", "terminal")
+                                })
+                                burstRefresh()
                             }
+                        } else {
+                            onSendScreenInput(bot.id, buildJsonObject {
+                                put("kind", "open_app")
+                                put("app", "terminal")
+                            })
+                            burstRefresh()
                         }
-                        IconButton(
-                            onClick = {
-                                onRefreshBotMode()
-                                refreshNonce++
-                            },
-                            modifier = Modifier.size(28.dp),
-                        ) {
-                            Icon(
-                                imageVector = Icons.Filled.Refresh,
-                                contentDescription = "刷新屏幕",
-                                tint = TextGray,
-                                modifier = Modifier.size(16.dp),
-                            )
-                        }
-                    }
-
-                    // 虚拟屏幕预览画布（侧边栏仅预览，不支持触控；点击运行中画面可展开全屏）
-                    SidebarScreenPreview(
-                        bitmap = previewBitmap,
-                        isRunning = isRunning,
-                        isFrozen = isFrozen,
-                        screenWidth = screenWidth,
-                        screenHeight = screenHeight,
-                        pointerX = if (isRunning) localCursorX.roundToInt() else pointerX,
-                        pointerY = if (isRunning) localCursorY.roundToInt() else pointerY,
-                        actionBusy = actionBusy,
-                        onStartRequested = { onStartScreen(bot.id) },
-                        onExpandFullscreen = { if (isRunning) fullscreenOpen = true },
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .aspectRatio(16f / 9f),
-                    )
-
-                    if (!errorMessage.isNullOrBlank()) {
-                        Text(
-                            text = errorMessage,
-                            color = Color(0xFFEF4444),
-                            fontSize = 10.5.sp,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
-                        )
-                    } else if (!screenGateway.available && screenGateway.error.isNotBlank()) {
-                        Text(
-                            text = screenGateway.error,
-                            color = TextGray,
-                            fontSize = 10.5.sp,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
-                        )
-                    }
-
-                    // 屏幕下方快捷按钮：「全屏」「终端」「产物」
-                    val botArtifactCount = remember(artifacts, bot.id) {
-                        artifacts.count { it.botId.isBlank() || it.botId == bot.id }
-                    }
-                    Row(
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 10.dp, vertical = 8.dp),
-                    ) {
-                        SidebarActionPill(
-                            label = if (!isRunning && screenGateway.isManagedVm && !screenGateway.available) "启动" else "全屏",
-                            icon = if (!isRunning && screenGateway.isManagedVm && !screenGateway.available) Icons.Filled.PlayArrow else Icons.Filled.Fullscreen,
-                            primary = true,
-                            enabled = !actionBusy && !vmSetupBusy,
-                            onClick = {
-                                if (!isRunning) {
-                                    onStartScreen(bot.id)
-                                    if (!screenGateway.isManagedVm || screenGateway.available) {
-                                        fullscreenOpen = true
-                                    }
-                                } else {
-                                    fullscreenOpen = true
-                                }
-                            },
-                            modifier = Modifier.weight(1f),
-                        )
-                        SidebarActionPill(
-                            label = "终端",
-                            icon = Icons.Filled.Terminal,
-                            primary = false,
-                            enabled = !actionBusy,
-                            onClick = {
-                                if (!isRunning) {
-                                    onStartScreen(bot.id)
-                                    scope.launch {
-                                        delay(900)
-                                        onSendScreenInput(bot.id, buildJsonObject {
-                                            put("kind", "open_app")
-                                            put("app", "terminal")
-                                        })
-                                        burstRefresh()
-                                    }
-                                } else {
-                                    onSendScreenInput(bot.id, buildJsonObject {
-                                        put("kind", "open_app")
-                                        put("app", "terminal")
-                                    })
-                                    burstRefresh()
-                                }
-                            },
-                            modifier = Modifier.weight(1f),
-                        )
-                        SidebarActionPill(
-                            label = if (botArtifactCount > 0) "产物($botArtifactCount)" else "产物",
-                            icon = Icons.Filled.Archive,
-                            primary = false,
-                            enabled = true,
-                            onClick = { artifactsSheetOpen = true },
-                            modifier = Modifier.weight(1f),
-                        )
-                    }
-
-                    VmProvisioningAndMirrorsSection(
-                        screenGateway = screenGateway,
-                        mirrorProbing = mirrorProbing,
-                        vmSetupBusy = vmSetupBusy,
-                        onProbeMirrors = onProbeMirrors,
-                        onSetupVm = onSetupVm,
-                    )
-                }
+                    },
+                )
+                BotSidebarHostSection(
+                    palette = sidebarPalette,
+                    stats = gatewayStats,
+                    errorMessage = gatewayStatsError,
+                )
             }
-        }
-
-            // 模块 2：当前 BOT 上下文已用（自适应紧凑展示）
-            BotContextUsageCard(
-                perf = effectivePerf,
-                compact = true,
-                layoutSpec = botUsageSpec,
-            )
-
-            // 模块 3：当前 BOT Token 用量（自适应紧凑展示）
-            BotTokenUsageCard(
-                perf = effectivePerf,
-                compact = true,
-                layoutSpec = botUsageSpec,
-                showInlineMeta = true,
-            )
-
-            // 模块 4：宿主机信息（统一通过网关系统信息接口获取，含 CPU/内存/磁盘/启动时间）
-            GatewayHostSystemCard(
-                stats = gatewayStats,
-                errorMessage = gatewayStatsError,
-                hostLabel = hostLabel,
-                hostRemoteUrl = hostRemoteUrl,
-                compact = true,
-                layoutSpec = botUsageSpec,
-            )
         }
     }
 
@@ -1137,46 +1114,609 @@ internal fun BotVirtualScreenSidebar(
     }
 }
 
+private enum class BotSidebarActionStyle {
+    NEUTRAL,
+    PRIMARY,
+    DANGER,
+}
+
 @Composable
-private fun SidebarActionPill(
+private fun BotSidebarEmptyCard(palette: BotSidebarPalette) {
+    Surface(
+        shape = RoundedCornerShape(18.dp),
+        color = palette.surface,
+        border = BorderStroke(1.dp, palette.border),
+        modifier = Modifier
+            .fillMaxWidth()
+            .wrapContentHeight(),
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier.padding(horizontal = 16.dp, vertical = 16.dp),
+        ) {
+            Box(
+                contentAlignment = Alignment.Center,
+                modifier = Modifier
+                    .size(40.dp)
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(LinkBlue.copy(alpha = 0.12f)),
+            ) {
+                Icon(
+                    imageVector = Icons.Filled.DesktopWindows,
+                    contentDescription = null,
+                    tint = LinkBlue,
+                    modifier = Modifier.size(21.dp),
+                )
+            }
+            Spacer(Modifier.width(12.dp))
+            Column(modifier = Modifier.weight(1f)) {
+                Text("虚拟屏幕", color = TextWhite, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+                Spacer(Modifier.height(3.dp))
+                Text(
+                    text = "在左侧选择一个 BOT，即可实时预览并全屏操控它的专属虚拟桌面。",
+                    color = TextGray,
+                    fontSize = 11.5.sp,
+                    lineHeight = 16.sp,
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun BotSidebarProfileHeader(
+    bot: BotModeModels.BotInfo,
+    palette: BotSidebarPalette,
+    statusDotColor: Color,
+    statusLabel: String,
+    artifactCount: Int,
+    onOpenArtifacts: () -> Unit,
+    onRefresh: () -> Unit,
+) {
+    Box(modifier = Modifier.fillMaxWidth()) {
+        Column(
+            horizontalAlignment = Alignment.CenterHorizontally,
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(top = 4.dp),
+        ) {
+            // 形象悬浮展示：不加圆形背板/边框，并开启动态渲染（与聊天区顶部悬浮形象同一套动画）。
+            Box(
+                contentAlignment = Alignment.Center,
+                modifier = Modifier.size(98.dp),
+            ) {
+                BotAvatarView(
+                    prefs = bot.effectiveAvatarPrefs(),
+                    stateKey = if (bot.running) "working" else "idle",
+                    animated = true,
+                    modifier = Modifier.size(84.dp),
+                )
+            }
+            Spacer(Modifier.height(4.dp))
+            Text(
+                text = bot.name,
+                color = TextWhite,
+                fontSize = 18.sp,
+                fontWeight = FontWeight.Bold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                textAlign = TextAlign.Center,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 50.dp),
+            )
+            Spacer(Modifier.height(5.dp))
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Box(
+                    modifier = Modifier
+                        .size(6.5.dp)
+                        .clip(CircleShape)
+                        .background(statusDotColor),
+                )
+                Spacer(Modifier.width(5.dp))
+                Text(
+                    text = statusLabel,
+                    color = TextGray,
+                    fontSize = 11.5.sp,
+                    fontWeight = FontWeight.Medium,
+                    maxLines = 1,
+                )
+            }
+        }
+        Row(
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier.align(Alignment.TopEnd),
+        ) {
+            BotSidebarCircleButton(
+                icon = Icons.Filled.Archive,
+                contentDescription = if (artifactCount > 0) "产物 $artifactCount" else "产物",
+                palette = palette,
+                onClick = onOpenArtifacts,
+            )
+            BotSidebarCircleButton(
+                icon = Icons.Filled.Refresh,
+                contentDescription = "刷新屏幕",
+                palette = palette,
+                onClick = onRefresh,
+            )
+        }
+    }
+}
+
+@Composable
+private fun BotSidebarVirtualScreenSection(
+    bot: BotModeModels.BotInfo,
+    palette: BotSidebarPalette,
+    screenGateway: BotModeModels.BotScreenGatewayInfo,
+    isRunning: Boolean,
+    isFrozen: Boolean,
+    previewBitmap: ImageBitmap?,
+    screenWidth: Int,
+    screenHeight: Int,
+    pointerX: Int?,
+    pointerY: Int?,
+    localCursorX: Float,
+    localCursorY: Float,
+    actionBusy: Boolean,
+    errorMessage: String?,
+    mirrorProbing: Boolean,
+    vmSetupBusy: Boolean,
+    onStartScreen: () -> Unit,
+    onStopScreen: () -> Unit,
+    onExpandFullscreen: () -> Unit,
+    onProbeMirrors: () -> Unit,
+    onSetupVm: () -> Unit,
+    onTerminalClick: () -> Unit,
+) {
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 2.dp),
+        ) {
+            Text(
+                text = "虚拟屏幕",
+                color = TextWhite,
+                fontSize = 13.sp,
+                fontWeight = FontWeight.SemiBold,
+            )
+            if (screenGateway.backendBadge.isNotBlank()) {
+                Spacer(Modifier.width(6.dp))
+                Box(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(6.dp))
+                        .background(LinkBlue.copy(alpha = 0.12f))
+                        .padding(horizontal = 6.dp, vertical = 2.dp),
+                ) {
+                    Text(
+                        text = screenGateway.backendBadge,
+                        color = LinkBlue,
+                        fontSize = 9.5.sp,
+                        fontWeight = FontWeight.Medium,
+                        maxLines = 1,
+                    )
+                }
+            }
+            Spacer(Modifier.weight(1f))
+            Text(
+                text = if (isRunning) "点击画面进入全屏" else "点击画面启动",
+                color = TextGray,
+                fontSize = 10.sp,
+                maxLines = 1,
+            )
+        }
+
+        Surface(
+            shape = RoundedCornerShape(18.dp),
+            color = Color(0xFF0A0D14),
+            border = BorderStroke(1.dp, palette.screenBorder),
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .aspectRatio(16f / 9f),
+            ) {
+                SidebarScreenPreview(
+                    bitmap = previewBitmap,
+                    isRunning = isRunning,
+                    isFrozen = isFrozen,
+                    screenWidth = screenWidth,
+                    screenHeight = screenHeight,
+                    pointerX = if (isRunning) localCursorX.roundToInt() else pointerX,
+                    pointerY = if (isRunning) localCursorY.roundToInt() else pointerY,
+                    actionBusy = actionBusy,
+                    onStartRequested = onStartScreen,
+                    onExpandFullscreen = onExpandFullscreen,
+                    modifier = Modifier.fillMaxSize(),
+                )
+                if (isRunning && previewBitmap != null) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier
+                            .align(Alignment.BottomCenter)
+                            .padding(bottom = 10.dp)
+                            .clip(RoundedCornerShape(999.dp))
+                            .background(Color(0xCC0B0D12))
+                            .border(1.dp, Color.White.copy(alpha = 0.16f), RoundedCornerShape(999.dp))
+                            .clickable(onClick = onExpandFullscreen)
+                            .padding(start = 13.dp, end = 9.dp, top = 6.dp, bottom = 6.dp),
+                    ) {
+                        Text(
+                            text = "进入桌面",
+                            color = Color.White,
+                            fontSize = 11.5.sp,
+                            fontWeight = FontWeight.Medium,
+                        )
+                        Spacer(Modifier.width(2.dp))
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Filled.KeyboardArrowRight,
+                            contentDescription = null,
+                            tint = Color.White,
+                            modifier = Modifier.size(15.dp),
+                        )
+                    }
+                }
+            }
+        }
+
+        if (!errorMessage.isNullOrBlank()) {
+            Text(
+                text = errorMessage,
+                color = Color(0xFFEF4444),
+                fontSize = 10.5.sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.padding(horizontal = 2.dp),
+            )
+        } else if (!screenGateway.available && screenGateway.error.isNotBlank()) {
+            Text(
+                text = screenGateway.error,
+                color = TextGray,
+                fontSize = 10.5.sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.padding(horizontal = 2.dp),
+            )
+        }
+
+        Row(
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            BotSidebarActionButton(
+                label = "终端",
+                icon = Icons.Filled.Terminal,
+                style = BotSidebarActionStyle.NEUTRAL,
+                palette = palette,
+                enabled = !actionBusy,
+                onClick = onTerminalClick,
+                modifier = Modifier.weight(1f),
+            )
+            BotSidebarActionButton(
+                label = botSidebarPrimaryActionLabel(isRunning),
+                icon = if (isRunning) Icons.Filled.Stop else Icons.Filled.PlayArrow,
+                style = if (isRunning) BotSidebarActionStyle.DANGER else BotSidebarActionStyle.PRIMARY,
+                palette = palette,
+                enabled = !actionBusy && !vmSetupBusy,
+                onClick = if (isRunning) onStopScreen else onStartScreen,
+                modifier = Modifier.weight(1f),
+            )
+        }
+
+        VmProvisioningAndMirrorsSection(
+            screenGateway = screenGateway,
+            mirrorProbing = mirrorProbing,
+            vmSetupBusy = vmSetupBusy,
+            onProbeMirrors = onProbeMirrors,
+            onSetupVm = onSetupVm,
+        )
+    }
+}
+
+@Composable
+private fun BotSidebarHostSection(
+    palette: BotSidebarPalette,
+    stats: DeviceSystemStats?,
+    errorMessage: String?,
+) {
+    val bootTimeStr = remember(stats?.bootTimeIso) {
+        formatBootTimeLocal(stats?.bootTimeIso, compact = true)
+    }
+    val uptimeStr = stats?.let { s ->
+        s.uptimeFormatted?.takeIf { it.isNotBlank() } ?: formatUptimeDuration(s.uptimeMs)
+    }
+
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 2.dp),
+        ) {
+            Box(
+                contentAlignment = Alignment.Center,
+                modifier = Modifier
+                    .size(24.dp)
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(LinkBlue.copy(alpha = 0.12f)),
+            ) {
+                Icon(
+                    imageVector = Icons.Filled.DesktopWindows,
+                    contentDescription = null,
+                    tint = LinkBlue,
+                    modifier = Modifier.size(13.dp),
+                )
+            }
+            Spacer(Modifier.width(7.dp))
+            Text(
+                text = "主机信息",
+                color = TextWhite,
+                fontSize = 13.sp,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1,
+            )
+        }
+
+        Row(
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            BotSidebarHostMetricTile(
+                palette = palette,
+                label = "CPU",
+                percent = stats?.cpuPercent,
+                detail = stats?.let { "${it.cpuCores} 核" } ?: "—",
+                accent = LinkBlue,
+                modifier = Modifier.weight(1f),
+            )
+            BotSidebarHostMetricTile(
+                palette = palette,
+                label = "内存",
+                percent = stats?.memoryPercent,
+                detail = stats?.let {
+                    "${formatBytesCompact(it.memoryUsedBytes)}/${formatBytesCompact(it.memoryTotalBytes)}"
+                } ?: "—",
+                accent = Color(0xFF8B5CF6),
+                modifier = Modifier.weight(1f),
+            )
+            BotSidebarHostMetricTile(
+                palette = palette,
+                label = "磁盘",
+                percent = stats?.diskPercent,
+                detail = stats?.let {
+                    "${formatBytesCompact(it.diskUsedBytes)}/${formatBytesCompact(it.diskTotalBytes)}"
+                } ?: "—",
+                accent = Color(0xFF10B981),
+                modifier = Modifier.weight(1f),
+            )
+        }
+
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(12.dp))
+                .background(palette.chip)
+                .padding(horizontal = 10.dp, vertical = 7.dp),
+        ) {
+            val hostError = errorMessage
+            if (stats == null && !hostError.isNullOrBlank()) {
+                Text(
+                    text = hostError,
+                    color = TextGray,
+                    fontSize = 10.5.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            } else {
+                Icon(
+                    imageVector = Icons.Filled.Schedule,
+                    contentDescription = null,
+                    tint = TextGray.copy(alpha = 0.85f),
+                    modifier = Modifier.size(12.dp),
+                )
+                Spacer(Modifier.width(5.dp))
+                Text(
+                    text = uptimeStr?.let { "已运行 $it" } ?: "获取主机状态中…",
+                    color = TextGray,
+                    fontSize = 10.5.sp,
+                    style = TextStyle(fontFeatureSettings = "tnum"),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                )
+                if (!bootTimeStr.isNullOrBlank()) {
+                    Spacer(Modifier.width(6.dp))
+                    Text(
+                        text = "启动 $bootTimeStr",
+                        color = TextWhite.copy(alpha = 0.78f),
+                        fontSize = 10.sp,
+                        style = TextStyle(fontFeatureSettings = "tnum"),
+                        maxLines = 1,
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun BotSidebarCircleButton(
+    icon: ImageVector,
+    contentDescription: String,
+    palette: BotSidebarPalette,
+    onClick: () -> Unit,
+) {
+    Box(
+        contentAlignment = Alignment.Center,
+        modifier = Modifier
+            .size(32.dp)
+            .clip(CircleShape)
+            .background(palette.chip)
+            .border(1.dp, palette.border, CircleShape)
+            .clickable(onClick = onClick),
+    ) {
+        Icon(
+            imageVector = icon,
+            contentDescription = contentDescription,
+            tint = TextGray,
+            modifier = Modifier.size(16.dp),
+        )
+    }
+}
+
+@Composable
+private fun BotSidebarActionButton(
     label: String,
-    icon: androidx.compose.ui.graphics.vector.ImageVector,
-    primary: Boolean,
+    icon: ImageVector,
+    style: BotSidebarActionStyle,
+    palette: BotSidebarPalette,
     enabled: Boolean,
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    val bg = when {
-        !enabled -> ChipBg.copy(alpha = 0.45f)
-        primary -> LinkBlue.copy(alpha = 0.16f)
-        else -> ChipBg
-    }
-    val border = when {
-        !enabled -> BorderLight.copy(alpha = 0.35f)
-        primary -> LinkBlue.copy(alpha = 0.5f)
-        else -> BorderLight.copy(alpha = 0.65f)
-    }
-    val fg = when {
-        !enabled -> TextGray
-        primary -> LinkBlue
-        else -> TextWhite
-    }
+    val dangerRed = if (DshTheme.isLight) Color(0xFFDC2626) else Color(0xFFF87171)
+    val bg = when (style) {
+        BotSidebarActionStyle.PRIMARY -> LinkBlue.copy(alpha = if (DshTheme.isLight) 0.13f else 0.22f)
+        BotSidebarActionStyle.DANGER -> dangerRed.copy(alpha = if (DshTheme.isLight) 0.10f else 0.16f)
+        BotSidebarActionStyle.NEUTRAL -> palette.surface
+    }.let { if (enabled) it else it.copy(alpha = 0.45f) }
+    val border = when (style) {
+        BotSidebarActionStyle.PRIMARY -> LinkBlue.copy(alpha = 0.55f)
+        BotSidebarActionStyle.DANGER -> dangerRed.copy(alpha = 0.42f)
+        BotSidebarActionStyle.NEUTRAL -> palette.border
+    }.let { if (enabled) it else it.copy(alpha = 0.3f) }
+    val fg = when (style) {
+        BotSidebarActionStyle.PRIMARY -> LinkBlue
+        BotSidebarActionStyle.DANGER -> dangerRed
+        BotSidebarActionStyle.NEUTRAL -> TextWhite
+    }.let { if (enabled) it else TextGray }
+
     Surface(
-        shape = RoundedCornerShape(10.dp),
+        shape = RoundedCornerShape(15.dp),
         color = bg,
         border = BorderStroke(1.dp, border),
         modifier = modifier
-            .clip(RoundedCornerShape(10.dp))
+            .height(48.dp)
+            .clip(RoundedCornerShape(15.dp))
             .clickable(enabled = enabled, onClick = onClick),
     ) {
         Row(
             horizontalArrangement = Arrangement.Center,
             verticalAlignment = Alignment.CenterVertically,
-            modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
+            modifier = Modifier.fillMaxSize(),
         ) {
-            Icon(icon, contentDescription = null, tint = fg, modifier = Modifier.size(15.dp))
-            Spacer(Modifier.width(5.dp))
-            Text(label, color = fg, fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
+            Icon(
+                imageVector = icon,
+                contentDescription = null,
+                tint = fg,
+                modifier = Modifier.size(18.dp),
+            )
+            Spacer(Modifier.width(7.dp))
+            Text(
+                text = label,
+                color = fg,
+                fontSize = 14.sp,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1,
+            )
+        }
+    }
+}
+
+@Composable
+private fun BotSidebarHostMetricTile(
+    palette: BotSidebarPalette,
+    label: String,
+    percent: Int?,
+    detail: String,
+    accent: Color,
+    modifier: Modifier = Modifier,
+) {
+    val clamped = (percent ?: 0).coerceIn(0, 100)
+    val animatedFraction by animateFloatAsState(
+        targetValue = clamped / 100f,
+        animationSpec = tween(durationMillis = 450),
+        label = "botSidebarHostMetric",
+    )
+    val arcColor = when {
+        clamped >= 85 -> Color(0xFFEF4444)
+        clamped >= 70 -> Color(0xFFF59E0B)
+        else -> accent
+    }
+    val trackColor = BorderLight.copy(alpha = if (DshTheme.isLight) 0.55f else 0.45f)
+
+    Surface(
+        shape = RoundedCornerShape(16.dp),
+        color = palette.surface,
+        border = BorderStroke(1.dp, palette.border),
+        modifier = modifier,
+    ) {
+        Column(
+            horizontalAlignment = Alignment.CenterHorizontally,
+            modifier = Modifier.padding(horizontal = 4.dp, vertical = 10.dp),
+        ) {
+            Box(
+                contentAlignment = Alignment.Center,
+                modifier = Modifier.size(44.dp),
+            ) {
+                Canvas(modifier = Modifier.size(44.dp)) {
+                    val stroke = 4.6.dp.toPx()
+                    val inset = stroke / 2f
+                    val arcSize = Size(size.width - stroke, size.height - stroke)
+                    drawArc(
+                        color = trackColor,
+                        startAngle = 0f,
+                        sweepAngle = 360f,
+                        useCenter = false,
+                        topLeft = Offset(inset, inset),
+                        size = arcSize,
+                        style = Stroke(width = stroke, cap = StrokeCap.Round),
+                    )
+                    if (animatedFraction > 0f) {
+                        drawArc(
+                            color = arcColor,
+                            startAngle = -90f,
+                            sweepAngle = 360f * animatedFraction,
+                            useCenter = false,
+                            topLeft = Offset(inset, inset),
+                            size = arcSize,
+                            style = Stroke(width = stroke, cap = StrokeCap.Round),
+                        )
+                    }
+                }
+                Text(
+                    text = if (percent != null) "$clamped%" else "—",
+                    color = TextWhite,
+                    fontSize = 10.5.sp,
+                    fontWeight = FontWeight.Bold,
+                    fontFamily = FontFamily.Monospace,
+                    style = TextStyle(fontFeatureSettings = "tnum"),
+                    maxLines = 1,
+                )
+            }
+            Spacer(Modifier.height(6.dp))
+            Text(
+                text = label,
+                color = TextWhite,
+                fontSize = 11.5.sp,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1,
+            )
+            Spacer(Modifier.height(2.dp))
+            Text(
+                text = detail,
+                color = TextGray,
+                fontSize = 8.5.sp,
+                fontFamily = FontFamily.Monospace,
+                style = TextStyle(fontFeatureSettings = "tnum"),
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
         }
     }
 }
@@ -1276,6 +1816,31 @@ private fun SidebarScreenPreview(
  *   - 二指捏合：放大/缩小屏幕（1x ~ 4x）
  */
 @OptIn(ExperimentalLayoutApi::class)
+private data class FullscreenScreenParams(
+    val bot: BotModeModels.BotInfo,
+    val screen: BotModeModels.BotScreenStatus?,
+    val bitmap: ImageBitmap?,
+    val screenWidth: Int,
+    val screenHeight: Int,
+    val cursorX: Float,
+    val cursorY: Float,
+    val onCursorChange: (Float, Float) -> Unit,
+    val actionBusy: Boolean,
+    val onStartScreen: () -> Unit,
+    val onSendInput: (JsonObject) -> Unit,
+    val onTakeover: () -> Unit,
+    val onRelease: () -> Unit,
+    val onBrake: () -> Unit,
+    val onDismiss: () -> Unit,
+    val streamDiag: String,
+    val streamFps: Int,
+    val gatewayLatencyMs: Long?,
+    val screenQuality: String,
+    val onSetScreenQuality: (String) -> Unit,
+    val screenFrameRate: Int,
+    val onSetScreenFrameRate: (Int) -> Unit,
+)
+
 @Composable
 private fun BotScreenFullscreenDialog(
     bot: BotModeModels.BotInfo,
@@ -1301,38 +1866,81 @@ private fun BotScreenFullscreenDialog(
     screenFrameRate: Int = 30,
     onSetScreenFrameRate: (Int) -> Unit = {},
 ) {
+    val latestParams = FullscreenScreenParams(
+        bot = bot,
+        screen = screen,
+        bitmap = bitmap,
+        screenWidth = screenWidth,
+        screenHeight = screenHeight,
+        cursorX = cursorX,
+        cursorY = cursorY,
+        onCursorChange = onCursorChange,
+        actionBusy = actionBusy,
+        onStartScreen = onStartScreen,
+        onSendInput = onSendInput,
+        onTakeover = onTakeover,
+        onRelease = onRelease,
+        onBrake = onBrake,
+        onDismiss = onDismiss,
+        streamDiag = streamDiag,
+        streamFps = streamFps,
+        gatewayLatencyMs = gatewayLatencyMs,
+        screenQuality = screenQuality,
+        onSetScreenQuality = onSetScreenQuality,
+        screenFrameRate = screenFrameRate,
+        onSetScreenFrameRate = onSetScreenFrameRate,
+    )
+    val overlayController = LocalFullscreenOverlayController.current
+    if (overlayController != null) {
+        val paramsState = remember { mutableStateOf(latestParams) }
+        SideEffect { paramsState.value = latestParams }
+        DisposableEffect(overlayController) {
+            overlayController.content = {
+                BotScreenFullscreenHost(params = paramsState.value, useDialogFallback = false)
+            }
+            onDispose {
+                overlayController.content = null
+            }
+        }
+    } else {
+        BotScreenFullscreenHost(params = latestParams, useDialogFallback = true)
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun BotScreenFullscreenHost(
+    params: FullscreenScreenParams,
+    useDialogFallback: Boolean,
+) {
+    val bot = params.bot
+    val screen = params.screen
+    val bitmap = params.bitmap
+    val screenWidth = params.screenWidth
+    val screenHeight = params.screenHeight
+    val cursorX = params.cursorX
+    val cursorY = params.cursorY
+    val onCursorChange = params.onCursorChange
+    val actionBusy = params.actionBusy
+    val onStartScreen = params.onStartScreen
+    val onSendInput = params.onSendInput
+    val onTakeover = params.onTakeover
+    val onRelease = params.onRelease
+    val onBrake = params.onBrake
+    val onDismiss = params.onDismiss
+    val streamDiag = params.streamDiag
+    val screenQuality = params.screenQuality
+    val onSetScreenQuality = params.onSetScreenQuality
+    val screenFrameRate = params.screenFrameRate
+    val onSetScreenFrameRate = params.onSetScreenFrameRate
+
     val context = LocalContext.current
     val activity = remember(context) { context.findActivity() }
     val haptic = LocalHapticFeedback.current
     val scope = rememberCoroutineScope()
-
-    // 前置摄像头挖孔：从系统 WindowInsets 读出，驱动 HUD 控制条自动避让
-    val decorView = activity?.window?.decorView
-    val cutoutCompat = decorView?.let { ViewCompat.getRootWindowInsets(it) }
-        ?.getInsets(WindowInsetsCompat.Type.displayCutout())
-    val cutout = ScreenCutout(
-        left = cutoutCompat?.left ?: 0,
-        top = cutoutCompat?.top ?: 0,
-        right = cutoutCompat?.right ?: 0,
-        bottom = cutoutCompat?.bottom ?: 0,
-    )
-    val hudSide = CutoutAvoidance.chooseHudSide(
-        screenWidth = context.resources.displayMetrics.widthPixels,
-        cutout = cutout,
-    )
-    val hudTopOffsetDp = with(LocalDensity.current) {
-        CutoutAvoidance.topOffsetPx(
-            screenWidth = context.resources.displayMetrics.widthPixels,
-            cutout = cutout,
-            cutoutTopInset = cutout.top,
-        ).toDp()
-    }
-    val (hudAvoidStartPx, hudAvoidEndPx) = CutoutAvoidance.horizontalAvoidPx(
-        screenWidth = context.resources.displayMetrics.widthPixels,
-        cutout = cutout,
-    )
-    val hudAvoidStartDp = with(LocalDensity.current) { hudAvoidStartPx.toDp() }
-    val hudAvoidEndDp = with(LocalDensity.current) { hudAvoidEndPx.toDp() }
+    val configuration = LocalConfiguration.current
+    val density = LocalDensity.current
+    val layoutDirection = LocalLayoutDirection.current
 
     val isRunning = screen?.isRunning == true
     val isFrozen = screen?.isFrozen == true
@@ -1564,69 +2172,158 @@ private fun BotScreenFullscreenDialog(
     val panXState by rememberUpdatedState(panX)
     val panYState by rememberUpdatedState(panY)
 
-    Dialog(
-        onDismissRequest = handleExitFullscreen,
-        properties = DialogProperties(
-            usePlatformDefaultWidth = false,
-            decorFitsSystemWindows = false,
-        ),
-    ) {
-        // 横竖屏统一：画面真正铺满物理屏四边（含系统栏、刘海、圆角外沿）。
-        // 关键：组合期直接读 LocalView.current.parent 常为 null（View 还没 attach 到 Dialog 窗口），
-        // 那样下面所有「隐藏系统栏 / 挖孔模式」设置都会落空，正是「边缘未覆盖」的根因。
-        // 因此改为 view.post 之后、沿 parent 链可靠地取窗口再设置。
-        val dialogView = LocalView.current
-        DisposableEffect(dialogView) {
-            var appliedWindow: android.view.Window? = null
-            val applyFullscreen = {
-                val w = runCatching {
-                    generateSequence(dialogView.parent) { it.parent }
-                        .filterIsInstance<DialogWindowProvider>()
-                        .firstOrNull()?.window
-                }.getOrNull()
-                appliedWindow = w
+    val fullscreenContent: @Composable () -> Unit = {
+        val hostView = LocalView.current
+
+        // 在非 Dialog 根浮层模式下，直接拦截系统返回键退出全屏
+        if (!useDialogFallback) {
+            BackHandler(enabled = true) { handleExitFullscreen() }
+        }
+
+        // 横竖屏统一：直接驱动宿主 Activity（或回退 Dialog）窗口铺满物理屏四边（含状态栏、导航栏、挖孔区）。
+        // 这样无论竖屏还是横屏，黑边都会 100% 铺满整个物理屏，绝不露出下层聊天页白边。
+        DisposableEffect(hostView, activity, useDialogFallback) {
+            var targetWindow: android.view.Window? = null
+            var prevCutoutMode: Int? = null
+            var prevDecorBg: android.graphics.drawable.Drawable? = null
+            var prevLightStatus: Boolean? = null
+            var prevLightNav: Boolean? = null
+            var prevStatusColor: Int? = null
+            var prevNavColor: Int? = null
+            var prevNavContrast: Boolean? = null
+            var prevStatusContrast: Boolean? = null
+
+            val applyImmersive = {
+                val w = if (useDialogFallback) {
+                    runCatching {
+                        generateSequence(hostView.parent) { it.parent }
+                            .filterIsInstance<DialogWindowProvider>()
+                            .firstOrNull()?.window
+                    }.getOrNull()
+                } else {
+                    activity?.window
+                }
                 if (w != null) {
-                    // 内容绘制到系统栏背后，不 inset 裁剪
+                    if (targetWindow == null) {
+                        targetWindow = w
+                        prevDecorBg = w.decorView.background
+                        @Suppress("DEPRECATION")
+                        prevStatusColor = w.statusBarColor
+                        @Suppress("DEPRECATION")
+                        prevNavColor = w.navigationBarColor
+                        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.P) {
+                            prevCutoutMode = w.attributes.layoutInDisplayCutoutMode
+                        }
+                        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.Q) {
+                            prevNavContrast = w.isNavigationBarContrastEnforced
+                            prevStatusContrast = w.isStatusBarContrastEnforced
+                        }
+                        val ctrl = WindowInsetsControllerCompat(w, w.decorView)
+                        prevLightStatus = ctrl.isAppearanceLightStatusBars
+                        prevLightNav = ctrl.isAppearanceLightNavigationBars
+                    }
                     WindowCompat.setDecorFitsSystemWindows(w, false)
-                    // 窗口尺寸铺满整个 display（而不是「除系统栏外」的区域）
-                    w.setLayout(
-                        WindowManager.LayoutParams.MATCH_PARENT,
-                        WindowManager.LayoutParams.MATCH_PARENT,
-                    )
-                    // adjustResize：软键盘弹出时远程视口压缩到键盘上方，输入位置始终可见
+                    if (useDialogFallback) {
+                        w.setLayout(
+                            WindowManager.LayoutParams.MATCH_PARENT,
+                            WindowManager.LayoutParams.MATCH_PARENT,
+                        )
+                        w.addFlags(WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS)
+                        w.clearFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND)
+                        w.setDimAmount(0f)
+                        w.setBackgroundDrawable(android.graphics.drawable.ColorDrawable(android.graphics.Color.BLACK))
+                    }
                     w.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
-                    // ALWAYS：画面铺进四边挖孔/圆角区域，横屏长边刘海与竖屏顶部打孔都不留黑边。
                     if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.P) {
                         w.attributes = w.attributes.apply {
                             layoutInDisplayCutoutMode =
-                                WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+                                if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.R) {
+                                    WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+                                } else {
+                                    WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+                                }
                         }
                     }
-                    // NO_LIMITS：窗口延伸到物理屏四边，不受状态栏/导航栏 inset 裁剪。
-                    // 这是铺满横屏下边缘 / 竖屏顶部的关键——单靠 hide(systemBars) 窗口仍受 inset 限制。
-                    w.addFlags(WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS)
-                    // 去掉 Dialog 默认的半透明遮罩：否则窗口未盖到的边缘会透出下层界面（灰边）。
+                    if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.Q) {
+                        w.isNavigationBarContrastEnforced = false
+                        w.isStatusBarContrastEnforced = false
+                    }
                     w.addFlags(WindowManager.LayoutParams.FLAG_DRAWS_SYSTEM_BAR_BACKGROUNDS)
-                    w.clearFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND)
-                    w.setDimAmount(0f)
-                    // 窗口自身底色设为纯黑，配合画面等比居中：左右/上下空余即黑边填充，整屏仍被铺满。
-                    w.setBackgroundDrawable(android.graphics.drawable.ColorDrawable(android.graphics.Color.BLACK))
+                    @Suppress("DEPRECATION")
+                    w.statusBarColor = android.graphics.Color.TRANSPARENT
+                    @Suppress("DEPRECATION")
+                    w.navigationBarColor = android.graphics.Color.TRANSPARENT
                     w.decorView.setBackgroundColor(android.graphics.Color.BLACK)
-                    WindowInsetsControllerCompat(w, dialogView).apply {
+                    WindowInsetsControllerCompat(w, w.decorView).apply {
                         systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+                        isAppearanceLightStatusBars = false
+                        isAppearanceLightNavigationBars = false
                         hide(WindowInsetsCompat.Type.systemBars())
                     }
                 }
             }
-            // post 确保 View 已 attach、parent 链已建立后再取窗口
-            dialogView.post(applyFullscreen)
+
+            hostView.post(applyImmersive)
             onDispose {
-                appliedWindow?.let { w ->
-                    w.clearFlags(WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS)
-                    WindowInsetsControllerCompat(w, dialogView).show(WindowInsetsCompat.Type.systemBars())
+                targetWindow?.let { w ->
+                    if (useDialogFallback) {
+                        w.clearFlags(WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS)
+                    }
+                    if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.P && prevCutoutMode != null) {
+                        w.attributes = w.attributes.apply {
+                            layoutInDisplayCutoutMode = prevCutoutMode!!
+                        }
+                    }
+                    if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.Q) {
+                        prevNavContrast?.let { w.isNavigationBarContrastEnforced = it }
+                        prevStatusContrast?.let { w.isStatusBarContrastEnforced = it }
+                    }
+                    w.decorView.background = prevDecorBg
+                    @Suppress("DEPRECATION")
+                    if (prevStatusColor != null) w.statusBarColor = prevStatusColor!!
+                    @Suppress("DEPRECATION")
+                    if (prevNavColor != null) w.navigationBarColor = prevNavColor!!
+                    WindowInsetsControllerCompat(w, w.decorView).apply {
+                        prevLightStatus?.let { isAppearanceLightStatusBars = it }
+                        prevLightNav?.let { isAppearanceLightNavigationBars = it }
+                        show(WindowInsetsCompat.Type.systemBars())
+                    }
                 }
             }
         }
+
+        // 横竖屏切换或系统旋转后再次隐藏系统栏并维持挖孔铺满，防止部分 OEM 旋转时恢复系统栏留白
+        LaunchedEffect(isLandscape, configuration.orientation) {
+            val w = activity?.window ?: return@LaunchedEffect
+            hostView.post {
+                WindowCompat.setDecorFitsSystemWindows(w, false)
+                if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.P) {
+                    w.attributes = w.attributes.apply {
+                        layoutInDisplayCutoutMode =
+                            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.R) {
+                                WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+                            } else {
+                                WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+                            }
+                    }
+                }
+                w.decorView.setBackgroundColor(android.graphics.Color.BLACK)
+                WindowInsetsControllerCompat(w, w.decorView).apply {
+                    systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+                    isAppearanceLightStatusBars = false
+                    isAppearanceLightNavigationBars = false
+                    hide(WindowInsetsCompat.Type.systemBars())
+                }
+            }
+        }
+
+        // 实时读取系统挖孔安全区 + 挖孔矩形：旋转/隐藏状态栏后仍能准确避开前置摄像头
+        val cutoutInsets = WindowInsets.displayCutout
+        val statusBarTopPx = WindowInsets.statusBars.getTop(density)
+        val safeCutoutLeftPx = cutoutInsets.getLeft(density, layoutDirection)
+        val safeCutoutTopPx = cutoutInsets.getTop(density)
+        val safeCutoutRightPx = cutoutInsets.getRight(density, layoutDirection)
+        val safeCutoutBottomPx = cutoutInsets.getBottom(density)
 
         Surface(
             color = Color.Black,
@@ -1641,6 +2338,37 @@ private fun BotScreenFullscreenDialog(
                 val viewportH = constraints.maxHeight.toFloat().coerceAtLeast(1f)
                 val vpWState by rememberUpdatedState(viewportW)
                 val vpHState by rememberUpdatedState(viewportH)
+
+                val cutoutBoundingRects = remember(
+                    configuration.orientation,
+                    constraints.maxWidth,
+                    constraints.maxHeight,
+                    safeCutoutLeftPx,
+                    safeCutoutTopPx,
+                    safeCutoutRightPx,
+                    safeCutoutBottomPx,
+                ) {
+                    val rootInsets = ViewCompat.getRootWindowInsets(activity?.window?.decorView ?: hostView)
+                    rootInsets?.displayCutout?.boundingRects.orEmpty().map { r ->
+                        ScreenCutout(left = r.left, top = r.top, right = r.right, bottom = r.bottom)
+                    }
+                }
+                val hudGapPx = with(density) { 8.dp.roundToPx() }
+                val hudInsetsPx = CutoutAvoidance.resolveFullscreenHudInsetsPx(
+                    screenWidth = constraints.maxWidth,
+                    screenHeight = constraints.maxHeight,
+                    safeInsetLeft = safeCutoutLeftPx,
+                    safeInsetTop = safeCutoutTopPx,
+                    safeInsetRight = safeCutoutRightPx,
+                    safeInsetBottom = safeCutoutBottomPx,
+                    statusBarTop = statusBarTopPx,
+                    boundingRects = cutoutBoundingRects,
+                    gapPx = hudGapPx,
+                )
+                val hudStartDp = with(density) { hudInsetsPx.start.toDp() }
+                val hudTopDp = with(density) { hudInsetsPx.top.toDp() }
+                val hudEndDp = with(density) { hudInsetsPx.end.toDp() }
+                val hudBottomDp = with(density) { hudInsetsPx.bottom.toDp() }
 
                 // 横竖屏变化时重新钳制镜头偏移，避免越界
                 LaunchedEffect(viewportW, viewportH, screenWidth, screenHeight, zoom) {
@@ -2219,15 +2947,18 @@ private fun BotScreenFullscreenDialog(
                 }
 
                 if (isLandscape) {
-                    // 横屏：最左侧竖排工具轨，图标按钮，不压画面中央
+                    // 横屏：最左侧竖排工具轨，自动避让左侧前置摄像头挖孔与上下圆角，不遮挡按钮
                     Surface(
                         shape = RoundedCornerShape(22.dp),
                         color = hudCapsuleColor,
                         border = hudCapsuleBorder,
                         modifier = Modifier
                             .align(Alignment.CenterStart)
-                            .statusBarsPadding()
-                            .padding(start = 8.dp + hudAvoidStartDp),
+                            .padding(
+                                start = hudStartDp,
+                                top = hudTopDp,
+                                bottom = hudBottomDp,
+                            ),
                     ) {
                         Column(
                             horizontalAlignment = Alignment.CenterHorizontally,
@@ -2263,28 +2994,17 @@ private fun BotScreenFullscreenDialog(
                         }
                     }
                 } else {
-                    // 竖屏：最上方横排，左身份 / 中主按钮 / 右工具
-                    // 摄像头避让：角部挖孔时整条靠远离摄像头的一侧；居中挖孔时整体下沉到挖孔下方。
-                    val rowAlignment = when (hudSide) {
-                        CutoutAvoidance.HudSide.LEFT -> Alignment.TopStart
-                        CutoutAvoidance.HudSide.RIGHT -> Alignment.TopEnd
-                        CutoutAvoidance.HudSide.CENTER -> Alignment.TopCenter
-                    }
+                    // 竖屏：最上方横排，整体下沉到摄像头挖孔安全区下方（隐藏状态栏后仍严格避让居中/角部打孔）
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = when (hudSide) {
-                            CutoutAvoidance.HudSide.LEFT -> Arrangement.Start
-                            CutoutAvoidance.HudSide.RIGHT -> Arrangement.End
-                            CutoutAvoidance.HudSide.CENTER -> Arrangement.Center
-                        },
+                        horizontalArrangement = Arrangement.Center,
                         modifier = Modifier
-                            .align(rowAlignment)
+                            .align(Alignment.TopCenter)
                             .fillMaxWidth()
-                            .statusBarsPadding()
-                            .padding(top = 8.dp + hudTopOffsetDp)
                             .padding(
-                                start = 12.dp + hudAvoidStartDp,
-                                end = 12.dp + hudAvoidEndDp,
+                                top = hudTopDp,
+                                start = maxOf(12.dp, hudStartDp),
+                                end = maxOf(12.dp, hudEndDp),
                             ),
                     ) {
                         Surface(
@@ -2336,6 +3056,7 @@ private fun BotScreenFullscreenDialog(
                                 )
                             }
                         }
+                        Spacer(Modifier.width(8.dp))
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -2356,14 +3077,18 @@ private fun BotScreenFullscreenDialog(
                     }
                 }
 
-                // 缩放重置提示：独立胶囊，避开控制条
+                // 缩放重置提示：独立胶囊，避开控制条与摄像头挖孔
                 if (zoom > 1.04f) {
                     Surface(
                         shape = RoundedCornerShape(999.dp),
                         color = Color(0xAA2563EB),
                         modifier = Modifier
                             .align(Alignment.TopCenter)
-                            .padding(top = if (isLandscape) 10.dp else 62.dp + hudTopOffsetDp, start = if (isLandscape) 56.dp else 0.dp)
+                            .padding(
+                                top = if (isLandscape) maxOf(10.dp, hudTopDp) else hudTopDp + 48.dp,
+                                start = if (isLandscape) hudStartDp + 48.dp else hudStartDp,
+                                end = hudEndDp,
+                            )
                             .clip(RoundedCornerShape(999.dp))
                             .clickable {
                                 zoom = 1f
@@ -2426,7 +3151,12 @@ private fun BotScreenFullscreenDialog(
                             horizontalArrangement = Arrangement.spacedBy(6.dp),
                             modifier = Modifier
                                 .horizontalScroll(rememberScrollState())
-                                .padding(horizontal = 10.dp, vertical = 8.dp),
+                                .padding(
+                                    start = maxOf(10.dp, hudStartDp),
+                                    end = maxOf(10.dp, hudEndDp),
+                                    top = 8.dp,
+                                    bottom = 8.dp,
+                                ),
                         ) {
                             Text(
                                 text = "直连键入",
@@ -2451,7 +3181,7 @@ private fun BotScreenFullscreenDialog(
                     }
                 }
 
-                // 轻提示胶囊（自动淡出，不常驻遮挡画面）
+                // 轻提示胶囊（自动淡出，不常驻遮挡画面，横屏避让摄像头）
                 AnimatedVisibility(
                     visible = !hintToast.isNullOrBlank(),
                     enter = fadeIn(),
@@ -2459,7 +3189,11 @@ private fun BotScreenFullscreenDialog(
                     modifier = Modifier
                         .align(Alignment.BottomCenter)
                         .navigationBarsPadding()
-                        .padding(bottom = 26.dp, start = 20.dp, end = 20.dp),
+                        .padding(
+                            bottom = maxOf(26.dp, hudBottomDp + 12.dp),
+                            start = maxOf(20.dp, hudStartDp),
+                            end = maxOf(20.dp, hudEndDp),
+                        ),
                 ) {
                     Surface(
                         shape = RoundedCornerShape(999.dp),
@@ -2476,6 +3210,20 @@ private fun BotScreenFullscreenDialog(
                 }
             }
         }
+    }
+
+    if (useDialogFallback) {
+        Dialog(
+            onDismissRequest = handleExitFullscreen,
+            properties = DialogProperties(
+                usePlatformDefaultWidth = false,
+                decorFitsSystemWindows = false,
+            ),
+        ) {
+            fullscreenContent()
+        }
+    } else {
+        fullscreenContent()
     }
 
 }

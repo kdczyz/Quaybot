@@ -100,6 +100,7 @@ internal fun BotEditorDialog(
                     avatarId = avatarCatalog?.defaultAvatarId ?: BotAvatarCatalog.DEFAULT_ID,
                     color = color,
                     eyeColor = BotModeClient.autoEyeColorFor(color),
+                    material = "clay",
                     clay = true,
                 ),
         )
@@ -269,7 +270,13 @@ internal fun BotEditorDialog(
                                 overflow = TextOverflow.Ellipsis,
                             )
                             Text(
-                                text = if (avatarRandom) "保存时由本机服务端随机分配" else "${avatarPrefs.color} · ${if (avatarPrefs.clay) "橡皮泥" else "平涂"}",
+                                text = if (avatarRandom) "保存时由本机服务端随机分配" else "${avatarPrefs.color} · ${
+                                    when (normalizeMaterial(avatarPrefs.material, if (avatarPrefs.clay) "clay" else "flat")) {
+                                        "clay" -> "黏土"
+                                        "plush" -> "毛绒"
+                                        else -> "平面"
+                                    }
+                                }",
                                 fontSize = 11.sp,
                                 color = TextGray,
                                 maxLines = 1,

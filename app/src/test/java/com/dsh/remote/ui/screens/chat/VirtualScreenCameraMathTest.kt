@@ -163,6 +163,76 @@ class VirtualScreenCameraMathTest {
     }
 
     @Test
+    fun `fullscreen hud insets avoid top punch-hole even when status bar is hidden in portrait`() {
+        // 竖屏隐藏状态栏后 statusBarTop=0，但 displayCutout safeInsetTop=108、挖孔底边 108
+        val insets = CutoutAvoidance.resolveFullscreenHudInsetsPx(
+            screenWidth = 1080,
+            screenHeight = 2400,
+            safeInsetLeft = 0,
+            safeInsetTop = 108,
+            safeInsetRight = 0,
+            safeInsetBottom = 0,
+            statusBarTop = 0,
+            boundingRects = listOf(ScreenCutout(left = 490, top = 0, right = 590, bottom = 108)),
+            gapPx = 24,
+        )
+        assertEquals(132, insets.top)
+        assertEquals(24, insets.start)
+        assertEquals(24, insets.end)
+    }
+
+    @Test
+    fun `fullscreen hud insets avoid left camera cutout in landscape and right camera in reverse landscape`() {
+        // 正向横屏：摄像头在左侧（safeInsetLeft=112）
+        val leftCam = CutoutAvoidance.resolveFullscreenHudInsetsPx(
+            screenWidth = 2400,
+            screenHeight = 1080,
+            safeInsetLeft = 112,
+            safeInsetTop = 0,
+            safeInsetRight = 0,
+            safeInsetBottom = 0,
+            statusBarTop = 0,
+            boundingRects = listOf(ScreenCutout(left = 0, top = 490, right = 112, bottom = 590)),
+            gapPx = 24,
+        )
+        assertEquals(136, leftCam.start)
+        assertEquals(24, leftCam.end)
+
+        // 反向横屏：摄像头在右侧（safeInsetRight=112）
+        val rightCam = CutoutAvoidance.resolveFullscreenHudInsetsPx(
+            screenWidth = 2400,
+            screenHeight = 1080,
+            safeInsetLeft = 0,
+            safeInsetTop = 0,
+            safeInsetRight = 112,
+            safeInsetBottom = 0,
+            statusBarTop = 0,
+            boundingRects = listOf(ScreenCutout(left = 2288, top = 490, right = 2400, bottom = 590)),
+            gapPx = 24,
+        )
+        assertEquals(24, rightCam.start)
+        assertEquals(136, rightCam.end)
+    }
+
+    @Test
+    fun `landscape wide phone centers 16_9 screen with left and right black bars without changing resolution`() {
+        // 20:9 全面屏横屏 2400x1080，虚拟屏保持 1280x720 (16:9) 原分辨率不变
+        val m = VirtualScreenCameraMath.computeMetrics(
+            viewportW = 2400f,
+            viewportH = 1080f,
+            screenW = 1280,
+            screenH = 720,
+            zoom = 1f,
+            panX = 0f,
+            panY = 0f,
+        )
+        assertEquals(1920f, m.drawWidth, 0.01f)
+        assertEquals(1080f, m.drawHeight, 0.01f)
+        assertEquals(240f, m.left, 0.01f)
+        assertEquals(0f, m.top, 0.01f)
+    }
+
+    @Test
     fun `exiting fullscreen releases takeover exactly once when active`() {
         assertTrue(
             shouldReleaseTakeoverOnFullscreenExit(

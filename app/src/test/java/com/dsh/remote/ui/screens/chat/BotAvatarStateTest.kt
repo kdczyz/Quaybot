@@ -2,6 +2,7 @@ package com.dsh.remote.ui.screens.chat
 
 import com.dsh.remote.gateway.BotModeModels
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -75,7 +76,7 @@ class BotAvatarStateTest {
     @Test
     fun remote_avatar_config_round_trips_with_local_prefs() {
         val remote = BotModeModels.BotAvatarConfig(
-            avatarId = "circle",
+            avatarId = "star",
             customJson = "",
             color = "#2563EB",
             eyeColor = "#f8fafc",
@@ -89,10 +90,10 @@ class BotAvatarStateTest {
             followPointer = false,
         )
         val prefs = remote.toPrefs()
-        assertEquals("shape-circle", prefs.avatarId)
+        assertEquals("shape-star", prefs.avatarId)
         assertEquals("#2563eb", prefs.color)
         assertEquals("#f8fafc", prefs.eyeColor)
-        assertEquals("fluffy", prefs.material)
+        assertEquals("plush", prefs.material)
         assertTrue(prefs.clay)
         assertTrue(prefs.orbit)
         assertTrue(prefs.badge)
@@ -101,7 +102,7 @@ class BotAvatarStateTest {
         assertEquals(9.25f, prefs.depth, 0.01f)
 
         val back = prefs.toAvatarConfig()
-        assertEquals("shape-circle", back.avatarId)
+        assertEquals("shape-star", back.avatarId)
         assertEquals("#2563eb", back.color)
         assertEquals(prefs.clay, back.clay)
         assertEquals(prefs.followPointer, back.followPointer)
@@ -132,5 +133,33 @@ class BotAvatarStateTest {
         val customA = BotAvatarPrefs(avatarId = "spark", color = "#8b5cf6", eyeColor = "#f8fafc", clay = true)
         assertEquals("spark", botA.effectiveAvatarPrefs(localCached = customA).avatarId)
         assertEquals(pB, botB.effectiveAvatarPrefs(localCached = null))
+    }
+
+    @Test
+    fun material_wire_encoding_is_compatible_with_legacy_gateway() {
+        // 旧网关只认 flat/fluffy：黏土 -> flat+clay=true，毛绒 -> fluffy+clay=true，平面 -> flat+clay=false
+        val clayWire = com.dsh.remote.gateway.BotModeClient.avatarToJson(
+            BotAvatarPrefs(material = "clay", clay = true).toAvatarConfig(),
+        )
+        assertEquals("flat", clayWire["material"]?.toString()?.trim('"'))
+        assertEquals("true", clayWire["clay"]?.toString())
+        val clayBack = com.dsh.remote.gateway.BotModeClient.parseAvatar(clayWire)
+        assertEquals("clay", clayBack?.material)
+        assertEquals(true, clayBack?.clay)
+
+        val plushWire = com.dsh.remote.gateway.BotModeClient.avatarToJson(
+            BotAvatarPrefs(material = "plush", clay = true).toAvatarConfig(),
+        )
+        assertEquals("fluffy", plushWire["material"]?.toString()?.trim('"'))
+        val plushBack = com.dsh.remote.gateway.BotModeClient.parseAvatar(plushWire)
+        assertEquals("plush", plushBack?.material)
+
+        val flatWire = com.dsh.remote.gateway.BotModeClient.avatarToJson(
+            BotAvatarPrefs(material = "flat", clay = false).toAvatarConfig(),
+        )
+        assertEquals("flat", flatWire["material"]?.toString()?.trim('"'))
+        assertEquals("false", flatWire["clay"]?.toString())
+        val flatBack = com.dsh.remote.gateway.BotModeClient.parseAvatar(flatWire)
+        assertEquals("flat", flatBack?.material)
     }
 }

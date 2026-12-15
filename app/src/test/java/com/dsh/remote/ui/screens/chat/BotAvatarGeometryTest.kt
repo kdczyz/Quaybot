@@ -134,9 +134,14 @@ class BotAvatarClippingTest {
     }
 
     @Test
-    fun catalog_has_10_gallery_and_9_canonical_shapes() {
-        assertEquals(19, BotAvatarCatalog.items.size)
-        assertEquals(10, BotAvatarCatalog.items.count { !it.id.startsWith("shape-") })
-        assertEquals(9, BotAvatarCatalog.items.count { it.id.startsWith("shape-") })
+    fun catalog_matches_image_bot_builtins() {
+        // Image-bot 当前内置：SHAPES（sphere/star）+ gallery（ghost/guardian/neko/orbiter/spark）。
+        assertEquals(7, BotAvatarCatalog.items.size)
+        assertEquals(5, BotAvatarCatalog.items.count { !it.id.startsWith("shape-") })
+        assertEquals(2, BotAvatarCatalog.items.count { it.id.startsWith("shape-") })
+        assertEquals(
+            setOf("ghost", "guardian", "neko", "orbiter", "spark", "shape-sphere", "shape-star"),
+            BotAvatarCatalog.items.map { it.id }.toSet(),
+        )
     }
 }

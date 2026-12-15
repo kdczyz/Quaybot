@@ -63,8 +63,13 @@
 ## 设置页（Bot 形象自定义）
 
 - 顶部预览区**可拖动手动 3D 转动**（yaw ±0.9rad / pitch ±0.6rad），角度会保存到本地；
-- **橡皮泥质感**开关：开启后叠加上游 Image-bot `clay.ts` 同款「左上高光 + 右下内阴影」，
-  Compose 侧用 `RadialGradient` + `clipPath` 实现，点击即真实生效；
+- **材质三态**（对齐 Image-bot `material`）：**平面 flat**（纯色填充）、**黏土 clay**（3D 体积网格 +
+  柔和体积明暗/高光，GLES3 渲染，可拖动真 3D 转动）、**毛绒 plush**（移植 Image-bot 原生
+  `dom/fluffy` WebGL 渲染：实体底层 + 5 层毛壳 + 单根弯曲毛丝 + 3D 毛流噪声/染料渐变，GLES3 渲染）。
+  旧版 `clay` 布尔开关与 `material=fluffy` 已合并迁移为单一 `material` 字段（`clay` / `flat` / `plush`），
+  内置形象与 Image-bot 当前 SHAPES（sphere/star）+ gallery（ghost/guardian/neko/orbiter/spark）一一对应；
+  与旧网关通信时自动用兼容编码（黏土 → `flat + clay=true`，毛绒 → `fluffy + clay=true`，平面 → `flat + clay=false`），
+  避免材质保存后被网关重置为平面；
 - **主体配色**：预设色板 + 「自定义颜色」按钮展开 **HSV 调色盘**（SV 面板 + 色相条，点击/拖动选色），
   替代原来手填 HEX 输入框；
 - 移除了设置页里所有外部开源声明文字，只保留形象本身与操作项；

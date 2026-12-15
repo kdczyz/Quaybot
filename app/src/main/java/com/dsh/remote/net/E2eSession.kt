@@ -129,8 +129,10 @@ class E2eSession(
     /** 专用于 E2E 控制面与 `/__dsh/e2e` 密文帧传输的干净底层客户端（绝不挂载 E2eHttpInterceptor）。 */
     val rawClient: OkHttpClient = OkHttpClient.Builder()
         .connectTimeout(10, TimeUnit.SECONDS)
-        .readTimeout(45, TimeUnit.SECONDS)
-        .writeTimeout(45, TimeUnit.SECONDS)
+        .readTimeout(20, TimeUnit.SECONDS)
+        .writeTimeout(20, TimeUnit.SECONDS)
+        // 总超时：握手/绑定是同步调用，必须硬性封顶；否则一次卡死会把上层重连循环整体钉住。
+        .callTimeout(12, TimeUnit.SECONDS)
         .followRedirects(false)
         .apply {
             if (allowInsecureTls) {

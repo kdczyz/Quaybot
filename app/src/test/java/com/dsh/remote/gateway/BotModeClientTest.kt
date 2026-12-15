@@ -448,7 +448,7 @@ class BotModeClientTest {
                     "nickname": "小白",
                     "role": "研究员",
                     "bot_color": "#123456",
-                    "avatar_config": { "avatarId": "droid", "color": "#123456" }
+                    "avatar_config": { "avatarId": "ghost", "color": "#123456" }
                   }
                 ],
                 "rooms": {
@@ -491,7 +491,7 @@ class BotModeClientTest {
             assertEquals("b1", snap.bots[0].id)
             assertEquals("小白", snap.bots[0].name)
             assertEquals("研究员", snap.bots[0].role)
-            assertEquals("droid", snap.bots[0].avatar?.avatarId)
+            assertEquals("ghost", snap.bots[0].avatar?.avatarId)
 
             assertEquals(1, snap.rooms.size)
             val room = snap.rooms[0]
@@ -555,7 +555,7 @@ class BotModeClientTest {
                     "name": "小橘",
                     "color": "#ff8a1f",
                     "avatar": {
-                      "avatarId": "circle",
+                      "avatarId": "shape-star",
                       "customJson": "",
                       "color": "#F60",
                       "material": "fluffy",
@@ -594,7 +594,7 @@ class BotModeClientTest {
                     "bot_id": "bot_1",
                     "state": "IDLE",
                     "healthy": true,
-                    "avatar": { "avatarId": "mochi", "color": "#10b981", "eyeColor": "#1b1b1b" }
+                    "avatar": { "avatarId": "shape-sphere", "color": "#10b981", "eyeColor": "#1b1b1b" }
                   }
                 },
                 "screenGateway": { "available": true }
@@ -613,13 +613,13 @@ class BotModeClientTest {
                     Triple(
                         200,
                         mapOf("Content-Type" to "application/json"),
-                        """{"ok":true,"botId":"bot_1","name":"小橘","avatar":{"avatarId":"droid","color":"#10b981","eyeColor":"#1b1b1b","material":"flat","clay":true,"yaw":0.12,"pitch":-0.1,"orbit":false,"badge":false,"depth":6,"followPointer":true}}""".toByteArray(),
+                        """{"ok":true,"botId":"bot_1","name":"小橘","avatar":{"avatarId":"orbiter","color":"#10b981","eyeColor":"#1b1b1b","material":"flat","clay":true,"yaw":0.12,"pitch":-0.1,"orbit":false,"badge":false,"depth":6,"followPointer":true}}""".toByteArray(),
                     )
                 method == "GET" && path == "/botmode/api/avatar" ->
                     Triple(
                         200,
                         mapOf("Content-Type" to "application/json"),
-                        """{"ok":true,"avatars":{"bot_1":{"avatarId":"droid","color":"#10b981","eyeColor":"#1b1b1b","material":"flat","clay":true,"yaw":0,"pitch":0,"orbit":false,"badge":false,"depth":6,"followPointer":true}}}""".toByteArray(),
+                        """{"ok":true,"avatars":{"bot_1":{"avatarId":"orbiter","color":"#10b981","eyeColor":"#1b1b1b","material":"flat","clay":true,"yaw":0,"pitch":0,"orbit":false,"badge":false,"depth":6,"followPointer":true}}}""".toByteArray(),
                     )
                 method == "PUT" && path == "/botmode/api/avatar" -> {
                     val req = Json.parseToJsonElement(bodyStr).jsonObject
@@ -636,7 +636,7 @@ class BotModeClientTest {
                     Triple(
                         200,
                         mapOf("Content-Type" to "application/json"),
-                        """{"ok":true,"catalog":{"version":1,"defaultAvatarId":"mochi","defaultColor":"#ff8a1f","defaultEyeColor":"#1b1b1b","items":[{"id":"mochi","name":"Mochi"},{"id":"neko","name":"Neko"}],"palettes":[{"id":"coral","name":"赤陶橙","base":"#ff6a1a","eye":"#141622","accent":"#ffaa66"}]}}""".toByteArray(),
+                        """{"ok":true,"catalog":{"version":1,"defaultAvatarId":"shape-sphere","defaultColor":"#ff8a1f","defaultEyeColor":"#1b1b1b","items":[{"id":"mochi","name":"Mochi"},{"id":"neko","name":"Neko"}],"palettes":[{"id":"coral","name":"赤陶橙","base":"#ff6a1a","eye":"#141622","accent":"#ffaa66"}]}}""".toByteArray(),
                     )
                 method == "POST" && path == "/botmode/api/command" ->
                     Triple(200, mapOf("Content-Type" to "application/json"), stateWithAvatars.toByteArray())
@@ -650,10 +650,10 @@ class BotModeClientTest {
             // 1. fetchState 解析 bots / rooms.members / screens 里的 12 字段形象并归一化约束
             val snap = client.fetchState().getOrThrow()
             val botAvatar = snap.bots[0].avatar!!
-            assertEquals("shape-circle", botAvatar.avatarId)
+            assertEquals("shape-star", botAvatar.avatarId)
             assertEquals("#ff6600", botAvatar.color)
             assertEquals("#1b1b1b", botAvatar.eyeColor)
-            assertEquals("fluffy", botAvatar.material)
+            assertEquals("plush", botAvatar.material)
             assertTrue(botAvatar.clay)
             assertEquals(0.9f, botAvatar.yaw, 0.0001f)
             assertEquals(-0.6f, botAvatar.pitch, 0.0001f)
@@ -667,13 +667,13 @@ class BotModeClientTest {
             assertEquals("neko", memberAvatar.avatarId)
             assertEquals("#2563eb", memberAvatar.color)
             assertEquals("#f8fafc", memberAvatar.eyeColor)
-            assertEquals("mochi", snap.screens["bot_1"]?.avatar?.avatarId)
+            assertEquals("shape-sphere", snap.screens["bot_1"]?.avatar?.avatarId)
 
             // 2. GET /botmode/api/avatar 与 ?botId=
             val allAvatars = client.fetchAvatars().getOrThrow()
-            assertEquals("droid", allAvatars["bot_1"]?.avatarId)
+            assertEquals("orbiter", allAvatars["bot_1"]?.avatarId)
             val single = client.fetchAvatar("bot_1").getOrThrow()
-            assertEquals("droid", single.avatarId)
+            assertEquals("orbiter", single.avatarId)
             assertEquals(0.12f, single.yaw, 0.0001f)
 
             // 3. PUT /botmode/api/avatar（保存 & 随机）
@@ -696,7 +696,8 @@ class BotModeClientTest {
             assertEquals("shape-star", updated.avatar.avatarId)
             assertEquals("#ef4444", updated.avatar.color)
             assertEquals("#ffffff", updated.avatar.eyeColor)
-            assertFalse(updated.avatar.clay)
+            assertEquals("plush", updated.avatar.material)
+            assertTrue(updated.avatar.clay)
 
             val randomized = client.randomizeAvatar("bot_1").getOrThrow()
             assertEquals("spark", randomized.avatar.avatarId)
@@ -705,7 +706,7 @@ class BotModeClientTest {
             // 4. GET /botmode/api/avatar/catalog
             val catalog = client.fetchAvatarCatalog().getOrThrow()
             assertEquals(1, catalog.version)
-            assertEquals("mochi", catalog.defaultAvatarId)
+            assertEquals("shape-sphere", catalog.defaultAvatarId)
             assertEquals(2, catalog.items.size)
             assertEquals(1, catalog.palettes.size)
             assertEquals("#ff6a1a", catalog.palettes[0].color)
@@ -736,7 +737,7 @@ class BotModeClientTest {
             } else if (method == "POST" && path == "/botmode/api/command") {
                 val txt = body.toString(Charsets.UTF_8)
                 assertTrue(txt.contains("\"bot.avatar.save\""))
-                val reply = """{"ok":true,"state":{"version":9,"sections":[],"bots":[{"id":"bot_1","name":"测试","color":"#2563eb","avatar":{"avatarId":"mecha","color":"#2563eb","eyeColor":"#f8fafc"}}],"screens":{},"screenGateway":{"available":false}},"result":{"botId":"bot_1","avatar":{"avatarId":"mecha","color":"#2563eb","eyeColor":"#f8fafc"}}}"""
+                val reply = """{"ok":true,"state":{"version":9,"sections":[],"bots":[{"id":"bot_1","name":"测试","color":"#2563eb","avatar":{"avatarId":"ghost","color":"#2563eb","eyeColor":"#f8fafc"}}],"screens":{},"screenGateway":{"available":false}},"result":{"botId":"bot_1","avatar":{"avatarId":"ghost","color":"#2563eb","eyeColor":"#f8fafc"}}}"""
                 Triple(200, mapOf("Content-Type" to "application/json"), reply.toByteArray())
             } else {
                 Triple(404, emptyMap(), ByteArray(0))
@@ -745,9 +746,9 @@ class BotModeClientTest {
         server.use {
             val res = BotModeClient(rpc).saveAvatar(
                 "bot_1",
-                BotModeModels.BotAvatarConfig(avatarId = "mecha", color = "#2563eb"),
+                BotModeModels.BotAvatarConfig(avatarId = "ghost", color = "#2563eb"),
             ).getOrThrow()
-            assertEquals("mecha", res.avatar.avatarId)
+            assertEquals("ghost", res.avatar.avatarId)
             assertEquals("#2563eb", res.avatar.color)
             assertEquals(listOf("PUT /botmode/api/avatar", "POST /botmode/api/command"), seen)
         }

@@ -1569,6 +1569,33 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
                     return@launch
                 }
                 activeLive = live
+                // 开发者包专用：把 logcat 的公网回传通道挂到当前连接上（产物上传，随连接过中继，
+                // 不依赖局域网/额外隧道；正式包不会启动 DevLogUploader，这里等于空挂）。
+                com.dsh.remote.dev.DevLogUploader.relaySink = {
+                    if (activeLive == null) {
+                        null
+                    } else {
+                        object : com.dsh.remote.dev.DevLogUploader.RelaySink {
+                            override suspend fun publish(name: String, bytes: ByteArray): Boolean {
+                                val client = botClient() ?: return false
+                                var bid = activeBotId ?: ""
+                                if (bid.isBlank()) {
+                                    bid = client.fetchState().getOrNull()
+                                        ?.visibleBots?.firstOrNull()?.id ?: ""
+                                }
+                                if (bid.isBlank()) return false
+                                return client.publishArtifactBytes(
+                                    botId = bid,
+                                    filename = name,
+                                    bytes = bytes,
+                                    mimeType = "text/plain; charset=utf-8",
+                                    title = name,
+                                    kind = "devlog",
+                                ).isSuccess
+                            }
+                        }
+                    }
+                }
                 bindLiveNotifications(live, entry.name)
                 bindLiveConnectionState(live, entry.name)
                 bindIsland(live, entry.name)

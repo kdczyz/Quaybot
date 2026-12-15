@@ -62,9 +62,18 @@ class ScreenWsStream(
     }
 
     @Volatile private var socket: WebSocket? = null
+
+    private fun noteDropped() {
+        val n = droppedFrames
+        if (n > 0 && n % 20 == 0) {
+            android.util.Log.w("ScreenWs", "frame queue backpressure: dropped=$n (server will resend dirty tiles)")
+        }
+    }
     @Volatile private var e2eSocket: E2eWebSocket? = null
     /** 连续解码不全的帧数，用于触发整帧重同步 */
     private var badFrames = 0
+    /** 画面帧因背压被丢弃的累计数（脏块协议由服务端补发，丢帧只会短暂缺块，不会永久残留）。 */
+    @Volatile private var droppedFrames = 0
     @Volatile private var inputInFlight = false
     private val pendingQueue = java.util.concurrent.ConcurrentLinkedQueue<String>()
     @Volatile private var pendingMove: String? = null
@@ -92,9 +101,14 @@ class ScreenWsStream(
                     }
                     override fun onBinary(bytes: ByteArray) {
                         if (closed.get()) return
-                        try {
-                            kotlinx.coroutines.runBlocking { frames.send(bytes) }
-                        } catch (_: Exception) {}
+                        // 有界阻塞：读线程最多等 2s。无上限 runBlocking 会让一条虚拟屏通道
+                        // 把整个共享 E2EE 会话的读线程拖住（跨通道序号越窗即坏会话）。
+                        val pushed = runCatching {
+                            kotlinx.coroutines.runBlocking {
+                                kotlinx.coroutines.withTimeoutOrNull(2_000L) { frames.send(bytes) } != null
+                            }
+                        }.getOrDefault(false)
+                        if (!pushed) { droppedFrames += 1; noteDropped() }
                     }
                     override fun onClosed(code: Int, reason: String) {
                         onState(false)
@@ -124,10 +138,12 @@ class ScreenWsStream(
                 if (closed.get()) return
                 // 队列满就在读线程上阻塞：背压交给 TCP，服务端 pending 账本会自动合并补发脏块，
                 // 绝不能在这里丢帧（丢一个增量帧 = 画面永久残留那块旧内容，即拖影）。
-                try {
-                    kotlinx.coroutines.runBlocking { frames.send(bytes.toByteArray()) }
-                } catch (_: Exception) {
-                }
+                val pushed = runCatching {
+                    kotlinx.coroutines.runBlocking {
+                        kotlinx.coroutines.withTimeoutOrNull(2_000L) { frames.send(bytes.toByteArray()) } != null
+                    }
+                }.getOrDefault(false)
+                if (!pushed) { droppedFrames += 1; noteDropped() }
             }
             override fun onMessage(webSocket: WebSocket, text: String) {
                 // 文本通道的 meta/ping 忽略

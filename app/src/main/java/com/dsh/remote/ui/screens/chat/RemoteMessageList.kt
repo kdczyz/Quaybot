@@ -138,7 +138,8 @@ internal fun RemoteMessageList(
     hostDirectoryError: String? = null,
     onBrowseHostDirectory: (String?) -> Unit = {},
     onCreateHostDirectory: (parentPath: String, name: String) -> Unit = { _, _ -> },
-    sidebarMoving: Boolean = com.dsh.remote.ui.screens.LocalSidebarMoving.current,
+    sidebarMotion: com.dsh.remote.ui.screens.SidebarMovingState =
+        com.dsh.remote.ui.screens.LocalSidebarMoving.current,
     isBotMode: Boolean = false,
     /** 会话 / 模式切换后的刷新段：屏蔽上一份内容，先铺扫光骨架，加载完再换成真内容。 */
     transcriptLoading: Boolean = false,
@@ -253,7 +254,7 @@ internal fun RemoteMessageList(
                 hostDirectoryError = hostDirectoryError,
                 onBrowseHostDirectory = onBrowseHostDirectory,
                 onCreateHostDirectory = onCreateHostDirectory,
-                sidebarMoving = sidebarMoving,
+                sidebarMotion = sidebarMotion,
                 isBotMode = isBotMode,
                 transcriptLoading = transcriptLoading,
                 vaultRpc = live.rpc,
@@ -324,7 +325,8 @@ private fun RemoteMessageListContent(
     hostDirectoryError: String? = null,
     onBrowseHostDirectory: (String?) -> Unit = {},
     onCreateHostDirectory: (parentPath: String, name: String) -> Unit = { _, _ -> },
-    sidebarMoving: Boolean = com.dsh.remote.ui.screens.LocalSidebarMoving.current,
+    sidebarMotion: com.dsh.remote.ui.screens.SidebarMovingState =
+        com.dsh.remote.ui.screens.LocalSidebarMoving.current,
     isBotMode: Boolean = false,
     transcriptLoading: Boolean = false,
     /** 密码箱卡片用的网关句柄；群聊与 1:1 两条渲染路径共用。 */
@@ -384,7 +386,6 @@ private fun RemoteMessageListContent(
     // 「用户自己发送」的版本号：每次乐观 User 气泡出现就 +1，供贴底 effect 无条件命中。
     var ownSendEpoch by remember(live, activeSessionId) { mutableLongStateOf(0L) }
     val followNow by rememberUpdatedState(autoFollow)
-    val sidebarMovingNow by rememberUpdatedState(sidebarMoving)
     LaunchedEffect(live, activeSessionId) {
         live.itemsFlow.collect { raw ->
             val sentOptimistic = raw.lastOrNull()
@@ -398,13 +399,18 @@ private fun RemoteMessageListContent(
             // 把 autoFollow 打回 false；若这里再按 followNow 冻结 items，流式吐字、AI 回复、
             // 工具事件等所有非乐观新数据都不再写入列表 —— 表现成「发送后会话永久冻结/不刷新」。
             // 阅读位置的保持交给 LazyColumn 的 scroll anchoring + 贴底 effect，不靠冻结数据。
+            // sidebarMotion 是稳定对象，.moving 只在协程里读取，不触发本列表重组。
+            val sidebarMovingNow = sidebarMotion.moving
             if (shouldApplyItemsUpdate(sidebarMovingNow)) items = raw
         }
     }
-    LaunchedEffect(live, activeSessionId, sidebarMoving) {
+    LaunchedEffect(live, activeSessionId, sidebarMotion) {
         // 侧栏松手后无条件接上最新数据。数据更新已与 autoFollow 解耦，key 里不再保留 autoFollow
         // （否则它每次抖动都会白跑一次同步，还会误导维护者以为数据刷新依赖跟随状态）。
-        if (shouldApplyItemsUpdate(sidebarMoving)) items = live.itemsFlow.value
+        snapshotFlow { sidebarMotion.moving }.collect { moving ->
+            val sidebarMoving = moving
+            if (shouldApplyItemsUpdate(sidebarMoving)) items = live.itemsFlow.value
+        }
     }
     val running by live.runningFlow.collectAsState()
     val turnStartTime by live.turnStartTimeFlow.collectAsState()
@@ -661,6 +667,7 @@ private fun RemoteMessageListContent(
     var prevSnapFirstKey by remember(live, activeSessionId) { mutableStateOf<String?>(null) }
     var prevOwnSendEpoch by remember(live, activeSessionId) { mutableLongStateOf(ownSendEpoch) }
     LaunchedEffect(live, activeSessionId, snapFirstKey, ownSendEpoch) {
+        val sidebarMovingNow = sidebarMotion.moving
         val changed = latestRowKeyChanged(prevSnapFirstKey, snapFirstKey)
         val ownSend = ownSendEpoch != prevOwnSendEpoch
         prevSnapFirstKey = snapFirstKey

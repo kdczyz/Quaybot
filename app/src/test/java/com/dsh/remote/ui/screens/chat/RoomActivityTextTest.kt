@@ -94,7 +94,7 @@ class RoomActivityTextTest {
                 name = "小白bot",
                 role = "研究员",
                 color = "#123456",
-                avatar = BotModeModels.BotAvatarConfig(avatarId = "droid", color = "#123456"),
+                avatar = BotModeModels.BotAvatarConfig(avatarId = "guardian", color = "#123456"),
             ),
             BotModeModels.BotInfo(id = "b2", name = "阿蓝bot"),
         )
@@ -110,7 +110,7 @@ class RoomActivityTextTest {
         assertEquals(listOf("b1", "b2"), enriched.members.map { it.id })
         assertEquals("小白bot", enriched.members[0].name)
         assertEquals("研究员", enriched.members[0].role)
-        assertEquals("droid", enriched.members[0].avatar?.avatarId)
+        assertEquals("guardian", enriched.members[0].avatar?.avatarId)
         assertEquals("阿蓝bot", enriched.members[1].name)
     }
 
@@ -151,14 +151,14 @@ class RoomActivityTextTest {
 
     @Test
     fun room_message_author_prefers_member_avatar_and_name() {
-        val avatar = BotModeModels.BotAvatarConfig(avatarId = "droid", color = "#123456")
+        val avatar = BotModeModels.BotAvatarConfig(avatarId = "guardian", color = "#123456")
         val author = resolveRoomMessageAuthor(
             msg = BotModeModels.BotRoomMessage(id = "m1", kind = "bot", botId = "b1", botName = "旧名字"),
             room = room(members = listOf(BotModeModels.BotRoomMember(id = "b1", name = "小白bot", avatar = avatar))),
             bots = listOf(BotModeModels.BotInfo(id = "b1", name = "名单名字", role = "研究员")),
         )
         assertEquals("小白bot", author.name)
-        assertEquals("droid", author.prefs.avatarId)
+        assertEquals("guardian", author.prefs.avatarId)
         assertEquals("#123456", author.prefs.color)
         assertEquals("研究员", author.role)
     }
