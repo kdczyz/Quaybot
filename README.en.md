@@ -4,15 +4,15 @@
 
 <h1>QuayBot</h1>
 
-<p><strong>Carry your DeepSeek Harness (DSH) everywhere you go.</strong><br/>
-A native, security-first Android client for orchestrating remote AI agents—with zero-exposure SSH tunnels, Remote Gateway muxing, multi-bot workspaces, virtual screen control, and live host telemetry.</p>
+<p><strong>Carry your DeepSeek Harness (DSH) and multi-BOT team everywhere you go.</strong><br/>
+An open-source native Android client for AI agent orchestration and human-in-the-loop collaboration—combining <strong>E2EE v2 zero-trust encrypted relays</strong>, an <strong>on-device BOT virtual browser (MCP)</strong>, <strong>interactive PC BOT virtual screens</strong>, <strong>multi-BOT group chat orchestration</strong>, <strong>zero-exposure SSH tunnels</strong>, and <strong>local self-hosted DSH</strong>.</p>
 
 <p>
-  <a href="https://github.com/kdczyz/Quaybot/releases"><img src="https://img.shields.io/badge/version-1.0.0-2563EB?style=flat-square" alt="Version" /></a>
+  <a href="https://github.com/kdczyz/dsh-quaybot/releases"><img src="https://img.shields.io/badge/version-1.0.0-2563EB?style=flat-square" alt="Version" /></a>
   <img src="https://img.shields.io/badge/platform-Android%208.0%2B-3DDC84?style=flat-square&logo=android&logoColor=white" alt="Platform" />
   <img src="https://img.shields.io/badge/Kotlin-2.0.20-7F52FF?style=flat-square&logo=kotlin&logoColor=white" alt="Kotlin" />
   <img src="https://img.shields.io/badge/Jetpack%20Compose-Material%203-4285F4?style=flat-square&logo=jetpackcompose&logoColor=white" alt="Jetpack Compose" />
-  <img src="https://img.shields.io/badge/SDK-26%20~%2034-F97316?style=flat-square" alt="Android SDK" />
+  <img src="https://img.shields.io/badge/E2EE-v2%20AES--256--GCM-0EA5E9?style=flat-square" alt="E2EE v2" />
   <a href="./LICENSE"><img src="https://img.shields.io/badge/license-MIT-10B981?style=flat-square" alt="License" /></a>
 </p>
 
@@ -23,13 +23,14 @@ A native, security-first Android client for orchestrating remote AI agents—wit
 </p>
 
 <p>
-  <a href="#why-quaybot">Why QuayBot</a> •
-  <a href="#key-features">Features</a> •
+  <a href="#core-highlights">Highlights</a> •
+  <a href="#on-device-mobile-bot-virtual-browser">Mobile Virtual Browser</a> •
+  <a href="#pc-bot-virtual-screen">PC Virtual Screen</a> •
+  <a href="#multi-bot-communication--group-chat">BOT Group Chat</a> •
+  <a href="#remote-end-to-end-encryption-strategy">Remote E2EE</a> •
   <a href="#connection-modes">Connections</a> •
   <a href="#architecture">Architecture</a> •
-  <a href="#getting-started">Getting Started</a> •
-  <a href="#security-model">Security</a> •
-  <a href="#documentation">Docs</a>
+  <a href="#getting-started">Getting Started</a>
 </p>
 
 </div>
@@ -37,58 +38,128 @@ A native, security-first Android client for orchestrating remote AI agents—wit
 ---
 
 > [!NOTE]
-> QuayBot is designed exclusively for connecting to DeepSeek Harness (DSH) hosts that you own or are explicitly authorized to operate.
+> QuayBot is designed exclusively for connecting to DeepSeek Harness (DSH) hosts that you own or are explicitly authorized to operate, or running a self-hosted local DSH instance on your Android device.
 
-## Why QuayBot?
+## Core Highlights
 
-Running autonomous coding and research agents on a workstation is great—until you step away from your desk. Mobile browsers drop WebSockets in the background, struggle with complex tool trajectories, and force you to expose ports just to check progress.
+Managing autonomous AI agents from a mobile browser breaks down quickly once you leave your desk: WebSockets drop in the background, GUI/browser tasks are painful to observe or take over, and public relays raise serious privacy concerns.
 
-**QuayBot** solves this by putting a full, native Android control plane in your pocket:
+**QuayBot** brings a native, security-first control plane to Android around four core engineering pillars:
 
-- **Stay in the loop away from your desk** — Approve tool calls, inspect code diffs, steer running agents via interject/queue, and receive push alerts when long-running tasks finish or need input.
-- **No public ports required** — Connect over an SSH-managed tunnel that automatically bootstraps `dsh web` and routes traffic strictly through `127.0.0.1`, or pair directly with a TLS-protected Remote Gateway.
-- **Built for reliability and privacy** — Keystore-encrypted credentials and caches, TOFU SSH host-key pinning, foreground keep-alive, and 100% offline Markdown / Mermaid / KaTeX rendering.
+| Pillar | Problem Solved | Key Implementation |
+|---|---|---|
+| **Mobile BOT Virtual Browser** | Let bots browse, research, and fill forms directly on your phone without a PC | Offscreen `VirtualDisplay + Chromium WebView` + 8 `mcp__browser__*` semantic tools + zero-latency same-instance foreground takeover + L1/L2 tiered freezing |
+| **PC BOT Virtual Screen** | Watch and take over remote PC bot desktops smoothly over mobile networks | `DSH1` binary incremental tile stream over multiplexed WebSocket + cross-platform MicroVMs (Linux / WSL2 / macOS VZ) + edge-to-edge touch & `NEED_HUMAN` takeover |
+| **Multi-BOT Group Chat** | Scale beyond a single overloaded agent with specialized team roles | `/botmode/api/*` orchestration + `auto` / `leadBotId` room scheduling + per-bot models/policies/chat slots + high-priority approvals, questions, routines & artifacts |
+| **Remote E2EE Strategy** | Relay traffic across the internet without trusting the relay server | **E2EE v2** (ECDH P-256 + HKDF-SHA256 + AES-256-GCM + `tunnelId` domain separation) + zero-knowledge PBKDF2 password auth + blind relay + online PSK rotation |
 
 ---
 
-## Key Features
+## On-Device Mobile BOT Virtual Browser
 
-### Agent Chat & Session Control
-- **Desktop-Parity Workspace**: Manage sessions with folders, pinning, archiving, and search—backed by an encrypted local cache for instant (`0 ms`) session switching.
-- **Rich Streaming & Steering**: Follow real-time text streams, reasoning blocks with adjustable thinking effort, tool execution traces, code-change diff & deliverable cards, slash commands (`/`), and Skill overlays.
-- **Live Intervention**: Send **interject** or **queued** follow-ups while an agent is actively running, stop runaway tasks in one tap, or browse remote host directories directly from the chat screen.
+When running **local self-hosted DSH** on Android, QuayBot embeds a zero-extra-process browser engine (`AndroidBotScreenServer`, bound strictly to `127.0.0.1:<ephemeral-port>` with a random `X-Admin-Token`) that is 100% compatible with the desktop `ScreenBridge` v4 contract:
 
-### BOT Mode, Virtual Screen & Artifacts
-- **Multi-BOT Workspaces**: Integrates with the `dsh-quay-bot` plugin via the same-origin `/botmode/api/...` channel to organize bot teams, group rooms, custom roles, and per-bot model bindings. When the gateway has no plugin yet, the BOT page installs the latest release in one tap.
-- **Interactive Remote Virtual Screen**: Monitor and operate remote GUI sessions from a dedicated sidebar with landscape support, touch gestures, and keyboard input.
-- **Artifact Exchange**: Preview text, Markdown, code, and images inline; stream single-file downloads; export multi-file ZIP bundles (with `manifest.json`); or upload files from your phone directly to a bot.
-- **Download progress & one-tap open**: Live progress bars in the UI and in the notification shade, an "Open" action on the completion notification, and a configurable download directory (SAF picker, no storage permission needed).
+- **Semantic Browser MCP (`mcp__browser__*`)**:
+  - Exposed over Streamable HTTP JSON-RPC 2.0 at `/mcp` and auto-registered into local DSH, giving every bot **8 structured browser tools**:
+    - `browser_navigate` (navigate or search and wait for page readiness)
+    - `browser_snapshot` (extract interactive DOM tree with stable `e1, e2...` refs, coordinates, and text summary—**saving ~95% visual tokens** compared to raw screenshots)
+    - `browser_click` (click by `ref`, CSS selector, or text with live foreground pulse feedback)
+    - `browser_fill` (precise clear-and-type compatible with React/Vue controlled inputs)
+    - `browser_extract` / `browser_scroll` / `browser_tabs` (multi-tab management, navigation, PC/mobile UA toggle) / `browser_wait`
+- **Zero-Latency Same-Instance Takeover (`BotInAppBrowserDialog`)**:
+  - Tap to attach the **exact same live Chromium WebView** from the background offscreen container into QuayBot's native Compose browser UI—preserving cookies, login sessions, and live DOM state with zero reload.
+  - Spectator mode visualizes the agent's latest click via `BotBrowserAgentPulse`; exiting takeover seamlessly hands the WebView back to the background worker.
+- **Fail-Closed Lease Lock**:
+  - Mirrors desktop `BotScreenLeaseLock` (`epoch` versioning + persisted fail-closed state). During `HUMAN_TAKEOVER`, all agent mutations are strictly rejected with HTTP `423` so human and agent inputs never collide.
+- **L1 / L2 Tiered Auto-Freeze**:
+  - **L1 Light Freeze (45s idle)**: releases `VirtualDisplay` / `ImageReader` surfaces and pauses the WebView for instant wake-up;
+  - **L2 Deep Freeze (180s idle)**: snapshots tabs, URLs, and scroll state before tearing down WebView & Presentation (`< 1 MB` RAM, `0%` CPU), restoring automatically on next use.
 
-### Host Telemetry & Background Keep-Alive
-- **Live System Monitoring**: Inspect remote host CPU, memory, disk usage, uptime, token consumption, and live execution trajectories in the right sidebar.
-- **Uninterrupted Background Sessions**: A lightweight foreground keep-alive service (`DshKeepAliveService`) prevents Android from freezing active WebSockets when the screen turns off, ensuring timely notifications for task completion, approvals, questions, and errors.
+---
 
-### Native Animated Bot Avatar
-- **Pure Compose Rendering**: Drawn 100% natively on Jetpack Compose `Canvas` (no WebView overhead or blank-frame glitches), porting the Grok avatar engine—48-point closed eye rings, triple-buffered damped springs, 15 procedural expressions, 12 clay palettes, and orbital particles.
-- **Trajectory-Driven Presence**: Automatically transitions across `idle`, `thinking`, `working`, `waiting`, `blocked`, and `done` states based on live agent signals.
-- **Deep Customization**: Ships with 19 built-in gallery avatars, interactive 3D drag rotation, HSV color picker, clay shading toggle, and custom JSON import.
+## PC BOT Virtual Screen
 
-### Complete Settings & Offline Rendering
-- **Dynamic DSH Control Panel**: Renders DSH Schemastery settings natively—covering model discovery, provider credentials, plugin marketplace, account login, and agent presets.
-- **100% Offline Rich Text**: Bundled Markdown, Mermaid diagram, and KaTeX math rendering with zero external network dependencies.
+When connected to a remote workstation or server running `dsh-quay-bot` and `BotScreen`, QuayBot turns your phone into a low-latency remote desktop console for each bot:
+
+- **Cross-Platform Managed Virtual Desktops**:
+  - Supports Linux containers, **Windows WSL2 MicroVM** (`win-wsl2-microvm`), and **macOS Virtualization MicroVM** (`macos-vz-microvm`) with mirror latency probing, one-tap provisioning, and full lifecycle states (`STOPPED` / `STARTING` / `FROZEN` / `AGENT_ACTIVE` / `NEED_HUMAN` / `HUMAN_TAKEOVER`).
+- **`DSH1` Incremental Tile Streaming (Bidirectional WebSocket)**:
+  - Video frames downstream and pointer/keyboard inputs upstream share a single WebSocket (automatically wrapped inside `E2eWebSocket` when using Remote E2EE).
+  - The custom **`DSH1`** binary protocol (`"DSH1" | headerLen | JSON header | WebP tiles`) merges adjacent dirty tiles by row span and reuses pixel buffers—producing **zero encoding and zero traffic on static screens**, with automatic fallback to fast polling under degraded networks.
+- **Physical Fullscreen Touchpad & Cutout-Safe HUD**:
+  - Rendered on a root-level edge-to-edge overlay across portrait and landscape with automatic camera-cutout and rounded-corner inset avoidance.
+  - Pinch-to-zoom and pan while spectating; tap **Take Over** to turn the entire screen into a responsive touchpad with direct soft-keyboard text injection. Exiting fullscreen automatically returns control to the agent.
+- **Human Assistance (`NEED_HUMAN`) & Zero-Plaintext Vault**:
+  - Bots requesting CAPTCHA solving, login, or manual confirmation trigger high-priority push notifications that jump straight into the corresponding virtual screen.
+  - Integrated site **Vault** management & audit logs keep password plaintext strictly inside the host Vault process—the phone only manages accounts/login methods while the host synthesizes keystrokes directly into the screen.
+
+---
+
+## Multi-BOT Communication & Group Chat
+
+Via the same-origin `/botmode/api/...` channel (with one-tap installation of `dsh-quay-bot` if missing), QuayBot scales from single-agent chat to orchestrated multi-bot teams:
+
+- **Per-BOT Identity & Configuration**:
+  - Organize bots by sections with isolated working directories, custom role `instructions`, independent `provider / model / reasoningEffort` bindings, individual approval policies, multi-slot sessions (`primary` + `child` + archives), and 12-field synced native Compose `Canvas` avatars (3D rotation, clay/plush materials, 15 procedural expressions, live trajectory states).
+- **Multi-BOT Group Rooms**:
+  - Create multi-member collaboration rooms with shared `purpose`, `workDir`, and notes;
+  - Supports **`auto`** collaborative handoff and **`leadBotId`** lead-coordinated orchestration, showing active speakers (`speakingBotIds`), per-bot avatars, live room status, and `needsYou` indicators, with instant pause, stop, or live steering.
+- **Pending Action Hub, Routines & Artifact Exchange**:
+  - Aggregates team-wide **tool approvals (`BOT_APPROVAL`)**, **bot questions (`BOT_QUESTION`)**, and **screen takeover requests (`BOT_TAKEOVER`)** on a dedicated high-priority notification channel, clearing resolved alerts automatically by `dedupKey`.
+  - Includes per-bot Cron **Routines** and bidirectional **Artifact Exchange** (inline Markdown/code/image preview, streamed download with notification progress, multi-file ZIP export with `manifest.json`, and direct mobile file upload to bots).
+
+---
+
+## Remote End-to-End Encryption Strategy
+
+For cross-network and internet relay deployments (both self-hosted gateways and **QuayRemote**), QuayBot's `net/` and `quayremote/` modules implement **E2EE v2** using standard JCA primitives with zero third-party crypto dependencies (byte-for-byte compatible with the gateway):
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant App as QuayBot Client
+    participant Relay as Relay / Worker (Untrusted)
+    participant Host as Remote DSH Host
+
+    App->>Host: GET /__dsh/handshake (pass-through)
+    Host-->>App: serverPubKey (P-256 SPKI), nonce, kid, tunnelId, proto=v2
+    Note over App: Generate ephemeral ECDH P-256 keypair<br/>Compute shared secret + HMAC-SHA256 Bind Proof<br/>Derive c2s & s2c keys via HKDF-SHA256
+    App->>Host: POST /__dsh/bind (cpk + Bind Proof; secrets never leave device in plaintext)
+    Host-->>App: Verify & issue 16B session sid
+    Note over App,Host: All HTTP (/__dsh/e2e) & WS (/__dsh/ws) frames sealed with AES-256-GCM
+    App->>Relay: [Header(6B) | Ciphertext | GCM Tag(16B)] (AAD binds tunnelId + sid + dir)
+    Relay-->>Host: Blind forwarding (cannot inspect, tamper, or replay across tunnels)
+```
+
+### Cryptographic Controls
+
+| Layer | Security Mechanism |
+|---|---|
+| **Key Exchange & Forward Secrecy** | Ephemeral **ECDH P-256 (`secp256r1`)** per session + **RFC 5869 HKDF-SHA256** deriving separate 256-bit `c2sKey` and `s2cKey`. |
+| **Authenticated Frames & Anti-Replay** | **AES-256-GCM** (128-bit tag + 12-byte monotonic sequence nonce) paired with a receiver-side `ReplayWindow(1024)` sliding window. |
+| **v2 Tunnel Domain Separation** | Each host's unique `tunnelId` is bound into the handshake context (`dsh-remote/v2/bind*`), HKDF `info` (`dsh-remote/v2/keys`), and **every frame's AES-GCM AAD** (`tunnelId \|\| 0x00 \|\| c2s/s2c`), cryptographically isolating every tunnel. |
+| **Full-Traffic Blind Relay** | `E2eHttpInterceptor` seals all HTTP RPCs into length-prefixed frames over `POST /__dsh/e2e` with streaming decryption; `E2eWebSocket` tunnels both `/api/remote.mux` and `/gw/ws/screens/...` over `wss://<gateway>/__dsh/ws`. |
+| **Three Zero-Plaintext Auth Modes** | ① **PSK QR Pairing (`#k=`)**: HMAC-SHA256 bind proof with seamless online `renew` PSK rotation persisted encrypted;<br/>② **Zero-Knowledge Password**: local **PBKDF2-HMAC-SHA256 (100,000 iterations, salt `dsh-e2e-pw:<tunnelId>`)** derives a 32-byte key before computing the HMAC proof—**plaintext passwords never touch the network**;<br/>③ **QuayRemote Account Ticket**: email/GitHub OAuth login discovers bound devices and authenticates via short-lived one-time tickets (`bindKey = SHA-256(ticket)`) with automatic renewal on expiration or HTTP 401. |
+| **Encryption at Rest** | Gateway registry, PSKs, tokens, SSH private keys, and local caches are encrypted via **Android Keystore (`AES256-GCM`)** `EncryptedFile`. SSH host keys use **TOFU** pinning; bundled Mermaid/KaTeX WebViews run 100% offline. |
+
+---
+
+## Additional Native Capabilities
+
+- **Desktop-Parity Agent Chat**: Folders, pinning, archiving, `0ms` encrypted cache switching, adjustable Thinking Effort, code diffs, live **Interject / Queue** steering, slash commands (`/`), and Skill overlays.
+- **Self-Hosted Local DSH**: Runs DSH on non-root Android via PRoot + layered Ubuntu/Node bundles (multi-mirror fallback + SHA-256 verification) with optional opt-in device-control MCP tools.
+- **Notifications, Live Capsule & Auto-Updates**: Foreground keep-alive service (`DshKeepAliveService`), Android 16 / ColorOS live capsule support, and built-in **GitHub Releases update checker** (`update/`) with update notifications, mirrored APK download, ZIP/SHA-256 verification, and one-tap installer launch.
 
 ---
 
 ## Connection Modes
 
-Choose the transport that best matches your network topology:
-
-| Mode | Best For | Public Port Needed? | Transport & Auth | Diagnostics |
-|---|---|---|---|---|
-| **SSH Managed Tunnel** | Home servers, workstations behind NAT, zero-trust setups | **No** (SSH only) | JSch SSH + local loopback forward (`127.0.0.1:<localPort>`); auto-probes & idempotently starts/adopts `dsh web` | 5-leg per-stage test |
-| **Remote Gateway** | Reverse-proxied or internal TLS deployments (e.g., Caddy) | Optional (LAN or TLS proxy) | Direct HTTP + WebSocket (`/api/remote.mux`) with Host Fence; launch token exchanged for cookie (never saved to disk) | 3-leg per-stage test |
-
-Both modes support automatic exponential-backoff reconnection and seamless switching between multiple saved hosts.
+| Mode | Best For | Public Port? | Transport & Security |
+|---|---|---|---|
+| **Remote Gateway (E2EE v2)** | Internet access, QR pairing, QuayRemote multi-device relay | **No** | ECDH P-256 + HKDF-SHA256 + AES-256-GCM full-traffic framing + `tunnelId` isolation; PSK rotation / zero-knowledge password / account ticket |
+| **SSH Managed Tunnel** | Home servers, NAT workstations, SSH-only hosts | **No** (SSH only) | JSch SSH + local `127.0.0.1` forwarding; auto-bootstraps `dsh web`; TOFU host-key pinning + 5-leg diagnostics |
+| **Direct Gateway (TLS / LAN)** | Internal networks or Caddy / Nginx TLS reverse proxies | Optional | Direct HTTP + WebSocket (`/api/remote.mux`) + Host Fence; launch token exchanged in memory for cookie |
+| **Local Self-Hosted DSH** | Standalone mobile usage with no PC required | **No** (loopback only) | On-device PRoot DSH + built-in `127.0.0.1` virtual browser MCP gateway |
 
 ---
 
@@ -97,47 +168,54 @@ Both modes support automatic exponential-backoff reconnection and seamless switc
 ```mermaid
 flowchart LR
     subgraph Android["QuayBot (Android / Jetpack Compose)"]
-        UI["Compose UI\nChat · BOT Teams · Virtual Screen · Settings"]
-        VM["GatewayViewModel & LiveSession\nTranscript Reducer · SessionCache"]
-        NET["Transport Layer\nDshMux (WS) · DshRpc (HTTP) · BotModeClient"]
-        SEC["Security Store\nAndroid Keystore (AES256-GCM) · TOFU known_hosts"]
+        UI["Compose UI\nChat · BOT Rooms · PC Screen · In-App Browser · Settings"]
+        VM["GatewayViewModel & LiveSession\nReducer · Notifications/Island · App Updater"]
+        NET["Secure Transport\nE2eSession (E2EE v2) · E2eHttp/WS · DshMux · SSH"]
+        LOCAL["On-Device Runtime\nLocalDsh (PRoot) · AndroidBotScreen (WebView+MCP) · DeviceMCP"]
+        SEC["Secure Storage\nAndroid Keystore (AES256-GCM) · TOFU known_hosts"]
         UI <--> VM
         VM <--> NET
+        VM <--> LOCAL
         VM <--> SEC
     end
 
-    subgraph Transport["Connection Path"]
-        SSH["SSH Managed Tunnel\nJSch + LocalForwarder -> 127.0.0.1"]
-        GW["Remote Gateway\nTLS / Reverse Proxy + Host Fence"]
+    subgraph Transport["Encrypted Links"]
+        E2EE["Remote E2EE v2 Tunnel\n/__dsh/e2e · /__dsh/ws (Blind Relay)"]
+        SSH["SSH Managed Tunnel\nJSch -> 127.0.0.1 Loopback"]
     end
 
-    subgraph Host["Remote DSH Host"]
+    subgraph Host["Remote PC / Server DSH Host"]
         DSH["dsh web\n/api/remote.mux · /api/*"]
-        BOT["dsh-quay-bot Plugin\n/botmode/api/* · Telemetry · Artifacts"]
-        DSH <--> BOT
+        BOT["dsh-quay-bot Plugin\n/botmode/api/* · Rooms · Vault · Artifacts"]
+        VSC["PC BotScreen Gateway\nLinux / WSL2 / macOS VM · DSH1 Tile Stream"]
+        DSH <--> BOT <--> VSC
     end
 
+    NET --> E2EE --> DSH
     NET --> SSH --> DSH
-    NET --> GW --> DSH
 ```
 
 <details>
-<summary><strong>Source Layout & Wire Protocol</strong></summary>
+<summary><strong>Source Layout & Protocols</strong></summary>
 
 ```text
 app/src/main/java/com/dsh/remote/
-├── net/        DshMux (/api/remote.mux multiplexing), DshRpc (Typert RPC),
-│               GatewayHttpClient (token -> cookie), MemoryCookieJar, LanBridgeClient (optional)
-├── ssh/        SshSession (JSch), SshTunnelConnector, LocalForwarder, RemoteDshBootstrap,
-│               KnownHostsStore (TOFU host-key pinning)
-├── gateway/    LiveSession (connection/session/projection orchestration), ChatTranscript (event reducer),
-│               BotModeClient, DshCards, DshSettingsSnapshot, DshDeliverables, SessionCache
-├── notify/     DshKeepAliveService (foreground keep-alive), DshNotificationManager
-├── ui/         GatewayViewModel, Compose screens (Chat, Sidebars, Bot Avatar, Virtual Screen, Settings)
-└── store/      SecureGatewayStore (EncryptedFile + Android Keystore)
+├── botscreen/   On-device virtual browser gateway (AndroidBotScreenServer, ChromiumBotBrowserSurface,
+│                AndroidBrowserMcpHandler, BotScreenLeaseLock, Dsh1TileEncoder, L1/L2 freeze scheduler)
+├── net/         E2eCrypto (ECDH P-256 + HKDF-SHA256 + AES-256-GCM), E2eSession, E2eHttpInterceptor,
+│                E2eWebSocket, DshMux (/api/remote.mux), DshRpc, GatewayHttpClient
+├── quayremote/  QuayRemote account login, device discovery, and ticket issuance/auto-refresh
+├── ssh/         SshSession (JSch), SshTunnelConnector, LocalForwarder, RemoteDshBootstrap, KnownHostsStore
+├── gateway/     LiveSession, ChatTranscript, BotModeClient/Models (bots, rooms, vault, artifacts), SessionCache
+├── localdsh/    Local self-hosted DSH (PRoot engine, layered bundle mirrors + SHA-256, LocalDshService)
+├── device/      Non-root Android device-control MCP bridge (Accessibility, NotificationListener, system tools)
+├── download/    Artifact download queue, speed/ETA estimator, SAF storage, local open
+├── notify/      DshKeepAliveService, DshNotificationManager (tiered channels)
+├── island/      Android 16 / ColorOS Live Capsule publisher & arbiter
+├── update/      GitHub Releases update checker, mirrored APK downloader, and installer launcher
+├── store/       SecureGatewayStore (Android Keystore + EncryptedFile)
+└── ui/          GatewayViewModel and Compose screens
 ```
-
-**Wire Protocol**: WebSocket multiplexing frames use `open` / `item` / `end` / `cancel`. Each connection generation is anchored by the `$events` `ready` frame. Transcripts stream over `session/follow` (`snapshot` / `event` / `assistant-stream`), interactive cards over `session/projections`, and control operations over Typert envelopes on `POST /api/<endpoint>`.
 
 </details>
 
@@ -145,45 +223,27 @@ app/src/main/java/com/dsh/remote/
 
 ## Getting Started
 
-### Prerequisites
+### Download Prebuilt Release
 
-- **JDK 17+** (CI uses JDK 21)
-- **Android SDK 34** (`minSdk 26` / Android 8.0+)
-- **Gradle Wrapper** (bundled in the repository; no separate Gradle install needed)
+Download the single unified release APK `QuayBot-1.0.0.apk` (unobfuscated full build with built-in update checks) from [GitHub Releases](https://github.com/kdczyz/dsh-quaybot/releases).
 
 ### Build from Source
 
-```bash
-git clone https://github.com/kdczyz/Quaybot.git
-cd Quaybot
-echo "sdk.dir=$HOME/android-sdk" > local.properties
+- **Requirements**: JDK 17+ (JDK 21 in CI), Android SDK 34 (`minSdk 26` / Android 8.0+), bundled Gradle Wrapper.
 
-# Build debug APK -> app/build/outputs/apk/debug/app-debug.apk
-./gradlew :app:assembleDebug
+```bash
+git clone https://github.com/kdczyz/dsh-quaybot.git
+cd dsh-quaybot
+echo "sdk.dir=$HOME/android-sdk" > local.properties
 
 # Run unit tests
 ./gradlew :app:testDebugUnitTest
+
+# Build unified release APK -> dist/QuayBot-1.0.0.apk
+./gradlew :app:assembleRelease
 ```
 
-### Quick Setup
-
-1. Install the APK, open **QuayBot**, and go to **Settings → DSH Gateway** to add a host.
-2. Select **SSH** (host, port, user, private key) or **Remote Gateway** (URL, launch token).
-3. Tap **Test Connection** to verify each stage of the link, then return to the chat screen.
-
-> [!TIP]
-> On the first successful connection, QuayBot automatically syncs your DSH settings and session history. Credentials, SSH keys, and cached transcripts are encrypted at rest with Android Keystore.
-
----
-
-## Build Variants & Release Signing
-
-| Variant | Command | Details |
-|---|---|---|
-| **Debug** | `./gradlew :app:assembleDebug` | Development build (~22 MB, including offline Mermaid 3.2 MB & KaTeX 0.6 MB assets) |
-| **Release** | `./gradlew :app:assembleRelease` | Enables R8 `minify` + `shrinkResources` and strips `Log.d/v/i`; falls back to debug signing when no keystore is provided |
-
-For signed release builds, add a git-ignored `keystore.properties` in the repository root:
+To sign with your own release keystore, create `keystore.properties` (gitignored) at the repo root:
 
 ```properties
 storeFile=/absolute/path/release.jks
@@ -193,73 +253,33 @@ keyPassword=...
 ```
 
 > [!NOTE]
-> Setting up a remote host? Ready-to-use initialization scripts, `systemd` / `launchd` units, and a `Caddyfile` reverse-proxy template live in [`server/`](./server/).
-
----
-
-## Security Model
-
-| Surface | Protection |
-|---|---|
-| **Gateway Registry / Tokens / Passwords** | Stored in `EncryptedFile` backed by Android Keystore (`AES256-GCM`). |
-| **SSH Private Keys** | Encrypted on disk; decrypted to a private cache temp file solely during handshake and deleted immediately afterward. |
-| **SSH Host Keys** | **TOFU** (Trust On First Use) pinned in a private `known_hosts` store; mismatched keys are rejected and resettable in Settings. |
-| **Session Cache** | Encrypted at rest; bounded to 800 lines per session and 64 MB total with oldest-first eviction. |
-| **Self-Signed / Internal CA** | Relaxed TLS verification is strictly isolated to gateways with *"Allow self-signed TLS certificates"* explicitly checked. |
-| **Desktop `secret_*` Keys** | Strictly in-memory—**never persisted** to the gateway registry or cookie snapshots. |
-| **LAN Chunked Bridge** | Opt-in experimental feature (off by default); uses plaintext HTTP with forwarded cookies and is intended only for fully trusted LANs. |
-| **WebView (Mermaid / KaTeX)** | 100% offline assets + strict CSP + `securityLevel: 'strict'`, no JS bridge, zero network / file / content / mixed-content access. |
-| **Logging** | Release builds strip `Log.d/v/i`; diagnostic outputs automatically redact tokens. |
+> Ready-to-use remote host setup scripts, `systemd` / `launchd` units, and `Caddyfile` templates live in [`server/`](./server/).
 
 ---
 
 ## Tech Stack
 
 - **Language & UI**: Kotlin `2.0.20`, Jetpack Compose (BOM `2024.09.02`), Material 3
-- **Networking & SSH**: OkHttp `4.12.0` (HTTP + WebSocket), JSch (`com.github.mwiede:jsch:0.2.17`)
+- **Networking, Crypto & SSH**: OkHttp `4.12.0` (HTTP + WebSocket), standard JCA (ECDH P-256 / HKDF-SHA256 / AES-256-GCM / PBKDF2), JSch `0.2.17`
 - **Concurrency & Serialization**: Kotlinx Coroutines `1.8.1`, Kotlinx Serialization JSON `1.7.2`
-- **Security**: AndroidX Security Crypto (`EncryptedFile` / Android Keystore)
+- **Security & QR**: AndroidX Security Crypto (`EncryptedFile` / Android Keystore), ZXing Core + CameraX
 
 ---
 
 ## Documentation
 
 - [Build & Deployment Guide](./docs/BUILD.md)
-- [Bot Avatar Engine (Image-bot / Grok)](./docs/BOT-AVATAR.md)
-- [Dark / Light Theme (dark, light, follow system — theme switch never recreates the Activity)](./docs/THEME-DARK-MODE.md)
-- [Troubleshooting & Post-Mortems](./docs/DELIVERY.md)
-- [Session Menu API Mapping](./docs/SESSION-MENU-API-MAPPING.md) & [Settings API Mapping](./docs/SETTINGS-API-MAPPING.md)
-- [`server/`](./server/) — Remote bootstrap script, `launchd` / `systemd` units, and `Caddyfile`
-
-### Continuous Integration
-
-Copy [`ci/github-actions-android.yml`](./ci/github-actions-android.yml) to `.github/workflows/android.yml` to enable automated unit tests and APK builds on GitHub Actions. When pushing workflow files via `gh`, make sure the `workflow` scope is enabled:
-
-```bash
-gh auth refresh -s workflow
-```
+- [Chat Transcript Display Modes](./docs/CHAT-TRANSCRIPT-DISPLAY.md)
+- [Dark & Light Theme Architecture](./docs/THEME-DARK-MODE.md)
+- [Bot Avatar Module](./docs/BOT-AVATAR.md)
+- [Delivery & Troubleshooting Notes](./docs/DELIVERY.md)
+- [Session Menu API Mapping](./docs/SESSION-MENU-API-MAPPING.md) / [Settings API Mapping](./docs/SETTINGS-API-MAPPING.md)
+- [`server/`](./server/) — Remote host bootstrap scripts, `launchd` / `systemd` units, and `Caddyfile`
 
 ---
 
-## Known Limitations
+## Contributing & License
 
-- **Schema Alignment**: Targets DSH `0.2.2-rc.2` Typert and projection schemas without runtime version negotiation; upstream server updates may require client adjustments for specific panels.
-- **LAN Bridge**: Experimental and disabled by default; prefer SSH tunneling or TLS-backed gateways.
-- **In-App Localization**: UI strings inside the Android app are currently Simplified Chinese (`zh`) only; multi-language Android string resources are not yet wired up.
-- **Test Scope**: Automated unit tests cover reducers, parsers, avatar geometry, and state logic; transport layers (mux / RPC / bridge) are primarily validated via on-device replay.
+Issues and Pull Requests are welcome! Please run `./gradlew :app:testDebugUnitTest` before opening a PR and include your DSH version and connection mode when reporting bugs.
 
----
-
-## Contributing
-
-Issues and pull requests are always welcome. When reporting a bug, please share your DSH version, connection mode (SSH / Gateway), and reproduction steps.
-
-1. Fork the repository and create a feature branch.
-2. Verify all unit tests pass: `./gradlew :app:testDebugUnitTest`.
-3. Submit a Pull Request clearly describing your changes and how they were tested.
-
----
-
-## License
-
-Licensed under the **MIT License**. See [LICENSE](./LICENSE) for the full text.
+Released under the **MIT License** — see [LICENSE](./LICENSE).

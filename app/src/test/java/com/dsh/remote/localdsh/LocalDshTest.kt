@@ -200,9 +200,9 @@ class LocalDshTest {
             customMirrorBase = "https://cdn.example.com/dsh/",
         )
         assertEquals("https://cdn.example.com/dsh/local-dsh-engine-arm64-v8a.tar.gz", urls.first())
-        assertTrue(urls.any { it.startsWith("https://gh-proxy.com/https://github.com/kdczyz/Quaybot/releases/download/local-dsh-latest/") })
+        assertTrue(urls.any { it.startsWith("https://gh-proxy.com/https://github.com/kdczyz/dsh-quaybot/releases/download/local-dsh-latest/") })
         assertEquals(
-            "https://github.com/kdczyz/Quaybot/releases/download/local-dsh-latest/local-dsh-engine-arm64-v8a.tar.gz",
+            "https://github.com/kdczyz/dsh-quaybot/releases/download/local-dsh-latest/local-dsh-engine-arm64-v8a.tar.gz",
             urls.last(),
         )
 
@@ -211,7 +211,7 @@ class LocalDshTest {
             customMirrorBase = "https://proxy.my.dev/?target={url}",
         )
         assertEquals(
-            "https://proxy.my.dev/?target=https://github.com/kdczyz/Quaybot/releases/download/local-dsh-latest/manifest.json",
+            "https://proxy.my.dev/?target=https://github.com/kdczyz/dsh-quaybot/releases/download/local-dsh-latest/manifest.json",
             templated.first(),
         )
     }

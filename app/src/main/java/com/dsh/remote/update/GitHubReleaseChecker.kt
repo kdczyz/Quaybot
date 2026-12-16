@@ -45,7 +45,7 @@ data class AppUpdateCheckResult(
  */
 object GitHubReleaseChecker {
 
-    const val DEFAULT_GITHUB_REPO = "kdczyz/Quaybot"
+    const val DEFAULT_GITHUB_REPO = "kdczyz/dsh-quaybot"
     const val RELEASES_PAGE_URL = "https://github.com/$DEFAULT_GITHUB_REPO/releases"
 
     /** 自动检查默认最小冷却间隔：2 小时（避免频繁触发 GitHub 未认证 API 60 次/小时限流）。 */

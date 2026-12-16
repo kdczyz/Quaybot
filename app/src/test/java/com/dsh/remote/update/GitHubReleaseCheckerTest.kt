@@ -18,12 +18,12 @@ class GitHubReleaseCheckerTest {
             "body": "本机引擎预构建整包",
             "draft": false,
             "prerelease": false,
-            "html_url": "https://github.com/kdczyz/Quaybot/releases/tag/local-dsh-v0.3.0-rc.2",
+            "html_url": "https://github.com/kdczyz/dsh-quaybot/releases/tag/local-dsh-v0.3.0-rc.2",
             "published_at": "2026-05-02T10:00:00Z",
             "assets": [
               {
                 "name": "manifest.json",
-                "browser_download_url": "https://github.com/kdczyz/Quaybot/releases/download/local-dsh-v0.3.0-rc.2/manifest.json",
+                "browser_download_url": "https://github.com/kdczyz/dsh-quaybot/releases/download/local-dsh-v0.3.0-rc.2/manifest.json",
                 "size": 1024
               }
             ]
@@ -34,7 +34,7 @@ class GitHubReleaseCheckerTest {
             "body": "",
             "draft": false,
             "prerelease": false,
-            "html_url": "https://github.com/kdczyz/Quaybot/releases/tag/local-dsh-latest",
+            "html_url": "https://github.com/kdczyz/dsh-quaybot/releases/tag/local-dsh-latest",
             "published_at": "2026-05-02T09:00:00Z",
             "assets": []
           },
@@ -44,12 +44,12 @@ class GitHubReleaseCheckerTest {
             "body": "预发布测试版",
             "draft": false,
             "prerelease": true,
-            "html_url": "https://github.com/kdczyz/Quaybot/releases/tag/v0.54.0-rc.1",
+            "html_url": "https://github.com/kdczyz/dsh-quaybot/releases/tag/v0.54.0-rc.1",
             "published_at": "2026-05-03T10:00:00Z",
             "assets": [
               {
                 "name": "QuayBot-0.54.0-rc.1-release.apk",
-                "browser_download_url": "https://github.com/kdczyz/Quaybot/releases/download/v0.54.0-rc.1/QuayBot-0.54.0-rc.1-release.apk",
+                "browser_download_url": "https://github.com/kdczyz/dsh-quaybot/releases/download/v0.54.0-rc.1/QuayBot-0.54.0-rc.1-release.apk",
                 "size": 31000000
               }
             ]
@@ -60,12 +60,12 @@ class GitHubReleaseCheckerTest {
             "body": "草稿",
             "draft": true,
             "prerelease": false,
-            "html_url": "https://github.com/kdczyz/Quaybot/releases/tag/v0.55.0",
+            "html_url": "https://github.com/kdczyz/dsh-quaybot/releases/tag/v0.55.0",
             "published_at": "2026-05-04T10:00:00Z",
             "assets": [
               {
                 "name": "QuayBot-0.55.0-release.apk",
-                "browser_download_url": "https://github.com/kdczyz/Quaybot/releases/download/v0.55.0/QuayBot-0.55.0-release.apk",
+                "browser_download_url": "https://github.com/kdczyz/dsh-quaybot/releases/download/v0.55.0/QuayBot-0.55.0-release.apk",
                 "size": 32000000
               }
             ]
@@ -76,32 +76,32 @@ class GitHubReleaseCheckerTest {
             "body": "## 更新内容\n- 新增应用更新检查模块\n- 修复若干已知问题",
             "draft": false,
             "prerelease": false,
-            "html_url": "https://github.com/kdczyz/Quaybot/releases/tag/v0.52.10",
+            "html_url": "https://github.com/kdczyz/dsh-quaybot/releases/tag/v0.52.10",
             "published_at": "2026-05-01T12:30:00Z",
             "assets": [
               {
                 "name": "QuayBot-0.52.10-devlog.apk",
-                "browser_download_url": "https://github.com/kdczyz/Quaybot/releases/download/v0.52.10/QuayBot-0.52.10-devlog.apk",
+                "browser_download_url": "https://github.com/kdczyz/dsh-quaybot/releases/download/v0.52.10/QuayBot-0.52.10-devlog.apk",
                 "size": 34000000
               },
               {
                 "name": "QuayBot-0.52.10-debug.apk",
-                "browser_download_url": "https://github.com/kdczyz/Quaybot/releases/download/v0.52.10/QuayBot-0.52.10-debug.apk",
+                "browser_download_url": "https://github.com/kdczyz/dsh-quaybot/releases/download/v0.52.10/QuayBot-0.52.10-debug.apk",
                 "size": 33000000
               },
               {
                 "name": "QuayBot-0.52.10-full.apk",
-                "browser_download_url": "https://github.com/kdczyz/Quaybot/releases/download/v0.52.10/QuayBot-0.52.10-full.apk",
+                "browser_download_url": "https://github.com/kdczyz/dsh-quaybot/releases/download/v0.52.10/QuayBot-0.52.10-full.apk",
                 "size": 32000000
               },
               {
                 "name": "QuayBot-0.52.10-release.apk",
-                "browser_download_url": "https://github.com/kdczyz/Quaybot/releases/download/v0.52.10/QuayBot-0.52.10-release.apk",
+                "browser_download_url": "https://github.com/kdczyz/dsh-quaybot/releases/download/v0.52.10/QuayBot-0.52.10-release.apk",
                 "size": 28500000
               },
               {
                 "name": "QuayBot-0.52.10-release.apk.sha256",
-                "browser_download_url": "https://github.com/kdczyz/Quaybot/releases/download/v0.52.10/QuayBot-0.52.10-release.apk.sha256",
+                "browser_download_url": "https://github.com/kdczyz/dsh-quaybot/releases/download/v0.52.10/QuayBot-0.52.10-release.apk.sha256",
                 "size": 96
               }
             ]
@@ -112,12 +112,12 @@ class GitHubReleaseCheckerTest {
             "body": "旧版本",
             "draft": false,
             "prerelease": false,
-            "html_url": "https://github.com/kdczyz/Quaybot/releases/tag/v0.52.3",
+            "html_url": "https://github.com/kdczyz/dsh-quaybot/releases/tag/v0.52.3",
             "published_at": "2026-04-20T08:00:00Z",
             "assets": [
               {
                 "name": "QuayBot-0.52.3.apk",
-                "browser_download_url": "https://github.com/kdczyz/Quaybot/releases/download/v0.52.3/QuayBot-0.52.3.apk",
+                "browser_download_url": "https://github.com/kdczyz/dsh-quaybot/releases/download/v0.52.3/QuayBot-0.52.3.apk",
                 "size": 27000000
               }
             ]
@@ -186,7 +186,7 @@ class GitHubReleaseCheckerTest {
 
     @Test
     fun `candidate download urls prioritize china mirrors and fallback to github`() {
-        val raw = "https://github.com/kdczyz/Quaybot/releases/download/v0.53.0/QuayBot-0.53.0-release.apk"
+        val raw = "https://github.com/kdczyz/dsh-quaybot/releases/download/v0.53.0/QuayBot-0.53.0-release.apk"
         val urls = AppUpdateDownloader.candidateDownloadUrls(raw)
         assertTrue(urls.size >= 2)
         assertTrue(urls.first().second.startsWith("https://gh-proxy.com/https://github.com/"))
