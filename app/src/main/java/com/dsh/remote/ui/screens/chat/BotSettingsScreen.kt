@@ -2187,6 +2187,41 @@ private fun BotSystemSettings(vm: GatewayViewModel) {
         verticalArrangement = Arrangement.spacedBy(16.dp),
     ) {
         Spacer(Modifier.height(4.dp))
+        val appUpdate = vm.appUpdateState
+        BotSettingsCard(title = "客户端版本与更新") {
+            BotInfoRow("当前版本", "v${appUpdate.currentVersion.trimStart('v', 'V')}")
+            if (appUpdate.hasUpdate && appUpdate.latestRelease != null) {
+                BotInfoRow("最新版本", "v${appUpdate.latestRelease.versionName}")
+            }
+            appUpdate.errorMessage?.takeIf { it.isNotBlank() }?.let { err ->
+                Text(err, color = StatusDanger, fontSize = 12.sp)
+            }
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedButton(
+                    onClick = {
+                        if (appUpdate.hasUpdate && appUpdate.latestRelease != null) {
+                            vm.openAppUpdateDialog()
+                        } else {
+                            vm.checkAppUpdate(manual = true, openDialogOnAvailable = true)
+                        }
+                    },
+                    enabled = appUpdate.status != com.dsh.remote.update.AppUpdateStatus.CHECKING,
+                ) {
+                    Text(
+                        when {
+                            appUpdate.status == com.dsh.remote.update.AppUpdateStatus.CHECKING -> "正在检查…"
+                            appUpdate.hasUpdate && appUpdate.latestRelease != null -> "查看新版本 v${appUpdate.latestRelease.versionName}"
+                            appUpdate.status == com.dsh.remote.update.AppUpdateStatus.UP_TO_DATE -> "已是最新 · 再次检查"
+                            else -> "检查客户端更新"
+                        },
+                        color = LinkBlue,
+                    )
+                }
+                OutlinedButton(onClick = { vm.openAppUpdateReleasePage() }) {
+                    Text("GitHub", color = TextWhite)
+                }
+            }
+        }
         BotSettingsCard(title = "本机 DSH 省电模式") {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Column(Modifier.weight(1f)) {

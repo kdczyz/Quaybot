@@ -12,6 +12,17 @@ class NotificationPreferencesTest {
         assertTrue(prefs.allows(NotificationEventKind.BOT_APPROVAL))
         assertTrue(prefs.allows(NotificationEventKind.BOT_QUESTION))
         assertTrue(prefs.allows(NotificationEventKind.BOT_TAKEOVER))
+        assertTrue(prefs.allows(NotificationEventKind.APP_UPDATE))
+    }
+
+    @Test
+    fun `app update kind honors its own switch and master switch`() {
+        val disabled = NotificationPreferences(notifyAppUpdate = false)
+        assertFalse(disabled.allows(NotificationEventKind.APP_UPDATE))
+        assertTrue(disabled.allows(NotificationEventKind.COMPLETED))
+
+        val masterOff = NotificationPreferences(enabled = false, notifyAppUpdate = true)
+        assertFalse(masterOff.allows(NotificationEventKind.APP_UPDATE))
     }
 
     @Test

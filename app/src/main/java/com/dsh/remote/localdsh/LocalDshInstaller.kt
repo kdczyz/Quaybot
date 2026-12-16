@@ -7,6 +7,8 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -68,6 +70,70 @@ object LocalDshInstaller {
 
     const val UBUNTU_BASE_VERSION = "24.04.5"
     const val NODE_VERSION = "v24.24.0"
+    /** 与 DSH 桌面端内置版本一致，保证 profile 的 pnpm lockfile/配置语义兼容。 */
+    const val PNPM_VERSION = "11.28.5"
+
+    private val pnpmMutex = Mutex()
+
+    /**
+     * 确保本机 PRoot 里存在 pnpm。
+     *
+     * `@deepseek-ai/dsh` 从 npm 直装时不带 pnpm，而 DSH 的 `pluginManager/installBundle`
+     * 会在网关宿主机上执行 `pnpm add <spec>`。App 端「一键安装插件」（包括
+     * `dsh-quay-bot` 自举安装）走的就是这条 RPC，因此缺 pnpm 时会得到
+     * `spawn pnpm ENOENT`。这里用容器内自带的 npm 补装与 DSH 桌面端同版本的 pnpm；
+     * 已存在时只做两次文件检查，不产生网络请求。
+     */
+    suspend fun ensurePnpm(context: Context, onLog: (String) -> Unit = {}): Result<Unit> =
+        withContext(Dispatchers.IO) {
+            ensurePnpm(LocalDshPaths.from(context.applicationContext), onLog)
+        }
+
+    internal suspend fun ensurePnpm(paths: LocalDshPaths, onLog: (String) -> Unit = {}): Result<Unit> =
+        pnpmMutex.withLock {
+            if (!LocalDshEnvironment.isManagedInstalled(paths)) {
+                return@withLock Result.failure(IOException("手机本机尚未安装 DSH，请先执行一键部署"))
+            }
+            if (paths.pnpmBinHostFile.isFile && paths.pnpmEntryJsHostFile.isFile) {
+                return@withLock Result.success(Unit)
+            }
+            var lastError = ""
+            for ((idx, registry) in NPM_REGISTRIES.withIndex()) {
+                currentCoroutineContext().ensureActive()
+                val label = if (idx == 0) "国内 npm 镜像源" else "官方 npm 源"
+                onLog("准备插件运行时：正在从 $label 安装 pnpm@$PNPM_VERSION…")
+                val res = runGuestCommand(
+                    paths = paths,
+                    command = listOf(
+                        "/usr/local/bin/node",
+                        "/usr/local/lib/node_modules/npm/bin/npm-cli.js",
+                        "install",
+                        "-g",
+                        "pnpm@$PNPM_VERSION",
+                        "--registry=$registry",
+                        "--no-audit",
+                        "--no-fund",
+                        "--prefer-offline",
+                        "--maxsockets=32",
+                        "--loglevel=warn",
+                    ),
+                    extraEnv = mapOf(
+                        "npm_config_cache" to "/root/.npm",
+                        "npm_config_fetch_retries" to "3",
+                        "npm_config_fetch_retry_mintimeout" to "1500",
+                        "npm_config_progress" to "false",
+                    ),
+                    onLog = onLog,
+                )
+                if (res.exitCode == 0 && paths.pnpmBinHostFile.isFile && paths.pnpmEntryJsHostFile.isFile) {
+                    onLog("pnpm@$PNPM_VERSION 已就绪（$label）")
+                    return@withLock Result.success(Unit)
+                }
+                lastError = "exit=${res.exitCode}: ${res.output.lines().takeLast(4).joinToString(" | ")}"
+                onLog("使用 $label 安装 pnpm 失败：$lastError")
+            }
+            Result.failure<Unit>(IOException("安装本机插件运行时 pnpm 失败：$lastError"))
+        }
 
     fun rootfsMirrorUrls(ubuntuArch: String): List<String> = listOf(
         "https://mirrors.tuna.tsinghua.edu.cn/ubuntu-cdimage/ubuntu-base/releases/24.04/release/ubuntu-base-$UBUNTU_BASE_VERSION-base-$ubuntuArch.tar.gz",

@@ -704,6 +704,7 @@ fun ChatReplicaScreen(
                 onDeleteBotChat = { actions.onDeleteBotChat(it) },
                 onRefreshBotMode = { actions.onRefreshBotMode() },
                 onInstallBotPlugin = { actions.onInstallBotPlugin() },
+                onUpdateBotPlugin = { actions.onUpdateBotPlugin() },
                 onSelectRoom = { roomId ->
                     actions.onSelectRoom(roomId)
                     showSidebar = false

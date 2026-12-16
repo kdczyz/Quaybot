@@ -11,6 +11,7 @@ import android.os.IBinder
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import com.dsh.remote.R
+import com.dsh.remote.botscreen.AndroidBotScreenGateway
 import com.dsh.remote.notify.DshNotificationManager
 import com.dsh.remote.ui.MainActivity
 import kotlinx.coroutines.CoroutineScope
@@ -103,6 +104,11 @@ class LocalDshService : Service() {
             .setContentIntent(openPending)
             .addAction(0, "停止本机 DSH", stopPending)
             .build()
+    }
+
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        AndroidBotScreenGateway.onTrimMemory(level)
     }
 
     override fun onDestroy() {

@@ -8,7 +8,7 @@ plugins {
 }
 
 // 版本号单一来源：改这里即可，defaultConfig 与 dist 产物命名同时生效
-val appVersionName = "0.52.3"
+val appVersionName = "1.0.0"
 
 // release 签名：优先读项目根目录 keystore.properties（不入库），缺失时回退 debug 签名。
 // keystore.properties 示例：
@@ -31,7 +31,7 @@ android {
         applicationId = "com.dsh.remote"
         minSdk = 26
         targetSdk = 34
-        versionCode = 55
+        versionCode = 100
         versionName = appVersionName
         // 日志采集版才把它置 true（见 devlog 构建类型），正式/测试包恒为 false。
         buildConfigField("boolean", "DEV_LOG", "false")
@@ -54,15 +54,15 @@ android {
     }
 
     buildTypes {
+        // 统一发行版：关闭 R8 混淆与资源压缩，直接产出完整稳定的单一发行包 QuayBot-<version>.apk
         release {
-            isMinifyEnabled = true
-            isShrinkResources = true
+            isMinifyEnabled = false
+            isShrinkResources = false
             signingConfig = if (hasReleaseKeystore) {
                 signingConfigs.getByName("release")
             } else {
                 signingConfigs.getByName("debug")
             }
-            proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
         }
         // 「日志采集版」：debug 能力 + 自动把 logcat 回传宿主（DEV_LOG=true）。
         // 只用于现场排障，绝不用于分发。
@@ -115,19 +115,24 @@ android {
 }
 
 // ── 统一打包产物目录 ───────────────────────────────────────────────
-// 任意变体 assemble 完成后，只把本次编译对应的 APK 收进项目根 dist/，命名 QuayBot-<versionName>-<buildType>.apk，
-// 避免单编某个变体时误把其他变体残留的旧 APK 套上当前版本号一起拷进 dist/。
+// 发行版 release 统一输出干净命名 QuayBot-<versionName>.apk（不附加杂乱分类后缀），
+// 其余本地调试变体保留后缀以防覆盖发行包。
 val distDir = rootProject.layout.projectDirectory.dir("dist")
 
 listOf("debug", "full", "release", "devlog").forEach { buildType ->
     val cap = buildType.replaceFirstChar { it.uppercaseChar() }
     val collectTaskName = "collect${cap}Apk"
+    val outputApkName = if (buildType == "release") {
+        "QuayBot-$appVersionName.apk"
+    } else {
+        "QuayBot-$appVersionName-$buildType.apk"
+    }
     tasks.register<Copy>(collectTaskName) {
         from(layout.buildDirectory.dir("outputs/apk/$buildType")) {
             include("*.apk")
             includeEmptyDirs = false
             eachFile {
-                relativePath = org.gradle.api.file.RelativePath(true, "QuayBot-$appVersionName-$buildType.apk")
+                relativePath = org.gradle.api.file.RelativePath(true, outputApkName)
             }
         }
         into(distDir)

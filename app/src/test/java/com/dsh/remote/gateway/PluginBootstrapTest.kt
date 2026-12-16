@@ -242,6 +242,61 @@ class PluginBootstrapTest {
     }
 
     @Test
+    fun `resolveInstalledLatest picks the latest tagged compatible version for updates`() = runBlocking {
+        val server = FakeGateway {
+            JsonPayload(
+                text = envelope(
+                    """
+                    {
+                      "status": "listed",
+                      "installed": "1.0.27",
+                      "registry": "https://registry.npmjs.org/",
+                      "versions": [
+                        { "version": "1.0.30", "tags": [], "prerelease": true, "bundle": true },
+                        { "version": "1.0.29", "tags": ["latest"], "prerelease": false, "bundle": true },
+                        { "version": "1.0.28", "tags": [], "prerelease": false, "bundle": true,
+                          "incompatible": { "reason": "needs newer DSH" } }
+                      ]
+                    }
+                    """.trimIndent(),
+                ),
+            )
+        }
+        server.use {
+            val info = PluginBootstrap(rpcFor(server))
+                .resolveInstalledLatest(BotModeModels.PLUGIN_PACKAGE)
+                .getOrThrow()
+            assertEquals("1.0.27", info.installedVersion)
+            assertEquals("1.0.29", info.latestVersion)
+            assertEquals("https://registry.npmjs.org/", info.registry)
+            assertEquals(false, info.alreadyLatest)
+            assertEquals(listOf("pluginManager/listVersions"), server.endpoints)
+            val args = Json.parseToJsonElement(server.bodies.single()).jsonObject["payload"]
+                ?.jsonObject?.get("args")?.jsonObject
+            assertEquals("dsh-quay-bot", args?.get("name")?.jsonPrimitive?.content)
+        }
+    }
+
+    @Test
+    fun `resolveInstalledLatest reports already latest when npm lists no newer version`() = runBlocking {
+        val server = FakeGateway {
+            JsonPayload(
+                text = envelope(
+                    """{"status":"listed","installed":"1.0.28","registry":null,"versions":[]}""",
+                ),
+            )
+        }
+        server.use {
+            val info = PluginBootstrap(rpcFor(server))
+                .resolveInstalledLatest(BotModeModels.PLUGIN_PACKAGE)
+                .getOrThrow()
+            assertEquals("1.0.28", info.installedVersion)
+            assertTrue(info.alreadyLatest)
+            assertNull(info.latestVersion)
+        }
+    }
+
+    @Test
     fun `registry url guard drops null placeholders before they reach pnpm`() {
         assertFalse(isHttpRegistryUrl(null))
         assertFalse(isHttpRegistryUrl(""))

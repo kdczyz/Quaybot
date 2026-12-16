@@ -3518,7 +3518,13 @@ class LiveSession(
         val listedByDefault: Boolean = true,
         val errorDiagnostic: String = "",
         val moduleNames: List<String> = emptyList(),
-    )
+        /** DSH `listBundles` 给出的可更新方式：`registry` / `git`；空串表示不可更新。 */
+        val update: String = "",
+    ) {
+        /** 仅 npm 源安装的第三方插件走 App 内检查更新 + 升级。 */
+        val registryUpdatable: Boolean
+            get() = update == "registry" && !official && installed && removable
+    }
 
     /** `pluginManager/listBundles` 分组结果：官方可选扩展包 vs 用户已安装插件包。 */
     data class PluginBundlesResult(
@@ -4289,6 +4295,17 @@ class LiveSession(
         if (registryProblem != null) {
             return "插件源仓库地址无效（网关 registry 配置为空或不是 http(s) URL），请在网关的插件设置里选择 npm 源后重试"
         }
+        // DSH 的 pnpm 缺失偶尔以原始执行错误透传（而不是 packageResult.kind=pnpm-missing），
+        // 手机端直接展示会只剩 `Command failed with ENOENT: pnpm add …`。
+        val details = listOfNotNull(pkgRes?.str("error"), pkgRes?.str("output"), errObj?.str("diagnostic"))
+            .filter { it.isNotBlank() }
+        val pnpmMissing = friendlyCode == "网关宿主机缺少 pnpm 环境" || details.any {
+            Regex("spawn pnpm ENOENT|ENOENT[^\\n]*pnpm|pnpm: (not found|command not found)", RegexOption.IGNORE_CASE)
+                .containsMatchIn(it)
+        }
+        if (pnpmMissing) {
+            return "网关宿主机缺少 pnpm：本机 DSH 会自动补装，远程/外部网关请先在宿主机安装 pnpm 后重试"
+        }
         return errObj?.str("diagnostic")?.takeIf { it.isNotBlank() }
             ?: pkgRes?.str("error")?.takeIf { it.isNotBlank() }
             ?: pkgRes?.str("output")?.takeIf { it.isNotBlank() }?.lines()?.lastOrNull { it.isNotBlank() }
@@ -4611,6 +4628,81 @@ class LiveSession(
         return Result.failure(
             IllegalStateException("当前直连网关不支持远程安装插件，请使用 SSH 连接或在宿主机安装 (${err.message.orEmpty()})"),
         )
+    }
+
+    /**
+     * 检查并更新一个已安装的第三方插件到 npm 最新兼容版。
+     *
+     * 1. `pluginManager/listVersions` 由网关宿主机实时向 npm 查询比当前版本更新的列表；
+     * 2. 选取 `latest` 标签 / 最新稳定且兼容当前 DSH 的版本；
+     * 3. `pluginManager/updateBundle` 替换安装，失败返回可读原因，待审批构建脚本时自动批准重试一次。
+     *
+     * @return 已安装版本与最新版本信息；`alreadyLatest=true` 表示无需更新。
+     */
+    suspend fun updateUserPlugin(pluginId: String, timeoutMs: Long = 180_000): Result<PluginBootstrap.InstalledUpdate> {
+        if (!::rpc.isInitialized) return Result.failure(IllegalStateException("RPC 尚未就绪"))
+        val name = pluginId.trim()
+        if (name.isBlank()) return Result.failure(IllegalArgumentException("插件名称不能为空"))
+        val resolved = PluginBootstrap(rpc).resolveInstalledLatest(name)
+        if (resolved.isFailure) {
+            return Result.failure(resolved.exceptionOrNull() ?: IllegalStateException("无法检查插件更新"))
+        }
+        val info = resolved.getOrThrow()
+        if (info.alreadyLatest || info.latestVersion.isNullOrBlank()) return Result.success(info)
+        val latest = info.latestVersion
+        val requestId = UUID.randomUUID().toString()
+        fun buildUpdateArgs(approvedBuilds: List<String> = emptyList()): JsonObject = buildJsonObject {
+            put("name", name)
+            put("version", latest)
+            put("options", buildJsonObject {
+                put("requestId", requestId)
+                if (isHttpRegistryUrl(info.registry)) put("registry", info.registry)
+                if (approvedBuilds.isNotEmpty()) {
+                    put("approvedBuilds", buildJsonArray { approvedBuilds.forEach { add(JsonPrimitive(it)) } })
+                }
+            })
+        }
+        fun changeResultOf(res: JsonObject): JsonObject = (res["result"] as? JsonObject) ?: res
+
+        val first = runCatching {
+            rpc.call(
+                endpoint = "pluginManager/updateBundle",
+                args = buildUpdateArgs(),
+                timeoutMs = timeoutMs,
+                retryOnTransportError = false,
+            )
+        }
+        if (first.isFailure) {
+            val err = first.exceptionOrNull()!!
+            return Result.failure(IllegalStateException(
+                if (isMethodUnavailableError(err)) "当前网关不支持在线更新插件，请升级 DSH 或删除后重新安装"
+                else "更新插件失败：${err.message.orEmpty()}",
+            ))
+        }
+        var resObj = first.getOrThrow()
+        var change = changeResultOf(resObj)
+        if (change.str("application") == "failed") {
+            val pendingBuilds = (change["pendingBuilds"] as? JsonArray)
+                ?.mapNotNull { (it as? JsonPrimitive)?.content?.takeIf(String::isNotBlank) }
+                .orEmpty()
+            if (pendingBuilds.isNotEmpty()) {
+                val retry = runCatching {
+                    rpc.call(
+                        endpoint = "pluginManager/updateBundle",
+                        args = buildUpdateArgs(approvedBuilds = pendingBuilds),
+                        timeoutMs = timeoutMs,
+                        retryOnTransportError = false,
+                    )
+                }
+                if (retry.isSuccess) {
+                    resObj = retry.getOrThrow()
+                    change = changeResultOf(resObj)
+                }
+            }
+        }
+        val failMsg = extractChangeResultFailure(change, "更新插件 $name 到 v$latest 失败")
+        return if (failMsg != null) Result.failure(IllegalStateException(failMsg))
+        else Result.success(info)
     }
 
     /** 删除（卸载）已安装的插件包（对齐 DSH `pluginManager/removeBundle`）。 */
@@ -7613,6 +7705,7 @@ class LiveSession(
                     listedByDefault = listedByDefault,
                     errorDiagnostic = errorDiagnostic,
                     moduleNames = moduleNames,
+                    update = o.strVal("update") ?: "",
                 )
             }
 

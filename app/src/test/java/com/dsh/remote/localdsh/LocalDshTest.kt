@@ -40,6 +40,13 @@ class LocalDshTest {
 
         val arm32 = LocalDshPaths(root, root, root, listOf("armeabi-v7a"))
         assertFalse(arm32.isAbiSupported)
+
+        // 插件管理器依赖的 pnpm 必须落在容器 PATH（/usr/local/bin）与全局 node_modules 中
+        assertEquals(File(arm.rootfsDir, "usr/local/bin/pnpm"), arm.pnpmBinHostFile)
+        assertEquals(
+            File(arm.rootfsDir, "usr/local/lib/node_modules/pnpm/bin/pnpm.cjs"),
+            arm.pnpmEntryJsHostFile,
+        )
     }
 
     @Test

@@ -70,6 +70,7 @@ import androidx.compose.material.icons.filled.KeyboardHide
 import androidx.compose.material.icons.filled.MoreHoriz
 import androidx.compose.material.icons.filled.PanTool
 import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Public
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Schedule
 import androidx.compose.material.icons.filled.ScreenRotation
@@ -642,6 +643,9 @@ internal fun BotVirtualScreenSidebar(
     vmSetupBusy: Boolean = false,
     onProbeMirrors: () -> Unit = {},
     onSetupVm: () -> Unit = {},
+    // 本机 Android 自托管 DSH 模式下启用 QuayBot 应用内原生 Chromium Bot 浏览器
+    isNativeAndroidBrowser: Boolean = false,
+    obtainNativeBrowser: ((String) -> com.dsh.remote.botscreen.BotBrowserController?)? = null,
 ) {
     val sidebarMotion = LocalSidebarMoving.current
     val sidebarPresence = LocalSidebarPresence.current
@@ -741,9 +745,11 @@ internal fun BotVirtualScreenSidebar(
     // 虚拟屏取帧：WS 双向流 > HTTP 脏块流 > 整帧轮询。
     // 关键：key 里不含 refreshNonce / sidebarMoving / fullscreenOpen —— 输入与侧栏滑动不再触发
     // 取流协程重建（重建=断流重连=黑屏等待），这是"操作不跟手"的主因之一。
-    LaunchedEffect(bot?.id, isRunning, isFrozen, streamNonce, sidebarPresence) {
-        // UI 常驻挂载；侧边栏收起时立即取消取流并关闭 WS，展开后再恢复。
-        snapshotFlow { sidebarPresence.rightVisible }.collectLatest { visible ->
+    LaunchedEffect(bot?.id, isRunning, isFrozen, streamNonce, sidebarPresence, isNativeAndroidBrowser) {
+        // UI 常驻挂载；侧边栏收起或本机原生浏览器正在前台独享 WebView 时暂停取流，退出后立即恢复。
+        snapshotFlow {
+            sidebarPresence.rightVisible && !(isNativeAndroidBrowser && fullscreenOpen)
+        }.collectLatest { visible ->
         if (!visible) {
             onCloseScreenWs()
             return@collectLatest
@@ -1009,6 +1015,7 @@ internal fun BotVirtualScreenSidebar(
                     bot = bot,
                     palette = sidebarPalette,
                     screenGateway = screenGateway,
+                    isNativeAndroidBrowser = isNativeAndroidBrowser,
                     isRunning = isRunning,
                     isFrozen = isFrozen,
                     previewBitmap = previewBitmap,
@@ -1024,11 +1031,21 @@ internal fun BotVirtualScreenSidebar(
                     vmSetupBusy = vmSetupBusy,
                     onStartScreen = { onStartScreen(bot.id) },
                     onStopScreen = { onStopScreen(bot.id) },
-                    onExpandFullscreen = { if (isRunning) fullscreenOpen = true },
+                    onExpandFullscreen = {
+                        if (isNativeAndroidBrowser) {
+                            if (!isRunning) onStartScreen(bot.id)
+                            fullscreenOpen = true
+                        } else if (isRunning) {
+                            fullscreenOpen = true
+                        }
+                    },
                     onProbeMirrors = onProbeMirrors,
                     onSetupVm = onSetupVm,
                     onTerminalClick = {
-                        if (!isRunning) {
+                        if (isNativeAndroidBrowser) {
+                            if (!isRunning) onStartScreen(bot.id)
+                            fullscreenOpen = true
+                        } else if (!isRunning) {
                             onStartScreen(bot.id)
                             scope.launch {
                                 delay(900)
@@ -1058,38 +1075,55 @@ internal fun BotVirtualScreenSidebar(
 
     val targetBot = bot
     if (fullscreenOpen && targetBot != null) {
-        BotScreenFullscreenDialog(
-            bot = targetBot,
-            screen = screen,
-            streamDiag = streamDiag,
-            bitmap = previewBitmap,
-            screenWidth = screenWidth,
-            screenHeight = screenHeight,
-            cursorX = localCursorX,
-            cursorY = localCursorY,
-            onCursorChange = { nx, ny ->
-                localCursorX = nx
-                localCursorY = ny
-                lastCursorMoveMs = System.currentTimeMillis()
-            },
-            actionBusy = actionBusy,
-            onStartScreen = { onStartScreen(targetBot.id) },
-            onSendInput = { input ->
-                onSendScreenInput(targetBot.id, input)
-                val k = input["kind"]?.toString().orEmpty()
-                if (!k.contains("move")) burstRefresh()
-            },
-            onTakeover = { onTakeoverScreen(targetBot.id) },
-            onRelease = { onReleaseScreen(targetBot.id) },
-            onBrake = { onBrakeScreen(targetBot.id) },
-            onDismiss = { fullscreenOpen = false },
-            streamFps = streamFps,
-            gatewayLatencyMs = gatewayLatencyMs,
-            screenQuality = screenQuality,
-            onSetScreenQuality = onSetScreenQuality,
-            screenFrameRate = screenFrameRate,
-            onSetScreenFrameRate = onSetScreenFrameRate,
-        )
+        if (isNativeAndroidBrowser && obtainNativeBrowser != null) {
+            BotInAppBrowserDialog(
+                bot = targetBot,
+                screen = screen,
+                actionBusy = actionBusy,
+                obtainBrowser = obtainNativeBrowser,
+                onStartScreen = { onStartScreen(targetBot.id) },
+                onTakeover = { onTakeoverScreen(targetBot.id) },
+                onRelease = { onReleaseScreen(targetBot.id) },
+                onBrake = { onBrakeScreen(targetBot.id) },
+                onDismiss = {
+                    fullscreenOpen = false
+                    burstRefresh()
+                },
+            )
+        } else {
+            BotScreenFullscreenDialog(
+                bot = targetBot,
+                screen = screen,
+                streamDiag = streamDiag,
+                bitmap = previewBitmap,
+                screenWidth = screenWidth,
+                screenHeight = screenHeight,
+                cursorX = localCursorX,
+                cursorY = localCursorY,
+                onCursorChange = { nx, ny ->
+                    localCursorX = nx
+                    localCursorY = ny
+                    lastCursorMoveMs = System.currentTimeMillis()
+                },
+                actionBusy = actionBusy,
+                onStartScreen = { onStartScreen(targetBot.id) },
+                onSendInput = { input ->
+                    onSendScreenInput(targetBot.id, input)
+                    val k = input["kind"]?.toString().orEmpty()
+                    if (!k.contains("move")) burstRefresh()
+                },
+                onTakeover = { onTakeoverScreen(targetBot.id) },
+                onRelease = { onReleaseScreen(targetBot.id) },
+                onBrake = { onBrakeScreen(targetBot.id) },
+                onDismiss = { fullscreenOpen = false },
+                streamFps = streamFps,
+                gatewayLatencyMs = gatewayLatencyMs,
+                screenQuality = screenQuality,
+                onSetScreenQuality = onSetScreenQuality,
+                screenFrameRate = screenFrameRate,
+                onSetScreenFrameRate = onSetScreenFrameRate,
+            )
+        }
     }
 
     if (artifactsSheetOpen && targetBot != null) {
@@ -1249,6 +1283,7 @@ private fun BotSidebarVirtualScreenSection(
     bot: BotModeModels.BotInfo,
     palette: BotSidebarPalette,
     screenGateway: BotModeModels.BotScreenGatewayInfo,
+    isNativeAndroidBrowser: Boolean = false,
     isRunning: Boolean,
     isFrozen: Boolean,
     previewBitmap: ImageBitmap?,
@@ -1277,12 +1312,13 @@ private fun BotSidebarVirtualScreenSection(
                 .padding(horizontal = 2.dp),
         ) {
             Text(
-                text = "虚拟屏幕",
+                text = if (isNativeAndroidBrowser) "内置浏览器" else "虚拟屏幕",
                 color = TextWhite,
                 fontSize = 13.sp,
                 fontWeight = FontWeight.SemiBold,
             )
-            if (screenGateway.backendBadge.isNotBlank()) {
+            val badgeText = if (isNativeAndroidBrowser) "Chromium" else screenGateway.backendBadge
+            if (badgeText.isNotBlank()) {
                 Spacer(Modifier.width(6.dp))
                 Box(
                     modifier = Modifier
@@ -1291,7 +1327,7 @@ private fun BotSidebarVirtualScreenSection(
                         .padding(horizontal = 6.dp, vertical = 2.dp),
                 ) {
                     Text(
-                        text = screenGateway.backendBadge,
+                        text = badgeText,
                         color = LinkBlue,
                         fontSize = 9.5.sp,
                         fontWeight = FontWeight.Medium,
@@ -1301,7 +1337,12 @@ private fun BotSidebarVirtualScreenSection(
             }
             Spacer(Modifier.weight(1f))
             Text(
-                text = if (isRunning) "点击画面进入全屏" else "点击画面启动",
+                text = when {
+                    isNativeAndroidBrowser && isRunning -> "点击打开内置浏览器"
+                    isNativeAndroidBrowser -> "点击启动浏览器"
+                    isRunning -> "点击画面进入全屏"
+                    else -> "点击画面启动"
+                },
                 color = TextGray,
                 fontSize = 10.sp,
                 maxLines = 1,
@@ -1323,10 +1364,11 @@ private fun BotSidebarVirtualScreenSection(
                     bitmap = previewBitmap,
                     isRunning = isRunning,
                     isFrozen = isFrozen,
+                    isNativeAndroidBrowser = isNativeAndroidBrowser,
                     screenWidth = screenWidth,
                     screenHeight = screenHeight,
-                    pointerX = if (isRunning) localCursorX.roundToInt() else pointerX,
-                    pointerY = if (isRunning) localCursorY.roundToInt() else pointerY,
+                    pointerX = if (isNativeAndroidBrowser) null else if (isRunning) localCursorX.roundToInt() else pointerX,
+                    pointerY = if (isNativeAndroidBrowser) null else if (isRunning) localCursorY.roundToInt() else pointerY,
                     actionBusy = actionBusy,
                     onStartRequested = onStartScreen,
                     onExpandFullscreen = onExpandFullscreen,
@@ -1345,7 +1387,7 @@ private fun BotSidebarVirtualScreenSection(
                             .padding(start = 13.dp, end = 9.dp, top = 6.dp, bottom = 6.dp),
                     ) {
                         Text(
-                            text = "进入桌面",
+                            text = if (isNativeAndroidBrowser) "打开浏览器" else "进入桌面",
                             color = Color.White,
                             fontSize = 11.5.sp,
                             fontWeight = FontWeight.Medium,
@@ -1388,8 +1430,8 @@ private fun BotSidebarVirtualScreenSection(
             modifier = Modifier.fillMaxWidth(),
         ) {
             BotSidebarActionButton(
-                label = "终端",
-                icon = Icons.Filled.Terminal,
+                label = if (isNativeAndroidBrowser) "打开浏览器" else "终端",
+                icon = if (isNativeAndroidBrowser) Icons.Filled.Public else Icons.Filled.Terminal,
                 style = BotSidebarActionStyle.NEUTRAL,
                 palette = palette,
                 enabled = !actionBusy,
@@ -1726,6 +1768,7 @@ private fun SidebarScreenPreview(
     bitmap: ImageBitmap?,
     isRunning: Boolean,
     isFrozen: Boolean,
+    isNativeAndroidBrowser: Boolean = false,
     screenWidth: Int,
     screenHeight: Int,
     pointerX: Int?,
@@ -1752,11 +1795,11 @@ private fun SidebarScreenPreview(
                     if (actionBusy) {
                         CircularProgressIndicator(modifier = Modifier.size(24.dp), strokeWidth = 2.2.dp, color = LinkBlue)
                         Spacer(Modifier.height(8.dp))
-                        Text("正在启动虚拟屏幕…", color = TextGray, fontSize = 12.sp)
+                        Text(if (isNativeAndroidBrowser) "正在启动内置浏览器…" else "正在启动虚拟屏幕…", color = TextGray, fontSize = 12.sp)
                     } else {
                         Icon(Icons.Filled.PlayArrow, contentDescription = null, tint = LinkBlue, modifier = Modifier.size(30.dp))
                         Spacer(Modifier.height(4.dp))
-                        Text("虚拟屏幕未启动 · 点击启动", color = TextGray, fontSize = 12.sp)
+                        Text(if (isNativeAndroidBrowser) "内置浏览器未启动 · 点击启动" else "虚拟屏幕未启动 · 点击启动", color = TextGray, fontSize = 12.sp)
                     }
                 }
             }

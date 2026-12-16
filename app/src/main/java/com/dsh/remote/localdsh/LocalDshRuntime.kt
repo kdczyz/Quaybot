@@ -2,6 +2,8 @@ package com.dsh.remote.localdsh
 
 import android.content.Context
 import android.util.Log
+import com.dsh.remote.botscreen.AndroidBotScreenGateway
+import com.dsh.remote.botscreen.BotScreenConfig
 import com.dsh.remote.device.AndroidMcpHandler
 import com.dsh.remote.device.DeviceControlOverlay
 import com.dsh.remote.device.DevicePermissionManager
@@ -139,14 +141,22 @@ object LocalDshRuntime {
                 "/usr/local/lib/node_modules/@deepseek-ai/dsh/lib/bin.js"
             }
             val bridgeEp = runCatching { LocalDeviceBridge.ensureStarted(appContext) }.getOrNull()
+            val screenEp = runCatching { AndroidBotScreenGateway.ensureStarted(appContext) }.getOrNull()
             val canMountSdcard = DevicePermissionManager.isAllFilesAccessGranted(appContext)
-            val attachAndroidMcp = bridgeEp != null &&
+            val attachAndroidMcp = (bridgeEp != null || screenEp != null) &&
                 paths.hasDshMcpClientPlugin() &&
                 paths.androidMcpPatchHostFile.isFile
             val bridgeEnv = buildMap {
+                put("QUAYBOT_ANDROID_APP", "1")
                 if (bridgeEp != null) {
                     put("QUAYBOT_DEVICE_BRIDGE_URL", bridgeEp.baseUrl)
                     put("QUAYBOT_DEVICE_BRIDGE_TOKEN", bridgeEp.token)
+                }
+                if (screenEp != null) {
+                    put("BOTSCREEN_GATEWAY", screenEp.baseUrl)
+                    put("BOTSCREEN_ADMIN_TOKEN", screenEp.adminToken)
+                    put("BOTSCREEN_AUTO_START", "0")
+                    put("BOTSCREEN_PLATFORM", BotScreenConfig.BACKEND_ID)
                 }
                 if (canMountSdcard) {
                     put("QUAYBOT_SDCARD_MOUNTED", "1")
@@ -176,7 +186,9 @@ object LocalDshRuntime {
 
             appendLog(
                 "启动命令: ${guestCmd.drop(1).joinToString(" ")} " +
-                    "(AndroidMCP=${if (attachAndroidMcp) "on" else "off"}, sdcard=${if (canMountSdcard) "on" else "off"})",
+                    "(AndroidMCP=${if (attachAndroidMcp) "on" else "off"}, " +
+                    "BotScreen=${if (screenEp != null) "android-native:${screenEp.port}" else "off"}, " +
+                    "sdcard=${if (canMountSdcard) "on" else "off"})",
             )
             val proc = pb.start()
             process = proc
@@ -290,6 +302,7 @@ object LocalDshRuntime {
         }
         _state.value = RuntimeState.Stopped
         DeviceControlOverlay.hideOverlay()
+        AndroidBotScreenGateway.stop()
         LocalDeviceBridge.stop()
         LocalDshService.stop(appContext)
     }

@@ -522,6 +522,7 @@ internal fun ReplicaLeftSidebar(
     onDeleteBotChat: (String) -> Unit = {},
     onRefreshBotMode: () -> Unit = {},
     onInstallBotPlugin: () -> Unit = {},
+    onUpdateBotPlugin: () -> Unit = {},
     onSelectRoom: (String) -> Unit = {},
     onSaveRoom: (String?, com.dsh.remote.gateway.BotModeModels.BotRoomDraft) -> Unit = { _, _ -> },
     onDeleteRoom: (String) -> Unit = {},
@@ -947,8 +948,21 @@ internal fun ReplicaLeftSidebar(
                                                 }
                                             }
                                             Spacer(Modifier.height(8.dp))
-                                            TextButton(onClick = onRefreshBotMode) {
-                                                Text("重试连接", color = LinkBlue)
+                                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                                TextButton(onClick = onRefreshBotMode) {
+                                                    Text("重试连接", color = LinkBlue)
+                                                }
+                                                if (!pluginMissing && !botPluginInstall.done) {
+                                                    TextButton(
+                                                        onClick = onUpdateBotPlugin,
+                                                        enabled = !botPluginInstall.busy,
+                                                    ) {
+                                                        Text(
+                                                            if (botPluginInstall.busy) "更新中…" else "更新插件到最新版",
+                                                            color = if (botPluginInstall.busy) TextGray else LinkBlue,
+                                                        )
+                                                    }
+                                                }
                                             }
                                         }
                                     }

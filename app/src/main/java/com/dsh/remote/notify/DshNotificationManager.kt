@@ -16,6 +16,9 @@ import androidx.core.content.ContextCompat
 import com.dsh.remote.R
 import com.dsh.remote.download.SavedDownload
 import com.dsh.remote.ui.MainActivity
+import com.dsh.remote.update.AppReleaseInfo
+import com.dsh.remote.update.AppUpdateDownloader
+import java.io.File
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 
@@ -39,6 +42,8 @@ enum class NotificationEventKind {
     BOT_QUESTION,
     /** BOT 申请人工接管（虚拟屏 state.screenHelps，NEED_HUMAN / HUMAN_TAKEOVER） */
     BOT_TAKEOVER,
+    /** 客户端应用有新版本发布（GitHub Releases） */
+    APP_UPDATE,
 }
 
 /** 一次待投递的系统通知事件。 */
@@ -69,6 +74,8 @@ data class NotificationPreferences(
     val notifyBotApproval: Boolean = true,
     val notifyBotQuestion: Boolean = true,
     val notifyBotTakeover: Boolean = true,
+    /** 客户端应用版本更新提醒（GitHub 新 Release）。 */
+    val notifyAppUpdate: Boolean = true,
     /** App 在前台且正停留在同一会话时是否仍然弹出系统通知。 */
     val notifyInForeground: Boolean = false,
     /** 退后台时挂载低打扰前台服务保活 WebSocket，避免收不到通知。 */
@@ -86,6 +93,7 @@ data class NotificationPreferences(
             NotificationEventKind.BOT_APPROVAL -> notifyBotApproval
             NotificationEventKind.BOT_QUESTION -> notifyBotQuestion
             NotificationEventKind.BOT_TAKEOVER -> notifyBotTakeover
+            NotificationEventKind.APP_UPDATE -> notifyAppUpdate
         }
     }
 }
@@ -109,14 +117,21 @@ object DshNotificationManager {
     const val CHANNEL_ISLAND = "dsh_island"
     /** BOT 模式待处理事项（审批 / 提问 / 申请接管），高优提醒。 */
     const val CHANNEL_BOT = "dsh_bot_pending"
+    /** 客户端版本更新提醒（GitHub 发布新版 APK）。 */
+    const val CHANNEL_APP_UPDATE = "dsh_app_update"
+
+    const val ACTION_OPEN_APP_UPDATE = "com.dsh.remote.OPEN_APP_UPDATE"
 
     const val EXTRA_SESSION_ID = "dsh_notify_session_id"
     const val EXTRA_ENTRY_ID = "dsh_notify_entry_id"
     const val EXTRA_KIND = "dsh_notify_kind"
     const val EXTRA_BOT_ID = "dsh_notify_bot_id"
     const val EXTRA_ROOM_ID = "dsh_notify_room_id"
+    const val EXTRA_APP_UPDATE_VERSION = "dsh_notify_app_update_version"
 
     const val KEEP_ALIVE_NOTIFICATION_ID = 10001
+    const val APP_UPDATE_NOTIFICATION_ID = 10086
+    const val APP_UPDATE_DOWNLOAD_NOTIFICATION_ID = 10087
     private const val DOWNLOAD_NOTIFICATION_BASE = 90000
     private const val GROUP_KEY_TASKS = "com.dsh.remote.TASKS"
 
@@ -131,6 +146,7 @@ object DshNotificationManager {
     private const val KEY_BOT_APPROVAL = "notify_bot_approval"
     private const val KEY_BOT_QUESTION = "notify_bot_question"
     private const val KEY_BOT_TAKEOVER = "notify_bot_takeover"
+    private const val KEY_APP_UPDATE = "notify_app_update"
     private const val KEY_FOREGROUND = "notify_foreground"
     private const val KEY_KEEP_ALIVE = "notify_keep_alive"
     private const val KEY_PERMISSION_ASKED = "notify_permission_asked"
@@ -232,7 +248,18 @@ object DshNotificationManager {
                 enableVibration(true)
                 enableLights(true)
             }
-            nm.createNotificationChannels(listOf(interaction, alert, completed, gateway, keepAlive, download, island, bot))
+            val appUpdate = NotificationChannel(
+                CHANNEL_APP_UPDATE,
+                "应用版本更新",
+                NotificationManager.IMPORTANCE_DEFAULT,
+            ).apply {
+                description = "检测到 GitHub 发布新版本客户端安装包时发送提醒，点击可查看更新详情并安装"
+                setShowBadge(true)
+                enableVibration(true)
+            }
+            nm.createNotificationChannels(
+                listOf(interaction, alert, completed, gateway, keepAlive, download, island, bot, appUpdate),
+            )
         }
         channelsReady.set(true)
     }
@@ -250,6 +277,7 @@ object DshNotificationManager {
             notifyBotApproval = sp.getBoolean(KEY_BOT_APPROVAL, true),
             notifyBotQuestion = sp.getBoolean(KEY_BOT_QUESTION, true),
             notifyBotTakeover = sp.getBoolean(KEY_BOT_TAKEOVER, true),
+            notifyAppUpdate = sp.getBoolean(KEY_APP_UPDATE, true),
             notifyInForeground = sp.getBoolean(KEY_FOREGROUND, false),
             backgroundKeepAlive = sp.getBoolean(KEY_KEEP_ALIVE, true),
         )
@@ -267,6 +295,7 @@ object DshNotificationManager {
             .putBoolean(KEY_BOT_APPROVAL, prefs.notifyBotApproval)
             .putBoolean(KEY_BOT_QUESTION, prefs.notifyBotQuestion)
             .putBoolean(KEY_BOT_TAKEOVER, prefs.notifyBotTakeover)
+            .putBoolean(KEY_APP_UPDATE, prefs.notifyAppUpdate)
             .putBoolean(KEY_FOREGROUND, prefs.notifyInForeground)
             .putBoolean(KEY_KEEP_ALIVE, prefs.backgroundKeepAlive)
             .apply()
@@ -357,6 +386,7 @@ object DshNotificationManager {
             NotificationEventKind.BOT_QUESTION,
             NotificationEventKind.BOT_TAKEOVER,
             -> CHANNEL_BOT
+            NotificationEventKind.APP_UPDATE -> CHANNEL_APP_UPDATE
         }
         val priority = when (event.kind) {
             NotificationEventKind.APPROVAL,
@@ -369,6 +399,7 @@ object DshNotificationManager {
             -> NotificationCompat.PRIORITY_HIGH
             NotificationEventKind.COMPLETED,
             NotificationEventKind.GATEWAY_STATUS,
+            NotificationEventKind.APP_UPDATE,
             -> NotificationCompat.PRIORITY_DEFAULT
         }
         val accentColor = when (event.kind) {
@@ -380,6 +411,7 @@ object DshNotificationManager {
             NotificationEventKind.BOT_APPROVAL -> 0xFFD97706.toInt()
             NotificationEventKind.BOT_QUESTION -> 0xFF2563EB.toInt()
             NotificationEventKind.BOT_TAKEOVER -> 0xFFDC2626.toInt()
+            NotificationEventKind.APP_UPDATE -> 0xFF2563EB.toInt()
             NotificationEventKind.GATEWAY_STATUS ->
                 if (event.title.contains("断开") || event.title.contains("异常")) 0xFFF59E0B.toInt() else 0xFF16A34A.toInt()
         }
@@ -570,8 +602,9 @@ object DshNotificationManager {
     fun clearStaleDownloads(context: Context) {
         val sp = context.getSharedPreferences(PREF_FILE, Context.MODE_PRIVATE)
         val ids = sp.getStringSet(KEY_DOWNLOAD_NOTIF_IDS, emptySet()).orEmpty()
-        if (ids.isEmpty()) return
         val nm = NotificationManagerCompat.from(context)
+        runCatching { nm.cancel(APP_UPDATE_DOWNLOAD_NOTIFICATION_ID) }
+        if (ids.isEmpty()) return
         ids.forEach { raw -> raw.toIntOrNull()?.let { runCatching { nm.cancel(it) } } }
         sp.edit().putStringSet(KEY_DOWNLOAD_NOTIF_IDS, emptySet()).apply()
     }
@@ -757,6 +790,193 @@ object DshNotificationManager {
         forgetDownloadNotification(context, id)
     }
 
+    // =========================================================================
+    // 客户端应用更新：新版本发现通知 + 更新包下载进度与完成安装通知
+    // =========================================================================
+
+    /**
+     * 发送「发现新版本」系统通知，点击后拉起 MainActivity 并自动打开应用内更新弹窗。
+     * 固定通知 ID，后续更高版本会直接覆盖旧版本通知，不刷屏。
+     */
+    fun postAppUpdateAvailable(
+        context: Context,
+        release: AppReleaseInfo,
+        currentVersion: String,
+        forceDeliver: Boolean = false,
+    ): Boolean {
+        ensureChannels(context)
+        val prefs = loadPrefs(context)
+        if (!forceDeliver && !prefs.allows(NotificationEventKind.APP_UPDATE)) return false
+        if (!hasNotificationPermission(context)) return false
+
+        val openDialogIntent = Intent(context, MainActivity::class.java).apply {
+            action = ACTION_OPEN_APP_UPDATE
+            flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            putExtra(EXTRA_APP_UPDATE_VERSION, release.versionName)
+        }
+        val contentPi = PendingIntent.getActivity(
+            context,
+            APP_UPDATE_NOTIFICATION_ID,
+            openDialogIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+
+        val body = release.notificationSummary(currentVersion)
+        val builder = NotificationCompat.Builder(context, CHANNEL_APP_UPDATE)
+            .setSmallIcon(R.drawable.ic_stat_dsh)
+            .setColor(0xFF2563EB.toInt())
+            .setContentTitle("发现新版本 v${release.versionName}")
+            .setContentText(body)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(body))
+            .setSubText("QuayBot 更新")
+            .setPriority(NotificationCompat.PRIORITY_DEFAULT)
+            .setCategory(NotificationCompat.CATEGORY_RECOMMENDATION)
+            .setAutoCancel(true)
+            .setContentIntent(contentPi)
+            .setWhen(System.currentTimeMillis())
+            .setShowWhen(true)
+            .addAction(
+                R.drawable.ic_stat_dsh,
+                "查看更新",
+                contentPi,
+            )
+
+        if (release.htmlUrl.isNotBlank()) {
+            val browserIntent = Intent(Intent.ACTION_VIEW, android.net.Uri.parse(release.htmlUrl)).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            builder.addAction(
+                R.drawable.ic_stat_dsh,
+                "GitHub 页面",
+                PendingIntent.getActivity(
+                    context,
+                    APP_UPDATE_NOTIFICATION_ID + 101,
+                    browserIntent,
+                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+                ),
+            )
+        }
+
+        return try {
+            NotificationManagerCompat.from(context).notify(APP_UPDATE_NOTIFICATION_ID, builder.build())
+            true
+        } catch (se: SecurityException) {
+            android.util.Log.w("DshNotify", "postAppUpdateAvailable blocked: ${se.message}")
+            false
+        }
+    }
+
+    /** 通知栏展示更新 APK 下载进度（静默低打扰，复用固定通知 ID）。 */
+    fun postAppUpdateDownloadProgress(
+        context: Context,
+        versionName: String,
+        received: Long,
+        total: Long,
+        sourceLabel: String = "",
+    ): Boolean {
+        ensureChannels(context)
+        if (!loadPrefs(context).enabled || !hasNotificationPermission(context)) return false
+        val pct = if (total > 0L) ((received * 100L) / total).toInt().coerceIn(0, 100) else 0
+        val indeterminate = total <= 0L
+        val sizePart = com.dsh.remote.download.DownloadFormat.sizeProgressText(received, total)
+        val body = buildString {
+            if (!indeterminate) append("$pct% · ")
+            append(sizePart)
+            if (sourceLabel.isNotBlank()) append(" · $sourceLabel")
+        }
+        val launchIntent = Intent(context, MainActivity::class.java).apply {
+            action = ACTION_OPEN_APP_UPDATE
+            flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            putExtra(EXTRA_APP_UPDATE_VERSION, versionName)
+        }
+        val pi = PendingIntent.getActivity(
+            context,
+            APP_UPDATE_DOWNLOAD_NOTIFICATION_ID,
+            launchIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+        val builder = NotificationCompat.Builder(context, CHANNEL_DOWNLOAD)
+            .setSmallIcon(R.drawable.ic_stat_dsh)
+            .setColor(0xFF2563EB.toInt())
+            .setContentTitle("正在下载 QuayBot v$versionName")
+            .setContentText(body)
+            .setSubText("应用更新")
+            .setProgress(100, pct, indeterminate)
+            .setOngoing(true)
+            .setOnlyAlertOnce(true)
+            .setSilent(true)
+            .setShowWhen(false)
+            .setPriority(NotificationCompat.PRIORITY_LOW)
+            .setCategory(NotificationCompat.CATEGORY_PROGRESS)
+            .setContentIntent(pi)
+        return runCatching {
+            NotificationManagerCompat.from(context).notify(APP_UPDATE_DOWNLOAD_NOTIFICATION_ID, builder.build())
+            true
+        }.getOrElse { false }
+    }
+
+    /** 更新 APK 下载完成：展示可点击直接安装（或回 App 弹窗安装）的完成通知。 */
+    fun postAppUpdateReadyToInstall(
+        context: Context,
+        versionName: String,
+        apkFile: File,
+    ): Boolean {
+        ensureChannels(context)
+        if (!loadPrefs(context).enabled || !hasNotificationPermission(context)) return false
+        val openDialogIntent = Intent(context, MainActivity::class.java).apply {
+            action = ACTION_OPEN_APP_UPDATE
+            flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            putExtra(EXTRA_APP_UPDATE_VERSION, versionName)
+        }
+        val directInstall = if (AppUpdateDownloader.canRequestPackageInstalls(context)) {
+            AppUpdateDownloader.buildInstallIntent(context, apkFile)
+        } else {
+            null
+        }
+        val contentIntent = directInstall ?: openDialogIntent
+        val contentPi = PendingIntent.getActivity(
+            context,
+            APP_UPDATE_DOWNLOAD_NOTIFICATION_ID,
+            contentIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+        val sizeText = com.dsh.remote.download.DownloadFormat.formatBytes(apkFile.length())
+        val body = "安装包已下载完成（$sizeText），点击立即安装"
+        val builder = NotificationCompat.Builder(context, CHANNEL_APP_UPDATE)
+            .setSmallIcon(R.drawable.ic_stat_dsh)
+            .setColor(0xFF16A34A.toInt())
+            .setContentTitle("QuayBot v$versionName 已就绪")
+            .setContentText(body)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(body))
+            .setSubText("应用更新")
+            .setAutoCancel(true)
+            .setOngoing(false)
+            .setPriority(NotificationCompat.PRIORITY_DEFAULT)
+            .setCategory(NotificationCompat.CATEGORY_STATUS)
+            .setContentIntent(contentPi)
+            .setWhen(System.currentTimeMillis())
+            .setShowWhen(true)
+            .addAction(
+                R.drawable.ic_stat_dsh,
+                "立即安装",
+                contentPi,
+            )
+        return runCatching {
+            NotificationManagerCompat.from(context).notify(APP_UPDATE_DOWNLOAD_NOTIFICATION_ID, builder.build())
+            true
+        }.getOrElse { false }
+    }
+
+    /** 清除「发现新版本」提醒通知。 */
+    fun cancelAppUpdateNotification(context: Context) {
+        runCatching { NotificationManagerCompat.from(context).cancel(APP_UPDATE_NOTIFICATION_ID) }
+    }
+
+    /** 清除更新包下载进度/完成通知。 */
+    fun cancelAppUpdateDownloadNotification(context: Context) {
+        runCatching { NotificationManagerCompat.from(context).cancel(APP_UPDATE_DOWNLOAD_NOTIFICATION_ID) }
+    }
+
     private fun computeNotificationId(event: DshNotificationEvent): Int {        // 审批与提问每张卡独立一条，方便同时挂起多张；完成/中断/报错按会话覆盖避免刷屏
         val seed = when (event.kind) {
             NotificationEventKind.APPROVAL, NotificationEventKind.QUESTION -> event.dedupKey.ifBlank {
@@ -773,6 +993,7 @@ object DshNotificationManager {
             NotificationEventKind.BOT_QUESTION,
             NotificationEventKind.BOT_TAKEOVER,
             -> event.dedupKey.ifBlank { "bot:${event.botId}:${event.roomId}:${event.kind.name}" }
+            NotificationEventKind.APP_UPDATE -> "app_update"
         }
         val hash = seed.hashCode() and 0x0FFFFFFF
         return 20000 + (hash % 50000)

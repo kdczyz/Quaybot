@@ -44,6 +44,9 @@ class LocalDshPaths(
     val nodeBinaryHostFile: File get() = File(rootfsDir, "usr/local/bin/node")
     val npmBinaryHostFile: File get() = File(rootfsDir, "usr/local/bin/npm")
     val dshBinHostFile: File get() = File(rootfsDir, "usr/local/bin/dsh")
+    /** 插件管理器（DSH pluginManager）在 PATH 上调用的 pnpm，从 npm 直装 DSH 时不会自带。 */
+    val pnpmBinHostFile: File get() = File(rootfsDir, "usr/local/bin/pnpm")
+    val pnpmEntryJsHostFile: File get() = File(rootfsDir, "usr/local/lib/node_modules/pnpm/bin/pnpm.cjs")
     val dshPackageJsonHostFile: File
         get() = File(rootfsDir, "usr/local/lib/node_modules/@deepseek-ai/dsh/package.json")
     val dshEntryJsHostFile: File

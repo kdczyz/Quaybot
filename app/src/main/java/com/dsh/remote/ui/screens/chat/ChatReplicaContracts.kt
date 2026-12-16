@@ -287,6 +287,7 @@ interface ChatReplicaActions {
     fun onDeleteBotChat(botId: String) {}
     fun onRefreshBotMode() {}
     fun onInstallBotPlugin() {}
+    fun onUpdateBotPlugin() {}
     fun onSelectRoom(roomId: String) {}
     fun onSaveRoom(roomId: String?, draft: com.dsh.remote.gateway.BotModeModels.BotRoomDraft) {}
     fun onDeleteRoom(roomId: String) {}

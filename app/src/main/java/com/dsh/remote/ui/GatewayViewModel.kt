@@ -13,6 +13,7 @@ import androidx.compose.runtime.setValue
 import androidx.core.content.FileProvider
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.dsh.remote.BuildConfig
 import com.dsh.remote.SshKeyStore
 import com.dsh.remote.download.DownloadFormat
 import com.dsh.remote.download.DownloadHistoryStore
@@ -75,6 +76,14 @@ import com.dsh.remote.ui.screens.chat.SlashRoute
 import com.dsh.remote.ui.screens.chat.enrichMembers
 import com.dsh.remote.ui.screens.chat.toAvatarConfig
 import com.dsh.remote.ui.screens.chat.toPrefs
+import com.dsh.remote.update.AppReleaseInfo
+import com.dsh.remote.update.AppUpdateDownloader
+import com.dsh.remote.update.AppUpdatePreferences
+import com.dsh.remote.update.AppUpdatePrefsStore
+import com.dsh.remote.update.AppUpdateStatus
+import com.dsh.remote.update.AppUpdateUiState
+import com.dsh.remote.update.GitHubReleaseChecker
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -258,6 +267,7 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
         IslandActionReceiver.openSession = { sid -> if (sid.isNotBlank()) openHistorical(sid) }
         IslandActionReceiver.onDismiss = { islandPublisher?.onDismissed() }
         registerNetworkMonitor(app)
+        startAppUpdatePolling()
     }
 
     private fun registerNetworkMonitor(app: Application) {
@@ -274,6 +284,7 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
                     android.util.Log.i("DshVM", "network available/switched (handle=$handle)")
                     val live = activeLive
                     refreshRemoteGatewayStatus()
+                    checkAppUpdateIfDue()
                     if (live != null) {
                         live.onNetworkChanged()
                     } else if (!connectionBannerBusy && _lastEntry != null && inChat) {
@@ -484,6 +495,12 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
     private var pendingBotNotificationTarget: Pair<String, String>? = null // botId to roomId
 
     fun handleNotificationIntent(intent: Intent?) {
+        // 客户端版本更新通知点击：立即弹出更新提示对话框（冷启动时自动拉取最新 Release）。
+        if (intent?.action == DshNotificationManager.ACTION_OPEN_APP_UPDATE) {
+            DshNotificationManager.cancelAppUpdateNotification(getApplication())
+            openAppUpdateFromNotification()
+            return
+        }
         // QuayRemote GitHub 授权回调：quaybot://auth/callback?ticket=...&email=...
         val data = intent?.data
         if (data?.scheme == "quaybot" && data.host == "auth" && data.path == "/callback") {
@@ -768,6 +785,26 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
 
     val isActiveLocalManagedDsh: Boolean
         get() = _lastEntry?.kind == ConnectionKind.LOCAL && _lastEntry?.localDshMode != "external"
+
+    /**
+     * 本机托管 DSH 的插件管理器依赖 PATH 上的 pnpm（`pnpm add/view`），而 npm 直装的
+     * `@deepseek-ai/dsh` 不带 pnpm。插件安装/启用前先补齐运行时，避免 App 端一键安装
+     * 得到 `spawn pnpm ENOENT`；远程或外部网关不做改动，保留原有行为。
+     */
+    private suspend fun ensureLocalPluginManagerRuntime(): Result<Unit> {
+        if (!isActiveLocalManagedDsh) return Result.success(Unit)
+        return LocalDshInstaller.ensurePnpm(getApplication())
+    }
+
+    /** 仅在本机托管 DSH 上展示插件运行时准备提示，不覆盖远程网关的安装进度。 */
+    private suspend fun localPluginRuntimeHint(message: String) {
+        if (!isActiveLocalManagedDsh) return
+        withContext(Dispatchers.Main) {
+            if (botPluginInstall.phase == BotModeModels.BotPluginInstallPhase.Checking) {
+                botPluginInstall = botPluginInstall.copy(message = message)
+            }
+        }
+    }
 
     /** 独立检查本机 DSH 是否有可用更新（不依赖当前活跃主机是否是本机 DSH）。 */
     fun checkLocalDshUpdate(onResult: (Result<LocalDshUpdateCheckResult>) -> Unit = {}) {
@@ -1890,6 +1927,362 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
     /** 当前引擎版本（设置页展示与版本比较基准）。 */
     val dshCurrentVersion: String = "0.2.2-rc.1"
 
+    // ---- 客户端应用版本检查与 GitHub Release 更新 ----
+
+    var appUpdatePrefs by mutableStateOf(AppUpdatePrefsStore.load(app))
+        private set
+
+    var appUpdateState by mutableStateOf(
+        AppUpdateUiState(
+            currentVersion = BuildConfig.VERSION_NAME,
+            buildType = BuildConfig.BUILD_TYPE,
+            lastCheckedAt = appUpdatePrefs.lastCheckedAt,
+        ),
+    )
+        private set
+
+    private var appUpdateCheckJob: Job? = null
+    private var appUpdateDownloadJob: Job? = null
+    private var appUpdatePeriodicJob: Job? = null
+    /** 本次进程内已自动弹过更新提示的版本号，防止切前后台反复弹窗打扰。 */
+    private var autoPromptedUpdateVersion: String = ""
+
+    private fun startAppUpdatePolling() {
+        appUpdatePeriodicJob?.cancel()
+        appUpdatePeriodicJob = viewModelScope.launch {
+            // 错开冷启动高峰期，2.5 秒后执行首次静默检查
+            delay(2_500L)
+            checkAppUpdateIfDue()
+            while (isActive) {
+                delay(GitHubReleaseChecker.PERIODIC_CHECK_INTERVAL_MS)
+                checkAppUpdateIfDue()
+            }
+        }
+    }
+
+    /** 到达冷却时间且开启自动检查时静默检查 GitHub 新版本。 */
+    fun checkAppUpdateIfDue() {
+        val p = appUpdatePrefs
+        if (!p.autoCheckEnabled) return
+        val elapsed = System.currentTimeMillis() - p.lastCheckedAt
+        if (p.lastCheckedAt > 0L && elapsed < GitHubReleaseChecker.AUTO_CHECK_MIN_INTERVAL_MS) {
+            return
+        }
+        checkAppUpdate(manual = false)
+    }
+
+    /**
+     * 检查 GitHub Releases 是否有最新客户端安装包。
+     * @param manual true 表示用户主动点击「检查更新」（跳过冷却与忽略版本，检查失败也会给出明确错误）。
+     * @param openDialogOnAvailable 发现新版本时是否立即弹出应用内更新提示框。
+     */
+    fun checkAppUpdate(manual: Boolean = true, openDialogOnAvailable: Boolean = manual) {
+        val currentStatus = appUpdateState.status
+        if (currentStatus == AppUpdateStatus.DOWNLOADING) {
+            if (manual) {
+                appUpdateState = appUpdateState.copy(showPromptDialog = true)
+            }
+            return
+        }
+        if (currentStatus == AppUpdateStatus.CHECKING) {
+            if (openDialogOnAvailable && appUpdateState.hasUpdate && appUpdateState.latestRelease != null) {
+                appUpdateState = appUpdateState.copy(showPromptDialog = true)
+            }
+            return
+        }
+        if (!manual && !appUpdatePrefs.autoCheckEnabled) return
+
+        appUpdateCheckJob?.cancel()
+        val prevState = appUpdateState
+        if (manual || currentStatus == AppUpdateStatus.IDLE || currentStatus == AppUpdateStatus.ERROR) {
+            appUpdateState = appUpdateState.copy(
+                status = AppUpdateStatus.CHECKING,
+                errorMessage = null,
+            )
+        }
+        val appCtx = getApplication<Application>()
+        appUpdateCheckJob = viewModelScope.launch(Dispatchers.IO) {
+            val result = GitHubReleaseChecker.checkLatestRelease(
+                currentVersion = BuildConfig.VERSION_NAME,
+                currentBuildType = BuildConfig.BUILD_TYPE,
+            )
+            withContext(Dispatchers.Main) {
+                result.onSuccess { checkRes ->
+                    val now = System.currentTimeMillis()
+                    var nextPrefs = appUpdatePrefs.copy(lastCheckedAt = now)
+                    val release = checkRes.latestRelease
+                    if (checkRes.hasUpdate && release != null) {
+                        val cachedApk = release.apkAsset?.let { AppUpdateDownloader.findCachedApk(appCtx, it) }
+                        val isIgnored = !manual &&
+                            nextPrefs.ignoredVersion.equals(release.versionName, ignoreCase = true)
+
+                        // 发送系统通知：自动检查发现新版本且未被忽略、且该版本尚未通知过时推送
+                        if (!isIgnored && !nextPrefs.lastNotifiedVersion.equals(release.versionName, ignoreCase = true)) {
+                            val delivered = DshNotificationManager.postAppUpdateAvailable(
+                                context = appCtx,
+                                release = release,
+                                currentVersion = BuildConfig.VERSION_NAME,
+                            )
+                            if (delivered) {
+                                nextPrefs = nextPrefs.copy(lastNotifiedVersion = release.versionName)
+                            }
+                        }
+
+                        val shouldShowDialog = when {
+                            openDialogOnAvailable -> true
+                            !manual && !isIgnored &&
+                                DshNotificationManager.isAppInForeground &&
+                                !autoPromptedUpdateVersion.equals(release.versionName, ignoreCase = true) -> {
+                                autoPromptedUpdateVersion = release.versionName
+                                true
+                            }
+                            else -> appUpdateState.showPromptDialog
+                        }
+
+                        appUpdatePrefs = nextPrefs
+                        AppUpdatePrefsStore.save(appCtx, nextPrefs)
+                        appUpdateState = appUpdateState.copy(
+                            status = if (cachedApk != null) AppUpdateStatus.READY_TO_INSTALL else AppUpdateStatus.AVAILABLE,
+                            latestRelease = release,
+                            hasUpdate = true,
+                            downloadedApkPath = cachedApk?.absolutePath,
+                            downloadProgress = if (cachedApk != null) 100 else 0,
+                            downloadedBytes = cachedApk?.length() ?: 0L,
+                            totalBytes = release.apkAsset?.sizeBytes ?: -1L,
+                            lastCheckedAt = now,
+                            errorMessage = null,
+                            showPromptDialog = shouldShowDialog,
+                            needsUnknownSourcePermission = false,
+                        )
+                    } else {
+                        DshNotificationManager.cancelAppUpdateNotification(appCtx)
+                        appUpdatePrefs = nextPrefs
+                        AppUpdatePrefsStore.save(appCtx, nextPrefs)
+                        appUpdateState = appUpdateState.copy(
+                            status = AppUpdateStatus.UP_TO_DATE,
+                            latestRelease = release,
+                            hasUpdate = false,
+                            downloadedApkPath = null,
+                            lastCheckedAt = now,
+                            errorMessage = null,
+                        )
+                        if (manual) {
+                            showNotice("当前已是最新版本 v${BuildConfig.VERSION_NAME}")
+                        }
+                    }
+                }.onFailure { err ->
+                    android.util.Log.w("AppUpdate", "checkAppUpdate failed: ${err.message}")
+                    if (manual) {
+                        val reason = err.message?.takeIf { it.isNotBlank() } ?: "检查更新失败，请检查网络连接"
+                        appUpdateState = appUpdateState.copy(
+                            status = AppUpdateStatus.ERROR,
+                            errorMessage = reason,
+                        )
+                        showNotice(reason)
+                    } else {
+                        // 静默自动检查失败时保留原有已知状态，避免冲掉已发现的新版本提示
+                        appUpdateState = prevState
+                    }
+                }
+            }
+        }
+    }
+
+    /** 点击系统通知进入更新提示：已有 release 直接弹窗，冷启动则立刻拉取后弹窗。 */
+    private fun openAppUpdateFromNotification() {
+        val state = appUpdateState
+        if (state.hasUpdate && state.latestRelease != null) {
+            appUpdateState = state.copy(showPromptDialog = true)
+        } else {
+            checkAppUpdate(manual = true, openDialogOnAvailable = true)
+        }
+    }
+
+    /** 主动打开应用内更新详情弹窗。 */
+    fun openAppUpdateDialog() {
+        if (appUpdateState.latestRelease != null && appUpdateState.hasUpdate) {
+            appUpdateState = appUpdateState.copy(showPromptDialog = true)
+        } else {
+            checkAppUpdate(manual = true, openDialogOnAvailable = true)
+        }
+    }
+
+    /** 关闭更新弹窗（如果正在下载安装包，下载会在后台继续并在通知栏显示进度）。 */
+    fun dismissAppUpdateDialog() {
+        appUpdateState = appUpdateState.copy(showPromptDialog = false)
+    }
+
+    /** 忽略当前发现的版本：不再自动弹窗或推送通知，但仍可在设置中手动检查。 */
+    fun ignoreLatestAppUpdate() {
+        val ver = appUpdateState.latestRelease?.versionName?.trim().orEmpty()
+        val appCtx = getApplication<Application>()
+        if (ver.isNotBlank()) {
+            val next = appUpdatePrefs.copy(ignoredVersion = ver)
+            appUpdatePrefs = next
+            AppUpdatePrefsStore.save(appCtx, next)
+            DshNotificationManager.cancelAppUpdateNotification(appCtx)
+            showNotice("已忽略 v$ver 更新提醒，可随时在设置中手动检查")
+        }
+        appUpdateState = appUpdateState.copy(showPromptDialog = false)
+    }
+
+    /** 清除已忽略版本号，恢复对该版本的自动提醒。 */
+    fun clearIgnoredAppUpdateVersion() {
+        val next = appUpdatePrefs.copy(ignoredVersion = "", lastNotifiedVersion = "")
+        appUpdatePrefs = next
+        AppUpdatePrefsStore.save(getApplication(), next)
+        showNotice("已恢复版本更新提醒")
+    }
+
+    /** 更新并持久化应用更新偏好设置。 */
+    fun updateAppUpdatePrefs(transform: (AppUpdatePreferences) -> AppUpdatePreferences) {
+        val next = transform(appUpdatePrefs)
+        appUpdatePrefs = next
+        AppUpdatePrefsStore.save(getApplication(), next)
+    }
+
+    /** 下载最新客户端 APK 并在完成后自动调起系统安装器。 */
+    fun downloadAndInstallAppUpdate() {
+        val release = appUpdateState.latestRelease ?: return
+        val existingPath = appUpdateState.downloadedApkPath
+        if (!existingPath.isNullOrBlank()) {
+            val existingFile = java.io.File(existingPath)
+            if (existingFile.exists() && AppUpdateDownloader.hasZipMagic(existingFile)) {
+                installDownloadedAppUpdate()
+                return
+            }
+        }
+        if (release.apkAsset == null) {
+            openAppUpdateReleasePage()
+            return
+        }
+        if (appUpdateState.status == AppUpdateStatus.DOWNLOADING) return
+
+        val appCtx = getApplication<Application>()
+        DshNotificationManager.cancelAppUpdateNotification(appCtx)
+        appUpdateDownloadJob?.cancel()
+        appUpdateState = appUpdateState.copy(
+            status = AppUpdateStatus.DOWNLOADING,
+            downloadProgress = 0,
+            downloadedBytes = 0L,
+            totalBytes = release.apkAsset.sizeBytes,
+            downloadSourceLabel = "连接下载源…",
+            errorMessage = null,
+            needsUnknownSourcePermission = false,
+        )
+
+        appUpdateDownloadJob = viewModelScope.launch(Dispatchers.IO) {
+            val res = AppUpdateDownloader.downloadApk(
+                context = appCtx,
+                release = release,
+                onProgress = { received, total, sourceLabel ->
+                    val pct = if (total > 0L) ((received * 100L) / total).toInt().coerceIn(0, 100) else 0
+                    DshNotificationManager.postAppUpdateDownloadProgress(
+                        context = appCtx,
+                        versionName = release.versionName,
+                        received = received,
+                        total = total,
+                        sourceLabel = sourceLabel,
+                    )
+                    viewModelScope.launch(Dispatchers.Main) {
+                        if (appUpdateState.status == AppUpdateStatus.DOWNLOADING) {
+                            appUpdateState = appUpdateState.copy(
+                                downloadProgress = pct,
+                                downloadedBytes = received,
+                                totalBytes = total,
+                                downloadSourceLabel = sourceLabel,
+                            )
+                        }
+                    }
+                },
+            )
+            withContext(Dispatchers.Main) {
+                res.onSuccess { apkFile ->
+                    appUpdateState = appUpdateState.copy(
+                        status = AppUpdateStatus.READY_TO_INSTALL,
+                        downloadedApkPath = apkFile.absolutePath,
+                        downloadProgress = 100,
+                        downloadedBytes = apkFile.length(),
+                        totalBytes = apkFile.length(),
+                        errorMessage = null,
+                    )
+                    DshNotificationManager.postAppUpdateReadyToInstall(
+                        context = appCtx,
+                        versionName = release.versionName,
+                        apkFile = apkFile,
+                    )
+                    if (DshNotificationManager.isAppInForeground) {
+                        installDownloadedAppUpdate()
+                    }
+                }.onFailure { err ->
+                    if (err is CancellationException) return@onFailure
+                    DshNotificationManager.cancelAppUpdateDownloadNotification(appCtx)
+                    val reason = err.message?.takeIf { it.isNotBlank() } ?: "下载安装包失败"
+                    appUpdateState = appUpdateState.copy(
+                        status = AppUpdateStatus.AVAILABLE,
+                        errorMessage = reason,
+                    )
+                    showNotice(reason)
+                }
+            }
+        }
+    }
+
+    /** 取消正在进行的 APK 更新包下载。 */
+    fun cancelAppUpdateDownload() {
+        appUpdateDownloadJob?.cancel()
+        appUpdateDownloadJob = null
+        DshNotificationManager.cancelAppUpdateDownloadNotification(getApplication())
+        if (appUpdateState.status == AppUpdateStatus.DOWNLOADING) {
+            appUpdateState = appUpdateState.copy(
+                status = AppUpdateStatus.AVAILABLE,
+                downloadProgress = 0,
+                downloadedBytes = 0L,
+                downloadSourceLabel = "",
+            )
+        }
+    }
+
+    /** 调起系统软件包安装器安装已下载完成的 APK。 */
+    fun installDownloadedAppUpdate() {
+        val path = appUpdateState.downloadedApkPath ?: return
+        val appCtx = getApplication<Application>()
+        val file = java.io.File(path)
+        when (val result = AppUpdateDownloader.launchApkInstaller(appCtx, file)) {
+            AppUpdateDownloader.InstallLaunchResult.Launched -> {
+                DshNotificationManager.cancelAppUpdateNotification(appCtx)
+                DshNotificationManager.cancelAppUpdateDownloadNotification(appCtx)
+                appUpdateState = appUpdateState.copy(
+                    needsUnknownSourcePermission = false,
+                    errorMessage = null,
+                )
+            }
+            AppUpdateDownloader.InstallLaunchResult.NeedsUnknownSourcesPermission -> {
+                appUpdateState = appUpdateState.copy(
+                    needsUnknownSourcePermission = true,
+                    errorMessage = "请先在系统设置中开启「允许来自此来源的应用」，授权后返回即可自动安装",
+                )
+                showNotice("请开启「允许安装未知应用」权限后返回继续安装")
+            }
+            is AppUpdateDownloader.InstallLaunchResult.Failed -> {
+                appUpdateState = appUpdateState.copy(
+                    downloadedApkPath = if (file.exists()) path else null,
+                    status = if (file.exists()) AppUpdateStatus.READY_TO_INSTALL else AppUpdateStatus.AVAILABLE,
+                    errorMessage = result.reason,
+                )
+                showNotice(result.reason)
+            }
+        }
+    }
+
+    /** 使用系统浏览器打开该版本的 GitHub Releases 页面。 */
+    fun openAppUpdateReleasePage() {
+        val url = appUpdateState.latestRelease?.htmlUrl ?: GitHubReleaseChecker.RELEASES_PAGE_URL
+        if (!AppUpdateDownloader.openReleasePage(getApplication(), url)) {
+            showNotice("无法打开浏览器，请手动访问 GitHub Releases")
+        }
+    }
+
     /**
      * 通过 LiveSession 直连 npm registry 查询 DSH 引擎在注册表里的最新稳定版本，与当前版本比较。
      * 结果写入状态供设置页渲染；重复点击会取消上一次，避免旧结果覆盖。
@@ -2431,6 +2824,14 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
         islandPublisher?.setForeground(true, activeLive?.sessionId.orEmpty())
         refreshNotificationPermission()
         DshKeepAliveService.stop(app)
+        // 用户从系统「允许安装未知应用」授权页返回后，自动续接调起安装器
+        if (appUpdateState.needsUnknownSourcePermission &&
+            AppUpdateDownloader.canRequestPackageInstalls(app) &&
+            !appUpdateState.downloadedApkPath.isNullOrBlank()
+        ) {
+            installDownloadedAppUpdate()
+        }
+        checkAppUpdateIfDue()
         val live = activeLive
         if (live == null) {
             // 此前因网络断开/超时导致未建连，回到前台时自动重试连接上次主机
@@ -3823,6 +4224,19 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
         officialBundles = officialBundles.map { if (it.id == pluginId) it.copy(enabled = enabled) else it }
 
         viewModelScope.launch(kotlinx.coroutines.Dispatchers.IO) {
+            if (enabled) {
+                val runtime = ensureLocalPluginManagerRuntime()
+                if (runtime.isFailure) {
+                    syncingUserPlugins.compute(pluginId) { _, cur ->
+                        if (cur != null && cur.first <= mySeq) null else cur
+                    }
+                    userPlugins = userPlugins.map { if (it.id == pluginId) it.copy(enabled = false) else it }
+                    officialBundles = officialBundles.map { if (it.id == pluginId) it.copy(enabled = false) else it }
+                    actionMessage = "准备本机 DSH 插件运行时失败：${runtime.exceptionOrNull()?.message ?: "未知错误"}"
+                    actionUndo = null
+                    return@launch
+                }
+            }
             pluginToggleMutex.withLock {
                 val res = live.setUserPluginEnabled(
                     pluginId = pluginId,
@@ -3869,6 +4283,13 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
         if (spec.isBlank() || userPluginsBusy) return
         userPluginsBusy = true
         viewModelScope.launch(kotlinx.coroutines.Dispatchers.IO) {
+            val runtime = ensureLocalPluginManagerRuntime()
+            if (runtime.isFailure) {
+                actionMessage = "准备本机 DSH 插件运行时失败：${runtime.exceptionOrNull()?.message ?: "未知错误"}"
+                actionUndo = null
+                userPluginsBusy = false
+                return@launch
+            }
             live.installUserPlugin(spec, preferredRegistry = preferredRegistry).onSuccess {
                 val refreshed = live.fetchPluginBundles()
                 if (refreshed != null) {
@@ -3885,6 +4306,54 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
                 actionUndo = null
             }.onFailure { e ->
                 actionMessage = "下载安装插件失败：${e.message ?: "未知错误"}"
+                actionUndo = null
+            }
+            userPluginsBusy = false
+        }
+    }
+
+    /**
+     * 检查并更新一个已安装的第三方插件到 npm 最新版。
+     * 本机托管 DSH 先确保 pnpm 可用；成功后刷新插件清单，BOT 插件还会立刻刷新 BOT 状态。
+     */
+    fun updateUserPlugin(pluginId: String) {
+        val live = activeLive ?: return
+        val id = pluginId.trim()
+        if (id.isBlank() || userPluginsBusy) return
+        userPluginsBusy = true
+        actionMessage = "正在检查插件 $id 的最新版本…"
+        actionUndo = null
+        viewModelScope.launch(kotlinx.coroutines.Dispatchers.IO) {
+            val runtime = ensureLocalPluginManagerRuntime()
+            if (runtime.isFailure) {
+                actionMessage = "准备本机 DSH 插件运行时失败：${runtime.exceptionOrNull()?.message ?: "未知错误"}"
+                userPluginsBusy = false
+                return@launch
+            }
+            live.updateUserPlugin(id).onSuccess { info ->
+                val refreshed = live.fetchPluginBundles()
+                if (refreshed != null) {
+                    if (refreshed.officialBundles.isNotEmpty() || officialBundles.isEmpty()) {
+                        officialBundles = refreshed.officialBundles
+                    }
+                    userPlugins = refreshed.userPlugins
+                }
+                if (marketPlugins.isNotEmpty()) {
+                    marketPlugins = live.fetchAvailablePlugins("")
+                }
+                refreshDshSettings(announceChange = false)
+                actionMessage = if (info.alreadyLatest) {
+                    "插件 $id 已是最新版本${info.latestVersion?.takeIf { it.isNotBlank() }?.let { " v$it" }.orEmpty()}"
+                } else {
+                    "插件 $id 已更新到 v${info.latestVersion.orEmpty()}"
+                }
+                actionUndo = null
+                if (id == BotModeModels.PLUGIN_PACKAGE) {
+                    botModeError = null
+                    refreshBotMode()
+                }
+            }.onFailure { e ->
+                actionMessage = "更新插件失败：${e.message ?: "未知错误"}"
                 actionUndo = null
             }
             userPluginsBusy = false
@@ -3963,6 +4432,9 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
         notificationCollectJob?.cancel()
         sessionTrackJob?.cancel()
         connectionStateJob?.cancel()
+        appUpdateCheckJob?.cancel()
+        appUpdateDownloadJob?.cancel()
+        appUpdatePeriodicJob?.cancel()
         manualReconnectBannerJob?.cancel()
         manualReconnectBannerJob = null
         islandCollectJob?.cancel()
@@ -5604,7 +6076,7 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
                                 error = null,
                             )
                         }
-                        probeBotPluginLatest()
+                        probeBotPluginLatest(force = true)
                     }
                     if (effective.supported && selectedMode == ChatMode.BOT) {
                         val roomStillExists = activeRoomId != null && effective.rooms.any { it.id == activeRoomId }
@@ -5651,8 +6123,12 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
      * 后台解析一次 BOT 插件的最新版本，让 BOT 页的安装按钮在点击前就显示确切版本号。
      * 仅在「插件缺失 + 尚未发起安装」时运行；探测失败静默退化为「最新版」文案，不打扰用户。
      */
-    fun probeBotPluginLatest() {
+    fun probeBotPluginLatest(force: Boolean = false) {
         if (botPluginInstall.phase != BotModeModels.BotPluginInstallPhase.Idle) return
+        if (force && botPluginInstall.latestVersion != null) {
+            // 重新进入/刷新 BOT 页时丢弃旧版本号，按钮与点击安装都以本次查询为准。
+            botPluginInstall = botPluginInstall.copy(latestVersion = null)
+        }
         if (botPluginInstall.latestVersion != null) return
         val live = activeLive ?: return
         if (botPluginProbeJob?.isActive == true) return
@@ -5696,6 +6172,19 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
             error = null,
         )
         viewModelScope.launch(Dispatchers.IO) {
+            localPluginRuntimeHint("正在准备本机 DSH 插件运行时（pnpm）…")
+            val runtime = ensureLocalPluginManagerRuntime()
+            if (runtime.isFailure) {
+                val detail = runtime.exceptionOrNull()?.message?.takeIf { it.isNotBlank() }
+                withContext(Dispatchers.Main) {
+                    botPluginInstall = BotModeModels.BotPluginInstall(
+                        phase = BotModeModels.BotPluginInstallPhase.Failed,
+                        latestVersion = botPluginInstall.latestVersion,
+                        error = detail ?: "准备本机 DSH 插件运行时失败",
+                    )
+                }
+                return@launch
+            }
             val resolution = runCatching { live.resolvePluginSpec(packageName) }
                 .getOrElse { Result.failure(it) }
             if (resolution.isFailure) {
@@ -5723,11 +6212,12 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
                 )
             }
 
+            val installSpec = resolved?.spec?.takeIf { it.isNotBlank() } ?: packageName
             val installResult = runCatching {
                 if (resolved?.alreadyInstalled == true) {
                     live.setUserPluginEnabled(packageName, enabled = true)
                 } else {
-                    live.installUserPlugin(packageName, preferredRegistry = resolved?.registry)
+                    live.installUserPlugin(installSpec, preferredRegistry = resolved?.registry)
                 }
             }.getOrElse { Result.failure(it) }
             if (installResult.isFailure) {
@@ -7313,10 +7803,30 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
 
     /** 当前虚拟屏 WS 双向流（画面下行 + 输入上行同一条连接）。 */
     @Volatile private var screenWsStream: com.dsh.remote.gateway.ScreenWsStream? = null
+    /** 本机自托管 DSH 时的进程内直通订阅（跳过 WebP 编解码与回环 WS，端到端 < 16ms）。 */
+    @Volatile private var directScreenUnsubscribe: (() -> Unit)? = null
+
+    private fun isConnectedToManagedLocalDsh(): Boolean {
+        val id = activeLive?.entryId ?: return false
+        val entry = registry.find(id) ?: return false
+        return entry.kind == ConnectionKind.LOCAL &&
+            entry.localDshMode != "external" &&
+            com.dsh.remote.botscreen.AndroidBotScreenGateway.isRunning()
+    }
+
+    /** 当前连接的是否为本机自托管 Android 内置 Chromium Bot 浏览器模式（远端主机仍走虚拟屏）。 */
+    fun isNativeAndroidBrowserAvailable(): Boolean = isConnectedToManagedLocalDsh()
+
+    /** 获取并确保指定 Bot 的应用内原生 Chromium 浏览器控制器就绪（与 Agent 共享同一 WebView 实例）。 */
+    fun obtainNativeBotBrowser(botId: String): com.dsh.remote.botscreen.BotBrowserController? {
+        if (!isConnectedToManagedLocalDsh() || botId.isBlank()) return null
+        val mgr = com.dsh.remote.botscreen.AndroidBotScreenGateway.currentManager() ?: return null
+        return mgr.ensure(botId).obtainBrowserController()
+    }
 
     /**
-     * 打开虚拟屏 WS 流；成功回调逐帧 [onFrame]。会先关闭上一条，避免重连叠加。
-     * 返回 null 表示尚未连接网关。
+     * 打开虚拟屏流；成功回调逐帧 [onFrame]。会先关闭上一条，避免重连叠加。
+     * 连接本机自托管 DSH 时自动走进程内零编解码直通快路径；连接远端主机时走 WS DSH1 流。
      */
     fun openBotScreenWs(
         botId: String,
@@ -7327,11 +7837,34 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
         val client = botClient() ?: return false
         if (botId.isBlank()) return false
         closeBotScreenWs()
+        if (isConnectedToManagedLocalDsh()) {
+            val mgr = com.dsh.remote.botscreen.AndroidBotScreenGateway.currentManager()
+            if (mgr != null) {
+                val worker = mgr.ensure(botId)
+                val listener = com.dsh.remote.botscreen.AndroidBotScreenManager.DirectFrameListener { bmp, w, h, _ ->
+                    val tile = com.dsh.remote.gateway.Dsh1.TileMeta(x = 0, y = 0, w = w, h = h, o = 0, l = 0)
+                    onFrame(com.dsh.remote.gateway.Dsh1.Frame(full = true, width = w, height = h, tiles = listOf(tile to bmp)))
+                }
+                directScreenUnsubscribe = { worker.unsubscribeDirect(listener) }
+                viewModelScope.launch(Dispatchers.IO) {
+                    runCatching {
+                        worker.subscribeDirect(listener)
+                        onState(true)
+                    }.onFailure { err ->
+                        onState(false)
+                        onError(err.message ?: "本机虚拟屏直通订阅失败")
+                    }
+                }
+                return true
+            }
+        }
         screenWsStream = client.openScreenWs(botId, onFrame, onState, onError)
         return true
     }
 
     fun closeBotScreenWs() {
+        runCatching { directScreenUnsubscribe?.invoke() }
+        directScreenUnsubscribe = null
         screenWsStream?.close()
         screenWsStream = null
     }

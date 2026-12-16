@@ -1,6 +1,7 @@
 package com.dsh.remote.gateway
 
 import com.dsh.remote.net.DshRpc
+import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
@@ -36,6 +37,69 @@ class PluginBootstrap(private val rpc: DshRpc) {
         val description: String? = null,
         val alreadyInstalled: Boolean = false,
     )
+
+    /** 已安装第三方插件在 npm 上的最新可升级版本。 */
+    data class InstalledUpdate(
+        val packageName: String,
+        val installedVersion: String? = null,
+        val latestVersion: String? = null,
+        val registry: String? = null,
+        val alreadyLatest: Boolean = false,
+    )
+
+    /**
+     * 查询**已安装**插件在 npm 上的最新版本。
+     *
+     * `pluginManager/inspect` 对已安装的包会直接回 `already-installed`，所以更新入口改用
+     * `pluginManager/listVersions`：由网关宿主机实时向 npm 查询比当前版本更新的版本列表。
+     * 选择顺序：带 `latest` 标签的兼容版本 → 最新的非预发布兼容版本 → 最新的兼容版本；
+     * 跳过非插件包和与当前 DSH 不兼容的版本。
+     */
+    suspend fun resolveInstalledLatest(packageName: String, timeoutMs: Long = 25_000): Result<InstalledUpdate> = runCatching {
+        val name = packageName.trim()
+        if (name.isBlank()) throw IllegalArgumentException("插件名称不能为空")
+        val res = rpc.call("pluginManager/listVersions", buildJsonObject { put("name", name) }, timeoutMs = timeoutMs)
+        when (val status = res.str("status")) {
+            "listed" -> {
+                val installed = res.str("installed")
+                val versions = (res["versions"] as? JsonArray).orEmpty().mapNotNull { it as? JsonObject }
+                val eligible = versions.filter { v ->
+                    val bundle = (v["bundle"] as? JsonPrimitive)?.booleanOrNull ?: true
+                    bundle && v["incompatible"] !is JsonObject
+                }
+                val taggedLatest = eligible.firstOrNull { v ->
+                    (v["tags"] as? JsonArray).orEmpty().any { (it as? JsonPrimitive)?.content == "latest" }
+                }
+                val stable = eligible.firstOrNull { v ->
+                    (v["prerelease"] as? JsonPrimitive)?.booleanOrNull != true
+                }
+                val latestEntry = taggedLatest ?: stable ?: eligible.firstOrNull()
+                val latest = latestEntry?.str("version")
+                InstalledUpdate(
+                    packageName = name,
+                    installedVersion = installed,
+                    latestVersion = latest,
+                    registry = res.str("registry"),
+                    alreadyLatest = latest == null || latest == installed,
+                )
+            }
+            "refused" -> throw IllegalStateException(updateRefusalHint(res.str("problem"), res.str("reason")))
+            else -> throw IllegalStateException("无法检查插件更新（$status）")
+        }
+    }
+
+    /** 把 `pluginManager/listVersions` 的 refusal 翻成一句可操作的中文提示。 */
+    internal fun updateRefusalHint(problem: String?, reason: String?): String {
+        val detail = reason?.trim()?.takeIf { it.isNotEmpty() }
+        val hint = when (problem) {
+            "not-updatable" -> "该插件不支持在 App 内更新（仅支持 npm 源安装的第三方插件）"
+            "invalid-spec" -> "插件名称无效"
+            "not-found" -> "在源仓库中未找到该插件包"
+            "network" -> "网关访问包仓库网络失败"
+            else -> "无法检查插件更新"
+        }
+        return if (detail.isNullOrBlank()) hint else "$hint：$detail"
+    }
 
     /**
      * 查询插件的最新版本。

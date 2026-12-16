@@ -416,6 +416,16 @@ fun GatewayApp(vm: GatewayViewModel = viewModel()) {
             onDismiss = { showFeedbackDialog = false },
         )
     }
+    if (vm.appUpdateState.showPromptDialog && vm.appUpdateState.latestRelease != null) {
+        AppUpdateDialog(
+            state = vm.appUpdateState,
+            onDownloadOrInstall = { vm.downloadAndInstallAppUpdate() },
+            onCancelDownload = { vm.cancelAppUpdateDownload() },
+            onOpenGitHub = { vm.openAppUpdateReleasePage() },
+            onIgnoreVersion = { vm.ignoreLatestAppUpdate() },
+            onDismiss = { vm.dismissAppUpdateDialog() },
+        )
+    }
 
     val toastContext = androidx.compose.ui.platform.LocalContext.current
     LaunchedEffect(vm.actionMessage) {
@@ -829,6 +839,9 @@ fun GatewayApp(vm: GatewayViewModel = viewModel()) {
                 }
                 override fun onInstallBotPlugin() {
                     vm.installBotModePlugin()
+                }
+                override fun onUpdateBotPlugin() {
+                    vm.updateUserPlugin(BotModeModels.PLUGIN_PACKAGE)
                 }
                 override fun onSelectRoom(roomId: String) {
                     accountPanelExpanded = false
@@ -1279,6 +1292,8 @@ fun GatewayApp(vm: GatewayViewModel = viewModel()) {
                         vmSetupBusy = vm.botScreenVmSetupBusy,
                         onProbeMirrors = { vm.probeBotScreenMirrors() },
                         onSetupVm = { vm.setupBotScreenVm() },
+                        isNativeAndroidBrowser = vm.isNativeAndroidBrowserAvailable(),
+                        obtainNativeBrowser = { bid -> vm.obtainNativeBotBrowser(bid) },
                     )
                 } else {
                     ReplicaRightSidebar(
@@ -3304,6 +3319,7 @@ private fun EmbeddedSidebarSettings(
         onToggleUserPlugin = { id, enabled -> vm.toggleUserPlugin(id, enabled) },
         onToggleInventoryPlugin = { entryId, mod, enabled -> vm.toggleInventoryPlugin(entryId, mod, enabled) },
         onInstallUserPlugin = { spec, reg -> vm.installUserPlugin(spec, reg) },
+        onUpdateUserPlugin = { id -> vm.updateUserPlugin(id) },
         onUninstallUserPlugin = { id -> vm.uninstallUserPlugin(id) },
         onSearchMarketPlugins = { q -> vm.searchMarketPlugins(q) },
         onLoadPluginDetail = { name, fromNpm -> vm.loadPluginBundleDetail(name, fromNpm) },
@@ -3318,5 +3334,12 @@ private fun EmbeddedSidebarSettings(
         onPickDownloadDirectory = { pickDownloadTreeLauncher.launch(null) },
         onResetDownloadDirectory = { vm.resetDownloadDirectory() },
         onOpenDownloadDirectory = { vm.openDownloadDirectory() },
+        appUpdateState = vm.appUpdateState,
+        appUpdatePrefs = vm.appUpdatePrefs,
+        onCheckAppUpdate = { vm.checkAppUpdate(manual = true, openDialogOnAvailable = true) },
+        onOpenAppUpdateDialog = { vm.openAppUpdateDialog() },
+        onOpenAppReleasePage = { vm.openAppUpdateReleasePage() },
+        onUpdateAppUpdatePrefs = { transform -> vm.updateAppUpdatePrefs(transform) },
+        onClearIgnoredAppUpdate = { vm.clearIgnoredAppUpdateVersion() },
     )
 }

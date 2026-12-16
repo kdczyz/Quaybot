@@ -126,6 +126,13 @@ import com.dsh.remote.island.IslandPrefs
 import com.dsh.remote.island.IslandPrefsStore
 import com.dsh.remote.notify.NotificationPreferences
 import com.dsh.remote.ui.MainActivity
+import com.dsh.remote.update.AppUpdatePreferences
+import com.dsh.remote.update.AppUpdateStatus
+import com.dsh.remote.update.AppUpdateUiState
+import com.dsh.remote.update.GitHubReleaseChecker
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonElement
@@ -199,6 +206,7 @@ private enum class SettingsPage(val title: String) {
     PRESETS("Agent 预设"),
     NOTIFICATIONS("手机通知"),
     DEVICE_PERMISSIONS("权限设置"),
+    APP_UPDATE("应用更新"),
     SYSTEM("系统与存储"),
 }
 
@@ -288,6 +296,7 @@ internal fun SettingsScreen(
     onToggleUserPlugin: (pluginId: String, enabled: Boolean) -> Unit = { _, _ -> },
     onToggleInventoryPlugin: (entryId: String, moduleName: String, enabled: Boolean) -> Unit = { _, _, _ -> },
     onInstallUserPlugin: (packageSpec: String, preferredRegistry: String?) -> Unit = { _, _ -> },
+    onUpdateUserPlugin: (pluginId: String) -> Unit = {},
     onUninstallUserPlugin: (pluginId: String) -> Unit = {},
     onSearchMarketPlugins: (query: String) -> Unit = {},
     onLoadPluginDetail: suspend (bundleName: String, fromNpm: Boolean) -> Result<LiveSession.PluginBundleDetail> = { _, _ ->
@@ -306,6 +315,14 @@ internal fun SettingsScreen(
     onPickDownloadDirectory: () -> Unit = {},
     onResetDownloadDirectory: () -> Unit = {},
     onOpenDownloadDirectory: () -> Unit = {},
+    /** 客户端应用更新状态与偏好（GitHub Releases 检查、自动检查、下载与安装）。 */
+    appUpdateState: AppUpdateUiState = AppUpdateUiState(),
+    appUpdatePrefs: AppUpdatePreferences = AppUpdatePreferences(),
+    onCheckAppUpdate: () -> Unit = {},
+    onOpenAppUpdateDialog: () -> Unit = {},
+    onOpenAppReleasePage: () -> Unit = {},
+    onUpdateAppUpdatePrefs: ((AppUpdatePreferences) -> AppUpdatePreferences) -> Unit = {},
+    onClearIgnoredAppUpdate: () -> Unit = {},
 ) {
     val context = LocalContext.current
     // 流体云偏好：本地读写，IslandSource 每次快照重新读取，改动即时生效
@@ -719,6 +736,7 @@ internal fun SettingsScreen(
             onRequestUninstall = {
                 confirmUninstallPluginId = target.id
             },
+            onRequestUpdate = { onUpdateUserPlugin(target.id) },
             onLoadDetail = onLoadPluginDetail,
             onBack = { viewingPluginDetail = null },
         )
@@ -965,6 +983,9 @@ internal fun SettingsScreen(
                             SearchSettingEntry("系统与存储", "启动页面、语言、对话日志与本地缓存", Icons.Filled.Language, iconSlateBg, iconSlateTint, "系统 启动 新建 上次退出 页面 语言 中文 英文 日志 缓存 密钥 ssh") {
                                 currentPage = SettingsPage.SYSTEM
                             },
+                            SearchSettingEntry("应用更新", "检查 GitHub 最新版本安装包、自动更新提醒", Icons.Filled.SystemUpdate, iconBlueBg, iconBlueTint, "应用 更新 版本 检查更新 github release apk 升级 下载") {
+                                currentPage = SettingsPage.APP_UPDATE
+                            },
                         ).filter {
                             it.title.contains(searchQuery, true) ||
                                 it.subtitle.contains(searchQuery, true) ||
@@ -1183,6 +1204,22 @@ internal fun SettingsScreen(
                                         refreshDevicePerms()
                                         currentPage = SettingsPage.DEVICE_PERMISSIONS
                                     },
+                                )
+                                SettingsRowDivider()
+                                SettingsNavRow(
+                                    icon = Icons.Filled.SystemUpdate,
+                                    iconBg = iconBlueBg,
+                                    iconTint = iconBlueTint,
+                                    title = "应用更新",
+                                    trailingText = when {
+                                        appUpdateState.status == AppUpdateStatus.CHECKING -> "检查中…"
+                                        appUpdateState.status == AppUpdateStatus.DOWNLOADING -> "下载中 ${appUpdateState.downloadProgress}%"
+                                        appUpdateState.hasUpdate && appUpdateState.latestRelease != null ->
+                                            "发现 v${appUpdateState.latestRelease.versionName}"
+                                        else -> "v${appUpdateState.currentVersion.trimStart('v', 'V')}"
+                                    },
+                                    highlightTrailing = appUpdateState.hasUpdate && appUpdateState.latestRelease != null,
+                                    onClick = { currentPage = SettingsPage.APP_UPDATE },
                                 )
                                 SettingsRowDivider()
                                 SettingsNavRow(
@@ -1754,6 +1791,7 @@ internal fun SettingsScreen(
                                             source = plugin.source,
                                             errorDiagnostic = plugin.errorDiagnostic,
                                             moduleNames = plugin.moduleNames,
+                                            updatable = plugin.registryUpdatable,
                                         )
                                     },
                             ) {
@@ -1870,6 +1908,37 @@ internal fun SettingsScreen(
                                                     softWrap = false,
                                                     modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
                                                 )
+                                            }
+                                        }
+                                        if (plugin.registryUpdatable) {
+                                            Surface(
+                                                shape = RoundedCornerShape(8.dp),
+                                                color = LinkBlue.copy(alpha = 0.10f),
+                                                modifier = Modifier
+                                                    .clip(RoundedCornerShape(8.dp))
+                                                    .clickable(enabled = dsh.connected && !dsh.userPluginsBusy) {
+                                                        onUpdateUserPlugin(plugin.id)
+                                                    },
+                                            ) {
+                                                Row(
+                                                    verticalAlignment = Alignment.CenterVertically,
+                                                    horizontalArrangement = Arrangement.spacedBy(3.dp),
+                                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+                                                ) {
+                                                    Icon(
+                                                        imageVector = Icons.Filled.Refresh,
+                                                        contentDescription = "更新插件",
+                                                        tint = LinkBlue,
+                                                        modifier = Modifier.size(13.dp),
+                                                    )
+                                                    Text(
+                                                        text = "更新",
+                                                        fontSize = 11.5.sp,
+                                                        color = LinkBlue,
+                                                        maxLines = 1,
+                                                        softWrap = false,
+                                                    )
+                                                }
                                             }
                                         }
                                         if (plugin.removable) {
@@ -2349,6 +2418,16 @@ internal fun SettingsScreen(
                                     onUpdateNotificationPrefs { it.copy(notifyBotTakeover = checked) }
                                 },
                             )
+                            HorizontalDivider(Modifier.padding(vertical = 10.dp), color = BorderLight.copy(alpha = 0.6f))
+                            SettingSwitchRow(
+                                title = "应用版本更新",
+                                subtitle = "检测到 GitHub 发布最新版客户端安装包时推送通知并提示更新",
+                                checked = notificationPrefs.notifyAppUpdate,
+                                enabled = notificationPrefs.enabled,
+                                onCheckedChange = { checked ->
+                                    onUpdateNotificationPrefs { it.copy(notifyAppUpdate = checked) }
+                                },
+                            )
                         }
                     }
 
@@ -2472,6 +2551,191 @@ internal fun SettingsScreen(
                         localDshPowerSave = localDshPowerSave,
                         onToggleLocalDshPowerSave = onToggleLocalDshPowerSave,
                     )
+                }
+
+                // ==================== 二级页：应用更新（GitHub Releases） ====================
+                SettingsPage.APP_UPDATE -> {
+                    item(key = "sub-app-update-info") {
+                        val lastCheckedText = remember(appUpdateState.lastCheckedAt) {
+                            if (appUpdateState.lastCheckedAt <= 0L) {
+                                "尚未检查"
+                            } else {
+                                SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.getDefault())
+                                    .format(Date(appUpdateState.lastCheckedAt))
+                            }
+                        }
+                        SettingsCard(title = "客户端版本") {
+                            InfoKVRow("当前版本", "v${appUpdateState.currentVersion.trimStart('v', 'V')}")
+                            InfoKVRow("构建类型", appUpdateState.buildType)
+                            InfoKVRow("发布仓库", GitHubReleaseChecker.DEFAULT_GITHUB_REPO)
+                            InfoKVRow("上次检查", lastCheckedText)
+                            if (appUpdateState.hasUpdate && appUpdateState.latestRelease != null) {
+                                InfoKVRow("最新版本", "v${appUpdateState.latestRelease.versionName}")
+                            } else if (appUpdateState.status == AppUpdateStatus.UP_TO_DATE) {
+                                InfoKVRow("检查结果", "已是最新版本")
+                            }
+                            appUpdateState.errorMessage?.takeIf { it.isNotBlank() }?.let { err ->
+                                InfoKVRow("状态提示", err)
+                            }
+                            Spacer(Modifier.height(12.dp))
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                if (appUpdateState.hasUpdate && appUpdateState.latestRelease != null) {
+                                    Surface(
+                                        shape = RoundedCornerShape(10.dp),
+                                        color = LinkBlue,
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(10.dp))
+                                            .clickable(onClick = onOpenAppUpdateDialog),
+                                    ) {
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
+                                        ) {
+                                            Icon(
+                                                Icons.Filled.Download,
+                                                contentDescription = null,
+                                                tint = Color.White,
+                                                modifier = Modifier.size(15.dp),
+                                            )
+                                            Spacer(Modifier.width(5.dp))
+                                            Text(
+                                                text = if (appUpdateState.status == AppUpdateStatus.DOWNLOADING) {
+                                                    "查看下载进度 (${appUpdateState.downloadProgress}%)"
+                                                } else {
+                                                    "更新到 v${appUpdateState.latestRelease.versionName}"
+                                                },
+                                                fontSize = 13.sp,
+                                                fontWeight = FontWeight.Medium,
+                                                color = Color.White,
+                                            )
+                                        }
+                                    }
+                                }
+                                Surface(
+                                    shape = RoundedCornerShape(10.dp),
+                                    color = LinkBlue.copy(alpha = 0.12f),
+                                    border = BorderStroke(1.dp, LinkBlue.copy(alpha = 0.35f)),
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(10.dp))
+                                        .clickable(
+                                            enabled = appUpdateState.status != AppUpdateStatus.CHECKING &&
+                                                appUpdateState.status != AppUpdateStatus.DOWNLOADING,
+                                            onClick = onCheckAppUpdate,
+                                        ),
+                                ) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                                    ) {
+                                        if (appUpdateState.status == AppUpdateStatus.CHECKING) {
+                                            CircularProgressIndicator(
+                                                modifier = Modifier.size(14.dp),
+                                                strokeWidth = 2.dp,
+                                                color = LinkBlue,
+                                            )
+                                        } else {
+                                            Icon(
+                                                Icons.Filled.Refresh,
+                                                contentDescription = null,
+                                                tint = LinkBlue,
+                                                modifier = Modifier.size(15.dp),
+                                            )
+                                        }
+                                        Spacer(Modifier.width(5.dp))
+                                        Text(
+                                            text = when (appUpdateState.status) {
+                                                AppUpdateStatus.CHECKING -> "正在检查…"
+                                                AppUpdateStatus.UP_TO_DATE -> "已是最新 · 再次检查"
+                                                else -> "检查更新"
+                                            },
+                                            fontSize = 13.sp,
+                                            color = LinkBlue,
+                                        )
+                                    }
+                                }
+                                Surface(
+                                    shape = RoundedCornerShape(10.dp),
+                                    color = ChipBg,
+                                    border = BorderStroke(1.dp, BorderLight),
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(10.dp))
+                                        .clickable(onClick = onOpenAppReleasePage),
+                                ) {
+                                    Text(
+                                        text = "前往 GitHub Releases",
+                                        fontSize = 13.sp,
+                                        color = TextWhite,
+                                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    item(key = "sub-app-update-prefs") {
+                        SettingsGroupHeader("自动检查与通知")
+                        Spacer(Modifier.height(6.dp))
+                        SettingsCard {
+                            SettingSwitchRow(
+                                title = "自动检查新版本",
+                                subtitle = "应用启动、切回前台及后台存活期间定期检测 GitHub 最新发布包",
+                                checked = appUpdatePrefs.autoCheckEnabled,
+                                onCheckedChange = { checked ->
+                                    onUpdateAppUpdatePrefs { it.copy(autoCheckEnabled = checked) }
+                                },
+                            )
+                            HorizontalDivider(Modifier.padding(vertical = 10.dp), color = BorderLight.copy(alpha = 0.6f))
+                            SettingSwitchRow(
+                                title = "发现新版本时发送系统通知",
+                                subtitle = "检测到新版本安装包时在通知栏推送更新提醒，点击可直达更新弹窗",
+                                checked = notificationPrefs.notifyAppUpdate,
+                                enabled = notificationPrefs.enabled,
+                                onCheckedChange = { checked ->
+                                    onUpdateNotificationPrefs { it.copy(notifyAppUpdate = checked) }
+                                },
+                            )
+                            if (appUpdatePrefs.ignoredVersion.isNotBlank()) {
+                                HorizontalDivider(Modifier.padding(vertical = 10.dp), color = BorderLight.copy(alpha = 0.6f))
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    modifier = Modifier.fillMaxWidth(),
+                                ) {
+                                    Column(Modifier.weight(1f)) {
+                                        Text(
+                                            text = "已忽略版本 v${appUpdatePrefs.ignoredVersion}",
+                                            fontSize = 14.sp,
+                                            fontWeight = FontWeight.Medium,
+                                            color = TextWhite,
+                                        )
+                                        Text(
+                                            text = "自动检查将跳过该版本，清除后可重新接收提醒",
+                                            fontSize = 12.sp,
+                                            color = TextGray,
+                                        )
+                                    }
+                                    Spacer(Modifier.width(8.dp))
+                                    Surface(
+                                        shape = RoundedCornerShape(8.dp),
+                                        color = ChipBg,
+                                        border = BorderStroke(1.dp, BorderLight),
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(8.dp))
+                                            .clickable(onClick = onClearIgnoredAppUpdate),
+                                    ) {
+                                        Text(
+                                            text = "恢复提醒",
+                                            fontSize = 12.5.sp,
+                                            color = LinkBlue,
+                                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
 
                 // ==================== 二级页：系统与存储 ====================
@@ -2741,6 +3005,7 @@ private fun SettingsNavRow(
     iconTint: Color,
     title: String,
     trailingText: String = "",
+    highlightTrailing: Boolean = false,
     onClick: () -> Unit,
 ) {
     Row(
@@ -2754,10 +3019,20 @@ private fun SettingsNavRow(
         Spacer(Modifier.width(12.dp))
         Text(title, fontSize = 15.5.sp, color = TextWhite, modifier = Modifier.weight(1f))
         if (trailingText.isNotBlank()) {
+            if (highlightTrailing) {
+                Box(
+                    modifier = Modifier
+                        .size(7.dp)
+                        .clip(CircleShape)
+                        .background(LinkBlue),
+                )
+                Spacer(Modifier.width(6.dp))
+            }
             Text(
                 text = trailingText,
                 fontSize = 13.5.sp,
-                color = TextGray,
+                fontWeight = if (highlightTrailing) FontWeight.SemiBold else FontWeight.Normal,
+                color = if (highlightTrailing) LinkBlue else TextGray,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
@@ -3413,6 +3688,7 @@ private data class PluginDetailTarget(
     val source: String,
     val errorDiagnostic: String,
     val moduleNames: List<String>,
+    val updatable: Boolean = false,
 )
 
 @Composable
@@ -3427,6 +3703,7 @@ private fun PluginDetailSubpage(
     onEditText: (DshSettingsSnapshot.Namespace, SchemaField, String) -> Unit,
     onToggleEnabled: (Boolean) -> Unit,
     onRequestUninstall: () -> Unit,
+    onRequestUpdate: () -> Unit = {},
     onLoadDetail: suspend (bundleName: String, fromNpm: Boolean) -> Result<LiveSession.PluginBundleDetail>,
     onBack: () -> Unit,
 ) {
@@ -3612,11 +3889,36 @@ private fun PluginDetailSubpage(
                             )
                         }
                     }
-                    if (target.removable) {
+                    if (target.removable || target.updatable) {
                         Row(
-                            horizontalArrangement = Arrangement.End,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
                             modifier = Modifier.fillMaxWidth(),
                         ) {
+                            if (target.updatable) {
+                                Surface(
+                                    shape = RoundedCornerShape(10.dp),
+                                    color = LinkBlue.copy(alpha = 0.12f),
+                                    border = BorderStroke(1.dp, LinkBlue.copy(alpha = 0.35f)),
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(10.dp))
+                                        .clickable(enabled = connected && !busy, onClick = onRequestUpdate),
+                                ) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(5.dp),
+                                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Filled.Refresh,
+                                            contentDescription = null,
+                                            tint = LinkBlue,
+                                            modifier = Modifier.size(15.dp),
+                                        )
+                                        Text("更新插件", fontSize = 12.5.sp, color = LinkBlue, fontWeight = FontWeight.Medium)
+                                    }
+                                }
+                            }
+                            if (target.removable) {
                             Surface(
                                 shape = RoundedCornerShape(10.dp),
                                 color = Color(0xFFDC2626).copy(alpha = 0.1f),
@@ -3638,6 +3940,7 @@ private fun PluginDetailSubpage(
                                     )
                                     Text("删除插件", fontSize = 12.5.sp, color = Color(0xFFDC2626), fontWeight = FontWeight.Medium)
                                 }
+                            }
                             }
                         }
                     }
