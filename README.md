@@ -53,6 +53,18 @@
 | **多 BOT 通信与群聊协作** | 单 Agent 上下文过载，复杂任务需要多角色分工、讨论与接力 | `/botmode/api/*` 团队编排 + 自动/主控群聊调度 + 独立模型/审批/会话槽位 + 审批/提问/接管高优推送 + 定时例程与产物收发 |
 | **Remote 端到端加密策略** | 跨公网中转不能信任中继服务器，且要兼顾扫码、口令与账号免密 | **E2EE v2**（ECDH P-256 + HKDF-SHA256 + AES-256-GCM + `tunnelId` 强域分离）+ 零知识 PBKDF2 口令认证 + 中转盲转发 + PSK 在线轮换 |
 
+### 实机展示
+
+<div align="center">
+
+| 内置浏览器与主机信息 | BOT 对话主页 | BOT 列表抽屉 |
+|:---:|:---:|:---:|
+| <img src="./docs/images/screenshots/browser-host.jpg" alt="内置浏览器与主机信息" width="240" /> | <img src="./docs/images/screenshots/chat-home.jpg" alt="BOT 对话主页" width="240" /> | <img src="./docs/images/screenshots/bot-drawer.jpg" alt="BOT 列表抽屉" width="240" /> |
+| **性能用量面板** | **工作区主页** | **会话列表** |
+| <img src="./docs/images/screenshots/performance.jpg" alt="性能用量面板" width="240" /> | <img src="./docs/images/screenshots/workspace-home.jpg" alt="工作区主页" width="240" /> | <img src="./docs/images/screenshots/session-list.jpg" alt="会话列表" width="240" /> |
+
+</div>
+
 ---
 
 ## 手机端 BOT 虚拟浏览器
