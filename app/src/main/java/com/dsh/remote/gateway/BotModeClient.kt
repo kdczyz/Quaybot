@@ -5,6 +5,7 @@ import com.dsh.remote.ui.screens.chat.DeviceSystemStats
 import com.dsh.remote.ui.screens.chat.parseGatewaySystemStats
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
@@ -1220,6 +1221,276 @@ class BotModeClient(private val rpc: DshRpc) {
         if (!res.isSuccessful) {
             throw IllegalStateException(extractApiError(res.bodyString()) ?: "删除产物失败 (${res.code})")
         }
+    }
+
+    // =========================================================================
+    // 网关主目录文件传输（对接 dsh-quay-bot `/botmode/api/home-files/*`）
+    // =========================================================================
+
+    /**
+     * 浏览网关宿主机用户主目录下的文件夹（`GET /botmode/api/home-files/list?path=...`）。
+     * 若网关因访问控制策略拒绝（403），抛出 [BotModeModels.HomeFilesAccessDeniedException] 并附带权限配置。
+     */
+    suspend fun listHomeFiles(path: String = ""): Result<BotModeModels.HomeFilesListing> = runCatching {
+        val cleanPath = path.trim().trimStart('/')
+        val encoded = URLEncoder.encode(cleanPath, "UTF-8")
+        val res = rpc.httpCall(
+            method = "GET",
+            path = "/botmode/api/home-files/list?path=$encoded",
+            accept = "application/json",
+            timeoutMs = 20_000,
+        )
+        val text = res.bodyString()
+        if (res.code == 403) {
+            val errObj = runCatching { json.parseToJsonElement(text).jsonObject }.getOrNull()
+            val access = parseHomeFilesAccessConfig(errObj?.get("access") as? JsonObject)
+            val msg = errObj?.str("error")?.takeIf { it.isNotBlank() } ?: "网关拒绝访问该目录 (403)"
+            throw BotModeModels.HomeFilesAccessDeniedException(msg, access)
+        }
+        if (res.code == 404) {
+            val apiErr = extractApiError(text)
+            throw IllegalStateException(
+                apiErr ?: "网关未提供文件传输接口（请升级 dsh-quay-bot 插件）或目录不存在",
+            )
+        }
+        if (!res.isSuccessful) {
+            throw IllegalStateException(extractApiError(text) ?: "读取远程目录失败 (HTTP ${res.code})")
+        }
+        val root = json.parseToJsonElement(text).jsonObject
+        if (root["ok"]?.jsonPrimitive?.booleanOrNull == false) {
+            val access = parseHomeFilesAccessConfig(root["access"] as? JsonObject)
+            val msg = root.str("error")?.takeIf { it.isNotBlank() } ?: "读取远程目录失败"
+            if (access != null) {
+                throw BotModeModels.HomeFilesAccessDeniedException(msg, access)
+            }
+            throw IllegalStateException(msg)
+        }
+        val parentElem = root["parent"]
+        val parent = if (parentElem is JsonPrimitive && parentElem !is JsonNull) parentElem.content else null
+        val items = (root["items"] as? JsonArray).orEmpty().mapNotNull { elem ->
+            (elem as? JsonObject)?.let(::parseHomeFileEntry)
+        }
+        BotModeModels.HomeFilesListing(
+            root = root.str("root").orEmpty(),
+            path = root.str("path").orEmpty(),
+            absPath = root.str("absPath").orEmpty(),
+            parent = parent,
+            items = items,
+            truncated = root["truncated"]?.jsonPrimitive?.booleanOrNull ?: false,
+        )
+    }
+
+    /** 读取网关主目录文件访问权限配置（`GET /botmode/api/home-files/config`）。 */
+    suspend fun fetchHomeFilesConfig(): Result<BotModeModels.HomeFilesAccessConfig> = runCatching {
+        val res = rpc.httpCall(
+            method = "GET",
+            path = "/botmode/api/home-files/config",
+            accept = "application/json",
+            timeoutMs = 15_000,
+        )
+        val text = res.bodyString()
+        if (!res.isSuccessful) {
+            throw IllegalStateException(extractApiError(text) ?: "读取文件访问权限失败 (HTTP ${res.code})")
+        }
+        val root = json.parseToJsonElement(text).jsonObject
+        if (root["ok"]?.jsonPrimitive?.booleanOrNull == false) {
+            throw IllegalStateException(root.str("error") ?: "读取文件访问权限失败")
+        }
+        parseHomeFilesAccessConfig(root) ?: BotModeModels.HomeFilesAccessConfig()
+    }
+
+    /** 保存网关主目录文件访问权限配置（`PUT /botmode/api/home-files/config`）。 */
+    suspend fun saveHomeFilesConfig(
+        enabled: Boolean,
+        allowRoot: Boolean,
+        allowedPaths: List<String>,
+    ): Result<BotModeModels.HomeFilesAccessConfig> = runCatching {
+        val cleanPaths = allowedPaths.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+        val bodyObj = buildJsonObject {
+            put("enabled", enabled)
+            put("allowRoot", allowRoot)
+            put("allowedPaths", buildJsonArray { cleanPaths.forEach { add(JsonPrimitive(it)) } })
+        }
+        val res = rpc.httpCall(
+            method = "PUT",
+            path = "/botmode/api/home-files/config",
+            body = bodyObj.toString().toByteArray(Charsets.UTF_8),
+            contentType = "application/json; charset=utf-8",
+            accept = "application/json",
+            timeoutMs = 15_000,
+        )
+        val text = res.bodyString()
+        if (!res.isSuccessful) {
+            throw IllegalStateException(extractApiError(text) ?: "保存文件访问权限失败 (HTTP ${res.code})")
+        }
+        val root = json.parseToJsonElement(text).jsonObject
+        if (root["ok"]?.jsonPrimitive?.booleanOrNull == false) {
+            throw IllegalStateException(root.str("error") ?: "保存文件访问权限失败")
+        }
+        parseHomeFilesAccessConfig(root) ?: BotModeModels.HomeFilesAccessConfig(
+            enabled = enabled,
+            allowRoot = allowRoot,
+            allowedPaths = cleanPaths,
+        )
+    }
+
+    /**
+     * 通过网关远程下载宿主机主目录下的单个文件或整个文件夹（ZIP 打包流），
+     * 对接 `GET /botmode/api/home-files/download?path=...`。
+     */
+    suspend fun downloadHomeFile(
+        path: String,
+        inline: Boolean = false,
+        filename: String? = null,
+        onProgress: (suspend (Long, Long) -> Unit)? = null,
+    ): Result<BotModeModels.DownloadedHomeFile> = runCatching {
+        val cleanPath = path.trim().trimStart('/')
+        require(cleanPath.isNotEmpty()) { "下载路径不能为空" }
+        val params = buildList {
+            add("path=${URLEncoder.encode(cleanPath, "UTF-8")}")
+            if (inline) add("inline=1")
+            if (!filename.isNullOrBlank()) add("filename=${URLEncoder.encode(filename.trim(), "UTF-8")}")
+        }
+        val urlPath = "/botmode/api/home-files/download?${params.joinToString("&")}"
+        val res = if (onProgress != null) {
+            rpc.httpCallStreaming(
+                method = "GET",
+                path = urlPath,
+                accept = "*/*",
+                timeoutMs = 600_000,
+                onProgress = onProgress,
+            )
+        } else {
+            rpc.httpCall(
+                method = "GET",
+                path = urlPath,
+                accept = "*/*",
+                timeoutMs = 60_000,
+            )
+        }
+        if (res.code == 403) {
+            val text = res.bodyString()
+            val errObj = runCatching { json.parseToJsonElement(text).jsonObject }.getOrNull()
+            val access = parseHomeFilesAccessConfig(errObj?.get("access") as? JsonObject)
+            val msg = errObj?.str("error")?.takeIf { it.isNotBlank() } ?: "网关拒绝下载该路径 (403)"
+            throw BotModeModels.HomeFilesAccessDeniedException(msg, access)
+        }
+        if (res.code !in 200..299) {
+            throw IllegalStateException(extractApiError(res.bodyString()) ?: "远程下载失败 (HTTP ${res.code})")
+        }
+        val mime = res.contentType.substringBefore(';').trim().ifBlank { "application/octet-stream" }
+        val isZip = mime.equals("application/zip", ignoreCase = true) || res.header("x-home-file-count") != null
+        val headerName = res.header("x-home-file-name")
+            ?.trim()
+            ?.takeIf { it.isNotEmpty() }
+            ?.let { raw -> runCatching { URLDecoder.decode(raw, "UTF-8") }.getOrDefault(raw) }
+        val fallbackBase = cleanPath.substringAfterLast('/').ifBlank { "download" }
+        val resolvedName = headerName
+            ?: parseContentDispositionFilename(res.header("content-disposition"))
+            ?: filename?.trim()?.takeIf { it.isNotEmpty() }
+            ?: if (isZip && !fallbackBase.endsWith(".zip", ignoreCase = true)) "$fallbackBase.zip" else fallbackBase
+        val fileCount = res.header("x-home-file-count")?.trim()?.toIntOrNull() ?: 0
+        val truncated = res.header("x-home-file-truncated")?.trim() == "1"
+        BotModeModels.DownloadedHomeFile(
+            path = cleanPath,
+            filename = resolvedName,
+            mimeType = mime,
+            bytes = res.bodyBytes,
+            isZip = isZip,
+            fileCount = fileCount,
+            truncated = truncated,
+        )
+    }.onFailure { if (it is kotlinx.coroutines.CancellationException) throw it }
+
+    /**
+     * 磁盘流式下载网关宿主机文件或文件夹 ZIP 至 [destFile]（对接 `GET /botmode/api/home-files/download`）。
+     * 响应字节直接分块写盘，不进入 JVM 堆内存，适用于 APK / 视频 / 大文件夹 ZIP 下载。
+     */
+    suspend fun downloadHomeFileToFile(
+        path: String,
+        destFile: java.io.File,
+        inline: Boolean = false,
+        filename: String? = null,
+        onProgress: (suspend (Long, Long) -> Unit)? = null,
+    ): Result<BotModeModels.DownloadedHomeFileMeta> = runCatching {
+        val cleanPath = path.trim().trimStart('/')
+        require(cleanPath.isNotEmpty()) { "下载路径不能为空" }
+        val params = buildList {
+            add("path=${URLEncoder.encode(cleanPath, "UTF-8")}")
+            if (inline) add("inline=1")
+            if (!filename.isNullOrBlank()) add("filename=${URLEncoder.encode(filename.trim(), "UTF-8")}")
+        }
+        val urlPath = "/botmode/api/home-files/download?${params.joinToString("&")}"
+        val res = rpc.httpCallToFile(
+            method = "GET",
+            path = urlPath,
+            destFile = destFile,
+            accept = "*/*",
+            readTimeoutMs = 90_000,
+            onProgress = onProgress,
+        )
+        if (res.code == 403) {
+            val errObj = runCatching { json.parseToJsonElement(res.errorBody).jsonObject }.getOrNull()
+            val access = parseHomeFilesAccessConfig(errObj?.get("access") as? JsonObject)
+            val msg = errObj?.str("error")?.takeIf { it.isNotBlank() } ?: "网关拒绝下载该路径 (403)"
+            throw BotModeModels.HomeFilesAccessDeniedException(msg, access)
+        }
+        if (!res.isSuccessful) {
+            val detail = extractApiError(res.errorBody)
+                ?: res.errorBody.takeIf { it.isNotBlank() }
+                ?: "远程下载失败 (HTTP ${res.code})"
+            throw IllegalStateException(detail)
+        }
+        val mime = res.contentType.substringBefore(';').trim().ifBlank { "application/octet-stream" }
+        val isZip = mime.equals("application/zip", ignoreCase = true) || res.header("x-home-file-count") != null
+        val headerName = res.header("x-home-file-name")
+            ?.trim()
+            ?.takeIf { it.isNotEmpty() }
+            ?.let { raw -> runCatching { URLDecoder.decode(raw, "UTF-8") }.getOrDefault(raw) }
+        val fallbackBase = cleanPath.substringAfterLast('/').ifBlank { "download" }
+        val resolvedName = headerName
+            ?: parseContentDispositionFilename(res.header("content-disposition"))
+            ?: filename?.trim()?.takeIf { it.isNotEmpty() }
+            ?: if (isZip && !fallbackBase.endsWith(".zip", ignoreCase = true)) "$fallbackBase.zip" else fallbackBase
+        val fileCount = res.header("x-home-file-count")?.trim()?.toIntOrNull() ?: 0
+        val truncated = res.header("x-home-file-truncated")?.trim() == "1"
+        BotModeModels.DownloadedHomeFileMeta(
+            path = cleanPath,
+            filename = resolvedName,
+            mimeType = mime,
+            sizeBytes = res.bytesWritten,
+            isZip = isZip,
+            fileCount = fileCount,
+            truncated = truncated,
+        )
+    }.onFailure { if (it is kotlinx.coroutines.CancellationException) throw it }
+
+    private fun parseHomeFilesAccessConfig(obj: JsonObject?): BotModeModels.HomeFilesAccessConfig? {
+        if (obj == null) return null
+        val paths = (obj["allowedPaths"] as? JsonArray)
+            .orEmpty()
+            .mapNotNull { (it as? JsonPrimitive)?.content?.trim()?.takeIf { s -> s.isNotEmpty() } }
+        return BotModeModels.HomeFilesAccessConfig(
+            enabled = obj["enabled"]?.jsonPrimitive?.booleanOrNull ?: true,
+            allowRoot = obj["allowRoot"]?.jsonPrimitive?.booleanOrNull ?: true,
+            allowedPaths = paths,
+        )
+    }
+
+    private fun parseHomeFileEntry(obj: JsonObject): BotModeModels.HomeFileEntry? {
+        val name = obj.str("name")?.trim().orEmpty()
+        if (name.isEmpty()) return null
+        val mtimeMs = (obj["mtimeMs"] as? JsonPrimitive)?.doubleOrNull?.toLong()
+            ?: obj.longAny("mtimeMs", "mtime")
+            ?: 0L
+        return BotModeModels.HomeFileEntry(
+            name = name,
+            kind = obj.str("kind")?.trim().orEmpty().ifBlank { "file" },
+            size = obj.longAny("size", "sizeBytes") ?: 0L,
+            mtimeMs = mtimeMs,
+            mimeType = obj.str("mimeType").orEmpty(),
+            path = obj.str("path")?.trim().orEmpty().ifBlank { name },
+        )
     }
 
     suspend fun commandListArtifacts(

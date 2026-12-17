@@ -1,6 +1,9 @@
 package com.dsh.remote.net
 
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
@@ -61,6 +64,10 @@ class DshRpc(
     class ProtocolException(message: String) : Exception(message)
 
     private val rawBaseClient = OkHttpClient.Builder()
+        .dispatcher(okhttp3.Dispatcher().apply {
+            maxRequests = 128
+            maxRequestsPerHost = 32
+        })
         .connectTimeout(10, TimeUnit.SECONDS)
         .readTimeout(35, TimeUnit.SECONDS)
         .apply {
@@ -74,6 +81,32 @@ class DshRpc(
 
     private val client = rawBaseClient.newBuilder()
         .apply {
+            if (e2eSession != null) {
+                addInterceptor(E2eHttpInterceptor(e2eSession, hostHeaderProvider))
+            }
+        }
+        .build()
+
+    /**
+     * 专用于大文件下载的独立 OkHttpClient（独立 Dispatcher 与 ConnectionPool），
+     * 防止下载流占满交互式 RPC 的 HTTP/2 连接或 maxRequestsPerHost 并发槽位。
+     */
+    private val bulkClient = OkHttpClient.Builder()
+        .dispatcher(okhttp3.Dispatcher().apply {
+            maxRequests = 16
+            maxRequestsPerHost = 8
+        })
+        .connectionPool(okhttp3.ConnectionPool(4, 2, TimeUnit.MINUTES))
+        .connectTimeout(15, TimeUnit.SECONDS)
+        .readTimeout(90, TimeUnit.SECONDS)
+        .writeTimeout(90, TimeUnit.SECONDS)
+        .callTimeout(0L, TimeUnit.MILLISECONDS)
+        .apply {
+            if (allowInsecureTls) {
+                val tm = TlsSupport.trustAllManager()
+                sslSocketFactory(TlsSupport.trustAllContext(tm).socketFactory, tm)
+                hostnameVerifier(TlsSupport.acceptAllHostnames())
+            }
             if (e2eSession != null) {
                 addInterceptor(E2eHttpInterceptor(e2eSession, hostHeaderProvider))
             }
@@ -817,7 +850,7 @@ class DshRpc(
         }
 
         val effectiveTimeout = timeoutMs.coerceAtLeast(5_000L)
-        val callClient = client.newBuilder()
+        val callClient = bulkClient.newBuilder()
             .callTimeout(effectiveTimeout, TimeUnit.MILLISECONDS)
             .readTimeout(effectiveTimeout, TimeUnit.MILLISECONDS)
             .writeTimeout(effectiveTimeout, TimeUnit.MILLISECONDS)
@@ -826,6 +859,7 @@ class DshRpc(
             .url(httpUrl(path))
             .header("Accept", accept)
             .header("Accept-Encoding", "identity")
+            .header(E2eHttpInterceptor.HEADER_BULK_TRANSFER, "1")
             .auth()
         extraHeaders.forEach { (k, v) -> reqBuilder.header(k, v) }
         val mediaType = contentType?.toMediaType()
@@ -836,58 +870,252 @@ class DshRpc(
             else -> reqBuilder.method(upperMethod, body?.toRequestBody(mediaType))
         }
 
+        val call = callClient.newCall(reqBuilder.build())
+        val cancelHandle = coroutineContext[Job]?.invokeOnCompletion { cause ->
+            if (cause != null) call.cancel()
+        }
         val resp = try {
-            callClient.newCall(reqBuilder.build()).execute()
+            call.execute()
         } catch (e: java.io.IOException) {
+            cancelHandle?.dispose()
+            if (!isActive) throw CancellationException("download cancelled", e)
             return@withContext HttpResult(0, (e.message ?: "IO error").toByteArray(Charsets.UTF_8))
         }
-        resp.use { r ->
-            val hdrs = LinkedHashMap<String, String>()
-            for (i in 0 until r.headers.size) {
-                hdrs[r.headers.name(i).lowercase()] = r.headers.value(i)
-            }
-            val total = parseTotalBytes(hdrs["content-length"], hdrs["content-range"])
-            // 初始缓冲按总长预取但封顶 1MB，避免大文件一次分配几十 MB
-            val out = java.io.ByteArrayOutputStream(
-                total.coerceIn(0L, 1024L * 1024L).toInt().coerceAtLeast(32 * 1024),
-            )
-            val stream = r.body?.byteStream()
-            var received = 0L
-            var lastEmitAt = 0L
-            var lastEmitBytes = 0L
-            if (stream != null) {
-                val buf = ByteArray(64 * 1024)
-                while (true) {
-                    val n = try {
-                        stream.read(buf)
-                    } catch (e: java.io.IOException) {
-                        if (received > 0) break else throw e
-                    }
-                    if (n <= 0) break
-                    out.write(buf, 0, n)
-                    received += n
-                    val now = System.currentTimeMillis()
-                    val shouldEmit = onProgress != null && (
-                        now - lastEmitAt >= 120L ||
-                            received - lastEmitBytes >= 512L * 1024L ||
-                            (total > 0 && received >= total)
-                        )
-                    if (shouldEmit) {
-                        lastEmitAt = now
-                        lastEmitBytes = received
-                        onProgress?.invoke(received, total)
+        try {
+            resp.use { r ->
+                val hdrs = LinkedHashMap<String, String>()
+                for (i in 0 until r.headers.size) {
+                    hdrs[r.headers.name(i).lowercase()] = r.headers.value(i)
+                }
+                val total = parseTotalBytes(hdrs["content-length"], hdrs["content-range"])
+                // 初始缓冲按总长预取但封顶 1MB，避免大文件一次分配几十 MB
+                val out = java.io.ByteArrayOutputStream(
+                    total.coerceIn(0L, 1024L * 1024L).toInt().coerceAtLeast(32 * 1024),
+                )
+                val stream = r.body?.byteStream()
+                var received = 0L
+                var lastEmitAt = 0L
+                var lastEmitBytes = 0L
+                if (stream != null) {
+                    val buf = ByteArray(128 * 1024)
+                    while (isActive) {
+                        val n = try {
+                            stream.read(buf)
+                        } catch (e: java.io.IOException) {
+                            if (!isActive) throw CancellationException("download cancelled", e)
+                            if (received > 0) break else throw e
+                        }
+                        if (n <= 0) break
+                        out.write(buf, 0, n)
+                        received += n
+                        val now = System.currentTimeMillis()
+                        val shouldEmit = onProgress != null && (
+                            now - lastEmitAt >= 150L ||
+                                received - lastEmitBytes >= 512L * 1024L ||
+                                (total > 0 && received >= total)
+                            )
+                        if (shouldEmit) {
+                            lastEmitAt = now
+                            lastEmitBytes = received
+                            onProgress?.invoke(received, total)
+                        }
                     }
                 }
+                if (!isActive) throw CancellationException("download cancelled")
+                if (onProgress != null && (received != lastEmitBytes || total <= 0)) {
+                    onProgress.invoke(received, if (total > 0) total else received)
+                }
+                HttpResult(
+                    code = r.code,
+                    bodyBytes = out.toByteArray(),
+                    contentType = hdrs["content-type"].orEmpty(),
+                    headers = hdrs,
+                )
             }
-            if (onProgress != null && (received != lastEmitBytes || total <= 0)) {
-                onProgress.invoke(received, if (total > 0) total else received)
-            }
-            HttpResult(
-                code = r.code,
-                bodyBytes = out.toByteArray(),
-                contentType = hdrs["content-type"].orEmpty(),
-                headers = hdrs,
+        } finally {
+            cancelHandle?.dispose()
+        }
+    }
+
+    /** 磁盘流式 HTTP 响应结果（不把大文件装进内存，避免 OOM / GC 卡顿 / ANR）。 */
+    data class FileHttpResult(
+        val code: Int,
+        val bytesWritten: Long = 0L,
+        val contentType: String = "",
+        val headers: Map<String, String> = emptyMap(),
+        val errorBody: String = "",
+    ) {
+        val isSuccessful: Boolean get() = code in 200..299
+        fun header(name: String): String? = headers[name.lowercase()]
+    }
+
+    /**
+     * 磁盘流式下载：响应体按 64KB 分块直接写入 [destFile]，全程堆内存占用恒定 ~64KB。
+     * 用于下载 APK、大压缩包、文件夹 ZIP 等大体积文件，彻底避免 ByteArrayOutputStream 扩容导致的
+     * OOM / 长 GC 停顿 / 应用无响应与并发 WebSocket 心跳超时断连。
+     */
+    suspend fun httpCallToFile(
+        method: String,
+        path: String,
+        destFile: java.io.File,
+        body: ByteArray? = null,
+        contentType: String? = null,
+        extraHeaders: Map<String, String> = emptyMap(),
+        accept: String = "*/*",
+        readTimeoutMs: Long = 90_000,
+        onProgress: (suspend (received: Long, total: Long) -> Unit)? = null,
+    ): FileHttpResult = withContext(Dispatchers.IO) {
+        val upperMethod = method.uppercase()
+        val lan = lanBridgeProvider?.invoke()
+        if (lan != null) {
+            val res = httpCall(
+                method = upperMethod,
+                path = path,
+                body = body,
+                contentType = contentType,
+                extraHeaders = extraHeaders,
+                accept = accept,
+                timeoutMs = readTimeoutMs.coerceAtLeast(60_000L),
             )
+            if (!res.isSuccessful) {
+                return@withContext FileHttpResult(
+                    code = res.code,
+                    contentType = res.contentType,
+                    headers = res.headers,
+                    errorBody = res.bodyString().take(16 * 1024),
+                )
+            }
+            destFile.parentFile?.mkdirs()
+            destFile.writeBytes(res.bodyBytes)
+            val size = res.bodyBytes.size.toLong()
+            onProgress?.invoke(size, size)
+            return@withContext FileHttpResult(
+                code = res.code,
+                bytesWritten = size,
+                contentType = res.contentType,
+                headers = res.headers,
+            )
+        }
+
+        val effectiveReadTimeout = readTimeoutMs.coerceAtLeast(15_000L)
+        // 使用独立 bulkClient 且清零 callTimeout：下载走独立物理连接与 bulk 泳道，不阻塞交互式 RPC 与重连；
+        // 绑定协程取消句柄，一旦取消/断连立即 close 底层连接并触发中转侧 req-cancel。
+        val callClient = bulkClient.newBuilder()
+            .callTimeout(0L, TimeUnit.MILLISECONDS)
+            .readTimeout(effectiveReadTimeout, TimeUnit.MILLISECONDS)
+            .writeTimeout(effectiveReadTimeout, TimeUnit.MILLISECONDS)
+            .build()
+        val reqBuilder = Request.Builder()
+            .url(httpUrl(path))
+            .header("Accept", accept)
+            .header("Accept-Encoding", "identity")
+            .header(E2eHttpInterceptor.HEADER_BULK_TRANSFER, "1")
+            .auth()
+        extraHeaders.forEach { (k, v) -> reqBuilder.header(k, v) }
+        val mediaType = contentType?.toMediaType()
+        when (upperMethod) {
+            "GET" -> reqBuilder.get()
+            "DELETE" -> reqBuilder.delete(body?.toRequestBody(mediaType))
+            "POST" -> reqBuilder.post((body ?: ByteArray(0)).toRequestBody(mediaType ?: "application/json; charset=utf-8".toMediaType()))
+            else -> reqBuilder.method(upperMethod, body?.toRequestBody(mediaType))
+        }
+
+        val call = callClient.newCall(reqBuilder.build())
+        val cancelHandle = coroutineContext[Job]?.invokeOnCompletion { cause ->
+            if (cause != null) call.cancel()
+        }
+        val resp = try {
+            call.execute()
+        } catch (e: java.io.IOException) {
+            cancelHandle?.dispose()
+            if (!isActive) throw CancellationException("download cancelled", e)
+            return@withContext FileHttpResult(code = 0, errorBody = e.message ?: "IO error")
+        }
+        try {
+            resp.use { r ->
+                val hdrs = LinkedHashMap<String, String>()
+                for (i in 0 until r.headers.size) {
+                    hdrs[r.headers.name(i).lowercase()] = r.headers.value(i)
+                }
+                if (r.code !in 200..299) {
+                    val errText = runCatching {
+                        val stream = r.body?.byteStream() ?: return@runCatching ""
+                        val buf = ByteArray(16 * 1024)
+                        val read = stream.read(buf)
+                        if (read > 0) String(buf, 0, read, Charsets.UTF_8) else ""
+                    }.getOrDefault("")
+                    return@withContext FileHttpResult(
+                        code = r.code,
+                        contentType = hdrs["content-type"].orEmpty(),
+                        headers = hdrs,
+                        errorBody = errText,
+                    )
+                }
+                val total = parseTotalBytes(hdrs["content-length"], hdrs["content-range"])
+                destFile.parentFile?.mkdirs()
+                val stream = r.body?.byteStream()
+                var received = 0L
+                var lastEmitAt = 0L
+                var lastEmitBytes = 0L
+                try {
+                    java.io.BufferedOutputStream(java.io.FileOutputStream(destFile), 256 * 1024).use { out ->
+                        if (stream != null) {
+                            val buf = ByteArray(256 * 1024)
+                            while (isActive) {
+                                val n = stream.read(buf)
+                                if (n <= 0) break
+                                out.write(buf, 0, n)
+                                received += n
+                                val now = System.currentTimeMillis()
+                                val shouldEmit = onProgress != null && (
+                                    now - lastEmitAt >= 200L ||
+                                        received - lastEmitBytes >= 1024L * 1024L ||
+                                        (total > 0 && received >= total)
+                                    )
+                                if (shouldEmit) {
+                                    lastEmitAt = now
+                                    lastEmitBytes = received
+                                    onProgress?.invoke(received, total)
+                                }
+                            }
+                        }
+                        if (!isActive) throw CancellationException("download cancelled")
+                        out.flush()
+                    }
+                } catch (ce: CancellationException) {
+                    runCatching { destFile.delete() }
+                    throw ce
+                } catch (e: java.io.IOException) {
+                    runCatching { destFile.delete() }
+                    if (!isActive) throw CancellationException("download cancelled", e)
+                    return@withContext FileHttpResult(
+                        code = 0,
+                        contentType = hdrs["content-type"].orEmpty(),
+                        headers = hdrs,
+                        errorBody = "传输中断：${e.message ?: "连接断开"}",
+                    )
+                }
+                if (total > 0L && received < total) {
+                    runCatching { destFile.delete() }
+                    return@withContext FileHttpResult(
+                        code = 0,
+                        contentType = hdrs["content-type"].orEmpty(),
+                        headers = hdrs,
+                        errorBody = "下载不完整（已收到 $received / $total 字节）",
+                    )
+                }
+                if (onProgress != null && (received != lastEmitBytes || total <= 0)) {
+                    onProgress.invoke(received, if (total > 0) total else received)
+                }
+                FileHttpResult(
+                    code = r.code,
+                    bytesWritten = received,
+                    contentType = hdrs["content-type"].orEmpty(),
+                    headers = hdrs,
+                )
+            }
+        } finally {
+            cancelHandle?.dispose()
         }
     }
 

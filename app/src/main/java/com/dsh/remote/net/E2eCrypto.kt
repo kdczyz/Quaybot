@@ -47,6 +47,11 @@ object E2eCrypto {
     private const val KEY_INFO_V1 = "dsh-remote/v1/keys"
     private const val KEY_INFO_V2 = "dsh-remote/v2/keys"
 
+    /** 线程局部复用的 AES-GCM Cipher，避免大文件传输时每 64KB 帧重复触发 JCA Provider 查找。 */
+    private val aesGcmCipherLocal = object : ThreadLocal<Cipher>() {
+        override fun initialValue(): Cipher = Cipher.getInstance("AES/GCM/NoPadding")
+    }
+
     fun b64u(bytes: ByteArray): String =
         Base64.getUrlEncoder().withoutPadding().encodeToString(bytes)
 
@@ -207,16 +212,19 @@ object E2eCrypto {
         type: Byte = FRAME_DATA,
         plaintext: ByteArray,
         aadExtra: ByteArray? = null,
+        keySpec: SecretKeySpec? = null,
     ): ByteArray {
         require(seq in 0L..0xffffffffL) { "invalid seq: $seq" }
-        val header = ByteBuffer.allocate(HEADER_LEN).order(ByteOrder.BIG_ENDIAN)
-            .put(FRAME_VERSION)
-            .put(type)
-            .putInt(seq.toInt())
-            .array()
+        val header = ByteArray(HEADER_LEN)
+        header[0] = FRAME_VERSION
+        header[1] = type
+        header[2] = ((seq ushr 24) and 0xff).toByte()
+        header[3] = ((seq ushr 16) and 0xff).toByte()
+        header[4] = ((seq ushr 8) and 0xff).toByte()
+        header[5] = (seq and 0xff).toByte()
         val aad = buildAad(header, sid, aadExtra)
-        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-        cipher.init(Cipher.ENCRYPT_MODE, SecretKeySpec(key, "AES"), GCMParameterSpec(128, nonceFor(seq)))
+        val cipher = aesGcmCipherLocal.get() ?: Cipher.getInstance("AES/GCM/NoPadding")
+        cipher.init(Cipher.ENCRYPT_MODE, keySpec ?: SecretKeySpec(key, "AES"), GCMParameterSpec(128, nonceFor(seq)))
         cipher.updateAAD(aad)
         val encrypted = cipher.doFinal(plaintext) // ciphertext || 16B tag
         val out = ByteArray(HEADER_LEN + encrypted.size)
@@ -232,18 +240,32 @@ object E2eCrypto {
         sid: ByteArray,
         frame: ByteArray,
         aadExtra: ByteArray? = null,
+        keySpec: SecretKeySpec? = null,
     ): OpenedFrame {
         if (frame.size < HEADER_LEN + TAG_LEN) throw IllegalArgumentException("frame too short: ${frame.size}")
         if (frame[0] != FRAME_VERSION) throw IllegalArgumentException("unsupported frame version: ${frame[0]}")
         val type = frame[1]
-        val seq = ByteBuffer.wrap(frame, 2, 4).order(ByteOrder.BIG_ENDIAN).int.toLong() and 0xffffffffL
-        val header = frame.copyOfRange(0, HEADER_LEN)
-        val aad = buildAad(header, sid, aadExtra)
-        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-        cipher.init(Cipher.DECRYPT_MODE, SecretKeySpec(key, "AES"), GCMParameterSpec(128, nonceFor(seq)))
+        val seq = ((frame[2].toLong() and 0xff) shl 24) or
+            ((frame[3].toLong() and 0xff) shl 16) or
+            ((frame[4].toLong() and 0xff) shl 8) or
+            (frame[5].toLong() and 0xff)
+        val aad = buildAadFromFrameHeader(frame, sid, aadExtra)
+        val cipher = aesGcmCipherLocal.get() ?: Cipher.getInstance("AES/GCM/NoPadding")
+        cipher.init(Cipher.DECRYPT_MODE, keySpec ?: SecretKeySpec(key, "AES"), GCMParameterSpec(128, nonceFor(seq)))
         cipher.updateAAD(aad)
         val plaintext = cipher.doFinal(frame, HEADER_LEN, frame.size - HEADER_LEN)
         return OpenedFrame(seq = seq, type = type, plaintext = plaintext)
+    }
+
+    private fun buildAadFromFrameHeader(frame: ByteArray, sid: ByteArray, aadExtra: ByteArray?): ByteArray {
+        val extraLen = aadExtra?.size ?: 0
+        val out = ByteArray(HEADER_LEN + sid.size + extraLen)
+        System.arraycopy(frame, 0, out, 0, HEADER_LEN)
+        System.arraycopy(sid, 0, out, HEADER_LEN, sid.size)
+        if (aadExtra != null && extraLen > 0) {
+            System.arraycopy(aadExtra, 0, out, HEADER_LEN + sid.size, extraLen)
+        }
+        return out
     }
 
     private fun buildAad(header: ByteArray, sid: ByteArray, aadExtra: ByteArray?): ByteArray {
@@ -324,12 +346,8 @@ object E2eCrypto {
                 if (shift >= size || shift < 0) {
                     bits.fill(false)
                 } else {
-                    for (i in size - 1 downTo shift) {
-                        bits[i] = bits[i - shift]
-                    }
-                    for (i in 0 until shift) {
-                        bits[i] = false
-                    }
+                    System.arraycopy(bits, 0, bits, shift, size - shift)
+                    bits.fill(false, 0, shift)
                 }
                 top = seq
                 bits[0] = true

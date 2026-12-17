@@ -69,6 +69,78 @@ object LocalDownloadStore {
     }
 
     /**
+     * 磁盘流式落盘：将临时文件 [sourceFile] 以 64KB 分块复制到 SAF / MediaStore / 公共下载目录，
+     * 全程不把整个文件读进内存，避免下载 APK 或大压缩包时触发 OOM / ANR。
+     */
+    suspend fun saveFromFile(
+        context: Context,
+        fileName: String,
+        sourceFile: File,
+        asPhoto: Boolean = false,
+        prefs: DownloadPreferences = DownloadPrefsStore.load(context),
+        mimeHint: String = "",
+    ): Result<SavedDownload> = withContext(Dispatchers.IO) {
+        runCatching {
+            val safeName = DownloadFormat.sanitizeFileName(
+                DownloadFormat.ensureExtension(
+                    DownloadFormat.sanitizeFileName(fileName),
+                    resolveMime(fileName, mimeHint),
+                ),
+            )
+            val mime = resolveMime(safeName, mimeHint)
+            val totalSize = sourceFile.length().coerceAtLeast(0L)
+
+            if (prefs.hasCustomDirectory) {
+                val tree = runCatching { Uri.parse(prefs.treeUri) }.getOrNull()
+                if (tree != null) {
+                    val safSaved = runCatching {
+                        saveFileIntoSafTree(context, tree, safeName, mime, sourceFile, totalSize)
+                    }.getOrNull()
+                    if (safSaved != null) return@withContext Result.success(safSaved)
+                    val fallback = saveFileToSystem(context, safeName, mime, sourceFile, totalSize, asPhoto && prefs.galleryForImages)
+                    return@withContext Result.success(
+                        fallback.copy(note = "自定义下载目录不可写，已保存到 ${fallback.location}"),
+                    )
+                }
+            }
+            saveFileToSystem(context, safeName, mime, sourceFile, totalSize, asPhoto && prefs.galleryForImages)
+        }
+    }
+
+    /**
+     * 异步打开已下载文件：先尝试直接拉起查看器；若需复制大文件（如 APK / SAF URI）到私有缓存再通过
+     * FileProvider 交付，复制工作在 IO 线程完成，绝不阻塞主线程导致 ANR。
+     */
+    suspend fun openAsync(context: Context, saved: SavedDownload): Result<Unit> = runCatching {
+        if (!saved.canOpen) throw IllegalStateException("该文件没有可打开的本地路径")
+        val rawUri = Uri.parse(saved.uriString)
+        val mime = viewMime(saved)
+        val isSafDocument = rawUri.scheme == "content" &&
+            rawUri.authority?.contains("documents", ignoreCase = true) == true
+        val usableScheme = rawUri.scheme == "content" || rawUri.scheme == "file"
+
+        if (usableScheme && !isSafDocument) {
+            val openedDirect = withContext(Dispatchers.Main) {
+                startView(context, rawUri, mime) || startView(context, rawUri, "*/*")
+            }
+            if (openedDirect) return@runCatching Unit
+        }
+
+        val copy = withContext(Dispatchers.IO) {
+            privateCopyUri(context, rawUri, saved.fileName).getOrNull()
+        } ?: throw IllegalStateException("无法准备可打开的文件副本")
+
+        val openedCopy = withContext(Dispatchers.Main) {
+            startView(context, copy, mime) ||
+                startView(context, copy, "*/*") ||
+                startSend(context, copy, mime)
+        }
+        if (!openedCopy) {
+            throw IllegalStateException("手机上暂无可以打开 ${saved.fileName} 的应用，文件已保存在 ${saved.location}")
+        }
+    }
+
+    /**
      * 打开已下载的文件：交给手机上能处理这种文件类型的 app。
      *
      * 产物卡片点「打开」没反应，实测有三类原因，这里逐条兜住：
@@ -308,6 +380,148 @@ object LocalDownloadStore {
             fileName = target.name,
             mimeType = mime,
             sizeBytes = bytes.size.toLong(),
+        )
+    }
+
+    private fun copyFileToStream(sourceFile: File, out: java.io.OutputStream) {
+        java.io.FileInputStream(sourceFile).use { input ->
+            val buf = ByteArray(64 * 1024)
+            while (true) {
+                val n = input.read(buf)
+                if (n <= 0) break
+                out.write(buf, 0, n)
+            }
+            out.flush()
+        }
+    }
+
+    private fun saveFileIntoSafTree(
+        context: Context,
+        tree: Uri,
+        fileName: String,
+        mime: String,
+        sourceFile: File,
+        sizeBytes: Long,
+    ): SavedDownload {
+        val resolver = context.contentResolver
+        val parentDoc = DocumentsContract.buildDocumentUriUsingTree(tree, DocumentsContract.getTreeDocumentId(tree))
+        val created = DocumentsContract.createDocument(resolver, parentDoc, mime, fileName)
+            ?: throw IllegalStateException("自定义下载目录不可写")
+        val finalName = queryDisplayName(resolver, created) ?: fileName
+        try {
+            val out = resolver.openOutputStream(created, "w")
+                ?: throw IllegalStateException("无法写入自定义下载目录")
+            out.use { copyFileToStream(sourceFile, it) }
+        } catch (t: Throwable) {
+            runCatching { DocumentsContract.deleteDocument(resolver, created) }
+            throw t
+        }
+        val label = DownloadPrefsStore.treeLabelOf(tree)
+        return SavedDownload(
+            location = "$label/$finalName",
+            uriString = created.toString(),
+            fileName = finalName,
+            mimeType = mime,
+            sizeBytes = sizeBytes,
+        )
+    }
+
+    private fun saveFileToSystem(
+        context: Context,
+        fileName: String,
+        mime: String,
+        sourceFile: File,
+        sizeBytes: Long,
+        toGallery: Boolean,
+    ): SavedDownload {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            return saveFileToMediaStore(context, fileName, mime, sourceFile, sizeBytes, toGallery)
+        }
+        return saveFileToLegacyPath(context, fileName, mime, sourceFile, sizeBytes, toGallery)
+    }
+
+    private fun saveFileToMediaStore(
+        context: Context,
+        fileName: String,
+        mime: String,
+        sourceFile: File,
+        sizeBytes: Long,
+        toGallery: Boolean,
+    ): SavedDownload {
+        val resolver = context.contentResolver
+        val asImage = toGallery && mime.startsWith("image/")
+        val relative = if (asImage) "${Environment.DIRECTORY_PICTURES}/DSH" else Environment.DIRECTORY_DOWNLOADS
+        val collection = if (asImage) {
+            MediaStore.Images.Media.EXTERNAL_CONTENT_URI
+        } else {
+            MediaStore.Downloads.EXTERNAL_CONTENT_URI
+        }
+        val values = ContentValues().apply {
+            put(MediaStore.MediaColumns.DISPLAY_NAME, fileName)
+            put(MediaStore.MediaColumns.MIME_TYPE, mime)
+            put(MediaStore.MediaColumns.RELATIVE_PATH, relative)
+            put(MediaStore.MediaColumns.IS_PENDING, 1)
+        }
+        val uri = resolver.insert(collection, values)
+            ?: throw IllegalStateException("无法创建本地保存文件")
+        try {
+            val out = resolver.openOutputStream(uri)
+                ?: throw IllegalStateException("无法写入文件输出流")
+            out.use { copyFileToStream(sourceFile, it) }
+            values.clear()
+            values.put(MediaStore.MediaColumns.IS_PENDING, 0)
+            resolver.update(uri, values, null, null)
+        } catch (t: Throwable) {
+            runCatching { resolver.delete(uri, null, null) }
+            throw t
+        }
+        val finalName = queryDisplayName(resolver, uri) ?: fileName
+        return SavedDownload(
+            location = if (asImage) "相册/DSH/$finalName" else "下载/$finalName",
+            uriString = uri.toString(),
+            fileName = finalName,
+            mimeType = mime,
+            sizeBytes = sizeBytes,
+        )
+    }
+
+    @Suppress("DEPRECATION")
+    private fun saveFileToLegacyPath(
+        context: Context,
+        fileName: String,
+        mime: String,
+        sourceFile: File,
+        sizeBytes: Long,
+        toGallery: Boolean,
+    ): SavedDownload {
+        val dirType = if (toGallery) Environment.DIRECTORY_PICTURES else Environment.DIRECTORY_DOWNLOADS
+        val publicDir = Environment.getExternalStoragePublicDirectory(dirType)
+        val baseDir = if (toGallery && publicDir != null) File(publicDir, "DSH") else publicDir
+        val writable = baseDir != null && (baseDir.exists() || baseDir.mkdirs()) && baseDir.canWrite()
+        val dir = if (writable) baseDir!! else (context.getExternalFilesDir(dirType) ?: context.filesDir)
+        var target = File(dir, fileName)
+        if (target.exists()) {
+            var i = 1
+            while (target.exists() && i < 1000) {
+                target = File(dir, DownloadFormat.withSuffix(fileName, i.toString()))
+                i++
+            }
+        }
+        java.io.FileOutputStream(target).use { copyFileToStream(sourceFile, it) }
+        val uri = runCatching {
+            FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", target)
+        }.getOrNull()
+        val prefix = if (writable) {
+            if (toGallery) "相册/DSH/" else "下载/"
+        } else {
+            ""
+        }
+        return SavedDownload(
+            location = (prefix + target.name).ifBlank { target.absolutePath },
+            uriString = uri?.toString().orEmpty(),
+            fileName = target.name,
+            mimeType = mime,
+            sizeBytes = sizeBytes,
         )
     }
 

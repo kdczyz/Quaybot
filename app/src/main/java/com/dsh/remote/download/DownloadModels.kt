@@ -45,6 +45,9 @@ fun presentedDownloadKey(path: String): String = "presented:${path.trim()}"
 /** 单文件网关产物下载任务的稳定 key。 */
 fun artifactDownloadKey(artifactId: String): String = "artifact:${artifactId.trim()}"
 
+/** 网关用户主目录远程文件/文件夹 ZIP 下载任务的稳定 key。 */
+fun homeFileDownloadKey(path: String): String = "homefile:${path.trim()}"
+
 /** 批量打包 ZIP 下载任务的稳定 key。 */
 const val BUNDLE_DOWNLOAD_KEY: String = "bundle"
 

@@ -135,6 +135,15 @@ class E2eCryptoTest {
         assertFalse(win.accept(2))
         assertTrue(win.accept(20))
         assertFalse(win.accept(5))
+
+        // 模拟大文件下载并发推进 3000 帧后，旧并发 WebSocket 帧仍在大窗口内被正常接收
+        val largeWin = E2eCrypto.ReplayWindow(65536)
+        assertTrue(largeWin.accept(100))
+        for (s in 105L..3200L) {
+            assertTrue(largeWin.accept(s))
+        }
+        assertTrue(largeWin.accept(101))
+        assertFalse(largeWin.accept(101))
     }
 
     @Test
@@ -144,5 +153,24 @@ class E2eCryptoTest {
             extractFragmentPsk("https://he912d48a5077e8a4.mibaot.us.ci/#k=ZhSqpB9V1fn9dUh4ZISA7c8IG"),
         )
         assertEquals("", extractFragmentPsk("https://he912d48a5077e8a4.mibaot.us.ci/?token=abc"))
+    }
+
+    @Test
+    fun bulkTransferRequestsRouteToBulkLane() {
+        val homeDownloadReq = okhttp3.Request.Builder()
+            .url("https://demo.example.com/botmode/api/home-files/download?path=app.apk")
+            .build()
+        assertTrue(E2eHttpInterceptor.isBulkTransferRequest(homeDownloadReq, "/botmode/api/home-files/download?path=app.apk"))
+
+        val explicitBulkReq = okhttp3.Request.Builder()
+            .url("https://demo.example.com/api/custom")
+            .header(E2eHttpInterceptor.HEADER_BULK_TRANSFER, "1")
+            .build()
+        assertTrue(E2eHttpInterceptor.isBulkTransferRequest(explicitBulkReq, "/api/custom"))
+
+        val stateReq = okhttp3.Request.Builder()
+            .url("https://demo.example.com/botmode/api/state")
+            .build()
+        assertFalse(E2eHttpInterceptor.isBulkTransferRequest(stateReq, "/botmode/api/state"))
     }
 }

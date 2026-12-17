@@ -6,6 +6,7 @@ import com.dsh.remote.ui.screens.chat.ChatMode
 import com.dsh.remote.ui.screens.chat.ChatReplicaUiState
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
@@ -1166,6 +1167,163 @@ class BotModeClientTest {
             val parsed = Json.parseToJsonElement(lastUpdateBody).jsonObject
             assertEquals("other", parsed["loginMethod"]?.jsonPrimitive?.content)
             assertEquals("钉钉登录", parsed["loginMethodCustom"]?.jsonPrimitive?.content)
+        }
+    }
+
+    @Test
+    fun `home files list download zip and config round trip through gateway`() = runBlocking {
+        val sampleFileBytes = "你好，来自网关宿主机！\n".toByteArray(Charsets.UTF_8)
+        val fakeZipBytes = byteArrayOf(0x50, 0x4B, 0x03, 0x04, 0x14, 0x00)
+        var savedConfigBody = ""
+        val progressEvents = mutableListOf<Pair<Long, Long>>()
+
+        val (server, rpc) = startFakeGateway { method, path, query, _headers, body ->
+            when {
+                path == "/botmode/api/home-files/list" && method == "GET" && query == "path=" -> {
+                    val reply = """
+                        {
+                          "ok": true,
+                          "root": "/Users/tester",
+                          "path": "",
+                          "absPath": "/Users/tester",
+                          "parent": null,
+                          "truncated": false,
+                          "items": [
+                            {"name":"Downloads","kind":"dir","size":0,"mtimeMs":1765929600123.5,"mimeType":"","path":"Downloads"},
+                            {"name":"报告.txt","kind":"file","size":${sampleFileBytes.size},"mtimeMs":1765929600000,"mimeType":"text/plain","path":"报告.txt"}
+                          ]
+                        }
+                    """.trimIndent()
+                    Triple(200, mapOf("Content-Type" to "application/json"), reply.toByteArray())
+                }
+                path == "/botmode/api/home-files/list" && method == "GET" && query == "path=Denied" -> {
+                    val reply = """
+                        {
+                          "ok": false,
+                          "error": "path is outside the allowed folders",
+                          "access": {"enabled": true, "allowRoot": false, "allowedPaths": ["Downloads", "Documents"]}
+                        }
+                    """.trimIndent()
+                    Triple(403, mapOf("Content-Type" to "application/json"), reply.toByteArray())
+                }
+                path == "/botmode/api/home-files/download" && method == "GET" && query.contains("%E6%8A%A5%E5%91%8A.txt") -> {
+                    Triple(
+                        200,
+                        mapOf(
+                            "Content-Type" to "text/plain",
+                            "Content-Disposition" to "attachment; filename=\"fallback.txt\"; filename*=UTF-8''%E6%8A%A5%E5%91%8A.txt",
+                            "x-home-file-name" to "%E6%8A%A5%E5%91%8A.txt",
+                        ),
+                        sampleFileBytes,
+                    )
+                }
+                path == "/botmode/api/home-files/download" && method == "GET" && query.startsWith("path=Downloads") -> {
+                    Triple(
+                        200,
+                        mapOf(
+                            "Content-Type" to "application/zip",
+                            "Content-Disposition" to "attachment; filename=\"Downloads.zip\"",
+                            "x-home-file-name" to "Downloads.zip",
+                            "x-home-file-count" to "51",
+                            "x-home-file-truncated" to "0",
+                        ),
+                        fakeZipBytes,
+                    )
+                }
+                path == "/botmode/api/home-files/config" && method == "GET" -> {
+                    Triple(
+                        200,
+                        mapOf("Content-Type" to "application/json"),
+                        """{"ok":true,"enabled":true,"allowRoot":true,"allowedPaths":["Downloads"]}""".toByteArray(),
+                    )
+                }
+                path == "/botmode/api/home-files/config" && method == "PUT" -> {
+                    savedConfigBody = body.toString(Charsets.UTF_8)
+                    Triple(
+                        200,
+                        mapOf("Content-Type" to "application/json"),
+                        """{"ok":true,"enabled":true,"allowRoot":false,"allowedPaths":["Downloads","Documents"]}""".toByteArray(),
+                    )
+                }
+                else -> Triple(404, emptyMap(), """{"ok":false,"error":"not found"}""".toByteArray())
+            }
+        }
+
+        server.use {
+            val client = BotModeClient(rpc)
+
+            val listing = client.listHomeFiles("").getOrThrow()
+            assertEquals("/Users/tester", listing.root)
+            assertEquals("", listing.path)
+            assertEquals(null, listing.parent)
+            assertEquals(2, listing.items.size)
+            assertTrue(listing.items[0].isDir)
+            assertEquals("Downloads", listing.items[0].name)
+            assertEquals(1765929600123L, listing.items[0].mtimeMs)
+            assertTrue(listing.items[1].isFile)
+            assertEquals("报告.txt", listing.items[1].name)
+
+            val deniedResult = client.listHomeFiles("Denied")
+            assertTrue(deniedResult.isFailure)
+            val deniedEx = deniedResult.exceptionOrNull() as? BotModeModels.HomeFilesAccessDeniedException
+            assertTrue(deniedEx != null)
+            assertEquals(false, deniedEx?.access?.allowRoot)
+            assertEquals(listOf("Downloads", "Documents"), deniedEx?.access?.allowedPaths)
+
+            val downloadedFile = client.downloadHomeFile("报告.txt") { rec, tot ->
+                progressEvents += rec to tot
+            }.getOrThrow()
+            assertEquals("报告.txt", downloadedFile.filename)
+            assertEquals("text/plain", downloadedFile.mimeType)
+            assertFalse(downloadedFile.isZip)
+            assertArrayEquals(sampleFileBytes, downloadedFile.bytes)
+            assertTrue(progressEvents.isNotEmpty())
+
+            val downloadedZip = client.downloadHomeFile("Downloads").getOrThrow()
+            assertEquals("Downloads.zip", downloadedZip.filename)
+            assertEquals("application/zip", downloadedZip.mimeType)
+            assertTrue(downloadedZip.isZip)
+            assertEquals(51, downloadedZip.fileCount)
+            assertFalse(downloadedZip.truncated)
+            assertArrayEquals(fakeZipBytes, downloadedZip.bytes)
+
+            val streamedFile = java.io.File.createTempFile("hf-stream-", ".txt")
+            val streamedZip = java.io.File.createTempFile("hf-zip-", ".zip")
+            try {
+                val streamProgress = mutableListOf<Pair<Long, Long>>()
+                val fileMeta = client.downloadHomeFileToFile("报告.txt", streamedFile) { rec, tot ->
+                    streamProgress += rec to tot
+                }.getOrThrow()
+                assertEquals("报告.txt", fileMeta.filename)
+                assertEquals(sampleFileBytes.size.toLong(), fileMeta.sizeBytes)
+                assertFalse(fileMeta.isZip)
+                assertArrayEquals(sampleFileBytes, streamedFile.readBytes())
+                assertTrue(streamProgress.isNotEmpty())
+
+                val zipMeta = client.downloadHomeFileToFile("Downloads", streamedZip).getOrThrow()
+                assertEquals("Downloads.zip", zipMeta.filename)
+                assertTrue(zipMeta.isZip)
+                assertEquals(51, zipMeta.fileCount)
+                assertArrayEquals(fakeZipBytes, streamedZip.readBytes())
+            } finally {
+                streamedFile.delete()
+                streamedZip.delete()
+            }
+
+            val cfg = client.fetchHomeFilesConfig().getOrThrow()
+            assertTrue(cfg.enabled)
+            assertTrue(cfg.allowRoot)
+            assertEquals(listOf("Downloads"), cfg.allowedPaths)
+
+            val updated = client.saveHomeFilesConfig(
+                enabled = true,
+                allowRoot = false,
+                allowedPaths = listOf("Downloads", "Documents"),
+            ).getOrThrow()
+            assertFalse(updated.allowRoot)
+            assertEquals(listOf("Downloads", "Documents"), updated.allowedPaths)
+            val sent = Json.parseToJsonElement(savedConfigBody).jsonObject
+            assertEquals(false, sent["allowRoot"]?.jsonPrimitive?.booleanOrNull)
         }
     }
 }

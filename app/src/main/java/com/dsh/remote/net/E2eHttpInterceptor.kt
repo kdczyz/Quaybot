@@ -49,13 +49,18 @@ class E2eHttpInterceptor(
         }
         val relPath = e2eSession.relativePathAndQuery(fullUrl) ?: return chain.proceed(original)
         val reqBodyBytes = readRequestBody(original)
-        val callClient = e2eSession.rawClient.newBuilder()
+        val isBulkTransfer = isBulkTransferRequest(original, relPath)
+        // 大文件下载走独立 bulkRawClient（独立 TCP/HTTP2 连接与 Dispatcher），绝不挤占交互式 RPC / 握手连接；
+        // 交互式请求走 rawClient 并清零 callTimeout（由上层 chain 超时控制）。
+        val baseClient = if (isBulkTransfer) e2eSession.bulkRawClient else e2eSession.rawClient
+        val callClient = baseClient.newBuilder()
             .connectTimeout(chain.connectTimeoutMillis().toLong().coerceAtLeast(1_000L), TimeUnit.MILLISECONDS)
             .readTimeout(chain.readTimeoutMillis().toLong().coerceAtLeast(0L), TimeUnit.MILLISECONDS)
             .writeTimeout(chain.writeTimeoutMillis().toLong().coerceAtLeast(0L), TimeUnit.MILLISECONDS)
+            .callTimeout(0L, TimeUnit.MILLISECONDS)
             .build()
 
-        var bound = when (val res = e2eSession.ensureBound(callClient)) {
+        var bound = when (val res = e2eSession.ensureBound(e2eSession.rawClient)) {
             is E2eSession.BindResult.Success -> res.session
             is E2eSession.BindResult.AuthRejected -> throw IOException("E2EE auth rejected: ${res.reason}")
             is E2eSession.BindResult.Failed -> throw IOException("E2EE bind failed: ${res.reason}")
@@ -63,10 +68,10 @@ class E2eHttpInterceptor(
         }
 
         for (attempt in 0..1) {
-            val outerResp = sendEncryptedRequest(callClient, bound, original, relPath, reqBodyBytes)
+            val outerResp = sendEncryptedRequest(callClient, bound, original, relPath, reqBodyBytes, isBulkTransfer)
             if (outerResp.code == 401 && attempt == 0) {
                 outerResp.close()
-                bound = when (val re = e2eSession.rebind(bound.sid, callClient)) {
+                bound = when (val re = e2eSession.rebind(bound.sid, e2eSession.rawClient)) {
                     is E2eSession.BindResult.Success -> re.session
                     is E2eSession.BindResult.AuthRejected -> throw IOException("E2EE rebind rejected: ${re.reason}")
                     is E2eSession.BindResult.Failed -> throw IOException("E2EE rebind failed: ${re.reason}")
@@ -99,12 +104,20 @@ class E2eHttpInterceptor(
         original: Request,
         relPath: String,
         bodyBytes: ByteArray?,
+        isBulkTransfer: Boolean,
     ): Response {
         val headersObj = buildJsonObject {
             for (i in 0 until original.headers.size) {
                 val name = original.headers.name(i)
                 val lower = name.lowercase()
-                if (lower == "host" || lower == "cookie" || lower == "content-length" || lower == "connection" || lower == "x-dsh-e2e-sid") {
+                if (
+                    lower == "host" ||
+                    lower == "cookie" ||
+                    lower == "content-length" ||
+                    lower == "connection" ||
+                    lower == "x-dsh-e2e-sid" ||
+                    lower == HEADER_BULK_TRANSFER_LOWER
+                ) {
                     continue
                 }
                 put(lower, original.headers.value(i))
@@ -124,6 +137,12 @@ class E2eHttpInterceptor(
             if (bodyBytes != null && bodyBytes.isNotEmpty()) {
                 put("b", E2eCrypto.b64u(bodyBytes))
             }
+            // 远程中转（quayremote）按 POST /__dsh/e2e 密文包体积 <= 16KB 判定是否走实时 rt 泳道；
+            // 大文件下载请求自身只有 ~150B，若不填充会被误分流到 rt 泳道，从而堵死 WS / 切会话 / 重连握手。
+            // 附加可忽略的 pad 字段使密文帧 > 16KB，确保即便是已部署的存量中转也能自动分流至 bulk 数据泳道。
+            if (isBulkTransfer && (bodyBytes == null || bodyBytes.size < BULK_LANE_PAD_THRESHOLD_BYTES)) {
+                put("pad", BULK_LANE_PADDING)
+            }
         }.toString().toByteArray(Charsets.UTF_8)
 
         val sealed = active.sealC2s(E2eCrypto.FRAME_DATA, envelope)
@@ -137,7 +156,10 @@ class E2eHttpInterceptor(
             .header("Cookie", "dshr_sid=${active.sid}")
             .header("Origin", e2eSession.origin)
             .header("Cache-Control", "no-store")
-            .also { if (hostHdr.isNotBlank()) it.header("Host", hostHdr) }
+            .also {
+                if (isBulkTransfer) it.header("X-DSH-Lane", "bulk")
+                if (hostHdr.isNotBlank()) it.header("Host", hostHdr)
+            }
             .build()
 
         return client.newCall(outerReq).execute()
@@ -230,7 +252,10 @@ class E2eHttpInterceptor(
 
         override fun read(sink: Buffer, byteCount: Long): Long {
             if (byteCount == 0L) return 0L
-            while (pending.size == 0L && !eof) {
+            if (pending.size > 0L) {
+                return pending.read(sink, minOf(byteCount, pending.size))
+            }
+            while (!eof) {
                 val frame = readNextLengthPrefixedFrame(rawSource)
                 if (frame == null) {
                     eof = true
@@ -244,8 +269,15 @@ class E2eHttpInterceptor(
                 }
                 when (opened.type) {
                     E2eCrypto.FRAME_DATA -> {
-                        if (opened.plaintext.isNotEmpty()) {
-                            pending.write(opened.plaintext)
+                        val plain = opened.plaintext
+                        if (plain.isNotEmpty()) {
+                            // 零额外中转拷贝：整帧能塞进调用方缓冲时直接写 sink，余量才暂存 pending
+                            val direct = minOf(byteCount, plain.size.toLong()).toInt()
+                            sink.write(plain, 0, direct)
+                            if (direct < plain.size) {
+                                pending.write(plain, direct, plain.size - direct)
+                            }
+                            return direct.toLong()
                         }
                     }
                     E2eCrypto.FRAME_CONTROL -> {
@@ -262,8 +294,7 @@ class E2eHttpInterceptor(
                     }
                 }
             }
-            if (pending.size == 0L) return -1L
-            return pending.read(sink, minOf(byteCount, pending.size))
+            return -1L
         }
 
         override fun timeout(): Timeout = rawSource.timeout()
@@ -276,7 +307,20 @@ class E2eHttpInterceptor(
     }
 
     companion object {
+        const val HEADER_BULK_TRANSFER = "X-DSH-Bulk-Transfer"
+        private const val HEADER_BULK_TRANSFER_LOWER = "x-dsh-bulk-transfer"
         private const val MAX_FRAME_BYTES = 64 * 1024 * 1024
+        private const val BULK_LANE_PAD_THRESHOLD_BYTES = 17 * 1024
+        private val BULK_LANE_PADDING = "0".repeat(17 * 1024)
+
+        internal fun isBulkTransferRequest(request: Request, relPath: String): Boolean {
+            if (request.header(HEADER_BULK_TRANSFER) == "1") return true
+            val pathOnly = relPath.substringBefore('?')
+            return pathOnly.startsWith("/botmode/api/home-files/download") ||
+                pathOnly.startsWith("/botmode/api/artifacts/download") ||
+                pathOnly.startsWith("/botmode/api/artifacts/bundle") ||
+                pathOnly.startsWith("/botmode/api/files")
+        }
 
         internal fun readNextLengthPrefixedFrame(source: BufferedSource): ByteArray? {
             if (source.exhausted()) return null

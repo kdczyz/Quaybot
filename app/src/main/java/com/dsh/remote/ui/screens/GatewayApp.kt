@@ -1150,8 +1150,9 @@ fun GatewayApp(vm: GatewayViewModel = viewModel()) {
             pendingActionLabel = vm.pendingActionLabel,
         )
         var botTerminalOpen by remember { mutableStateOf(false) }
+        var botHomeFilesOpen by remember { mutableStateOf(false) }
         // BOT 模式右侧边栏展开时，根背板同步使用当前 BOT 的专属配色（与侧边栏同一套色板）。
-        // 终端页打开时根背板切到终端底色，避免主页面圆角/侧栏边缘漏出 BOT 背板色。
+        // 终端页 / 远程文件页打开时根背板切到对应底色，避免主页面圆角/侧栏边缘漏出 BOT 背板色。
         val botSidebarBackdropPalette = remember(
             selectedMode,
             activeBot?.id,
@@ -1159,6 +1160,7 @@ fun GatewayApp(vm: GatewayViewModel = viewModel()) {
             activeBot?.avatar,
             com.dsh.remote.ui.screens.chat.DshTheme.isLight,
             botTerminalOpen,
+            botHomeFilesOpen,
         ) {
             if (selectedMode == ChatMode.BOT && botTerminalOpen) {
                 val terminalBg = if (com.dsh.remote.ui.screens.chat.DshTheme.isLight) {
@@ -1169,6 +1171,14 @@ fun GatewayApp(vm: GatewayViewModel = viewModel()) {
                 deriveBotSidebarPalette("#000000", com.dsh.remote.ui.screens.chat.DshTheme.isLight).copy(
                     backgroundTop = terminalBg,
                     backgroundBottom = terminalBg,
+                )
+            } else if (selectedMode == ChatMode.BOT && botHomeFilesOpen) {
+                val filesBg = com.dsh.remote.ui.screens.chat.gatewayHomeFilesBackgroundColor(
+                    com.dsh.remote.ui.screens.chat.DshTheme.isLight,
+                )
+                deriveBotSidebarPalette("#000000", com.dsh.remote.ui.screens.chat.DshTheme.isLight).copy(
+                    backgroundTop = filesBg,
+                    backgroundBottom = filesBg,
                 )
             } else if (selectedMode == ChatMode.BOT) {
                 val avatarColor = activeBot?.effectiveAvatarPrefs()?.color ?: activeBot?.color ?: "#2563EB"
@@ -1306,6 +1316,17 @@ fun GatewayApp(vm: GatewayViewModel = viewModel()) {
                         onDeleteArtifact = { aid, bid -> vm.deleteBotArtifact(aid, bid) },
                         downloadTasks = vm.downloadTasks,
                         onOpenDownloaded = { key -> vm.openDownloadedFile(key) },
+                        onCancelDownload = { key -> vm.cancelDownloadTask(key) },
+                        onListHomeFiles = { path -> vm.listGatewayHomeFiles(path) },
+                        onFetchHomeFilesConfig = { vm.fetchGatewayHomeFilesConfig() },
+                        onSaveHomeFilesConfig = { en, allowRoot, paths ->
+                            vm.saveGatewayHomeFilesConfig(en, allowRoot, paths)
+                        },
+                        onPreviewHomeFile = { path -> vm.previewGatewayHomeFile(path) },
+                        onDownloadHomeFile = { entry -> vm.downloadGatewayHomeFileToLocal(entry) },
+                        onDownloadHomeFolderZip = { path, name -> vm.downloadGatewayHomeFolderZipToLocal(path, name) },
+                        onOpenDownloadDirectory = { vm.openDownloadDirectory() },
+                        onHomeFilesOpenChange = { botHomeFilesOpen = it },
                         screenQuality = vm.screenQuality,
                         onSetScreenQuality = { vm.applyScreenQuality(it) },
                         screenFrameRate = vm.screenFrameRate,

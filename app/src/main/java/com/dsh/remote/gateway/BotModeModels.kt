@@ -315,6 +315,72 @@ object BotModeModels {
         val isPartial: Boolean = false,
     )
 
+    /**
+     * 网关主目录文件浏览器单条目录项（对接 `GET /botmode/api/home-files/list`）。
+     * [path] 始终是相对宿主机用户主目录的 POSIX 路径。
+     */
+    data class HomeFileEntry(
+        val name: String,
+        val kind: String = "file", // dir | file | other
+        val size: Long = 0L,
+        val mtimeMs: Long = 0L,
+        val mimeType: String = "",
+        val path: String = "",
+    ) {
+        val isDir: Boolean get() = kind == "dir"
+        val isFile: Boolean get() = kind == "file"
+        val extension: String
+            get() {
+                val dot = name.lastIndexOf('.')
+                return if (dot > 0 && dot + 1 < name.length) name.substring(dot + 1).lowercase() else ""
+            }
+    }
+
+    /** 网关主目录文件访问权限配置（对接 `GET/PUT /botmode/api/home-files/config`）。 */
+    data class HomeFilesAccessConfig(
+        val enabled: Boolean = true,
+        val allowRoot: Boolean = true,
+        val allowedPaths: List<String> = emptyList(),
+    )
+
+    /** 网关主目录文件夹列表响应（对接 `GET /botmode/api/home-files/list?path=...`）。 */
+    data class HomeFilesListing(
+        val root: String = "",
+        val path: String = "",
+        val absPath: String = "",
+        val parent: String? = null,
+        val items: List<HomeFileEntry> = emptyList(),
+        val truncated: Boolean = false,
+    )
+
+    /** 网关返回 403 拒绝访问主目录文件时携带的权限上下文。 */
+    class HomeFilesAccessDeniedException(
+        message: String,
+        val access: HomeFilesAccessConfig? = null,
+    ) : IllegalStateException(message)
+
+    /** 经网关远程下载的宿主机文件或文件夹 ZIP 字节与元数据（仅用于小文件在线预览）。 */
+    data class DownloadedHomeFile(
+        val path: String,
+        val filename: String,
+        val mimeType: String = "application/octet-stream",
+        val bytes: ByteArray,
+        val isZip: Boolean = false,
+        val fileCount: Int = 0,
+        val truncated: Boolean = false,
+    )
+
+    /** 经网关流式落盘下载的宿主机文件或文件夹 ZIP 元数据（不持有大体积字节数组）。 */
+    data class DownloadedHomeFileMeta(
+        val path: String,
+        val filename: String,
+        val mimeType: String = "application/octet-stream",
+        val sizeBytes: Long = 0L,
+        val isZip: Boolean = false,
+        val fileCount: Int = 0,
+        val truncated: Boolean = false,
+    )
+
     data class BotReasoningEffort(
         val id: String,
         val name: String,

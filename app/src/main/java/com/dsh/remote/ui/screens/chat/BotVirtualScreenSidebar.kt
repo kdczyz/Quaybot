@@ -641,6 +641,24 @@ internal fun BotVirtualScreenSidebar(
     onDeleteArtifact: (artifactId: String, botId: String?) -> Unit = { _, _ -> },
     downloadTasks: Map<String, com.dsh.remote.download.DownloadTaskState> = emptyMap(),
     onOpenDownloaded: (String) -> Unit = {},
+    onCancelDownload: (String) -> Unit = {},
+    // 网关主目录远程文件传输（对接 dsh-quay-bot `/botmode/api/home-files/*`）
+    onListHomeFiles: suspend (String) -> Result<BotModeModels.HomeFilesListing> = {
+        Result.failure(IllegalStateException("未连接网关"))
+    },
+    onFetchHomeFilesConfig: suspend () -> Result<BotModeModels.HomeFilesAccessConfig> = {
+        Result.failure(IllegalStateException("未连接网关"))
+    },
+    onSaveHomeFilesConfig: suspend (Boolean, Boolean, List<String>) -> Result<BotModeModels.HomeFilesAccessConfig> = { _, _, _ ->
+        Result.failure(IllegalStateException("未连接网关"))
+    },
+    onPreviewHomeFile: suspend (String) -> Result<BotModeModels.DownloadedHomeFile> = {
+        Result.failure(IllegalStateException("未连接网关"))
+    },
+    onDownloadHomeFile: (BotModeModels.HomeFileEntry) -> Unit = {},
+    onDownloadHomeFolderZip: (path: String, displayName: String) -> Unit = { _, _ -> },
+    onOpenDownloadDirectory: () -> Unit = {},
+    onHomeFilesOpenChange: (Boolean) -> Unit = {},
     // 虚拟屏画质档位（high / balanced / low）：网关侧全局设置，与 dsh 端设置面板是同一份值
     screenQuality: String = "high",
     onSetScreenQuality: (String) -> Unit = {},
@@ -681,6 +699,7 @@ internal fun BotVirtualScreenSidebar(
     var refreshNonce by remember { mutableIntStateOf(0) }
     var fullscreenOpen by remember(bot?.id) { mutableStateOf(false) }
     var terminalOpen by remember(bot?.id) { mutableStateOf(false) }
+    var homeFilesOpen by remember(bot?.id) { mutableStateOf(false) }
     var artifactsSheetOpen by remember(bot?.id) { mutableStateOf(false) }
     // 实时帧率：最近 1 秒内到达的画面帧
     var streamFps by remember(bot?.id) { mutableIntStateOf(0) }
@@ -691,14 +710,14 @@ internal fun BotVirtualScreenSidebar(
     var gatewayStats by remember(onFetchGatewaySystemStats) { mutableStateOf<DeviceSystemStats?>(null) }
     var gatewayStatsError by remember(onFetchGatewaySystemStats) { mutableStateOf<String?>(null) }
 
-    LaunchedEffect(onFetchGatewaySystemStats, sidebarMotion, sidebarPresence, refreshNonce, terminalOpen) {
+    LaunchedEffect(onFetchGatewaySystemStats, sidebarMotion, sidebarPresence, refreshNonce, terminalOpen, homeFilesOpen) {
         if (onFetchGatewaySystemStats == null) {
             gatewayStats = null
             gatewayStatsError = null
             return@LaunchedEffect
         }
         while (isActive) {
-            if (!sidebarMotion.moving && sidebarPresence.rightVisible && !terminalOpen) {
+            if (!sidebarMotion.moving && sidebarPresence.rightVisible && !terminalOpen && !homeFilesOpen) {
                 val startedNs = System.nanoTime()
                 onFetchGatewaySystemStats()
                     .onSuccess { stats ->
@@ -752,6 +771,7 @@ internal fun BotVirtualScreenSidebar(
         onDispose {
             onCloseScreenWs()
             onTerminalOpenChange(false)
+            onHomeFilesOpenChange(false)
         }
     }
 
@@ -759,13 +779,17 @@ internal fun BotVirtualScreenSidebar(
         onTerminalOpenChange(terminalOpen)
     }
 
+    LaunchedEffect(homeFilesOpen) {
+        onHomeFilesOpenChange(homeFilesOpen)
+    }
+
     // 虚拟屏取帧：WS 双向流 > HTTP 脏块流 > 整帧轮询。
     // 关键：key 里不含 refreshNonce / sidebarMoving / fullscreenOpen —— 输入与侧栏滑动不再触发
     // 取流协程重建（重建=断流重连=黑屏等待），这是"操作不跟手"的主因之一。
-    LaunchedEffect(bot?.id, isRunning, isFrozen, streamNonce, sidebarPresence, isNativeAndroidBrowser, terminalOpen) {
-        // UI 常驻挂载；侧边栏收起或本机原生浏览器正在前台独享 WebView 时暂停取流，退出后立即恢复。
+    LaunchedEffect(bot?.id, isRunning, isFrozen, streamNonce, sidebarPresence, isNativeAndroidBrowser, terminalOpen, homeFilesOpen) {
+        // UI 常驻挂载；侧边栏收起、终端/远程文件传输打开或本机原生浏览器正在前台独享 WebView 时暂停取流，退出后立即恢复。
         snapshotFlow {
-            sidebarPresence.rightVisible && !terminalOpen && !(isNativeAndroidBrowser && fullscreenOpen)
+            sidebarPresence.rightVisible && !terminalOpen && !homeFilesOpen && !(isNativeAndroidBrowser && fullscreenOpen)
         }.collectLatest { visible ->
         if (!visible) {
             onCloseScreenWs()
@@ -982,13 +1006,20 @@ internal fun BotVirtualScreenSidebar(
             .fillMaxWidth(0.84f)
             .fillMaxHeight()
             .background(
-                if (terminalOpen && bot != null) {
-                    val terminalBg = if (sidebarIsLight) Color(0xFFFFFFFF) else Color(0xFF0D1117)
-                    Brush.verticalGradient(colors = listOf(terminalBg, terminalBg))
-                } else {
-                    Brush.verticalGradient(
-                        colors = listOf(sidebarPalette.backgroundTop, sidebarPalette.backgroundBottom),
-                    )
+                when {
+                    terminalOpen && bot != null -> {
+                        val terminalBg = if (sidebarIsLight) Color(0xFFFFFFFF) else Color(0xFF0D1117)
+                        Brush.verticalGradient(colors = listOf(terminalBg, terminalBg))
+                    }
+                    homeFilesOpen && bot != null -> {
+                        val filesBg = gatewayHomeFilesBackgroundColor(sidebarIsLight)
+                        Brush.verticalGradient(colors = listOf(filesBg, filesBg))
+                    }
+                    else -> {
+                        Brush.verticalGradient(
+                            colors = listOf(sidebarPalette.backgroundTop, sidebarPalette.backgroundBottom),
+                        )
+                    }
                 },
             ),
     ) {
@@ -1002,6 +1033,22 @@ internal fun BotVirtualScreenSidebar(
                 closeTerminalWs = closeTerminalWs,
                 sendTerminalInput = sendTerminalInput,
                 sendTerminalResize = sendTerminalResize,
+            )
+        } else if (homeFilesOpen && bot != null) {
+            GatewayHomeFilesPage(
+                onListHomeFiles = onListHomeFiles,
+                onFetchHomeFilesConfig = onFetchHomeFilesConfig,
+                onSaveHomeFilesConfig = onSaveHomeFilesConfig,
+                onPreviewHomeFile = onPreviewHomeFile,
+                onDownloadHomeFile = onDownloadHomeFile,
+                onDownloadHomeFolderZip = onDownloadHomeFolderZip,
+                downloadTasks = downloadTasks,
+                onOpenDownloaded = onOpenDownloaded,
+                onCancelDownload = onCancelDownload,
+                onOpenDownloadDirectory = onOpenDownloadDirectory,
+                onUploadArtifact = { onPickUploadArtifact(bot.id, null) },
+                onOpenArtifacts = { artifactsSheetOpen = true },
+                onBack = { homeFilesOpen = false },
             )
         } else {
         Column(
@@ -1034,16 +1081,12 @@ internal fun BotVirtualScreenSidebar(
                     screenState == "NEED_HUMAN" -> "等待人工接管"
                     else -> "在线"
                 }
-                val botArtifactCount = remember(artifacts, bot.id) {
-                    artifacts.count { it.botId.isBlank() || it.botId == bot.id }
-                }
                 BotSidebarProfileHeader(
                     bot = bot,
                     palette = sidebarPalette,
                     statusDotColor = statusDotColor,
                     statusLabel = statusLabel,
-                    artifactCount = botArtifactCount,
-                    onOpenArtifacts = { artifactsSheetOpen = true },
+                    onOpenHomeFiles = { homeFilesOpen = true },
                     onRefresh = {
                         onRefreshBotMode()
                         refreshNonce++
@@ -1221,8 +1264,7 @@ private fun BotSidebarProfileHeader(
     palette: BotSidebarPalette,
     statusDotColor: Color,
     statusLabel: String,
-    artifactCount: Int,
-    onOpenArtifacts: () -> Unit,
+    onOpenHomeFiles: () -> Unit,
     onRefresh: () -> Unit,
 ) {
     Box(modifier = Modifier.fillMaxWidth()) {
@@ -1282,9 +1324,9 @@ private fun BotSidebarProfileHeader(
         ) {
             BotSidebarCircleButton(
                 icon = Icons.Filled.Archive,
-                contentDescription = if (artifactCount > 0) "产物 $artifactCount" else "产物",
+                contentDescription = "网关文件传输",
                 palette = palette,
-                onClick = onOpenArtifacts,
+                onClick = onOpenHomeFiles,
             )
             BotSidebarCircleButton(
                 icon = Icons.Filled.Refresh,

@@ -8,6 +8,8 @@ import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
+import okhttp3.ConnectionPool
+import okhttp3.Dispatcher
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -15,6 +17,7 @@ import okhttp3.RequestBody.Companion.toRequestBody
 import java.net.URI
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicLong
+import javax.crypto.spec.SecretKeySpec
 
 /**
  * 单个远程网关的端到端加密（E2EE v2）会话管理器。
@@ -64,7 +67,12 @@ class E2eSession(
         val pskKid: String?,
     ) {
         private val c2sSeq = AtomicLong(0L)
-        private val s2cWindow = E2eCrypto.ReplayWindow(1024)
+        // 同一 E2EE 会话下 HTTP 大文件下载流与 DshMux WebSocket 共享服务端单调 s2c 序号；
+        // 旧值 1024 仅容忍 ~16MB 并发帧，下载 APK/ZIP 时极易把并发 WS 帧顶出窗口触发误断连。
+        // 扩大到 65536（仅占 64KB 内存，可容忍 >1GB 并发在途帧）彻底消除大文件下载引发的假重放断连。
+        private val s2cWindow = E2eCrypto.ReplayWindow(65536)
+        private val c2sKeySpec = SecretKeySpec(c2sKey, "AES")
+        private val s2cKeySpec = SecretKeySpec(s2cKey, "AES")
         private val c2sAad: ByteArray = E2eCrypto.frameAadExtra(
             "c2s",
             if (protoVersion >= E2eCrypto.PROTO_VERSION_V2) tunnelId else null,
@@ -84,6 +92,7 @@ class E2eSession(
                 type = type,
                 plaintext = plaintext,
                 aadExtra = c2sAad,
+                keySpec = c2sKeySpec,
             )
 
         fun openS2c(frame: ByteArray): E2eCrypto.OpenedFrame {
@@ -92,6 +101,7 @@ class E2eSession(
                 sid = sidBytes,
                 frame = frame,
                 aadExtra = s2cAad,
+                keySpec = s2cKeySpec,
             )
             if (!s2cWindow.accept(opened.seq)) {
                 throw SecurityException("replayed or out-of-window s2c frame seq=${opened.seq}")
@@ -126,13 +136,42 @@ class E2eSession(
     var serverStrictMode: Boolean = false
         private set
 
-    /** 专用于 E2E 控制面与 `/__dsh/e2e` 密文帧传输的干净底层客户端（绝不挂载 E2eHttpInterceptor）。 */
+    /** 专用于 E2E 控制面与交互式 `/__dsh/e2e` RPC 的底层客户端（高并发上限，与大文件下载完全隔离）。 */
     val rawClient: OkHttpClient = OkHttpClient.Builder()
+        .dispatcher(Dispatcher().apply {
+            maxRequests = 128
+            maxRequestsPerHost = 32
+        })
         .connectTimeout(10, TimeUnit.SECONDS)
         .readTimeout(20, TimeUnit.SECONDS)
         .writeTimeout(20, TimeUnit.SECONDS)
         // 总超时：握手/绑定是同步调用，必须硬性封顶；否则一次卡死会把上层重连循环整体钉住。
         .callTimeout(12, TimeUnit.SECONDS)
+        .followRedirects(false)
+        .apply {
+            if (allowInsecureTls) {
+                val tm = TlsSupport.trustAllManager()
+                sslSocketFactory(TlsSupport.trustAllContext(tm).socketFactory, tm)
+                hostnameVerifier(TlsSupport.acceptAllHostnames())
+            }
+        }
+        .build()
+
+    /**
+     * 专用于大文件/文件夹 ZIP 传输的独立底层客户端：
+     * 拥有独立的 Dispatcher 与 ConnectionPool（独立 TCP/HTTP2 物理连接），
+     * 避免下载流占满交互式 RPC 与握手请求的 HTTP/2 连接流控窗口。
+     */
+    val bulkRawClient: OkHttpClient = OkHttpClient.Builder()
+        .dispatcher(Dispatcher().apply {
+            maxRequests = 16
+            maxRequestsPerHost = 8
+        })
+        .connectionPool(ConnectionPool(4, 2, TimeUnit.MINUTES))
+        .connectTimeout(15, TimeUnit.SECONDS)
+        .readTimeout(90, TimeUnit.SECONDS)
+        .writeTimeout(90, TimeUnit.SECONDS)
+        .callTimeout(0L, TimeUnit.MILLISECONDS)
         .followRedirects(false)
         .apply {
             if (allowInsecureTls) {

@@ -24,6 +24,7 @@ import com.dsh.remote.download.DownloadRateEstimator
 import com.dsh.remote.download.DownloadTaskState
 import com.dsh.remote.download.BUNDLE_DOWNLOAD_KEY
 import com.dsh.remote.download.artifactDownloadKey
+import com.dsh.remote.download.homeFileDownloadKey
 import com.dsh.remote.download.presentedDownloadKey
 import com.dsh.remote.download.LocalDownloadStore
 import com.dsh.remote.gateway.BotModeClient
@@ -2699,6 +2700,7 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
         accountAuthStatus = null
         val prev = activeLive
         stopAgentPresetSync()
+        cancelAllActiveDownloads()
         activeLive = null
         notificationCollectJob?.cancel()
         notificationCollectJob = null
@@ -2747,6 +2749,7 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
 
     /** 点击断连/重连横幅时立刻强制重连当前活跃网关，若尚无活跃会话则走 retryConnection。 */
     fun forceReconnectActive() {
+        cancelAllActiveDownloads()
         val live = activeLive
         if (live != null) {
             manualReconnectBannerJob?.cancel()
@@ -8084,6 +8087,42 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
     var downloadTasks by mutableStateOf<Map<String, DownloadTaskState>>(DownloadHistoryStore.load(app))
         private set
 
+    /** 活跃下载任务协程表：支持手动取消以及切换主机/断连重连时立即中止残留下载流。 */
+    private val activeDownloadJobs = java.util.concurrent.ConcurrentHashMap<String, Job>()
+
+    /** 取消指定的进行中下载任务，立刻中止底层 TCP/HTTP 流并清理状态。 */
+    fun cancelDownloadTask(key: String) {
+        val job = activeDownloadJobs.remove(key)
+        job?.cancel()
+        val cur = downloadTasks[key]
+        if (cur != null && cur.isRunning) {
+            downloadTasks = downloadTasks - key
+        }
+        val app = getApplication<Application>()
+        viewModelScope.launch(Dispatchers.IO) {
+            DshNotificationManager.cancelDownload(app, key)
+        }
+    }
+
+    /** 切换主机、主动断开或强制重连时中止所有旧连接上的进行中下载，防止僵尸流拖垮新握手。 */
+    private fun cancelAllActiveDownloads() {
+        if (activeDownloadJobs.isEmpty()) return
+        val keys = activeDownloadJobs.keys.toList()
+        for (key in keys) {
+            activeDownloadJobs.remove(key)?.cancel()
+        }
+        val cleaned = downloadTasks.filterValues { !it.isRunning }
+        if (cleaned.size != downloadTasks.size) {
+            downloadTasks = cleaned
+        }
+        val app = getApplication<Application>()
+        viewModelScope.launch(Dispatchers.IO) {
+            for (key in keys) {
+                DshNotificationManager.cancelDownload(app, key)
+            }
+        }
+    }
+
     fun updateDownloadPrefs(transform: (DownloadPreferences) -> DownloadPreferences) {
         val next = transform(downloadPrefs)
         downloadPrefs = next
@@ -8145,11 +8184,15 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
             return
         }
         val app = getApplication<Application>()
-        LocalDownloadStore.open(app, saved).onSuccess {
-            DshNotificationManager.cancelDownload(app, key)
-        }.onFailure { err ->
-            actionMessage = "打开文件失败：${err.message ?: "请到 ${saved.location} 查看"}"
-            actionUndo = null
+        viewModelScope.launch {
+            LocalDownloadStore.openAsync(app, saved).onSuccess {
+                withContext(Dispatchers.IO) {
+                    DshNotificationManager.cancelDownload(app, key)
+                }
+            }.onFailure { err ->
+                actionMessage = "打开文件失败：${err.message ?: "请到 ${saved.location} 查看"}"
+                actionUndo = null
+            }
         }
     }
 
@@ -8175,10 +8218,11 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
             )
         DshNotificationManager.postDownloadProgress(app, key, safeName, 0L, expectedTotal)
 
-        viewModelScope.launch(Dispatchers.IO) {
+        val job = viewModelScope.launch(Dispatchers.IO) {
             var lastNotifyAt = 0L
             var lastPercent = -2
             val rateEstimator = DownloadRateEstimator()
+            try {
             val result = fetch { received, rawTotal ->
                 // HTTP 没给 Content-Length（chunked/兜底路径）时用元数据总长兜底，保证百分比可见
                 val total = rawTotal.takeIf { it > 0L } ?: expectedTotal
@@ -8231,21 +8275,30 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
                 onFailure = { Result.failure(it) },
             )
 
+            val finalized = saveResult.map { (saved, dl) ->
+                val completed = DownloadTaskState(
+                    key = key,
+                    fileName = saved.fileName,
+                    phase = DownloadPhase.DONE,
+                    bytesReceived = saved.sizeBytes,
+                    bytesTotal = saved.sizeBytes,
+                    saved = saved,
+                    error = null,
+                )
+                DownloadHistoryStore.save(app, completed)
+                DshNotificationManager.postDownloadComplete(app, key, saved)
+                Triple(saved, dl, completed)
+            }
+            if (finalized.isFailure) {
+                val reason = finalized.exceptionOrNull()?.message ?: "未知错误"
+                DshNotificationManager.postDownloadFailed(app, key, safeName, reason)
+            }
+
             withContext(Dispatchers.Main.immediate) {
                 botArtifactBusyId = null
-                saveResult.onSuccess { (saved, dl) ->
+                finalized.onSuccess { (saved, dl, completed) ->
                     val cur = downloadTasks[key]
-                    val completed = (cur ?: DownloadTaskState(key, saved.fileName)).copy(
-                        fileName = saved.fileName,
-                        phase = DownloadPhase.DONE,
-                        bytesReceived = saved.sizeBytes,
-                        bytesTotal = saved.sizeBytes,
-                        saved = saved,
-                        error = null,
-                    )
-                    DownloadHistoryStore.save(app, completed)
-                    downloadTasks = downloadTasks + (key to completed)
-                    DshNotificationManager.postDownloadComplete(app, key, saved)
+                    downloadTasks = downloadTasks + (key to completed.copy(startedAt = cur?.startedAt ?: completed.startedAt))
                     val size = DownloadFormat.formatBytes(saved.sizeBytes)
                     actionMessage = buildString {
                         append("已下载")
@@ -8263,12 +8316,23 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
                             error = reason,
                         )
                         )
-                    DshNotificationManager.postDownloadFailed(app, key, safeName, reason)
                     actionMessage = "下载失败：$reason"
                     actionUndo = null
                 }
             }
+            } catch (_: CancellationException) {
+                DshNotificationManager.cancelDownload(app, key)
+                withContext(Dispatchers.Main.immediate) {
+                    if (botArtifactBusyId == busyId) botArtifactBusyId = null
+                    if (downloadTasks[key]?.isRunning == true) {
+                        downloadTasks = downloadTasks - key
+                    }
+                }
+            } finally {
+                activeDownloadJobs.remove(key)
+            }
         }
+        activeDownloadJobs[key] = job
     }
 
     /** 经网关下载单个产物到本地（带进度、通知，完成后可「打开」）。 */
@@ -8333,6 +8397,243 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
                 botId = botId,
                 roomId = roomId,
                 filename = filename,
+                onProgress = onProgress,
+            )
+        }
+    }
+
+    // =========================================================================
+    // 网关主目录文件传输（对接 dsh-quay-bot `/botmode/api/home-files/*`）
+    // =========================================================================
+
+    /** 浏览网关宿主机用户主目录下的远程文件夹。 */
+    suspend fun listGatewayHomeFiles(path: String = ""): Result<BotModeModels.HomeFilesListing> {
+        val client = botClient() ?: return Result.failure(IllegalStateException("未连接网关"))
+        return withContext(Dispatchers.IO) { client.listHomeFiles(path) }
+    }
+
+    /** 读取网关主目录文件访问权限配置。 */
+    suspend fun fetchGatewayHomeFilesConfig(): Result<BotModeModels.HomeFilesAccessConfig> {
+        val client = botClient() ?: return Result.failure(IllegalStateException("未连接网关"))
+        return withContext(Dispatchers.IO) { client.fetchHomeFilesConfig() }
+    }
+
+    /** 保存网关主目录文件访问权限配置。 */
+    suspend fun saveGatewayHomeFilesConfig(
+        enabled: Boolean,
+        allowRoot: Boolean,
+        allowedPaths: List<String>,
+    ): Result<BotModeModels.HomeFilesAccessConfig> {
+        val client = botClient() ?: return Result.failure(IllegalStateException("未连接网关"))
+        return withContext(Dispatchers.IO) {
+            client.saveHomeFilesConfig(enabled = enabled, allowRoot = allowRoot, allowedPaths = allowedPaths)
+        }
+    }
+
+    /** 拉取网关远程文件内容用于在线预览（图片/文本）。 */
+    suspend fun previewGatewayHomeFile(path: String): Result<BotModeModels.DownloadedHomeFile> {
+        val client = botClient() ?: return Result.failure(IllegalStateException("未连接网关"))
+        return withContext(Dispatchers.IO) { client.downloadHomeFile(path = path, inline = true) }
+    }
+
+    /**
+     * 磁盘流式下载任务：网络响应直接写临时文件，再流式落盘到 MediaStore / SAF / Download 目录；
+     * 进度与通知节流刷新，落盘历史与通知全部在 IO 线程执行，避免大文件/APK 下载触发 OOM 或 ANR。
+     */
+    private fun startHomeFileStreamDownloadTask(
+        key: String,
+        fileName: String,
+        expectedTotal: Long = 0L,
+        fetchToFile: suspend (
+            destFile: java.io.File,
+            onProgress: suspend (Long, Long) -> Unit,
+        ) -> Result<BotModeModels.DownloadedHomeFileMeta>,
+    ) {
+        if (downloadTasks[key]?.isRunning == true) return
+        val app = getApplication<Application>()
+        val safeName = fileName.ifBlank { "download.bin" }
+        val startedAt = System.currentTimeMillis()
+        downloadTasks = downloadTasks + (
+            key to DownloadTaskState(
+                key = key,
+                fileName = safeName,
+                bytesTotal = expectedTotal,
+                startedAt = startedAt,
+            )
+            )
+
+        val job = viewModelScope.launch(Dispatchers.IO) {
+            DshNotificationManager.postDownloadProgress(app, key, safeName, 0L, expectedTotal)
+            val tmpDir = java.io.File(app.cacheDir, "home_downloads").apply { mkdirs() }
+            val tmpFile = java.io.File(tmpDir, "dl_${java.util.UUID.randomUUID()}.tmp")
+            var lastUiAt = 0L
+            var lastNotifyAt = 0L
+            var lastPercent = -2
+            val rateEstimator = DownloadRateEstimator()
+            try {
+                val metaResult = fetchToFile(tmpFile) { received, rawTotal ->
+                    val total = rawTotal.takeIf { it > 0L } ?: expectedTotal
+                    val now = System.currentTimeMillis()
+                    val (speedBps, etaSeconds) = rateEstimator.onProgress(received, total, now)
+                    val finishedChunk = total > 0L && received >= total
+                    if (now - lastUiAt >= 250L || finishedChunk) {
+                        lastUiAt = now
+                        withContext(Dispatchers.Main.immediate) {
+                            val cur = downloadTasks[key] ?: return@withContext
+                            if (cur.phase != DownloadPhase.RUNNING) return@withContext
+                            downloadTasks = downloadTasks + (
+                                key to cur.copy(
+                                    bytesReceived = received,
+                                    bytesTotal = total,
+                                    speedBps = speedBps,
+                                    etaSeconds = etaSeconds,
+                                    phase = DownloadPhase.RUNNING,
+                                )
+                                )
+                        }
+                    }
+                    val percent = DownloadFormat.percent(received, total) ?: -1
+                    if (now - lastNotifyAt >= 500L && (percent != lastPercent || percent < 0)) {
+                        lastNotifyAt = now
+                        lastPercent = percent
+                        DshNotificationManager.postDownloadProgress(
+                            app, key, safeName, received, total, speedBps, etaSeconds,
+                        )
+                    }
+                }
+
+                withContext(Dispatchers.Main.immediate) {
+                    val cur = downloadTasks[key]
+                    if (cur != null && cur.phase == DownloadPhase.RUNNING) {
+                        downloadTasks = downloadTasks + (key to cur.copy(phase = DownloadPhase.SAVING))
+                    }
+                }
+
+                val saveResult = metaResult.fold(
+                    onSuccess = { meta ->
+                        val name = meta.filename.ifBlank { safeName }
+                        val asPhoto = DownloadFormat.isImage(meta.mimeType, name)
+                        LocalDownloadStore.saveFromFile(
+                            context = app,
+                            fileName = name,
+                            sourceFile = tmpFile,
+                            asPhoto = asPhoto,
+                            prefs = downloadPrefs,
+                            mimeHint = meta.mimeType,
+                        )
+                    },
+                    onFailure = { Result.failure(it) },
+                )
+
+                val completedResult = saveResult.map { saved ->
+                    val completed = DownloadTaskState(
+                        key = key,
+                        fileName = saved.fileName,
+                        phase = DownloadPhase.DONE,
+                        bytesReceived = saved.sizeBytes,
+                        bytesTotal = saved.sizeBytes,
+                        saved = saved,
+                        error = null,
+                        startedAt = startedAt,
+                    )
+                    DownloadHistoryStore.save(app, completed)
+                    DshNotificationManager.postDownloadComplete(app, key, saved)
+                    saved to completed
+                }
+                if (completedResult.isFailure) {
+                    val reason = completedResult.exceptionOrNull()?.message ?: "未知错误"
+                    DshNotificationManager.postDownloadFailed(app, key, safeName, reason)
+                }
+
+                withContext(Dispatchers.Main.immediate) {
+                    completedResult.onSuccess { (saved, completed) ->
+                        downloadTasks = downloadTasks + (key to completed)
+                        val size = DownloadFormat.formatBytes(saved.sizeBytes)
+                        actionMessage = buildString {
+                            append("已下载（经网关）：${saved.location} · $size")
+                            if (saved.note.isNotBlank()) append(" · ${saved.note}")
+                        }
+                        actionUndo = null
+                    }.onFailure { err ->
+                        val reason = err.message ?: "未知错误"
+                        val cur = downloadTasks[key]
+                        downloadTasks = downloadTasks + (
+                            key to (cur ?: DownloadTaskState(key, safeName, startedAt = startedAt)).copy(
+                                phase = DownloadPhase.FAILED,
+                                error = reason,
+                            )
+                            )
+                        actionMessage = "下载失败：$reason"
+                        actionUndo = null
+                    }
+                }
+            } catch (_: CancellationException) {
+                DshNotificationManager.cancelDownload(app, key)
+                withContext(Dispatchers.Main.immediate) {
+                    if (downloadTasks[key]?.isRunning == true) {
+                        downloadTasks = downloadTasks - key
+                    }
+                }
+            } finally {
+                activeDownloadJobs.remove(key)
+                runCatching { tmpFile.delete() }
+            }
+        }
+        activeDownloadJobs[key] = job
+    }
+
+    /** 从网关远程下载单个宿主机文件到本机（磁盘流式传输，带实时进度、通知与「打开」能力）。 */
+    fun downloadGatewayHomeFileToLocal(entry: BotModeModels.HomeFileEntry) {
+        val client = botClient() ?: run {
+            actionMessage = "未连接网关，无法下载远程文件"
+            actionUndo = null
+            return
+        }
+        val cleanPath = entry.path.trim().trimStart('/')
+        if (cleanPath.isEmpty()) return
+        val fileName = entry.name.ifBlank { cleanPath.substringAfterLast('/') }
+        val key = homeFileDownloadKey(cleanPath)
+        startHomeFileStreamDownloadTask(
+            key = key,
+            fileName = fileName,
+            expectedTotal = if (entry.isFile) entry.size else 0L,
+        ) { destFile, onProgress ->
+            client.downloadHomeFileToFile(
+                path = cleanPath,
+                destFile = destFile,
+                inline = false,
+                filename = fileName,
+                onProgress = onProgress,
+            )
+        }
+    }
+
+    /** 将网关宿主机整个远程文件夹打包为 ZIP 流式下载到本机。 */
+    fun downloadGatewayHomeFolderZipToLocal(path: String, displayName: String = "") {
+        val client = botClient() ?: run {
+            actionMessage = "未连接网关，无法下载远程文件夹"
+            actionUndo = null
+            return
+        }
+        val cleanPath = path.trim().trimStart('/')
+        if (cleanPath.isEmpty()) {
+            actionMessage = "请先进入具体子文件夹后再打包下载"
+            actionUndo = null
+            return
+        }
+        val rawName = displayName.trim().ifBlank { cleanPath.substringAfterLast('/').ifBlank { "folder" } }
+        val zipName = if (rawName.endsWith(".zip", ignoreCase = true)) rawName else "$rawName.zip"
+        val key = homeFileDownloadKey(cleanPath)
+        startHomeFileStreamDownloadTask(
+            key = key,
+            fileName = zipName,
+            expectedTotal = 0L,
+        ) { destFile, onProgress ->
+            client.downloadHomeFileToFile(
+                path = cleanPath,
+                destFile = destFile,
+                inline = false,
+                filename = zipName,
                 onProgress = onProgress,
             )
         }
