@@ -263,6 +263,15 @@ object BotModeModels {
         val mtime: Double = 0.0,
     )
 
+    /** 宿主 `terminal.start` 返回的独立 PTY 会话信息（cwd 即该 Bot 的工作区目录）。 */
+    data class BotTerminalSession(
+        val sessionId: String,
+        val cwd: String = "",
+        val cols: Int = 0,
+        val rows: Int = 0,
+        val wsUrl: String = "",
+    )
+
     /**
      * 经 BotScreen / Host 网关托管的 Agent 回复产物与交付物元信息
      * （对接 `/botmode/api/artifacts*` 与 `/api/artifacts*`）。

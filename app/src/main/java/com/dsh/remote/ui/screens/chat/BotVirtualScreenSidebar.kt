@@ -148,6 +148,7 @@ import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import com.dsh.remote.gateway.BotModeModels
 import com.dsh.remote.gateway.Dsh1
+import com.dsh.remote.gateway.TerminalWsCallbacks
 import androidx.compose.runtime.snapshotFlow
 import com.dsh.remote.ui.screens.LocalSidebarMoving
 import com.dsh.remote.ui.screens.LocalSidebarPresence
@@ -597,6 +598,14 @@ internal fun BotVirtualScreenSidebar(
     // 虚拟屏 WebSocket 双向流（画面下行 + 输入上行同一连接）；优先级最高，最跟手。
     openScreenWs: ((botId: String, onFrame: (com.dsh.remote.gateway.Dsh1.Frame) -> Unit, onState: (Boolean) -> Unit, onError: (String) -> Unit) -> Boolean)? = null,
     onCloseScreenWs: () -> Unit = {},
+    // Bot 工作区终端：直接连接宿主 PTY 的 WebSocket 文本流，不经过虚拟屏画面流。
+    terminalStart: (suspend (String, Int, Int) -> Result<BotModeModels.BotTerminalSession>)? = null,
+    terminalStop: (String, String?) -> Unit = { _, _ -> },
+    openTerminalWs: ((String, String, Int, Int, TerminalWsCallbacks) -> Boolean)? = null,
+    closeTerminalWs: () -> Unit = {},
+    sendTerminalInput: (String) -> Boolean = { false },
+    sendTerminalResize: (Int, Int) -> Boolean = { _, _ -> false },
+    onTerminalOpenChange: (Boolean) -> Unit = {},
     onStartScreen: (String) -> Unit,
     onStopScreen: (String) -> Unit = {},
     onFreezeScreen: (String) -> Unit = {},
@@ -671,6 +680,7 @@ internal fun BotVirtualScreenSidebar(
     var lastCursorMoveMs by remember(bot?.id) { mutableStateOf(0L) }
     var refreshNonce by remember { mutableIntStateOf(0) }
     var fullscreenOpen by remember(bot?.id) { mutableStateOf(false) }
+    var terminalOpen by remember(bot?.id) { mutableStateOf(false) }
     var artifactsSheetOpen by remember(bot?.id) { mutableStateOf(false) }
     // 实时帧率：最近 1 秒内到达的画面帧
     var streamFps by remember(bot?.id) { mutableIntStateOf(0) }
@@ -681,14 +691,14 @@ internal fun BotVirtualScreenSidebar(
     var gatewayStats by remember(onFetchGatewaySystemStats) { mutableStateOf<DeviceSystemStats?>(null) }
     var gatewayStatsError by remember(onFetchGatewaySystemStats) { mutableStateOf<String?>(null) }
 
-    LaunchedEffect(onFetchGatewaySystemStats, sidebarMotion, sidebarPresence, refreshNonce) {
+    LaunchedEffect(onFetchGatewaySystemStats, sidebarMotion, sidebarPresence, refreshNonce, terminalOpen) {
         if (onFetchGatewaySystemStats == null) {
             gatewayStats = null
             gatewayStatsError = null
             return@LaunchedEffect
         }
         while (isActive) {
-            if (!sidebarMotion.moving && sidebarPresence.rightVisible) {
+            if (!sidebarMotion.moving && sidebarPresence.rightVisible && !terminalOpen) {
                 val startedNs = System.nanoTime()
                 onFetchGatewaySystemStats()
                     .onSuccess { stats ->
@@ -739,16 +749,23 @@ internal fun BotVirtualScreenSidebar(
 
     // Bot 切换 / 组件离开时关闭 WS 流，避免泄漏与旧流继续回帧。
     DisposableEffect(bot?.id) {
-        onDispose { onCloseScreenWs() }
+        onDispose {
+            onCloseScreenWs()
+            onTerminalOpenChange(false)
+        }
+    }
+
+    LaunchedEffect(terminalOpen) {
+        onTerminalOpenChange(terminalOpen)
     }
 
     // 虚拟屏取帧：WS 双向流 > HTTP 脏块流 > 整帧轮询。
     // 关键：key 里不含 refreshNonce / sidebarMoving / fullscreenOpen —— 输入与侧栏滑动不再触发
     // 取流协程重建（重建=断流重连=黑屏等待），这是"操作不跟手"的主因之一。
-    LaunchedEffect(bot?.id, isRunning, isFrozen, streamNonce, sidebarPresence, isNativeAndroidBrowser) {
+    LaunchedEffect(bot?.id, isRunning, isFrozen, streamNonce, sidebarPresence, isNativeAndroidBrowser, terminalOpen) {
         // UI 常驻挂载；侧边栏收起或本机原生浏览器正在前台独享 WebView 时暂停取流，退出后立即恢复。
         snapshotFlow {
-            sidebarPresence.rightVisible && !(isNativeAndroidBrowser && fullscreenOpen)
+            sidebarPresence.rightVisible && !terminalOpen && !(isNativeAndroidBrowser && fullscreenOpen)
         }.collectLatest { visible ->
         if (!visible) {
             onCloseScreenWs()
@@ -956,16 +973,37 @@ internal fun BotVirtualScreenSidebar(
         }
     }
 
+    BackHandler(enabled = terminalOpen && sidebarPresence.rightVisible) {
+        terminalOpen = false
+    }
+
     Box(
         modifier = modifier
             .fillMaxWidth(0.84f)
             .fillMaxHeight()
             .background(
-                Brush.verticalGradient(
-                    colors = listOf(sidebarPalette.backgroundTop, sidebarPalette.backgroundBottom),
-                ),
+                if (terminalOpen && bot != null) {
+                    val terminalBg = if (sidebarIsLight) Color(0xFFFFFFFF) else Color(0xFF0D1117)
+                    Brush.verticalGradient(colors = listOf(terminalBg, terminalBg))
+                } else {
+                    Brush.verticalGradient(
+                        colors = listOf(sidebarPalette.backgroundTop, sidebarPalette.backgroundBottom),
+                    )
+                },
             ),
     ) {
+        if (terminalOpen && bot != null) {
+            BotTerminalPage(
+                bot = bot,
+                onBack = { terminalOpen = false },
+                terminalStart = terminalStart,
+                terminalStop = terminalStop,
+                openTerminalWs = openTerminalWs,
+                closeTerminalWs = closeTerminalWs,
+                sendTerminalInput = sendTerminalInput,
+                sendTerminalResize = sendTerminalResize,
+            )
+        } else {
         Column(
             verticalArrangement = Arrangement.spacedBy(14.dp),
             modifier = Modifier
@@ -1041,28 +1079,7 @@ internal fun BotVirtualScreenSidebar(
                     },
                     onProbeMirrors = onProbeMirrors,
                     onSetupVm = onSetupVm,
-                    onTerminalClick = {
-                        if (isNativeAndroidBrowser) {
-                            if (!isRunning) onStartScreen(bot.id)
-                            fullscreenOpen = true
-                        } else if (!isRunning) {
-                            onStartScreen(bot.id)
-                            scope.launch {
-                                delay(900)
-                                onSendScreenInput(bot.id, buildJsonObject {
-                                    put("kind", "open_app")
-                                    put("app", "terminal")
-                                })
-                                burstRefresh()
-                            }
-                        } else {
-                            onSendScreenInput(bot.id, buildJsonObject {
-                                put("kind", "open_app")
-                                put("app", "terminal")
-                            })
-                            burstRefresh()
-                        }
-                    },
+                    onTerminalClick = { terminalOpen = true },
                 )
                 BotSidebarHostSection(
                     palette = sidebarPalette,
@@ -1070,6 +1087,7 @@ internal fun BotVirtualScreenSidebar(
                     errorMessage = gatewayStatsError,
                 )
             }
+        }
         }
     }
 

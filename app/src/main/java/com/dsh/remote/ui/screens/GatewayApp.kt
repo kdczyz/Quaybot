@@ -1149,15 +1149,28 @@ fun GatewayApp(vm: GatewayViewModel = viewModel()) {
             accountSignedIn = vm.quayAccountSession.isLoggedIn,
             pendingActionLabel = vm.pendingActionLabel,
         )
+        var botTerminalOpen by remember { mutableStateOf(false) }
         // BOT 模式右侧边栏展开时，根背板同步使用当前 BOT 的专属配色（与侧边栏同一套色板）。
+        // 终端页打开时根背板切到终端底色，避免主页面圆角/侧栏边缘漏出 BOT 背板色。
         val botSidebarBackdropPalette = remember(
             selectedMode,
             activeBot?.id,
             activeBot?.color,
             activeBot?.avatar,
             com.dsh.remote.ui.screens.chat.DshTheme.isLight,
+            botTerminalOpen,
         ) {
-            if (selectedMode == ChatMode.BOT) {
+            if (selectedMode == ChatMode.BOT && botTerminalOpen) {
+                val terminalBg = if (com.dsh.remote.ui.screens.chat.DshTheme.isLight) {
+                    Color(0xFFFFFFFF)
+                } else {
+                    Color(0xFF0D1117)
+                }
+                deriveBotSidebarPalette("#000000", com.dsh.remote.ui.screens.chat.DshTheme.isLight).copy(
+                    backgroundTop = terminalBg,
+                    backgroundBottom = terminalBg,
+                )
+            } else if (selectedMode == ChatMode.BOT) {
                 val avatarColor = activeBot?.effectiveAvatarPrefs()?.color ?: activeBot?.color ?: "#2563EB"
                 deriveBotSidebarPalette(avatarColor, com.dsh.remote.ui.screens.chat.DshTheme.isLight)
             } else {
@@ -1243,6 +1256,15 @@ fun GatewayApp(vm: GatewayViewModel = viewModel()) {
                         openTileStream = { botId -> vm.openBotTileStream(botId) },
                         openScreenWs = { botId, onFrame, onState, onError -> vm.openBotScreenWs(botId, onFrame, onState, onError) },
                         onCloseScreenWs = { vm.closeBotScreenWs() },
+                        terminalStart = { botId, cols, rows -> vm.startBotTerminal(botId, cols, rows) },
+                        terminalStop = { botId, sessionId -> vm.stopBotTerminal(botId, sessionId) },
+                        openTerminalWs = { botId, sessionId, cols, rows, callbacks ->
+                            vm.openBotTerminalWs(botId, sessionId, cols, rows, callbacks)
+                        },
+                        closeTerminalWs = { vm.closeBotTerminalWs() },
+                        sendTerminalInput = { data -> vm.sendBotTerminalInput(data) },
+                        sendTerminalResize = { cols, rows -> vm.sendBotTerminalResize(cols, rows) },
+                        onTerminalOpenChange = { botTerminalOpen = it },
                         onStartScreen = { vm.startBotScreen(it) },
                         onStopScreen = { vm.stopBotScreen(it) },
                         onFreezeScreen = { vm.freezeBotScreen(it) },

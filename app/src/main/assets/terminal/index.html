@@ -1,0 +1,501 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+<title>终端</title>
+<style>
+  :root {
+    --term-bg: #0d1117;
+    --term-fg: #e6edf3;
+    --term-scroll: #30363d;
+  }
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  html, body {
+    width: 100%;
+    height: 100%;
+    margin: 0;
+    padding: 0;
+    overflow: hidden;
+    background: var(--term-bg);
+    overscroll-behavior: none;
+  }
+  #shell {
+    position: absolute;
+    top: 0;
+    right: 0;
+    bottom: 0;
+    left: 0;
+    width: 100%;
+    height: 100%;
+    padding: 8px 8px 6px 10px;
+    background: var(--term-bg);
+  }
+  #stage {
+    width: 100%;
+    height: 100%;
+    overflow: hidden;
+    touch-action: none;
+  }
+  .xterm { width: 100%; height: 100%; }
+  .xterm-viewport {
+    background-color: var(--term-bg) !important;
+    scrollbar-width: thin;
+    scrollbar-color: var(--term-scroll) transparent;
+    overscroll-behavior: none;
+  }
+  .xterm-viewport::-webkit-scrollbar { width: 6px; height: 6px; }
+  .xterm-viewport::-webkit-scrollbar-track { background: transparent; }
+  .xterm-viewport::-webkit-scrollbar-thumb { background: var(--term-scroll); border-radius: 3px; }
+  .xterm .composition-view { border-radius: 4px; }
+  #boot-error {
+    display: none;
+    position: absolute;
+    inset: 0;
+    padding: 16px;
+    color: #fca5a5;
+    font: 12px/1.6 monospace;
+    white-space: pre-wrap;
+    background: #0d1117;
+  }
+</style>
+</head>
+<body>
+<div id="shell"><div id="stage"></div></div>
+<div id="boot-error"></div>
+<script src="xterm-bundle.js"></script>
+<script>
+(function () {
+  'use strict'
+
+  var params = new URLSearchParams(location.search || '')
+  var initialThemeName = params.get('theme') === 'light' ? 'light' : 'dark'
+  var initialFontSize = Math.max(10, Math.min(22, parseInt(params.get('font') || '13', 10) || 13))
+  var bridge = window.DshTerminal || (typeof DshTerminal !== 'undefined' ? DshTerminal : null)
+
+  var THEMES = {
+    dark: {
+      background: '#0d1117',
+      foreground: '#e6edf3',
+      cursor: '#3fb950',
+      cursorAccent: '#0d1117',
+      selectionBackground: 'rgba(88, 166, 255, 0.34)',
+      selectionInactiveBackground: 'rgba(88, 166, 255, 0.16)',
+      scrollbar: '#30363d',
+      black: '#484f58',
+      red: '#ff7b72',
+      green: '#3fb950',
+      yellow: '#d29922',
+      blue: '#58a6ff',
+      magenta: '#bc8cff',
+      cyan: '#39c5cf',
+      white: '#b1bac4',
+      brightBlack: '#6e7681',
+      brightRed: '#ffa198',
+      brightGreen: '#56d364',
+      brightYellow: '#e3b341',
+      brightBlue: '#79c0ff',
+      brightMagenta: '#d2a8ff',
+      brightCyan: '#56d4dd',
+      brightWhite: '#f0f6fc'
+    },
+    light: {
+      background: '#ffffff',
+      foreground: '#1f2328',
+      cursor: '#1a7f37',
+      cursorAccent: '#ffffff',
+      selectionBackground: 'rgba(9, 105, 218, 0.22)',
+      selectionInactiveBackground: 'rgba(9, 105, 218, 0.12)',
+      scrollbar: '#afb8c1',
+      black: '#24292f',
+      red: '#cf222e',
+      green: '#116329',
+      yellow: '#9a6700',
+      blue: '#0969da',
+      magenta: '#8250df',
+      cyan: '#1b7c83',
+      white: '#6e7781',
+      brightBlack: '#57606a',
+      brightRed: '#a40e26',
+      brightGreen: '#1a7f37',
+      brightYellow: '#7d4e00',
+      brightBlue: '#218bff',
+      brightMagenta: '#a475f9',
+      brightCyan: '#3192aa',
+      brightWhite: '#8c959f'
+    }
+  }
+
+  function showBootError(message) {
+    var box = document.getElementById('boot-error')
+    if (!box) return
+    box.textContent = String(message || 'terminal engine failed to load')
+    box.style.display = 'block'
+  }
+
+  function reportFatal(message) {
+    var text = String(message || 'terminal failed to start')
+    showBootError(text)
+    if (bridge && typeof bridge.onError === 'function') {
+      try { bridge.onError(text) } catch (_e) {}
+    }
+  }
+
+  window.onerror = function (message) {
+    reportFatal(message)
+  }
+  window.addEventListener('unhandledrejection', function (ev) {
+    var reason = ev && ev.reason
+    reportFatal(reason && reason.message ? reason.message : reason)
+  })
+
+  function b64EncodeBytes(bytes) {
+    var binary = ''
+    var chunk = 0x8000
+    for (var i = 0; i < bytes.length; i += chunk) {
+      binary += String.fromCharCode.apply(null, bytes.subarray(i, i + chunk))
+    }
+    return btoa(binary)
+  }
+
+  function b64EncodeUtf8(text) {
+    var str = String(text == null ? '' : text)
+    if (typeof TextEncoder !== 'undefined') {
+      return b64EncodeBytes(new TextEncoder().encode(str))
+    }
+    var encoded = unescape(encodeURIComponent(str))
+    return btoa(encoded)
+  }
+
+  function b64DecodeUtf8(b64) {
+    var binary = atob(String(b64 || ''))
+    var bytes = new Uint8Array(binary.length)
+    for (var i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i)
+    if (typeof TextDecoder !== 'undefined') {
+      return new TextDecoder('utf-8').decode(bytes)
+    }
+    var raw = ''
+    for (var j = 0; j < bytes.length; j++) raw += String.fromCharCode(bytes[j])
+    return decodeURIComponent(escape(raw))
+  }
+
+  var X = window.__DSH_XTERM__ || null
+  if (!X || !X.Terminal) {
+    reportFatal('xterm engine unavailable')
+    return
+  }
+  if (!bridge) {
+    reportFatal('native bridge unavailable')
+    return
+  }
+
+  // 部分 Android WebView 嵌入 Compose 后会暂停原生 requestAnimationFrame，
+  // 表现为 xterm 已解析数据（标题会变）但画面不刷新。改用定时器驱动渲染调度。
+  window.requestAnimationFrame = function (cb) {
+    return setTimeout(function () { cb(Date.now()) }, 16)
+  }
+  window.cancelAnimationFrame = function (id) {
+    clearTimeout(id)
+  }
+
+  try {
+    var xtermStyle = document.createElement('style')
+    xtermStyle.setAttribute('data-dsh-xterm-css', '1')
+    xtermStyle.textContent = X.css || ''
+    document.head.appendChild(xtermStyle)
+  } catch (_e) {}
+
+  var shellEl = document.getElementById('shell')
+  var stage = document.getElementById('stage')
+  var lastLayoutW = 0
+  var lastLayoutH = 0
+  function syncLayout() {
+    var w = window.innerWidth || document.documentElement.clientWidth || 0
+    var h = window.innerHeight || document.documentElement.clientHeight || 0
+    if (w > 0 && h > 0) {
+      document.documentElement.style.width = w + 'px'
+      document.documentElement.style.height = h + 'px'
+      document.body.style.width = w + 'px'
+      document.body.style.height = h + 'px'
+      shellEl.style.width = w + 'px'
+      shellEl.style.height = h + 'px'
+    }
+  }
+  syncLayout()
+  var themeName = initialThemeName
+  var currentTheme = THEMES[themeName] || THEMES.dark
+  var lastCols = 0
+  var lastRows = 0
+  var readySent = false
+  var pendingFit = 0
+
+  function applyThemeVars() {
+    var root = document.documentElement
+    root.style.setProperty('--term-bg', currentTheme.background)
+    root.style.setProperty('--term-fg', currentTheme.foreground)
+    root.style.setProperty('--term-scroll', currentTheme.scrollbar || '#30363d')
+    document.body.style.background = currentTheme.background
+  }
+  applyThemeVars()
+
+  var term = new X.Terminal({
+    cursorBlink: true,
+    cursorStyle: 'block',
+    fontSize: initialFontSize,
+    lineHeight: 1.22,
+    fontFamily: "'SF Mono', 'JetBrains Mono', Menlo, Monaco, Consolas, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei Mono', 'Liberation Mono', monospace",
+    scrollback: 10000,
+    allowProposedApi: true,
+    allowTransparency: false,
+    convertEol: false,
+    drawBoldTextInBrightColors: true,
+    smoothScrollDuration: 0,
+    theme: currentTheme
+  })
+
+  var fitAddon = new X.FitAddon()
+  term.loadAddon(fitAddon)
+
+  if (X.Unicode11Addon) {
+    try {
+      var unicodeAddon = new X.Unicode11Addon()
+      term.loadAddon(unicodeAddon)
+      term.unicode.activeVersion = '11'
+    } catch (_e) {}
+  }
+
+  if (X.WebLinksAddon) {
+    try {
+      var linksAddon = new X.WebLinksAddon(function (_ev, uri) {
+        if (uri && bridge && typeof bridge.onLink === 'function') {
+          try { bridge.onLink(String(uri)) } catch (_e) {}
+        }
+      })
+      term.loadAddon(linksAddon)
+    } catch (_e) {}
+  }
+
+  if (X.SearchAddon) {
+    try { term.loadAddon(new X.SearchAddon()) } catch (_e) {}
+  }
+
+  term.open(stage)
+
+  if (term.textarea) {
+    term.textarea.setAttribute('aria-label', '终端输入')
+    term.textarea.setAttribute('autocomplete', 'off')
+    term.textarea.setAttribute('autocorrect', 'off')
+    term.textarea.setAttribute('autocapitalize', 'off')
+    term.textarea.setAttribute('spellcheck', 'false')
+    term.textarea.setAttribute('enterkeyhint', 'send')
+  }
+
+  // Android WebView 上用 DOM 渲染更稳，避免部分机型 GPU 上下文创建失败导致终端空白。
+
+  term.onData(function (data) {
+    try { bridge.onInput(b64EncodeUtf8(data)) } catch (_e) {}
+  })
+
+  term.onTitleChange(function (title) {
+    try { bridge.onTitle(String(title || '')) } catch (_e) {}
+  })
+
+  function fitNow() {
+    if (!stage || stage.clientWidth < 16 || stage.clientHeight < 16) return false
+    try {
+      fitAddon.fit()
+      return true
+    } catch (_e) {
+      return false
+    }
+  }
+
+  function notifyReady(cols, rows) {
+    if (readySent) return
+    readySent = true
+    var c = Number(cols) || 80
+    var r = Number(rows) || 24
+    lastCols = c
+    lastRows = r
+    try { bridge.onReady(String(c), String(r)) } catch (e) {
+      reportFatal('native ready callback failed: ' + (e && e.message ? e.message : e))
+    }
+  }
+
+  function notifyResize(cols, rows) {
+    var c = Number(cols) || 80
+    var r = Number(rows) || 24
+    if (c === lastCols && r === lastRows) return
+    lastCols = c
+    lastRows = r
+    try { bridge.onResize(String(c), String(r)) } catch (_e) {}
+  }
+
+  function reportSize(initial) {
+    var fitted = fitNow()
+    if (initial || !readySent) {
+      notifyReady(fitted ? term.cols : 80, fitted ? term.rows : 24)
+      return
+    }
+    if (fitted) notifyResize(term.cols, term.rows)
+  }
+
+  function scheduleFit(initial) {
+    if (initial) {
+      var tries = 0
+      function attempt() {
+        if (!fitNow()) {
+          if (tries++ < 12) { setTimeout(attempt, 50); return }
+          notifyReady(80, 24)
+          return
+        }
+        reportSize(true)
+      }
+      requestAnimationFrame(attempt)
+      // 保底：即使 WebView 首帧尺寸测量延迟，也先让宿主启动 PTY，尺寸就绪后再 resize。
+      setTimeout(function () { if (!readySent) notifyReady(term.cols || 80, term.rows || 24) }, 350)
+      return
+    }
+    if (pendingFit) return
+    pendingFit = requestAnimationFrame(function () {
+      pendingFit = 0
+      if (readySent) reportSize(false)
+    })
+  }
+
+  if (typeof ResizeObserver !== 'undefined') {
+    var ro = new ResizeObserver(function () { scheduleFit(!readySent) })
+    ro.observe(stage)
+  }
+  window.addEventListener('resize', function () {
+    syncLayout()
+    scheduleFit(!readySent)
+  })
+  if (document.fonts && document.fonts.ready) {
+    document.fonts.ready.then(function () { scheduleFit(!readySent) }).catch(function () {})
+  }
+  setInterval(function () {
+    syncLayout()
+    var w = stage.clientWidth
+    var h = stage.clientHeight
+    if (w !== lastLayoutW || h !== lastLayoutH) {
+      lastLayoutW = w
+      lastLayoutH = h
+      scheduleFit(!readySent)
+    }
+  }, 500)
+
+  // 移动端上下滑动查看回滚缓冲（xterm 本身只处理滚轮事件）。
+  var touchY = 0
+  var touchAccum = 0
+  var touching = false
+  stage.addEventListener('touchstart', function (ev) {
+    if (ev.touches && ev.touches.length === 1) {
+      touching = true
+      touchY = ev.touches[0].clientY
+      touchAccum = 0
+    } else {
+      touching = false
+    }
+  }, { passive: true })
+  stage.addEventListener('touchmove', function (ev) {
+    if (!touching || !ev.touches || ev.touches.length !== 1) return
+    var y = ev.touches[0].clientY
+    var dy = y - touchY
+    touchY = y
+    touchAccum += dy
+    var lineHeight = 18
+    try {
+      var dims = term._core && term._core._renderService && term._core._renderService.dimensions
+      lineHeight = (dims && dims.css && dims.css.cell && dims.css.cell.height) || 18
+    } catch (_e) {}
+    var moved = false
+    while (Math.abs(touchAccum) >= lineHeight) {
+      if (touchAccum > 0) {
+        term.scrollLines(-3)
+        touchAccum -= lineHeight
+      } else {
+        term.scrollLines(3)
+        touchAccum += lineHeight
+      }
+      moved = true
+    }
+    if (moved || Math.abs(dy) > 2) {
+      try { ev.preventDefault() } catch (_e) {}
+    }
+  }, { passive: false })
+  stage.addEventListener('touchend', function () { touching = false }, { passive: true })
+  stage.addEventListener('touchcancel', function () { touching = false }, { passive: true })
+
+  function focusTerminal() {
+    try { term.focus() } catch (_e) {}
+  }
+
+  document.getElementById('shell').addEventListener('click', function () { focusTerminal() })
+
+  window.__dshFocus = focusTerminal
+  window.__dshTermWriteBase64 = function (b64) {
+    try {
+      var buf = term.buffer && term.buffer.active
+      var stickBottom = !buf || buf.viewportY >= buf.baseY
+      term.write(b64DecodeUtf8(b64), function () {
+        try {
+          if (stickBottom) term.scrollToBottom()
+          term.refresh(0, Math.max(0, term.rows - 1))
+        } catch (_e) {}
+      })
+    } catch (_e) {}
+  }
+  window.__dshTermClear = function () {
+    try { term.clear() } catch (_e) {}
+    focusTerminal()
+  }
+  window.__dshTermPasteBase64 = function (b64) {
+    try {
+      var text = b64DecodeUtf8(b64)
+      if (text) term.paste(text)
+    } catch (_e) {}
+    focusTerminal()
+  }
+  window.__dshTermRestart = function () {
+    try { term.reset() } catch (_e) {}
+    readySent = false
+    lastCols = 0
+    lastRows = 0
+    requestAnimationFrame(function () {
+      if (fitNow()) notifyReady(term.cols, term.rows)
+      else notifyReady(term.cols || 80, term.rows || 24)
+      focusTerminal()
+    })
+  }
+  window.__dshTermEnsureReady = function () {
+    if (!readySent) reportSize(true)
+  }
+  window.__dshTermSetTheme = function (name, fontPx) {
+    themeName = name === 'light' ? 'light' : 'dark'
+    currentTheme = THEMES[themeName] || THEMES.dark
+    applyThemeVars()
+    try { term.options.theme = currentTheme } catch (_e) {}
+    var nextFont = Math.max(10, Math.min(22, Number(fontPx) || initialFontSize))
+    if (nextFont !== term.options.fontSize) {
+      try { term.options.fontSize = nextFont } catch (_e) {}
+    }
+    scheduleFit(!readySent)
+  }
+  window.__dshTermSetFontSize = function (fontPx) {
+    var nextFont = Math.max(10, Math.min(22, Number(fontPx) || initialFontSize))
+    try { term.options.fontSize = nextFont } catch (_e) {}
+    scheduleFit(!readySent)
+  }
+  window.__dshTermGetSelection = function () {
+    try { return term.getSelection() } catch (_e) { return '' }
+  }
+  window.__dshTermDispose = function () {
+    try { term.dispose() } catch (_e) {}
+  }
+
+  scheduleFit(true)
+})()
+</script>
+</body>
+</html>

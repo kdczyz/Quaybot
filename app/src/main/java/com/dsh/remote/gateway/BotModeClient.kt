@@ -765,6 +765,85 @@ class BotModeClient(private val rpc: DshRpc) {
         return stream
     }
 
+    /**
+     * 启动一个宿主 PTY 终端会话（`terminal.start`），工作目录由宿主按 Bot 工作区解析。
+     * 该会话与虚拟屏完全无关，只通过 `/botmode/api/terminal/ws` 文本流交互。
+     */
+    suspend fun terminalStart(
+        botId: String,
+        cols: Int,
+        rows: Int,
+    ): Result<BotModeModels.BotTerminalSession> = runCatching {
+        val res = command(
+            "terminal.start",
+            buildJsonObject {
+                put("botId", botId)
+                put("cols", cols.coerceIn(20, 400))
+                put("rows", rows.coerceIn(5, 200))
+            },
+        ).getOrThrow()
+        val result = res.result
+        if (result != null && result["ok"]?.jsonPrimitive?.booleanOrNull == false) {
+            throw IllegalStateException(result.str("error") ?: "终端启动失败")
+        }
+        val sessionId = result?.strAny("sessionId", "session_id").orEmpty()
+        if (sessionId.isBlank()) {
+            throw IllegalStateException("终端启动失败：宿主未返回会话 ID")
+        }
+        BotModeModels.BotTerminalSession(
+            sessionId = sessionId,
+            cwd = result?.strAny("cwd", "workdir", "dir").orEmpty(),
+            cols = result?.intAny("cols") ?: cols,
+            rows = result?.intAny("rows") ?: rows,
+            wsUrl = result?.strAny("wsUrl", "ws_url").orEmpty(),
+        )
+    }
+
+    /** 停止指定终端会话；sessionId 为空时停止该 Bot 的全部终端会话。 */
+    suspend fun terminalStop(
+        botId: String,
+        sessionId: String? = null,
+    ): Result<Unit> = runCatching {
+        val res = command(
+            "terminal.stop",
+            buildJsonObject {
+                put("botId", botId)
+                if (!sessionId.isNullOrBlank()) put("sessionId", sessionId)
+            },
+        ).getOrThrow()
+        val result = res.result
+        if (result != null && result["ok"]?.jsonPrimitive?.booleanOrNull == false) {
+            throw IllegalStateException(result.str("error") ?: "终端停止失败")
+        }
+    }
+
+    /**
+     * 打开宿主 PTY 的 WebSocket 文本流：走 DSH 同源 `/botmode/api/terminal/ws`，
+     * 自动携带 Host fence + signed cookie，并在端到端加密连接下走密文桥。
+     */
+    fun openTerminalWs(
+        botId: String,
+        sessionId: String,
+        cols: Int,
+        rows: Int,
+        callbacks: TerminalWsCallbacks,
+    ): TerminalWsStream {
+        val qBot = URLEncoder.encode(botId, "UTF-8")
+        val qSid = URLEncoder.encode(sessionId, "UTF-8")
+        val url = rpc.wsUrl(
+            "/botmode/api/terminal/ws?botId=$qBot&sessionId=$qSid&cols=${cols.coerceIn(20, 400)}&rows=${rows.coerceIn(5, 200)}",
+        )
+        val stream = TerminalWsStream(
+            client = rpc.newStreamWsClient(),
+            wsUrl = url,
+            headers = rpc.wsHeaders(),
+            callbacks = callbacks,
+            e2eSession = rpc.e2eSession,
+        )
+        stream.connect()
+        return stream
+    }
+
     suspend fun screenHumanInput(botId: String, input: JsonObject): Result<Unit> = runCatching {
         val body = buildJsonObject {
             put("botId", botId)

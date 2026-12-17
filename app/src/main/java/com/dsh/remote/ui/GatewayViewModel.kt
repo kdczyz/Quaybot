@@ -40,6 +40,8 @@ import com.dsh.remote.gateway.DshSettingsSnapshot
 import com.dsh.remote.gateway.GatewayEntry
 import com.dsh.remote.gateway.GatewayRegistry
 import com.dsh.remote.gateway.LiveSession
+import com.dsh.remote.gateway.TerminalWsCallbacks
+import com.dsh.remote.gateway.TerminalWsStream
 import com.dsh.remote.gateway.LocalFirstOverlay
 import com.dsh.remote.gateway.filterBotSuppression
 import com.dsh.remote.gateway.filterRoomSuppression
@@ -5881,6 +5883,7 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
         botScreenFiles = emptyList()
         botScreenActionBusy = false
         botScreenError = null
+        closeBotTerminalWs()
         lastHarnessSessionId = null
         botClientCache = null
         lastBotAvatarSyncAt = 0L
@@ -7867,6 +7870,60 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
         directScreenUnsubscribe = null
         screenWsStream?.close()
         screenWsStream = null
+    }
+
+    // ---- Bot 工作区终端（独立 PTY WebSocket，不经过虚拟屏画面流） ----
+
+    @Volatile private var terminalWsStream: TerminalWsStream? = null
+
+    /** 启动宿主 PTY 会话；suspend 供终端页在 IO 协程里直接等待宿主返回 sessionId/cwd。 */
+    suspend fun startBotTerminal(
+        botId: String,
+        cols: Int,
+        rows: Int,
+    ): Result<BotModeModels.BotTerminalSession> {
+        val client = botClient() ?: return Result.failure(IllegalStateException("请先连接 DSH 网关"))
+        if (botId.isBlank()) return Result.failure(IllegalStateException("缺少 BOT ID"))
+        return client.terminalStart(botId, cols, rows)
+    }
+
+    /** 关闭当前终端 WebSocket；宿主在没有观看者时会自动销毁对应 PTY。 */
+    fun closeBotTerminalWs() {
+        terminalWsStream?.close()
+        terminalWsStream = null
+    }
+
+    /** 打开指定 PTY 会话的 WebSocket 文本流，先关闭上一条避免重连叠加。 */
+    fun openBotTerminalWs(
+        botId: String,
+        sessionId: String,
+        cols: Int,
+        rows: Int,
+        callbacks: TerminalWsCallbacks,
+    ): Boolean {
+        val client = botClient() ?: return false
+        if (botId.isBlank() || sessionId.isBlank()) return false
+        closeBotTerminalWs()
+        terminalWsStream = client.openTerminalWs(botId, sessionId, cols, rows, callbacks)
+        return true
+    }
+
+    fun sendBotTerminalInput(data: String): Boolean {
+        val stream = terminalWsStream ?: return false
+        return stream.sendInput(data)
+    }
+
+    fun sendBotTerminalResize(cols: Int, rows: Int): Boolean {
+        val stream = terminalWsStream ?: return false
+        return stream.sendResize(cols, rows)
+    }
+
+    /** 显式结束一个终端会话（退出终端页或重启会话时调用）；失败不阻塞界面返回。 */
+    fun stopBotTerminal(botId: String, sessionId: String? = null) {
+        val client = botClient() ?: return
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching { client.terminalStop(botId, sessionId) }
+        }
     }
 
     /** 优先经 WS 上行输入（跟手）；WS 不可用时回退 HTTP POST。 */
