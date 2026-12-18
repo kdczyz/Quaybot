@@ -1372,6 +1372,7 @@ fun GatewayApp(vm: GatewayViewModel = viewModel()) {
                                 onRefreshState = { vm.refreshHostScreenState() },
                                 onOpenStream = { vm.openHostScreenWs() },
                                 onCloseStream = { vm.closeHostScreenWs() },
+                                onSetStreamPaused = { paused -> vm.setHostScreenStreamPaused(paused) },
                                 onAttachSurface = { surface -> vm.attachHostScreenSurface(surface) },
                                 onDetachSurface = { surface -> vm.detachHostScreenSurface(surface) },
                                 onTakeover = { force -> vm.takeoverHostScreen(force) },

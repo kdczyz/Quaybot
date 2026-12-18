@@ -1,10 +1,14 @@
 package com.dsh.remote.ui
 
 import android.Manifest
+import android.app.PictureInPictureParams
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.content.res.Configuration
+import android.graphics.Rect
 import android.os.Build
 import android.os.Bundle
+import android.util.Rational
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -40,6 +44,9 @@ import com.dsh.remote.ssh.KnownHostsStore
 import com.dsh.remote.ui.screens.GatewayApp
 import com.dsh.remote.ui.screens.chat.DshTheme
 import com.dsh.remote.ui.screens.chat.FullscreenOverlayController
+import com.dsh.remote.ui.screens.chat.HostScreenInAppFloatingContent
+import com.dsh.remote.ui.screens.chat.HostScreenPipContent
+import com.dsh.remote.ui.screens.chat.HostScreenPipController
 import com.dsh.remote.ui.screens.chat.LocalFullscreenOverlayController
 import com.dsh.remote.ui.screens.chat.ThinkingEffectPrefs
 
@@ -60,6 +67,7 @@ private object NoRippleIndication : IndicationNodeFactory {
 
 class MainActivity : ComponentActivity() {
     private lateinit var vm: GatewayViewModel
+    private var pipSupported = false
 
     private val requestNotificationPermissionLauncher =
         registerForActivityResult(ActivityResultContracts.RequestPermission()) {
@@ -99,10 +107,14 @@ class MainActivity : ComponentActivity() {
         ThinkingEffectPrefs.init(this)
         DshNotificationManager.ensureChannels(this)
         enableEdgeToEdge()
+        pipSupported = packageManager.hasSystemFeature(PackageManager.FEATURE_PICTURE_IN_PICTURE)
 
         // 应用从后台回到前台：主动触发网关链路自愈（WebSocket/SSH/cookie），
         // 退后台/熄屏时立即落盘未结算卡片与对话缓存，并按需挂载后台连接保活服务。
         vm = ViewModelProvider(this)[GatewayViewModel::class.java]
+        HostScreenPipController.enterPip = { screenW, screenH, sourceRect ->
+            enterHostScreenPip(screenW, screenH, sourceRect)
+        }
         // 冷启动经 GitHub 深链打开时，intent 在 onCreate 里，需主动处理一次。
         vm.handleNotificationIntent(intent)
         lifecycle.addObserver(LifecycleEventObserver { _, event ->
@@ -163,7 +175,15 @@ class MainActivity : ComponentActivity() {
                         Surface(modifier = Modifier.fillMaxSize()) {
                             GatewayApp(vm = vm)
                         }
+                        val inPip = HostScreenPipController.isInPip
+                        val inAppFloating = HostScreenPipController.inAppFloatingVisible
+                        if (!inPip && inAppFloating) {
+                            HostScreenInAppFloatingContent(vm = vm)
+                        }
                         fullscreenOverlayController.content?.invoke()
+                        if (inPip) {
+                            HostScreenPipContent(vm = vm)
+                        }
                     }
                     if (vm.localDshControlDialogVisible) {
                         val stats = LocalDshService.latestStats
@@ -221,5 +241,99 @@ class MainActivity : ComponentActivity() {
         if (::vm.isInitialized) {
             vm.handleNotificationIntent(intent)
         }
+    }
+
+    /**
+     * 进入 Android 原生画中画（与浏览器视频退出后的悬浮窗同一套系统能力）。
+     * 不需要 SYSTEM_ALERT_WINDOW / 受限设置；由系统负责小窗动画、关闭与展开按钮。
+     */
+    private fun enterHostScreenPip(screenW: Int, screenH: Int, sourceRect: Rect?): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O || !pipSupported) return false
+        if (isInPictureInPictureMode) return true
+        if (!::vm.isInitialized) return false
+
+        val builder = PictureInPictureParams.Builder()
+            .setAspectRatio(clampPipRatio(screenW, screenH))
+        if (sourceRect != null && !sourceRect.isEmpty) {
+            builder.setSourceRectHint(Rect(sourceRect))
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            builder.setSeamlessResizeEnabled(true)
+        }
+        val ok = runCatching { enterPictureInPictureMode(builder.build()) }.getOrDefault(false)
+        if (ok) {
+            vm.openHostScreenWs()
+            vm.setHostScreenStreamPaused(false)
+            vm.releaseHostScreen()
+        }
+        return ok
+    }
+
+    private fun clampPipRatio(screenW: Int, screenH: Int): Rational {
+        val w = screenW.coerceAtLeast(1)
+        val h = screenH.coerceAtLeast(1)
+        val ratio = w.toDouble() / h.toDouble()
+        return when {
+            ratio > 2.39 -> Rational(239, 100)
+            ratio < (1.0 / 2.39) -> Rational(100, 239)
+            else -> {
+                val g = gcd(w, h)
+                Rational(w / g, h / g)
+            }
+        }
+    }
+
+    private fun gcd(a: Int, b: Int): Int {
+        var x = a
+        var y = b
+        while (y != 0) {
+            val t = x % y
+            x = y
+            y = t
+        }
+        return x.coerceAtLeast(1)
+    }
+
+    override fun onPictureInPictureModeChanged(
+        isInPictureInPictureMode: Boolean,
+        newConfig: Configuration,
+    ) {
+        super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig)
+        HostScreenPipController.isInPip = isInPictureInPictureMode
+        if (!::vm.isInitialized) return
+        if (isInPictureInPictureMode) {
+            vm.openHostScreenWs()
+            vm.setHostScreenStreamPaused(false)
+            vm.releaseHostScreen()
+        } else {
+            // 浮窗 / PiP 均为只读展示；回到 App 后恢复应用内浮窗，不持有屏幕控制权。
+            vm.releaseHostScreen()
+        }
+    }
+
+    /**
+     * 应用内悬浮窗打开时，用户按 Home / 切到其他应用：自动切入 Android 原生 PiP，
+     * 这样 App 与悬浮窗在应用内可同时使用，离开 App 后小窗继续由系统承载。
+     */
+    override fun onUserLeaveHint() {
+        super.onUserLeaveHint()
+        if (!HostScreenPipController.inAppFloatingVisible) return
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O || !pipSupported) return
+        if (isInPictureInPictureMode) return
+        val w = vm.hostScreenStreamState.width.coerceAtLeast(2)
+        val h = vm.hostScreenStreamState.height.coerceAtLeast(2)
+        enterHostScreenPip(w, h, null)
+    }
+
+    override fun onDestroy() {
+        HostScreenPipController.enterPip = null
+        val wasInPip = HostScreenPipController.isInPip
+        HostScreenPipController.isInPip = false
+        HostScreenPipController.inAppFloatingVisible = false
+        if (::vm.isInitialized && (wasInPip || isFinishing)) {
+            vm.releaseHostScreen()
+            vm.closeHostScreenWs()
+        }
+        super.onDestroy()
     }
 }

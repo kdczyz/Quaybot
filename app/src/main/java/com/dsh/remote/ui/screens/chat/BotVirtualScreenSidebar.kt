@@ -178,403 +178,6 @@ import kotlin.math.roundToInt
 import kotlin.math.sqrt
 
 /**
- * 虚拟屏缩放与镜头边缘跟随数学模型（Windows App 风格）：
- * - 画面按原始宽高比等比缩放完整显示，绝不拉伸变形；
- * - 画面之外的空余区域由黑色背景补齐，整个手机屏仍然被铺满（黑边填充）；
- * - 当 zoom > 1f 时画面放大，移动鼠标指针靠近视口边缘（默认 16% 安全区）时，
- *   镜头自动跟随鼠标平移，保证指针始终处于视野安全区且画面不越界留白。
- */
-internal object VirtualScreenCameraMath {
-    const val MIN_ZOOM = 1f
-    const val MAX_ZOOM = 4f
-    const val DEFAULT_EDGE_MARGIN_FRACTION = 0.16f
-
-    data class ViewportMetrics(
-        val drawWidth: Float,
-        val drawHeight: Float,
-        val left: Float,
-        val top: Float,
-        val maxPanX: Float,
-        val maxPanY: Float,
-    )
-
-    fun computeMetrics(
-        viewportW: Float,
-        viewportH: Float,
-        screenW: Int,
-        screenH: Int,
-        zoom: Float,
-        panX: Float,
-        panY: Float,
-    ): ViewportMetrics {
-        val vw = viewportW.coerceAtLeast(1f)
-        val vh = viewportH.coerceAtLeast(1f)
-        val sw = screenW.coerceAtLeast(1).toFloat()
-        val sh = screenH.coerceAtLeast(1).toFloat()
-        val z = zoom.coerceIn(MIN_ZOOM, MAX_ZOOM)
-        // 等比适配：宽度和高度用同一缩放系数，保证画面不变形。
-        // 未覆盖的空余部分由外层黑色背景补齐（黑边填充），整个手机屏依旧铺满。
-        val baseScale = minOf(vw / sw, vh / sh)
-        val drawW = sw * baseScale * z
-        val drawH = sh * baseScale * z
-        val maxPanX = ((drawW - vw) / 2f).coerceAtLeast(0f)
-        val maxPanY = ((drawH - vh) / 2f).coerceAtLeast(0f)
-        val clampedX = panX.coerceIn(-maxPanX, maxPanX)
-        val clampedY = panY.coerceIn(-maxPanY, maxPanY)
-        val left = (vw - drawW) / 2f + clampedX
-        val top = (vh - drawH) / 2f + clampedY
-        return ViewportMetrics(
-            drawWidth = drawW,
-            drawHeight = drawH,
-            left = left,
-            top = top,
-            maxPanX = maxPanX,
-            maxPanY = maxPanY,
-        )
-    }
-
-    fun clampPan(
-        viewportW: Float,
-        viewportH: Float,
-        screenW: Int,
-        screenH: Int,
-        zoom: Float,
-        panX: Float,
-        panY: Float,
-    ): Pair<Float, Float> {
-        val m = computeMetrics(viewportW, viewportH, screenW, screenH, zoom, panX, panY)
-        return panX.coerceIn(-m.maxPanX, m.maxPanX) to panY.coerceIn(-m.maxPanY, m.maxPanY)
-    }
-
-    fun cursorToViewport(
-        metrics: ViewportMetrics,
-        screenW: Int,
-        screenH: Int,
-        cursorX: Float,
-        cursorY: Float,
-    ): Offset {
-        val sw = screenW.coerceAtLeast(1).toFloat()
-        val sh = screenH.coerceAtLeast(1).toFloat()
-        val vx = metrics.left + (cursorX / sw) * metrics.drawWidth
-        val vy = metrics.top + (cursorY / sh) * metrics.drawHeight
-        return Offset(vx, vy)
-    }
-
-    /** 视口坐标 → 远端屏幕坐标（触控模式直触用），结果钳制在远端屏幕范围内。 */
-    fun viewportToCursor(
-        metrics: ViewportMetrics,
-        screenW: Int,
-        screenH: Int,
-        viewportX: Float,
-        viewportY: Float,
-    ): Offset {
-        val sw = screenW.coerceAtLeast(1).toFloat()
-        val sh = screenH.coerceAtLeast(1).toFloat()
-        val drawW = metrics.drawWidth.coerceAtLeast(1f)
-        val drawH = metrics.drawHeight.coerceAtLeast(1f)
-        val rx = ((viewportX - metrics.left) / drawW) * sw
-        val ry = ((viewportY - metrics.top) / drawH) * sh
-        return Offset(
-            rx.coerceIn(0f, (sw - 1f).coerceAtLeast(0f)),
-            ry.coerceIn(0f, (sh - 1f).coerceAtLeast(0f)),
-        )
-    }
-
-    /** 视口坐标是否落在远端画面内（黑边区域不触发触控）。 */
-    fun isInsideContent(metrics: ViewportMetrics, viewportX: Float, viewportY: Float): Boolean {
-        val right = metrics.left + metrics.drawWidth
-        val bottom = metrics.top + metrics.drawHeight
-        return viewportX >= metrics.left && viewportX <= right &&
-            viewportY >= metrics.top && viewportY <= bottom
-    }
-
-    /**
-     * 当画面放大（zoom > 1）且鼠标指针进入视口边缘安全区时，平滑推镜头跟随鼠标。
-     */
-    fun followCursorEdgePan(
-        viewportW: Float,
-        viewportH: Float,
-        screenW: Int,
-        screenH: Int,
-        zoom: Float,
-        panX: Float,
-        panY: Float,
-        cursorX: Float,
-        cursorY: Float,
-        marginFraction: Float = DEFAULT_EDGE_MARGIN_FRACTION,
-    ): Pair<Float, Float> {
-        val m = computeMetrics(viewportW, viewportH, screenW, screenH, zoom, panX, panY)
-        if (m.maxPanX <= 0f && m.maxPanY <= 0f) return 0f to 0f
-
-        val vw = viewportW.coerceAtLeast(1f)
-        val vh = viewportH.coerceAtLeast(1f)
-        val marginX = (vw * marginFraction).coerceIn(24f, vw * 0.35f)
-        val marginY = (vh * marginFraction).coerceIn(24f, vh * 0.35f)
-        val pos = cursorToViewport(m, screenW, screenH, cursorX, cursorY)
-
-        var nextPanX = panX.coerceIn(-m.maxPanX, m.maxPanX)
-        var nextPanY = panY.coerceIn(-m.maxPanY, m.maxPanY)
-
-        if (m.maxPanX > 0f) {
-            if (pos.x < marginX) {
-                nextPanX += (marginX - pos.x)
-            } else if (pos.x > vw - marginX) {
-                nextPanX -= (pos.x - (vw - marginX))
-            }
-            nextPanX = nextPanX.coerceIn(-m.maxPanX, m.maxPanX)
-        }
-        if (m.maxPanY > 0f) {
-            if (pos.y < marginY) {
-                nextPanY += (marginY - pos.y)
-            } else if (pos.y > vh - marginY) {
-                nextPanY -= (pos.y - (vh - marginY))
-            }
-            nextPanY = nextPanY.coerceIn(-m.maxPanY, m.maxPanY)
-        }
-        return nextPanX to nextPanY
-    }
-}
-
-/**
- * 摄像头挖孔避让数学（纯函数，便于单测）。
- *
- * 全面屏手机的前置摄像头可能是居中打孔 / 右上角打孔 / 左上角打孔 / 刘海。全屏虚拟屏是
- * edge-to-edge 的，顶部 HUD 控制条会压到摄像头。本对象根据系统 WindowInsets 上报的
- * cutout 区域，给出控制条应该放在哪一侧、让开多少内边距。
- */
-internal data class ScreenCutout(
-    val left: Int = 0,
-    val top: Int = 0,
-    val right: Int = 0,
-    val bottom: Int = 0,
-) {
-    val isPresent: Boolean get() = left > 0 || top > 0 || right > 0 || bottom > 0
-    val widthPx: Int get() = (right - left).coerceAtLeast(0)
-    val heightPx: Int get() = (bottom - top).coerceAtLeast(0)
-}
-
-internal object CutoutAvoidance {
-
-    enum class HudSide { LEFT, CENTER, RIGHT }
-
-    /**
-     * 依据挖孔相对屏幕中线的位置，决定竖屏顶部控制条整体停靠在哪一侧：
-     * - 挖孔在左侧 1/3：控制条靠右；
-     * - 挖孔在右侧 1/3：控制条靠左；
-     * - 居中打孔或刘海（覆盖中线）：保持居中，但整体下移到挖孔下方（见 [topOffsetPx]）。
-     */
-    fun chooseHudSide(screenWidth: Int, cutout: ScreenCutout): HudSide {
-        val w = screenWidth.coerceAtLeast(1)
-        if (!cutout.isPresent || cutout.widthPx <= 0) return HudSide.CENTER
-        val cutoutCenter = (cutout.left + cutout.right) / 2f
-        val leftThird = w / 3f
-        val rightThird = w * 2f / 3f
-        return when {
-            cutoutCenter < leftThird -> HudSide.RIGHT
-            cutoutCenter > rightThird -> HudSide.LEFT
-            else -> HudSide.CENTER
-        }
-    }
-
-    /**
-     * 居中挖孔 / 刘海时，控制条顶部应下沉多少像素，才能完全让开摄像头。
-     * 侧边挖孔时返回 0（靠 [chooseHudSide] 横向避让）。
-     * [cutoutTopInset] 传系统状态栏高度之类已计入的基准，保证不重复叠加。
-     */
-    fun topOffsetPx(screenWidth: Int, cutout: ScreenCutout, cutoutTopInset: Int = 0): Int {
-        val side = chooseHudSide(screenWidth, cutout)
-        if (side != HudSide.CENTER || !cutout.isPresent) return 0
-        // 居中挖孔：下沉到挖孔底边 + 8px 间隙；减去已计入的基准，避免重复。
-        val target = cutout.bottom + GAP_PX
-        return (target - cutoutTopInset).coerceAtLeast(0)
-    }
-
-    /**
-     * 角部挖孔时控制条横向需要额外让出的内边距（返回 startPx / endPx）：
-     * - 挖孔在左（HUD 靠右）：加大 start 内边距，把内容从左侧摄像头推开；
-     * - 挖孔在右（HUD 靠左）：加大 end 内边距；
-     * - 居中：两侧都为 0，交给 [topOffsetPx] 下沉处理。
-     * 对横屏左侧竖排工具轨，只需取返回的 startPx。
-     */
-    fun horizontalAvoidPx(screenWidth: Int, cutout: ScreenCutout): Pair<Int, Int> {
-        val side = chooseHudSide(screenWidth, cutout)
-        if (!cutout.isPresent || cutout.widthPx <= 0) return 0 to 0
-        val avoid = cutout.widthPx + GAP_PX
-        return when (side) {
-            HudSide.RIGHT -> avoid to 0
-            HudSide.LEFT -> 0 to avoid
-            HudSide.CENTER -> 0 to 0
-        }
-    }
-
-    /**
-     * 全屏 HUD 避让安全区（横竖屏通用，纯像素计算）：
-     * - 竖屏隐藏状态栏后 `statusBarTop` 会归零，此时必须以系统 `displayCutout` 安全内边距与挖孔底边为下限，
-     *   保证顶部按钮条始终落在摄像头挖孔下方；
-     * - 横屏时（无论正向横屏摄像头在左，还是反向横屏摄像头在右），同步结合 `safeInsetLeft/Right` 与
-     *   `boundingRects`，保证左侧竖排工具轨及底部快捷条彻底避让摄像头挖孔与屏幕圆角。
-     */
-    data class FullscreenHudInsetsPx(
-        val start: Int,
-        val top: Int,
-        val end: Int,
-        val bottom: Int,
-    )
-
-    fun resolveFullscreenHudInsetsPx(
-        screenWidth: Int,
-        screenHeight: Int,
-        safeInsetLeft: Int,
-        safeInsetTop: Int,
-        safeInsetRight: Int,
-        safeInsetBottom: Int,
-        statusBarTop: Int = 0,
-        boundingRects: List<ScreenCutout> = emptyList(),
-        gapPx: Int = GAP_PX,
-    ): FullscreenHudInsetsPx {
-        val w = screenWidth.coerceAtLeast(1)
-        val h = screenHeight.coerceAtLeast(1)
-        var maxTop = maxOf(safeInsetTop.coerceAtLeast(0), statusBarTop.coerceAtLeast(0))
-        var maxLeft = safeInsetLeft.coerceAtLeast(0)
-        var maxRight = safeInsetRight.coerceAtLeast(0)
-        var maxBottom = safeInsetBottom.coerceAtLeast(0)
-        for (rect in boundingRects) {
-            if (!rect.isPresent) continue
-            // 顶部边缘挖孔（竖屏打孔/刘海）
-            if (rect.top <= h / 4 && rect.bottom > 0 && rect.bottom <= h / 3) {
-                maxTop = maxOf(maxTop, rect.bottom)
-            }
-            // 左侧边缘挖孔（横屏 90° 摄像头在左）
-            if (rect.left <= w / 4 && rect.right > 0 && rect.right <= w / 3) {
-                maxLeft = maxOf(maxLeft, rect.right)
-            }
-            // 右侧边缘挖孔（反向横屏 270° 摄像头在右）
-            if (rect.right >= w * 3 / 4 && rect.left < w && (w - rect.left) <= w / 3) {
-                maxRight = maxOf(maxRight, (w - rect.left).coerceAtLeast(0))
-            }
-            // 底部边缘挖孔
-            if (rect.bottom >= h * 3 / 4 && rect.top < h && (h - rect.top) <= h / 3) {
-                maxBottom = maxOf(maxBottom, (h - rect.top).coerceAtLeast(0))
-            }
-        }
-        val g = gapPx.coerceAtLeast(0)
-        return FullscreenHudInsetsPx(
-            start = if (maxLeft > 0) maxLeft + g else g,
-            top = if (maxTop > 0) maxTop + g else g,
-            end = if (maxRight > 0) maxRight + g else g,
-            bottom = if (maxBottom > 0) maxBottom + g else g,
-        )
-    }
-
-    private const val GAP_PX = 8
-}
-
-/**
- * 根级全屏浮层宿主控制器（挂载在 MainActivity 根 Box，共享 edge-to-edge 物理全屏窗口）。
- *
- * 为什么不用 Compose Dialog：Android 11~15 部分 OEM 系统上 Dialog 独立窗口会被状态栏/导航栏/挖孔
- * 强行 inset，导致横竖屏全屏虚拟屏四周露白边。挂在 Activity 根级 Box 直接绘制到物理屏幕四边，
- * 配合隐藏系统栏 + LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS，才能 100% 用纯黑边铺满整块屏幕。
- */
-internal class FullscreenOverlayController {
-    var content by mutableStateOf<(@Composable () -> Unit)?>(null)
-}
-
-internal val LocalFullscreenOverlayController = staticCompositionLocalOf<FullscreenOverlayController?> { null }
-
-internal enum class FullscreenGestureMode {
-    NONE,
-    IGNORED,
-    MOVE_CURSOR,
-    LONG_PRESS_READY,
-    DRAGGING,
-    TOUCH_DRAGGING,
-    TOUCH_LONG_PRESS_CONSUMED,
-    TWO_FINGER_DECIDING,
-    TWO_FINGER_SCROLL,
-    TWO_FINGER_ZOOM,
-}
-
-/**
- * 全屏虚拟屏操作模式：
- * - [TOUCH]：屏幕直触（默认）——手指落点直接映射为远端坐标；
- * - [POINTER]：触控板式虚拟指针。
- */
-internal enum class VirtualScreenInputMode(val storageValue: String) {
-    TOUCH("touch"),
-    POINTER("pointer");
-
-    companion object {
-        fun fromStorage(raw: String?): VirtualScreenInputMode =
-            entries.firstOrNull { it.storageValue == raw } ?: TOUCH
-    }
-}
-
-/** 每个 Bot 独立保存虚拟屏操作模式，默认触控模式，跨会话/重启永久保留。 */
-internal object VirtualScreenInputModeStore {
-    private const val PREFS = "dsh_virtual_screen_input_mode"
-    private const val KEY_PREFIX = "bot_"
-
-    internal fun prefsKey(botId: String): String = "$KEY_PREFIX$botId"
-
-    fun load(context: Context, botId: String): VirtualScreenInputMode {
-        val sp = context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-        return VirtualScreenInputMode.fromStorage(sp.getString(prefsKey(botId), null))
-    }
-
-    fun save(context: Context, botId: String, mode: VirtualScreenInputMode) {
-        context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-            .edit().putString(prefsKey(botId), mode.storageValue).apply()
-    }
-}
-
-/** 虚拟指针移动灵敏度：沿用原有缩放自适应曲线，整体降为 0.5 倍速度。 */
-internal fun virtualPointerSensitivity(zoom: Float): Float {
-    val base = (1.45f / sqrt(zoom.coerceAtLeast(0.01f))).coerceIn(0.65f, 1.55f)
-    return base * 0.5f
-}
-
-internal enum class TwoFingerGestureKind {
-    PENDING,
-    ZOOM,
-    SCROLL,
-}
-
-/**
- * 双指意图判定（纯函数，便于单测）：
- * - 未接管时只允许缩放画面；
- * - 触控模式下并排上下滑的指距变化远小于整体位移 → 滚动，捏合时指距变化占主导 → 缩放；
- * - 虚拟指针模式沿用原有阈值。
- */
-internal fun decideTwoFingerGesture(
-    touchMode: Boolean,
-    takenOver: Boolean,
-    spanDiff: Float,
-    spanRatio: Float,
-    verticalMove: Float,
-): TwoFingerGestureKind {
-    val zoomIntent = if (touchMode) {
-        spanDiff > 24f && spanDiff > verticalMove * 1.5f
-    } else {
-        spanDiff > 22f || spanRatio > 0.08f
-    }
-    return when {
-        !takenOver -> TwoFingerGestureKind.ZOOM
-        zoomIntent -> TwoFingerGestureKind.ZOOM
-        verticalMove > (if (touchMode) 16f else 18f) -> TwoFingerGestureKind.SCROLL
-        else -> TwoFingerGestureKind.PENDING
-    }
-}
-
-internal enum class PointerVisualState {
-    IDLE,
-    LEFT_CLICK,
-    RIGHT_CLICK,
-    LONG_PRESS_READY,
-    DRAGGING,
-}
-
-/**
  * BOT 模式右侧边栏的专属配色：取 BOT 形象主体色作为色相来源，
  * 再拉开明度差（浅色模式用浅色同色系、深色模式用深色同色系），
  * 保证侧边栏与 BOT 形象属于同一色系、同时能明显区分开形象与背景。
@@ -2145,7 +1748,6 @@ private fun BotScreenFullscreenHost(
 
     val context = LocalContext.current
     val activity = remember(context) { context.findActivity() }
-    val haptic = LocalHapticFeedback.current
     val scope = rememberCoroutineScope()
     val configuration = LocalConfiguration.current
     val density = LocalDensity.current
@@ -2219,19 +1821,30 @@ private fun BotScreenFullscreenHost(
         }
     }
 
-    // 缩放与镜头平移状态
-    var zoom by remember(bot.id) { mutableFloatStateOf(1f) }
-    var panX by remember(bot.id) { mutableFloatStateOf(0f) }
-    var panY by remember(bot.id) { mutableFloatStateOf(0f) }
-    var pointerVisual by remember { mutableStateOf(PointerVisualState.IDLE) }
+    // 缩放 / 平移 / 光标 / 触点反馈统一由共享交互状态机管理
+    val gestureState = remember(bot.id) {
+        RemoteScreenInteractionState(
+            initialScreenW = screenWidth,
+            initialScreenH = screenHeight,
+            initialCursorX = cursorX,
+            initialCursorY = cursorY,
+        )
+    }
+    LaunchedEffect(screenWidth, screenHeight) {
+        gestureState.updateScreen(screenWidth, screenHeight)
+    }
+    LaunchedEffect(cursorX, cursorY) {
+        if (abs(gestureState.cursorX - cursorX) > 0.5f || abs(gestureState.cursorY - cursorY) > 0.5f) {
+            gestureState.setCursor(cursorX, cursorY, notify = false)
+        }
+    }
+    gestureState.onCursorChange = { x, y -> onCursorChange(x, y) }
     var hintToast by remember { mutableStateOf<String?>(null) }
     var moreMenuExpanded by remember { mutableStateOf(false) }
     // 操作模式：默认触控（TOUCH），按 bot.id 读取并持久化
     var inputMode by remember(bot.id) {
         mutableStateOf(VirtualScreenInputModeStore.load(context, bot.id))
     }
-    /** 触控模式下的触点反馈位置（视口坐标） */
-    var touchPoint by remember { mutableStateOf<Offset?>(null) }
 
     // —— 控制层自动隐藏：展开全屏后默认 5 秒收起，只留一枚小把手，不长期压住画面 ——
     var controlsVisible by remember { mutableStateOf(true) }
@@ -2243,7 +1856,7 @@ private fun BotScreenFullscreenHost(
     var keyboardShowTick by remember { mutableIntStateOf(0) }
     /** 软键盘真实可见性：用户用系统返回/键盘自带收起键关掉 IME 时，keyboardMode 不会自动变 false */
     val imeVisible = WindowInsets.isImeVisible
-    var ctrlArmed by remember { mutableStateOf(false) }
+    var armedModifiers by remember { mutableStateOf(emptySet<RemoteModifier>()) }
     var imeAnchor by remember { mutableStateOf<ImeAnchorEditText?>(null) }
     val softKeyboard = LocalSoftwareKeyboardController.current
     val focusManager = LocalFocusManager.current
@@ -2259,8 +1872,8 @@ private fun BotScreenFullscreenHost(
         if (next == inputMode) return
         inputMode = next
         VirtualScreenInputModeStore.save(context, bot.id, next)
-        pointerVisual = PointerVisualState.IDLE
-        touchPoint = null
+        gestureState.pointerVisual = PointerVisualState.IDLE
+        gestureState.touchPoint = null
         hintToast = if (next == VirtualScreenInputMode.TOUCH) {
             "已切换为触控模式"
         } else {
@@ -2268,25 +1881,25 @@ private fun BotScreenFullscreenHost(
         }
     }
 
+    val latestOnSendInput = rememberUpdatedState(onSendInput)
+    val inputSession = remember {
+        RemoteScreenInputSession(RemoteScreenKind.BOT) { json, _ ->
+            latestOnSendInput.value(json)
+        }
+    }
+
     fun sendRemoteKey(combo: String) {
-        onSendInput(buildJsonObject {
-            put("kind", "key")
-            put("combo", combo)
-        })
+        inputSession.key(combo)
     }
 
     fun sendRemoteText(text: String) {
-        if (text.isEmpty()) return
-        onSendInput(buildJsonObject {
-            put("kind", "type")
-            put("text", text)
-        })
+        inputSession.text(text)
     }
 
-    /** 特殊键芯片统一入口：支持 Ctrl 一次性修饰（Ctrl 亮起后点任意键 = ctrl+该键）。 */
-    fun tapRemoteKey(combo: String) {
-        sendRemoteKey(if (ctrlArmed) "ctrl+$combo" else combo)
-        ctrlArmed = false
+    /** 特殊键芯片统一入口：修饰键一次性生效，点任意主键后自动清空。 */
+    fun tapRemoteKey(rawKey: String) {
+        inputSession.key(RemoteModifierState(armedModifiers).combo(rawKey))
+        armedModifiers = emptySet()
     }
 
     /**
@@ -2313,7 +1926,7 @@ private fun BotScreenFullscreenHost(
     }
 
     fun hideIme() {
-        ctrlArmed = false
+        armedModifiers = emptySet()
         val anchor = imeAnchor
         if (anchor != null) {
             val imm = context.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
@@ -2374,6 +1987,7 @@ private fun BotScreenFullscreenHost(
                 onTakeover()
             }
             directSynced = ""
+            armedModifiers = emptySet()
             imeAnchor?.replaceTextSilently("")
             requestIme(showFailureToast = true)
         } else if (!keyboardMode) {
@@ -2389,16 +2003,6 @@ private fun BotScreenFullscreenHost(
             hintToast = null
         }
     }
-
-    val curXState by rememberUpdatedState(cursorX)
-    val curYState by rememberUpdatedState(cursorY)
-    val swState by rememberUpdatedState(screenWidth)
-    val shState by rememberUpdatedState(screenHeight)
-    val takenOverState by rememberUpdatedState(takenOver && isRunning && !isFrozen)
-    val isRunningState by rememberUpdatedState(isRunning)
-    val zoomState by rememberUpdatedState(zoom)
-    val panXState by rememberUpdatedState(panX)
-    val panYState by rememberUpdatedState(panY)
 
     val fullscreenContent: @Composable () -> Unit = {
         val hostView = LocalView.current
@@ -2598,535 +2202,28 @@ private fun BotScreenFullscreenHost(
                 val hudEndDp = with(density) { hudInsetsPx.end.toDp() }
                 val hudBottomDp = with(density) { hudInsetsPx.bottom.toDp() }
 
-                // 横竖屏变化时重新钳制镜头偏移，避免越界
-                LaunchedEffect(viewportW, viewportH, screenWidth, screenHeight, zoom) {
-                    val (cx, cy) = VirtualScreenCameraMath.clampPan(
-                        viewportW, viewportH, screenWidth, screenHeight, zoom, panX, panY,
-                    )
-                    panX = cx
-                    panY = cy
+                LaunchedEffect(viewportW, viewportH) {
+                    gestureState.updateViewport(viewportW, viewportH)
                 }
 
-                // 全屏主交互画布（触控模式直触远端画面 / 虚拟指针模式整屏触控板）
+                // 全屏主交互画布：与标准模式共用同一套 RustDesk 风格手势状态机
                 Box(
                     modifier = Modifier
                         .fillMaxSize()
-                        .pointerInput(bot.id, inputMode) {
-                            var lastTapUpMs = 0L
-                            val touchMode = inputMode == VirtualScreenInputMode.TOUCH
-                            awaitEachGesture {
-                                val firstDown = awaitFirstDown(requireUnconsumed = false)
-                                val downPos = firstDown.position
-                                val downTimeMs = System.currentTimeMillis()
-
-                                var mode = FullscreenGestureMode.NONE
-                                var longPressJob: Job? = null
-                                var totalSingleMovePx = 0f
-                                var lastSendMs = 0L
-                                var localX = curXState
-                                var localY = curYState
-                                var localZoom = zoomState
-                                var localPanX = panXState
-                                var localPanY = panYState
-                                var lastUpPos: Offset? = null
-
-                                // 触控模式：把视口落点映射成远端屏幕坐标（随缩放/平移保持一致）
-                                fun remotePointAt(pos: Offset): Offset {
-                                    val m = VirtualScreenCameraMath.computeMetrics(
-                                        vpWState, vpHState, swState, shState, zoomState, panXState, panYState,
-                                    )
-                                    return VirtualScreenCameraMath.viewportToCursor(
-                                        m, swState, shState, pos.x, pos.y,
-                                    )
-                                }
-                                val downMetrics = VirtualScreenCameraMath.computeMetrics(
-                                    vpWState, vpHState, swState, shState, zoomState, panXState, panYState,
-                                )
-                                val downInsideContent = VirtualScreenCameraMath.isInsideContent(
-                                    downMetrics, downPos.x, downPos.y,
-                                )
-                                val downRemote = if (touchMode && downInsideContent) {
-                                    VirtualScreenCameraMath.viewportToCursor(
-                                        downMetrics, swState, shState, downPos.x, downPos.y,
-                                    )
-                                } else {
-                                    Offset(localX, localY)
-                                }
-                                var remoteX = downRemote.x
-                                var remoteY = downRemote.y
-
-                                // 双指追踪变量
-                                var initSpan = 0f
-                                var prevSpan = 0f
-                                var initCentroid = Offset.Zero
-                                var prevCentroid = Offset.Zero
-                                var scrollAccum = 0f
-                                var maxPointers = 1
-
-                                fun cancelLongPress() {
-                                    longPressJob?.cancel()
-                                    longPressJob = null
-                                }
-
-                                if (takenOverState) {
-                                    longPressJob = scope.launch {
-                                        delay(if (touchMode) 420L else 320L)
-                                        if (mode == FullscreenGestureMode.NONE) {
-                                            if (touchMode) {
-                                                if (!downInsideContent) return@launch
-                                                // 触控模式：单指长按 = 在落点右键单击
-                                                mode = FullscreenGestureMode.TOUCH_LONG_PRESS_CONSUMED
-                                                pointerVisual = PointerVisualState.RIGHT_CLICK
-                                                touchPoint = downPos
-                                                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                                                onCursorChange(downRemote.x, downRemote.y)
-                                                onSendInput(buildJsonObject {
-                                                    put("kind", "click")
-                                                    put("x", downRemote.x.roundToInt())
-                                                    put("y", downRemote.y.roundToInt())
-                                                    put("button", 3)
-                                                })
-                                                scope.launch {
-                                                    delay(260)
-                                                    if (pointerVisual == PointerVisualState.RIGHT_CLICK) {
-                                                        pointerVisual = PointerVisualState.IDLE
-                                                        touchPoint = null
-                                                    }
-                                                }
-                                            } else {
-                                                mode = FullscreenGestureMode.LONG_PRESS_READY
-                                                pointerVisual = PointerVisualState.LONG_PRESS_READY
-                                                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                                            }
-                                        }
-                                    }
-                                }
-
-                                try {
-                                    while (true) {
-                                        val event = awaitPointerEvent()
-                                        val pressed = event.changes.filter { it.pressed }
-                                        if (pressed.size > maxPointers) maxPointers = pressed.size
-                                        if (pressed.isEmpty()) {
-                                            lastUpPos = event.changes.firstOrNull { it.id == firstDown.id }?.position
-                                                ?: event.changes.firstOrNull()?.position
-                                            break
-                                        }
-
-                                        if (pressed.size >= 2) {
-                                            cancelLongPress()
-                                            if (mode == FullscreenGestureMode.DRAGGING) {
-                                                onSendInput(buildJsonObject {
-                                                    put("kind", "mouseup")
-                                                    put("x", localX.roundToInt())
-                                                    put("y", localY.roundToInt())
-                                                    put("button", 1)
-                                                })
-                                                pointerVisual = PointerVisualState.IDLE
-                                            } else if (mode == FullscreenGestureMode.TOUCH_DRAGGING) {
-                                                // 拖拽中第二指落下：先收尾左键，再按双指手势处理
-                                                onSendInput(buildJsonObject {
-                                                    put("kind", "mouseup")
-                                                    put("x", remoteX.roundToInt())
-                                                    put("y", remoteY.roundToInt())
-                                                    put("button", 1)
-                                                })
-                                                pointerVisual = PointerVisualState.IDLE
-                                                touchPoint = null
-                                            }
-                                            val p0 = pressed[0].position
-                                            val p1 = pressed[1].position
-                                            val curSpan = hypot((p1.x - p0.x).toDouble(), (p1.y - p0.y).toDouble()).toFloat()
-                                            val curCentroid = Offset((p0.x + p1.x) / 2f, (p0.y + p1.y) / 2f)
-
-                                            if (mode != FullscreenGestureMode.TWO_FINGER_DECIDING &&
-                                                mode != FullscreenGestureMode.TWO_FINGER_SCROLL &&
-                                                mode != FullscreenGestureMode.TWO_FINGER_ZOOM
-                                            ) {
-                                                mode = FullscreenGestureMode.TWO_FINGER_DECIDING
-                                                initSpan = curSpan
-                                                prevSpan = curSpan
-                                                initCentroid = curCentroid
-                                                prevCentroid = curCentroid
-                                                scrollAccum = 0f
-                                            } else {
-                                                if (mode == FullscreenGestureMode.TWO_FINGER_DECIDING) {
-                                                    val spanDiff = abs(curSpan - initSpan)
-                                                    val spanRatio = if (initSpan > 1f) abs(curSpan / initSpan - 1f) else 0f
-                                                    val dyFromInit = abs(curCentroid.y - initCentroid.y)
-                                                    when (
-                                                        decideTwoFingerGesture(
-                                                            touchMode = touchMode,
-                                                            takenOver = takenOverState,
-                                                            spanDiff = spanDiff,
-                                                            spanRatio = spanRatio,
-                                                            verticalMove = dyFromInit,
-                                                        )
-                                                    ) {
-                                                        TwoFingerGestureKind.ZOOM ->
-                                                            mode = FullscreenGestureMode.TWO_FINGER_ZOOM
-                                                        TwoFingerGestureKind.SCROLL ->
-                                                            mode = FullscreenGestureMode.TWO_FINGER_SCROLL
-                                                        TwoFingerGestureKind.PENDING -> Unit
-                                                    }
-                                                }
-
-                                                when (mode) {
-                                                    FullscreenGestureMode.TWO_FINGER_ZOOM -> {
-                                                        val factor = if (prevSpan > 1f) (curSpan / prevSpan) else 1f
-                                                        val newZoom = (localZoom * factor).coerceIn(
-                                                            VirtualScreenCameraMath.MIN_ZOOM,
-                                                            VirtualScreenCameraMath.MAX_ZOOM,
-                                                        )
-                                                        val zoomScaleRatio = if (localZoom > 0.001f) newZoom / localZoom else 1f
-                                                        val centerOffsetX = curCentroid.x - vpWState / 2f
-                                                        val centerOffsetY = curCentroid.y - vpHState / 2f
-                                                        val panDelta = curCentroid - prevCentroid
-                                                        val rawPanX = localPanX * zoomScaleRatio + centerOffsetX * (1f - zoomScaleRatio) + panDelta.x
-                                                        val rawPanY = localPanY * zoomScaleRatio + centerOffsetY * (1f - zoomScaleRatio) + panDelta.y
-                                                        val (clampedX, clampedY) = VirtualScreenCameraMath.clampPan(
-                                                            vpWState, vpHState, swState, shState, newZoom, rawPanX, rawPanY,
-                                                        )
-                                                        localZoom = newZoom
-                                                        localPanX = clampedX
-                                                        localPanY = clampedY
-                                                        zoom = newZoom
-                                                        panX = clampedX
-                                                        panY = clampedY
-                                                    }
-                                                    FullscreenGestureMode.TWO_FINGER_SCROLL -> {
-                                                        val dy = curCentroid.y - prevCentroid.y
-                                                        scrollAccum += dy
-                                                        val now = System.currentTimeMillis()
-                                                        if (abs(scrollAccum) >= 24f && now - lastSendMs >= 75L) {
-                                                            // 自然滚动：双指向上滑 (dy < 0) 查看下方内容 -> clicks > 0 (X11 button 5)
-                                                            val clicks = if (scrollAccum < 0f) 2 else -2
-                                                            scrollAccum = 0f
-                                                            lastSendMs = now
-                                                            val scrollPos = if (touchMode) remotePointAt(curCentroid) else Offset(localX, localY)
-                                                            onSendInput(buildJsonObject {
-                                                                put("kind", "scroll")
-                                                                put("x", scrollPos.x.roundToInt())
-                                                                put("y", scrollPos.y.roundToInt())
-                                                                put("clicks", clicks)
-                                                            })
-                                                        }
-                                                    }
-                                                    else -> {}
-                                                }
-                                                prevSpan = curSpan
-                                                prevCentroid = curCentroid
-                                            }
-                                            pressed.forEach { it.consume() }
-                                        } else {
-                                            // 单指事件处理
-                                            if (mode == FullscreenGestureMode.TWO_FINGER_DECIDING ||
-                                                mode == FullscreenGestureMode.TWO_FINGER_SCROLL ||
-                                                mode == FullscreenGestureMode.TWO_FINGER_ZOOM
-                                            ) {
-                                                // 双指刚抬起一根，避免误触发单指漂移
-                                                pressed.first().consume()
-                                                continue
-                                            }
-
-                                            val ch = pressed.first()
-                                            val delta = ch.position - ch.previousPosition
-                                            if (delta != Offset.Zero) {
-                                                val stepDist = delta.getDistance()
-                                                totalSingleMovePx += stepDist
-
-                                                if (!takenOverState) {
-                                                    // 未接管：仅允许放大后的画面平移浏览，不发送任何鼠标指令
-                                                    if (localZoom > 1.01f) {
-                                                        val (cx, cy) = VirtualScreenCameraMath.clampPan(
-                                                            vpWState, vpHState, swState, shState,
-                                                            localZoom, localPanX + delta.x, localPanY + delta.y,
-                                                        )
-                                                        localPanX = cx
-                                                        localPanY = cy
-                                                        panX = cx
-                                                        panY = cy
-                                                    }
-                                                    ch.consume()
-                                                    continue
-                                                }
-
-                                                if (touchMode) {
-                                                    when (mode) {
-                                                        FullscreenGestureMode.NONE -> {
-                                                            if (totalSingleMovePx > 10f) {
-                                                                cancelLongPress()
-                                                                if (downInsideContent) {
-                                                                    // 触控模式：单指按住并滑动 = 从落点开始拖拽
-                                                                    mode = FullscreenGestureMode.TOUCH_DRAGGING
-                                                                    pointerVisual = PointerVisualState.DRAGGING
-                                                                    touchPoint = ch.position
-                                                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                                                    val now = System.currentTimeMillis()
-                                                                    lastSendMs = now
-                                                                    val curRemote = remotePointAt(ch.position)
-                                                                    remoteX = curRemote.x
-                                                                    remoteY = curRemote.y
-                                                                    onCursorChange(downRemote.x, downRemote.y)
-                                                                    onSendInput(buildJsonObject {
-                                                                        put("kind", "mousedown")
-                                                                        put("x", downRemote.x.roundToInt())
-                                                                        put("y", downRemote.y.roundToInt())
-                                                                        put("button", 1)
-                                                                    })
-                                                                    onSendInput(buildJsonObject {
-                                                                        put("kind", "move")
-                                                                        put("x", remoteX.roundToInt())
-                                                                        put("y", remoteY.roundToInt())
-                                                                    })
-                                                                } else {
-                                                                    mode = FullscreenGestureMode.IGNORED
-                                                                }
-                                                            }
-                                                        }
-                                                        FullscreenGestureMode.TOUCH_DRAGGING -> {
-                                                            val curRemote = remotePointAt(ch.position)
-                                                            remoteX = curRemote.x
-                                                            remoteY = curRemote.y
-                                                            touchPoint = ch.position
-                                                            onCursorChange(remoteX, remoteY)
-                                                            val now = System.currentTimeMillis()
-                                                            if (now - lastSendMs >= 50L) {
-                                                                lastSendMs = now
-                                                                onSendInput(buildJsonObject {
-                                                                    put("kind", "move")
-                                                                    put("x", remoteX.roundToInt())
-                                                                    put("y", remoteY.roundToInt())
-                                                                })
-                                                            }
-                                                        }
-                                                        FullscreenGestureMode.TOUCH_LONG_PRESS_CONSUMED,
-                                                        FullscreenGestureMode.IGNORED -> {}
-                                                        else -> {}
-                                                    }
-                                                } else {
-                                                    if (mode == FullscreenGestureMode.NONE && totalSingleMovePx > 10f) {
-                                                        cancelLongPress()
-                                                        mode = FullscreenGestureMode.MOVE_CURSOR
-                                                    } else if (mode == FullscreenGestureMode.LONG_PRESS_READY &&
-                                                        (ch.position - downPos).getDistance() > 10f
-                                                    ) {
-                                                        // 长按后滑动 -> 拖拽（先发左键按下 mousedown）
-                                                        mode = FullscreenGestureMode.DRAGGING
-                                                        pointerVisual = PointerVisualState.DRAGGING
-                                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                                        onSendInput(buildJsonObject {
-                                                            put("kind", "mousedown")
-                                                            put("x", localX.roundToInt())
-                                                            put("y", localY.roundToInt())
-                                                            put("button", 1)
-                                                        })
-                                                    }
-
-                                                    if (mode == FullscreenGestureMode.MOVE_CURSOR || mode == FullscreenGestureMode.DRAGGING) {
-                                                        // 放大时按缩放比自适应微调灵敏度，越放大越精准；整体速度降为 0.5×
-                                                        val sens = virtualPointerSensitivity(localZoom)
-                                                        localX = (localX + delta.x * sens).coerceIn(0f, (swState - 1).coerceAtLeast(1).toFloat())
-                                                        localY = (localY + delta.y * sens).coerceIn(0f, (shState - 1).coerceAtLeast(1).toFloat())
-                                                        onCursorChange(localX, localY)
-
-                                                        // Windows App 风格：放大状态下指针靠近视口边缘时，镜头自动跟随指针移动
-                                                        if (localZoom > 1.01f) {
-                                                            val (nextPanX, nextPanY) = VirtualScreenCameraMath.followCursorEdgePan(
-                                                                viewportW = vpWState,
-                                                                viewportH = vpHState,
-                                                                screenW = swState,
-                                                                screenH = shState,
-                                                                zoom = localZoom,
-                                                                panX = localPanX,
-                                                                panY = localPanY,
-                                                                cursorX = localX,
-                                                                cursorY = localY,
-                                                            )
-                                                            localPanX = nextPanX
-                                                            localPanY = nextPanY
-                                                            panX = nextPanX
-                                                            panY = nextPanY
-                                                        }
-
-                                                        val now = System.currentTimeMillis()
-                                                        if (now - lastSendMs >= 50L) {
-                                                            lastSendMs = now
-                                                            onSendInput(buildJsonObject {
-                                                                put("kind", "move")
-                                                                put("x", localX.roundToInt())
-                                                                put("y", localY.roundToInt())
-                                                            })
-                                                        }
-                                                    }
-                                                }
-                                                ch.consume()
-                                            }
-                                        }
-                                    }
-                                } finally {
-                                    cancelLongPress()
-                                }
-
-                                // 所有手指均已抬起：收尾动作
-                                if (!takenOverState) {
-                                    val elapsed = System.currentTimeMillis() - downTimeMs
-                                    val tapLimit = if (touchMode) 420L else 320L
-                                    if (maxPointers == 1 && totalSingleMovePx < 12f && elapsed < tapLimit && isRunningState) {
-                                        hintToast = "点上方「接管」后可触控 · 键盘图标可直接打字进画面"
-                                    }
-                                    firstDown.consume()
-                                    return@awaitEachGesture
-                                }
-
-                                if (touchMode) {
-                                    when (mode) {
-                                        FullscreenGestureMode.TOUCH_DRAGGING -> {
-                                            // 拖拽结束：用抬手点补发最终落点，再释放左键
-                                            val endPos = lastUpPos
-                                            if (endPos != null) {
-                                                val curRemote = remotePointAt(endPos)
-                                                remoteX = curRemote.x
-                                                remoteY = curRemote.y
-                                            }
-                                            onCursorChange(remoteX, remoteY)
-                                            onSendInput(buildJsonObject {
-                                                put("kind", "move")
-                                                put("x", remoteX.roundToInt())
-                                                put("y", remoteY.roundToInt())
-                                            })
-                                            onSendInput(buildJsonObject {
-                                                put("kind", "mouseup")
-                                                put("x", remoteX.roundToInt())
-                                                put("y", remoteY.roundToInt())
-                                                put("button", 1)
-                                            })
-                                            pointerVisual = PointerVisualState.IDLE
-                                            touchPoint = null
-                                        }
-                                        FullscreenGestureMode.NONE -> {
-                                            val elapsed = System.currentTimeMillis() - downTimeMs
-                                            if (downInsideContent && maxPointers == 1 && totalSingleMovePx < 12f && elapsed < 420L) {
-                                                // 单指轻点 = 左键；连点两下 = 双击
-                                                val now = System.currentTimeMillis()
-                                                val isDouble = now - lastTapUpMs < 260L
-                                                lastTapUpMs = if (isDouble) 0L else now
-                                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                                pointerVisual = PointerVisualState.LEFT_CLICK
-                                                touchPoint = downPos
-                                                onCursorChange(downRemote.x, downRemote.y)
-                                                onSendInput(buildJsonObject {
-                                                    put("kind", if (isDouble) "dblclick" else "click")
-                                                    put("x", downRemote.x.roundToInt())
-                                                    put("y", downRemote.y.roundToInt())
-                                                    put("button", 1)
-                                                })
-                                                scope.launch {
-                                                    delay(220)
-                                                    if (pointerVisual == PointerVisualState.LEFT_CLICK) {
-                                                        pointerVisual = PointerVisualState.IDLE
-                                                        touchPoint = null
-                                                    }
-                                                }
-                                            } else if (downInsideContent && maxPointers == 1 && totalSingleMovePx < 12f && elapsed >= 420L) {
-                                                // 计时器被主线程繁忙错过时兜底：仍按长按右键处理
-                                                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                                                pointerVisual = PointerVisualState.RIGHT_CLICK
-                                                touchPoint = downPos
-                                                onCursorChange(downRemote.x, downRemote.y)
-                                                onSendInput(buildJsonObject {
-                                                    put("kind", "click")
-                                                    put("x", downRemote.x.roundToInt())
-                                                    put("y", downRemote.y.roundToInt())
-                                                    put("button", 3)
-                                                })
-                                                scope.launch {
-                                                    delay(260)
-                                                    if (pointerVisual == PointerVisualState.RIGHT_CLICK) {
-                                                        pointerVisual = PointerVisualState.IDLE
-                                                        touchPoint = null
-                                                    }
-                                                }
-                                            }
-                                        }
-                                        else -> {}
-                                    }
-                                    firstDown.consume()
-                                    return@awaitEachGesture
-                                }
-
-                                val cx = localX.roundToInt()
-                                val cy = localY.roundToInt()
-                                when (mode) {
-                                    FullscreenGestureMode.DRAGGING -> {
-                                        // 拖拽结束：先同步最终落点再释放左键
-                                        onSendInput(buildJsonObject {
-                                            put("kind", "move")
-                                            put("x", cx)
-                                            put("y", cy)
-                                        })
-                                        onSendInput(buildJsonObject {
-                                            put("kind", "mouseup")
-                                            put("x", cx)
-                                            put("y", cy)
-                                            put("button", 1)
-                                        })
-                                        pointerVisual = PointerVisualState.IDLE
-                                    }
-                                    FullscreenGestureMode.LONG_PRESS_READY -> {
-                                        // 长按未滑动直接松手 -> 右键单击
-                                        pointerVisual = PointerVisualState.RIGHT_CLICK
-                                        onSendInput(buildJsonObject {
-                                            put("kind", "click")
-                                            put("x", cx)
-                                            put("y", cy)
-                                            put("button", 3)
-                                        })
-                                        scope.launch {
-                                            delay(260)
-                                            if (pointerVisual == PointerVisualState.RIGHT_CLICK) {
-                                                pointerVisual = PointerVisualState.IDLE
-                                            }
-                                        }
-                                    }
-                                    FullscreenGestureMode.MOVE_CURSOR -> {
-                                        // 移动指针结束：补发最终精确坐标
-                                        onSendInput(buildJsonObject {
-                                            put("kind", "move")
-                                            put("x", cx)
-                                            put("y", cy)
-                                        })
-                                    }
-                                    FullscreenGestureMode.NONE -> {
-                                        val elapsed = System.currentTimeMillis() - downTimeMs
-                                        if (maxPointers == 1 && totalSingleMovePx < 12f && elapsed < 320L) {
-                                            // 单击（选中）/ 连点两下（双击）
-                                            val now = System.currentTimeMillis()
-                                            val isDouble = now - lastTapUpMs < 260L
-                                            lastTapUpMs = if (isDouble) 0L else now
-                                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                            pointerVisual = PointerVisualState.LEFT_CLICK
-                                            onSendInput(buildJsonObject {
-                                                put("kind", if (isDouble) "dblclick" else "click")
-                                                put("x", cx)
-                                                put("y", cy)
-                                                put("button", 1)
-                                            })
-                                            scope.launch {
-                                                delay(220)
-                                                if (pointerVisual == PointerVisualState.LEFT_CLICK) {
-                                                    pointerVisual = PointerVisualState.IDLE
-                                                }
-                                            }
-                                        }
-                                    }
-                                    else -> {
-                                        pointerVisual = PointerVisualState.IDLE
-                                    }
-                                }
-                                firstDown.consume()
-                            }
-                        },
+                        .remoteScreenGestures(
+                            state = gestureState,
+                            inputMode = inputMode,
+                            takenOver = takenOver && isRunning && !isFrozen,
+                            connected = true,
+                            screenRunning = isRunning && !isFrozen,
+                            config = RemoteScreenGestureConfig(
+                                readOnlyHint = "点上方「接管」后可触控 · 键盘图标可直接打字进画面",
+                            ),
+                            onInput = { event ->
+                                inputSession.pointer(event, screenWidth, screenHeight)
+                            },
+                            onHint = { hintToast = it },
+                        ),
                 ) {
                     if (!isRunning) {
                         Column(
@@ -3162,9 +2259,7 @@ private fun BotScreenFullscreenHost(
                         // 之前用 graphicsLayer 缩放，等于把已栅格化的位图再放大，1:1 像素映射被破坏，
                         // 静止区块沿用低质量缓存，表现就是“局部发虚、点一下才清楚”。
                         Canvas(modifier = Modifier.fillMaxSize().alpha(if (isFrozen) 0.55f else 1f)) {
-                            val m = VirtualScreenCameraMath.computeMetrics(
-                                size.width, size.height, screenWidth, screenHeight, zoom, panX, panY,
-                            )
+                            val m = gestureState.metrics()
                             drawImage(
                                 image = bitmap,
                                 srcOffset = IntOffset.Zero,
@@ -3179,22 +2274,20 @@ private fun BotScreenFullscreenHost(
                         }
 
                         // 指针 / 触点叠加层（始终保持清晰锐利大小，不受缩放模糊影响）
-                        val metrics = VirtualScreenCameraMath.computeMetrics(
-                            viewportW, viewportH, screenWidth, screenHeight, zoom, panX, panY,
-                        )
+                        val metrics = gestureState.metrics()
                         Canvas(modifier = Modifier.fillMaxSize()) {
                             if (inputMode == VirtualScreenInputMode.POINTER) {
                                 val pt = VirtualScreenCameraMath.cursorToViewport(
-                                    metrics, screenWidth, screenHeight, cursorX, cursorY,
+                                    metrics, screenWidth, screenHeight, gestureState.cursorX, gestureState.cursorY,
                                 )
                                 drawClassicMouseCursor(
                                     tip = pt,
                                     scale = if (takenOver) 1.05f else 0.85f,
-                                    visualState = pointerVisual,
+                                    visualState = gestureState.pointerVisual,
                                 )
                             } else {
-                                touchPoint?.let { tip ->
-                                    drawTouchIndicator(tip = tip, visualState = pointerVisual)
+                                gestureState.touchPoint?.let { tip ->
+                                    drawTouchIndicator(tip = tip, visualState = gestureState.pointerVisual)
                                 }
                             }
                         }
@@ -3420,9 +2513,7 @@ private fun BotScreenFullscreenHost(
                                 leadingIcon = { Icon(Icons.Filled.Refresh, contentDescription = null, tint = menuText, modifier = Modifier.size(18.dp)) },
                                 onClick = {
                                     moreMenuExpanded = false
-                                    zoom = 1f
-                                    panX = 0f
-                                    panY = 0f
+                                    gestureState.resetZoom()
                                 },
                             )
                             DropdownMenuItem(
@@ -3571,7 +2662,7 @@ private fun BotScreenFullscreenHost(
                 }
 
                 // 缩放重置提示：独立胶囊，避开控制条与摄像头挖孔
-                if (zoom > 1.04f) {
+                if (gestureState.zoom > 1.04f) {
                     Surface(
                         shape = RoundedCornerShape(999.dp),
                         color = Color(0xAA2563EB),
@@ -3584,13 +2675,11 @@ private fun BotScreenFullscreenHost(
                             )
                             .clip(RoundedCornerShape(999.dp))
                             .clickable {
-                                zoom = 1f
-                                panX = 0f
-                                panY = 0f
+                                gestureState.resetZoom()
                             },
                     ) {
                         Text(
-                            text = String.format("%.1fx 点我重置", zoom),
+                            text = String.format("%.1fx 点我重置", gestureState.zoom),
                             color = Color.White,
                             fontSize = 11.sp,
                             fontWeight = FontWeight.Medium,
@@ -3609,6 +2698,9 @@ private fun BotScreenFullscreenHost(
                             anchor.onBackspaceAtStart = {
                                 if (keyboardMode) sendRemoteKey("BackSpace")
                             }
+                            anchor.onRemoteCombo = { combo ->
+                                if (keyboardMode) sendRemoteKey(combo)
+                            }
                             imeAnchor = anchor
                         }
                     },
@@ -3617,6 +2709,9 @@ private fun BotScreenFullscreenHost(
                         anchor.onBackspaceAtStart = {
                             if (keyboardMode) sendRemoteKey("BackSpace")
                         }
+                        anchor.onRemoteCombo = { combo ->
+                            if (keyboardMode) sendRemoteKey(combo)
+                        }
                     },
                     modifier = Modifier
                         .align(Alignment.BottomStart)
@@ -3624,54 +2719,32 @@ private fun BotScreenFullscreenHost(
                         .alpha(0.02f),
                 )
 
-                // 键盘直连时的快捷条：贴在 IME 上沿，不占远程画面；Ctrl 可点一下再点其他键组合
+                // 键盘直连时的快捷条：贴在 IME 上沿，不占远程画面
                 AnimatedVisibility(
                     visible = keyboardMode && imeVisible,
                     enter = fadeIn(),
                     exit = fadeOut(),
                     modifier = Modifier.align(Alignment.BottomCenter),
                 ) {
-                    Surface(
-                        color = Color(0xF0141820),
+                    RemoteKeyToolbar(
+                        armedModifiers = armedModifiers,
+                        onToggleModifier = { modifierKey ->
+                            armedModifiers = RemoteModifierState(armedModifiers).toggled(modifierKey).active
+                        },
+                        onKey = { tapRemoteKey(it) },
+                        onCollapse = { keyboardMode = false },
                         shape = RoundedCornerShape(topStart = 16.dp, topEnd = 16.dp),
                         modifier = Modifier
                             .fillMaxWidth()
                             .imePadding()
-                            .navigationBarsPadding(),
-                    ) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(6.dp),
-                            modifier = Modifier
-                                .horizontalScroll(rememberScrollState())
-                                .padding(
-                                    start = maxOf(10.dp, hudStartDp),
-                                    end = maxOf(10.dp, hudEndDp),
-                                    top = 8.dp,
-                                    bottom = 8.dp,
-                                ),
-                        ) {
-                            Text(
-                                text = "直连键入",
-                                color = Color(0xFF8FD3A0),
-                                fontSize = 11.sp,
-                                fontWeight = FontWeight.Medium,
-                            )
-                            RemoteKeyChip("Esc", onClick = { tapRemoteKey("Escape") })
-                            RemoteKeyChip("Tab", onClick = { tapRemoteKey("Tab") })
-                            RemoteKeyChip(
-                                label = if (ctrlArmed) "Ctrl ●" else "Ctrl",
-                                highlighted = ctrlArmed,
-                                onClick = { ctrlArmed = !ctrlArmed },
-                            )
-                            RemoteKeyChip("←", onClick = { tapRemoteKey("Left") })
-                            RemoteKeyChip("↑", onClick = { tapRemoteKey("Up") })
-                            RemoteKeyChip("↓", onClick = { tapRemoteKey("Down") })
-                            RemoteKeyChip("→", onClick = { tapRemoteKey("Right") })
-                            RemoteKeyChip("回车", onClick = { tapRemoteKey("Return") })
-                            RemoteKeyChip("收起键盘", highlighted = true, onClick = { keyboardMode = false })
-                        }
-                    }
+                            .navigationBarsPadding()
+                            .padding(
+                                start = maxOf(10.dp, hudStartDp),
+                                end = maxOf(10.dp, hudEndDp),
+                                top = 8.dp,
+                                bottom = 8.dp,
+                            ),
+                    )
                 }
 
                 // 轻提示胶囊（自动淡出，不常驻遮挡画面，横屏避让摄像头）
@@ -3743,27 +2816,6 @@ internal fun HudIconButton(
             contentDescription = description,
             tint = Color.White.copy(alpha = if (enabled) 1f else 0.4f),
             modifier = Modifier.size(18.dp),
-        )
-    }
-}
-
-/** 键盘直连条上的小芯片按钮。 */
-@Composable
-internal fun RemoteKeyChip(label: String, highlighted: Boolean = false, onClick: () -> Unit) {
-    Surface(
-        shape = RoundedCornerShape(8.dp),
-        color = if (highlighted) Color(0xFF2563EB) else Color(0x22FFFFFF),
-        border = BorderStroke(1.dp, Color.White.copy(alpha = if (highlighted) 0.35f else 0.10f)),
-        modifier = Modifier
-            .clip(RoundedCornerShape(8.dp))
-            .clickable(onClick = onClick),
-    ) {
-        Text(
-            text = label,
-            color = Color.White,
-            fontSize = 12.sp,
-            fontWeight = FontWeight.Medium,
-            modifier = Modifier.padding(horizontal = 11.dp, vertical = 6.dp),
         )
     }
 }
@@ -3863,52 +2915,6 @@ internal fun androidx.compose.ui.graphics.drawscope.DrawScope.drawTouchIndicator
         style = Stroke(width = 2.2f),
     )
     drawCircle(color = accent.copy(alpha = 0.95f), radius = 4.5f, center = tip)
-}
-
-internal class ImeAnchorEditText(context: Context) : EditText(context) {
-    var onCommittedText: ((String) -> Unit)? = null
-    var onBackspaceAtStart: (() -> Unit)? = null
-    private var programmatic = false
-
-    init {
-        background = null
-        setPadding(0, 0, 0, 0)
-        includeFontPadding = false
-        setTextColor(android.graphics.Color.TRANSPARENT)
-        setHintTextColor(android.graphics.Color.TRANSPARENT)
-        isCursorVisible = false
-        isFocusable = true
-        isFocusableInTouchMode = true
-        showSoftInputOnFocus = true
-        inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE
-        imeOptions = EditorInfo.IME_ACTION_NONE
-        setSingleLine(false)
-        addTextChangedListener(object : TextWatcher {
-            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
-            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) = Unit
-            override fun afterTextChanged(s: Editable?) {
-                if (programmatic || s == null) return
-                // 拼音/手写还在组合区时不能把候选字母打到远端，等上屏后再 diff
-                if (BaseInputConnection.getComposingSpanStart(s) >= 0) return
-                onCommittedText?.invoke(s.toString())
-            }
-        })
-    }
-
-    fun replaceTextSilently(value: String) {
-        programmatic = true
-        setText(value)
-        setSelection(value.length)
-        programmatic = false
-    }
-
-    override fun onKeyDown(keyCode: Int, event: android.view.KeyEvent?): Boolean {
-        if (keyCode == android.view.KeyEvent.KEYCODE_DEL && text.isEmpty()) {
-            onBackspaceAtStart?.invoke()
-            return true
-        }
-        return super.onKeyDown(keyCode, event)
-    }
 }
 
 private tailrec fun Context.findActivity(): Activity? = when (this) {

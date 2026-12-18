@@ -8,7 +8,6 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
@@ -26,7 +25,6 @@ import okhttp3.WebSocketListener
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.atomic.AtomicBoolean
 
 data class HostScreenStreamState(
@@ -67,6 +65,7 @@ internal class HostScreenWsStream(
     private val json = Json { ignoreUnknownKeys = true }
     private val closed = AtomicBoolean(false)
     @Volatile private var disconnected = false
+    @Volatile private var streamPaused = false
     private val cursorCache = ConcurrentHashMap<Long, CursorShapeEntry>()
 
     private data class CursorShapeEntry(
@@ -78,9 +77,9 @@ internal class HostScreenWsStream(
     @Volatile private var state = HostScreenStreamState()
     @Volatile private var socket: WebSocket? = null
     @Volatile private var e2eSocket: E2eWebSocket? = null
-    @Volatile private var inputInFlight = false
-    private val pendingQueue = ConcurrentLinkedQueue<String>()
-    @Volatile private var pendingMove: String? = null
+    private val inputPump = RemoteInputPump(scope, minIntervalMs = 12L, maxEntries = 128) { sendControlJson(it) }
+    @Volatile private var droppedFrames = 0L
+    @Volatile private var lastKeyframeRequestMs = 0L
 
     private val decoder = HostScreenDecoder(
         onDecodeError = { profile, unsupported, reason ->
@@ -121,6 +120,14 @@ internal class HostScreenWsStream(
         decoder.detachSurface(surface)
     }
 
+    fun setStreamPaused(paused: Boolean) {
+        if (streamPaused == paused) return
+        streamPaused = paused
+        if (!closed.get() && !disconnected) {
+            sendControlJson("""{"type":"stream_pause","paused":$paused}""")
+        }
+    }
+
     fun connect() {
         if (closed.get()) return
         val e2e = e2eSession
@@ -140,7 +147,7 @@ internal class HostScreenWsStream(
                         onWsOpen()
                     }
                     override fun onBinary(bytes: ByteArray) {
-                        if (!closed.get()) frames.trySend(bytes)
+                        if (!closed.get()) offerFrame(bytes)
                     }
                     override fun onClosed(code: Int, reason: String) {
                         disconnected = true
@@ -165,7 +172,7 @@ internal class HostScreenWsStream(
                 onWsOpen()
             }
             override fun onMessage(webSocket: WebSocket, bytes: okio.ByteString) {
-                if (!closed.get()) frames.trySend(bytes.toByteArray())
+                if (!closed.get()) offerFrame(bytes.toByteArray())
             }
             override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
                 disconnected = true
@@ -186,10 +193,28 @@ internal class HostScreenWsStream(
             put("codecs", buildJsonArray { caps.forEach { add(kotlinx.serialization.json.JsonPrimitive(it)) } })
         }.toString()
         sendControlJson(hello)
+        if (streamPaused) {
+            sendControlJson("""{"type":"stream_pause","paused":true}""")
+        }
     }
 
     private fun sendControlJson(text: String): Boolean =
         e2eSocket?.sendText(text) ?: socket?.send(text) ?: false
+
+    /**
+     * 视频帧背压：队列满时丢弃当前帧并限频请求关键帧。
+     * 标准模式是 H.264/HEVC/VP9 帧间编码，丢一帧后必须靠 IDR 才能恢复；
+     * 不能静默丢帧等解码器花屏。
+     */
+    private fun offerFrame(bytes: ByteArray) {
+        if (frames.trySend(bytes).isSuccess) return
+        droppedFrames += 1
+        val now = System.currentTimeMillis()
+        if (now - lastKeyframeRequestMs >= 500L) {
+            lastKeyframeRequestMs = now
+            sendControlJson("""{"type":"request_keyframe"}""")
+        }
+    }
 
     fun requestTakeover(force: Boolean = false) {
         sendControlJson(
@@ -214,29 +239,7 @@ internal class HostScreenWsStream(
             put("type", "input")
             input.forEach { (k, v) -> if (k != "type") put(k, v) }
         }.toString()
-        if (overwriteMove) {
-            pendingMove = wrapped
-        } else {
-            pendingQueue.add(wrapped)
-            if (pendingQueue.size > 32) pendingQueue.poll()
-        }
-        pumpInput()
-    }
-
-    private fun pumpInput() {
-        if (inputInFlight) return
-        val next = pendingQueue.poll() ?: pendingMove.also { pendingMove = null } ?: return
-        if (e2eSocket == null && socket == null) return
-        inputInFlight = true
-        if (!sendControlJson(next)) {
-            inputInFlight = false
-            return
-        }
-        scope.launch {
-            delay(12)
-            inputInFlight = false
-            if (pendingMove != null || !pendingQueue.isEmpty()) pumpInput()
-        }
+        inputPump.enqueue(wrapped, coalesce = overwriteMove)
     }
 
     private fun parsePacket(data: ByteArray) {
@@ -253,6 +256,7 @@ internal class HostScreenWsStream(
         when (msgType) {
             0x01 -> { // VIDEO_FRAME
                 if (payloadLen <= 8) return
+                if (state.errorMessage != null) updateState { copy(errorMessage = null) }
                 val frameFlags = data[17].toInt() and 0xff
                 val isKey = (frameFlags and 1) != 0
                 val ptsMs = bb.getInt(20).toLong() and 0xffffffffL
@@ -349,6 +353,12 @@ internal class HostScreenWsStream(
                     "takeover_required" -> {
                         updateState { copy(takenOver = false, errorMessage = "请先点击「接管」获取控制权") }
                     }
+                    "capture_error" -> {
+                        val msg = obj["message"]?.jsonPrimitive?.content.orEmpty()
+                        if (msg.isNotBlank()) {
+                            updateState { copy(errorMessage = msg) }
+                        }
+                    }
                 }
             }
         }
@@ -356,6 +366,7 @@ internal class HostScreenWsStream(
 
     fun close() {
         if (!closed.compareAndSet(false, true)) return
+        inputPump.close()
         decoder.release()
         e2eSocket?.close(1000, "client-close")
         e2eSocket = null

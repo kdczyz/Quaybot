@@ -111,6 +111,31 @@ class VirtualScreenCameraMathTest {
     }
 
     @Test
+    fun `zoom scales width and height by the same factor and keeps click mapping aligned`() {
+        // 竖屏 1080x2400，远端 1280x720：1x 时 1080x607.5，2x 必须同时变为 2160x1215，
+        // 不允许只放大/压缩某一轴（宿主 TextureView 曾被父约束夹回宽度导致横向挤压）。
+        val fit = VirtualScreenCameraMath.computeMetrics(
+            viewportW = 1080f, viewportH = 2400f,
+            screenW = 1280, screenH = 720,
+            zoom = 1f, panX = 0f, panY = 0f,
+        )
+        val zoomed = VirtualScreenCameraMath.computeMetrics(
+            viewportW = 1080f, viewportH = 2400f,
+            screenW = 1280, screenH = 720,
+            zoom = 2f, panX = 0f, panY = 0f,
+        )
+        assertEquals(2160f, zoomed.drawWidth, 0.01f)
+        assertEquals(1215f, zoomed.drawHeight, 0.01f)
+        assertEquals(2f, zoomed.drawWidth / fit.drawWidth, 0.0001f)
+        assertEquals(2f, zoomed.drawHeight / fit.drawHeight, 0.0001f)
+        // 放大后任取视口点，反算远端坐标再正算回视口必须一致（点击不偏移）。
+        val remote = VirtualScreenCameraMath.viewportToCursor(zoomed, 1280, 720, 700f, 1300f)
+        val back = VirtualScreenCameraMath.cursorToViewport(zoomed, 1280, 720, remote.x, remote.y)
+        assertEquals(700f, back.x, 0.05f)
+        assertEquals(1300f, back.y, 0.05f)
+    }
+
+    @Test
     fun `1x contain has no pan space so black bars stay stable`() {
         val (px, py) = VirtualScreenCameraMath.clampPan(
             viewportW = 1080f, viewportH = 2400f,

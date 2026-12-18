@@ -74,9 +74,7 @@ class ScreenWsStream(
     private var badFrames = 0
     /** 画面帧因背压被丢弃的累计数（脏块协议由服务端补发，丢帧只会短暂缺块，不会永久残留）。 */
     @Volatile private var droppedFrames = 0
-    @Volatile private var inputInFlight = false
-    private val pendingQueue = java.util.concurrent.ConcurrentLinkedQueue<String>()
-    @Volatile private var pendingMove: String? = null
+    private val inputPump = RemoteInputPump(scope, minIntervalMs = 12L, maxEntries = 128) { sendTextFrame(it) }
 
     private fun sendTextFrame(text: String): Boolean =
         e2eSocket?.sendText(text) ?: socket?.send(text) ?: false
@@ -169,32 +167,7 @@ class ScreenWsStream(
 
     /** 覆盖式单飞输入：move 只保留最新终点，离散事件排队；同一时刻在途仅 1 条。 */
     fun sendRaw(jsonString: String, overwriteMove: Boolean) {
-        if (overwriteMove) {
-            pendingMove = jsonString
-        } else {
-            pendingQueue.add(jsonString)
-            if (pendingQueue.size > 24) pendingQueue.poll()
-        }
-        pump()
-    }
-
-    private fun pump() {
-        if (inputInFlight) return
-        val next = pendingQueue.poll() ?: pendingMove.also { pendingMove = null } ?: return
-        if (e2eSocket == null && socket == null) return
-        inputInFlight = true
-        val ok = sendTextFrame(next)
-        if (!ok) {
-            inputInFlight = false
-            return
-        }
-        // OkHttp send 是异步写；以极短延迟释放单飞，避免严格串行等待 RTT 反而拖慢离散事件。
-        // move 覆盖语义保证中间态不堆积，离散事件顺序由队列保证。
-        scope.launch {
-            kotlinx.coroutines.delay(12)
-            inputInFlight = false
-            if (pendingMove != null || !pendingQueue.isEmpty()) pump()
-        }
+        inputPump.enqueue(jsonString, coalesce = overwriteMove)
     }
 
     private fun parseFrame(data: ByteArray) {
@@ -236,6 +209,7 @@ class ScreenWsStream(
 
     fun close() {
         if (!closed.compareAndSet(false, true)) return
+        inputPump.close()
         e2eSocket?.close(1000, "client-close")
         e2eSocket = null
         socket?.close(1000, "client-close")

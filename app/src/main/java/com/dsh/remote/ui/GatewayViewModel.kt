@@ -2736,6 +2736,8 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
         accountPollJob?.cancel()
         accountPollJob = null
         resetBotModeState()
+        closeHostScreenWs()
+        hostScreenInfo = null
         accountSignOutJob?.cancel()
         accountSignOutJob = null
         accountAuthBusy = false
@@ -7971,16 +7973,33 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    private val hostScreenSurfaces = ArrayList<android.view.Surface>()
+
     fun attachHostScreenSurface(surface: android.view.Surface?) {
-        hostScreenSurface = surface
+        if (surface == null) return
+        synchronized(hostScreenSurfaces) {
+            hostScreenSurfaces.remove(surface)
+            hostScreenSurfaces.add(surface)
+            hostScreenSurface = surface
+        }
         hostScreenWsStream?.attachSurface(surface)
     }
 
     fun detachHostScreenSurface(surface: android.view.Surface) {
-        if (hostScreenSurface === surface) {
-            hostScreenSurface = null
+        var fallback: android.view.Surface? = null
+        synchronized(hostScreenSurfaces) {
+            hostScreenSurfaces.remove(surface)
+            if (hostScreenSurface === surface) {
+                fallback = hostScreenSurfaces.lastOrNull()
+                hostScreenSurface = fallback
+            }
         }
-        hostScreenWsStream?.detachSurface(surface)
+        if (fallback != null) {
+            // PiP 关闭后把解码输出切回底层预览/全屏的 Surface，避免黑屏或停止渲染。
+            hostScreenWsStream?.attachSurface(fallback)
+        } else {
+            hostScreenWsStream?.detachSurface(surface)
+        }
     }
 
     fun openHostScreenWs() {
@@ -8012,6 +8031,10 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
         hostScreenStreamState = com.dsh.remote.gateway.HostScreenStreamState()
     }
 
+    fun setHostScreenStreamPaused(paused: Boolean) {
+        hostScreenWsStream?.setStreamPaused(paused)
+    }
+
     fun takeoverHostScreen(force: Boolean = false) {
         val stream = hostScreenWsStream
         if (stream != null) {
@@ -8024,11 +8047,12 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
                 .onSuccess { info ->
                     withContext(Dispatchers.Main) {
                         hostScreenInfo = info
-                        hostScreenStreamState = hostScreenStreamState.copy(
+                        val next = hostScreenStreamState.copy(
                             takenOver = info.holderClientId == hostScreenClientId,
                             holderLabel = info.holderLabel,
                             conflictHolderLabel = null,
                         )
+                        hostScreenStreamState = next
                     }
                 }
                 .onFailure { err ->
@@ -8052,14 +8076,15 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
         val client = botClient() ?: return
         viewModelScope.launch(Dispatchers.IO) {
             client.releaseHostScreen(hostScreenClientId).onSuccess { info ->
-                withContext(Dispatchers.Main) {
-                    hostScreenInfo = info
-                    hostScreenStreamState = hostScreenStreamState.copy(
-                        takenOver = false,
-                        holderLabel = "",
-                        conflictHolderLabel = null,
-                    )
-                }
+                    withContext(Dispatchers.Main) {
+                        hostScreenInfo = info
+                        val next = hostScreenStreamState.copy(
+                            takenOver = false,
+                            holderLabel = "",
+                            conflictHolderLabel = null,
+                        )
+                        hostScreenStreamState = next
+                    }
             }
         }
     }

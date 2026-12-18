@@ -187,27 +187,43 @@ internal class HostScreenDecoder(
 
                 val info = MediaCodec.BufferInfo()
                 var rendered = 0
-                var firstWaitUs = if (isKeyframe) 25_000L else 0L
-                var attempts = if (isKeyframe) 3 else 1
-                while (attempts > 0) {
-                    val outIdx = mc.dequeueOutputBuffer(info, firstWaitUs)
-                    when {
-                        outIdx >= 0 -> {
-                            mc.releaseOutputBuffer(outIdx, true)
-                            consecutiveFailures = 0
-                            rendered += 1
-                            firstWaitUs = 0L
-                        }
-                        outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
-                            // Keep draining right after format change so frame 1 renders immediately on static desktop
-                            firstWaitUs = if (isKeyframe) 15_000L else 0L
-                        }
-                        else -> {
-                            attempts -= 1
-                            if (rendered > 0 || !isKeyframe) break
+
+                fun drainOutput(waitUs: Long, attempts: Int): Int {
+                    var produced = 0
+                    var remaining = attempts
+                    var wait = waitUs
+                    var safety = 16
+                    while (remaining > 0 && safety-- > 0) {
+                        val outIdx = mc.dequeueOutputBuffer(info, wait)
+                        when {
+                            outIdx >= 0 -> {
+                                mc.releaseOutputBuffer(outIdx, true)
+                                produced += 1
+                                // 只要还有输出就继续排空，避免一帧输出被留到下一次 submitFrame 才显示
+                                remaining = attempts
+                                wait = 0L
+                            }
+                            outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
+                                wait = if (waitUs > 0) minOf(waitUs, 5_000L) else 0L
+                            }
+                            outIdx == MediaCodec.INFO_OUTPUT_BUFFERS_CHANGED -> Unit
+                            else -> remaining -= 1
                         }
                     }
+                    return produced
                 }
+
+                // 先排空上一帧遗留的输出（如果解码器已经就绪，立即上屏）
+                rendered += drainOutput(0L, 1)
+
+                // 再等本帧输出：非关键帧也必须等待一小段时间并排空，不能只试 0ms 就退出。
+                // 否则静态桌面只来一帧时，窗口关闭等变化要等下一次输入触发新帧才显示，
+                // 表现为「点击后没反应，再点别处才执行上一次点击」。
+                rendered += drainOutput(
+                    waitUs = if (isKeyframe) 12_000L else 6_000L,
+                    attempts = if (isKeyframe) 4 else 3,
+                )
+                if (rendered > 0) consecutiveFailures = 0
             } catch (t: Throwable) {
                 consecutiveFailures += 1
                 waitingForKeyframe = true
