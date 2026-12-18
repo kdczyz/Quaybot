@@ -538,6 +538,7 @@ internal fun ReplicaRightSidebar(
     hostRemoteUrl: String? = null,
     sessionCwd: String = "",
     onFetchGatewaySystemStats: (suspend () -> Result<DeviceSystemStats>)? = null,
+    hostScreenSection: (@Composable () -> Unit)? = null,
 ) {
     val sidebarMotion = com.dsh.remote.ui.screens.LocalSidebarMoving.current
     val sidebarPresence = com.dsh.remote.ui.screens.LocalSidebarPresence.current
@@ -811,6 +812,7 @@ internal fun ReplicaRightSidebar(
                 hostLabel = hostLabel,
                 hostRemoteUrl = hostRemoteUrl,
                 onFetchGatewaySystemStats = onFetchGatewaySystemStats,
+                hostScreenSection = hostScreenSection,
                 modifier = Modifier.weight(1f),
             )
         } else {
@@ -1292,6 +1294,7 @@ private fun PerformanceUsageTab(
     hostLabel: String = "",
     hostRemoteUrl: String? = null,
     onFetchGatewaySystemStats: (suspend () -> Result<DeviceSystemStats>)? = null,
+    hostScreenSection: (@Composable () -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
     val sidebarMotion = com.dsh.remote.ui.screens.LocalSidebarMoving.current
@@ -1334,6 +1337,9 @@ private fun PerformanceUsageTab(
                 .fillMaxWidth()
                 .verticalScroll(rememberScrollState()),
         ) {
+            // 卡片 0（顶部）：物理主屏幕实时显示 / 横屏 / 接管（位于「主机信息」正上方）
+            hostScreenSection?.invoke()
+
             // 卡片 1：网关宿主机实时状态（CPU / 内存 / 磁盘 / 运行时长与启动时间）
             GatewayHostSystemCard(
                 stats = deviceStats,

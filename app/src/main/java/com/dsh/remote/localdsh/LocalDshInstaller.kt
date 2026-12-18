@@ -31,7 +31,8 @@ enum class LocalDshInstallStep(val index: Int, val label: String) {
     DOWNLOADING_NODE(2, "下载 Node.js 24"),
     EXTRACTING_NODE(2, "安装 Node.js 24"),
     INSTALLING_DSH(3, "安装 @deepseek-ai/dsh"),
-    VERIFYING(4, "校验并完成部署"),
+    INSTALLING_BOT_PLUGIN(4, "安装 dsh-quay-bot 插件"),
+    VERIFYING(5, "校验并完成部署"),
 }
 
 data class LocalDshInstallProgress(
@@ -72,6 +73,9 @@ object LocalDshInstaller {
     const val NODE_VERSION = "v24.24.0"
     /** 与 DSH 桌面端内置版本一致，保证 profile 的 pnpm lockfile/配置语义兼容。 */
     const val PNPM_VERSION = "11.28.5"
+    /** BOT 模式插件包名；本机部署完成后自动从 npm 安装最新版到 `web` profile。 */
+    const val BOT_PLUGIN_PACKAGE = "dsh-quay-bot"
+    const val BOT_PLUGIN_PROFILE = "web"
 
     private val pnpmMutex = Mutex()
 
@@ -215,17 +219,28 @@ object LocalDshInstaller {
                 onProgress = onProgress,
                 onLog = { log(it) },
             )
-            if (bundleMeta != null) {
-                return@withContext bundleMeta
+            val meta = if (bundleMeta != null) {
+                bundleMeta
+            } else {
+                // ── 方案 B 不可达时无缝回退加速版方案 A（并行下载 + PRoot seccomp 加速 + 高并发 npm）──
+                log("预构建整包暂不可用，自动切换为官方源高速安装（方案 A）…")
+                installFromUpstreamFallback(
+                    paths = paths,
+                    onProgress = onProgress,
+                    onLog = { line, imp -> log(line, imp) },
+                )
             }
 
-            // ── 方案 B 不可达时无缝回退加速版方案 A（并行下载 + PRoot seccomp 加速 + 高并发 npm）──
-            log("预构建整包暂不可用，自动切换为官方源高速安装（方案 A）…")
-            installFromUpstreamFallback(
-                paths = paths,
-                onProgress = onProgress,
-                onLog = { line, imp -> log(line, imp) },
+            // ── 部署收尾：自动安装 npm 最新版 dsh-quay-bot 插件到 web profile ──
+            installBotPlugin(paths, onProgress) { log(it) }
+            onProgress(
+                LocalDshInstallProgress(
+                    step = LocalDshInstallStep.VERIFYING,
+                    detail = "本机 DSH 部署完成（v${meta.dshVersion}）",
+                    fraction = 1f,
+                ),
             )
+            meta
         } finally {
             runCatching { logWriter?.flush(); logWriter?.close() }
         }
@@ -566,7 +581,7 @@ object LocalDshInstaller {
             engineArchive.delete()
 
             // 探测 PRoot seccomp 加速并校验 DSH 可执行
-            onProgress(LocalDshInstallProgress(LocalDshInstallStep.VERIFYING, "正在检测加速模式并校验本机 DSH…", 0.92f))
+            onProgress(LocalDshInstallProgress(LocalDshInstallStep.INSTALLING_DSH, "正在检测加速模式并校验本机 DSH…", 0.92f))
             val seccompOk = LocalDshProot.isSeccompSupported(paths)
             onLog("PRoot seccomp 加速探针: ${if (seccompOk) "已启用（高速模式）" else "回退兼容模式"}")
 
@@ -599,7 +614,6 @@ object LocalDshInstaller {
             )
             LocalDshMeta.write(paths.metaFile, meta)
             onLog("预构建整包部署完成：dsh=v$installedDshVersion, node=${meta.nodeVersion}")
-            onProgress(LocalDshInstallProgress(LocalDshInstallStep.VERIFYING, "预构建整包部署完成（v$installedDshVersion）", 1f))
             return meta
         } catch (e: kotlinx.coroutines.CancellationException) {
             baseArchive.delete()
@@ -768,7 +782,7 @@ object LocalDshInstaller {
             paths.dshReadyMarker.writeText(System.currentTimeMillis().toString())
         }
 
-        onProgress(LocalDshInstallProgress(LocalDshInstallStep.VERIFYING, "正在校验本机 DSH 版本…", 0.92f))
+        onProgress(LocalDshInstallProgress(LocalDshInstallStep.INSTALLING_DSH, "正在校验本机 DSH 版本…", 0.92f))
         val dshEntry = if (paths.dshBinHostFile.exists()) "/usr/local/bin/dsh" else "/usr/local/lib/node_modules/@deepseek-ai/dsh/lib/bin.js"
         val verResult = runGuestCommand(
             paths = paths,
@@ -794,7 +808,6 @@ object LocalDshInstaller {
         )
         LocalDshMeta.write(paths.metaFile, meta)
         onLog("本机 DSH 部署完成：dsh=$installedDshVersion, node=$installedNodeVersion", true)
-        onProgress(LocalDshInstallProgress(LocalDshInstallStep.VERIFYING, "本机 DSH 部署完成（v$installedDshVersion）", 1f))
         return meta
     }
 
@@ -807,6 +820,152 @@ object LocalDshInstaller {
         val binFile = paths.dshBinHostFile
         runCatching { android.system.Os.remove(binFile.absolutePath) }.onFailure { binFile.delete() }
     }
+
+    /**
+     * 安装 npm 最新版 `dsh-quay-bot` 插件到本机 DSH 的 `web` profile。
+     *
+     * 先从 npm 解析 `latest` 标签得到最新版本号，再走 DSH 官方插件命令
+     * `dsh plugin --profile web add dsh-quay-bot@<version>`：
+     * pnpm 会在 profile 目录内安装并写入依赖与 `dsh.profile.bundles`。
+     * 先补齐插件运行时 pnpm；国内镜像失败自动回退官方 npm 源。
+     * 插件安装失败不阻断本机 DSH 启动，日志会保留原因，之后仍可在 BOT 页一键补装。
+     */
+    private suspend fun installBotPlugin(
+        paths: LocalDshPaths,
+        onProgress: (LocalDshInstallProgress) -> Unit,
+        onLog: (String) -> Unit,
+    ) {
+        onProgress(
+            LocalDshInstallProgress(
+                step = LocalDshInstallStep.INSTALLING_BOT_PLUGIN,
+                detail = "正在准备插件运行时 pnpm…",
+                fraction = null,
+            ),
+        )
+        val pnpmResult = ensurePnpm(paths, onLog)
+        if (pnpmResult.isFailure) {
+            onLog("dsh-quay-bot 插件安装跳过：${pnpmResult.exceptionOrNull()?.message ?: "pnpm 未就绪"}")
+            return
+        }
+
+        val dshEntry = if (paths.dshBinHostFile.exists()) {
+            "/usr/local/bin/dsh"
+        } else {
+            "/usr/local/lib/node_modules/@deepseek-ai/dsh/lib/bin.js"
+        }
+        // 先从官方 npm 解析 latest 标签对应版本，再安装该精确版本：
+        // 国内镜像即使同步滞后也不会把“最新版”解析成旧版本，失败时回退 @latest。
+        val latestVersion = fetchLatestBotPluginVersion()
+        val installSpec = if (latestVersion != null) {
+            onLog("已解析 npm 最新版 $BOT_PLUGIN_PACKAGE：v$latestVersion")
+            "$BOT_PLUGIN_PACKAGE@$latestVersion"
+        } else {
+            onLog("未能预先查询 npm 最新版本号，按 $BOT_PLUGIN_PACKAGE@latest 安装")
+            "$BOT_PLUGIN_PACKAGE@latest"
+        }
+        var lastError = ""
+        for ((idx, registry) in NPM_REGISTRIES.withIndex()) {
+            currentCoroutineContext().ensureActive()
+            val label = if (idx == 0) "国内 npm 镜像源" else "官方 npm 源"
+            onProgress(
+                LocalDshInstallProgress(
+                    step = LocalDshInstallStep.INSTALLING_BOT_PLUGIN,
+                    detail = "正在从 $label 下载并安装 $BOT_PLUGIN_PACKAGE 最新版…",
+                    fraction = null,
+                ),
+            )
+            onLog("开始执行 dsh plugin --profile $BOT_PLUGIN_PROFILE add $installSpec（$label）…")
+            var lastUiProgressAt = 0L
+            val res = runGuestCommand(
+                paths = paths,
+                command = buildBotPluginInstallCommand(dshEntry, registry, installSpec),
+                extraEnv = mapOf(
+                    "npm_config_cache" to "/root/.npm",
+                    "npm_config_fetch_retries" to "3",
+                    "npm_config_fetch_retry_mintimeout" to "1500",
+                    "npm_config_progress" to "false",
+                ),
+                onLog = { line ->
+                    onLog(line)
+                    val trimmed = line.trim()
+                    val now = System.currentTimeMillis()
+                    if (trimmed.isNotEmpty() && now - lastUiProgressAt >= 400L) {
+                        lastUiProgressAt = now
+                        onProgress(
+                            LocalDshInstallProgress(
+                                step = LocalDshInstallStep.INSTALLING_BOT_PLUGIN,
+                                detail = trimmed.take(72),
+                                fraction = null,
+                            ),
+                        )
+                    }
+                },
+            )
+            val installedVersion = readInstalledBotPluginVersion(paths)
+            if (res.exitCode == 0 && installedVersion != null) {
+                onLog("$BOT_PLUGIN_PACKAGE 插件安装成功：v$installedVersion（$label）")
+                onProgress(
+                    LocalDshInstallProgress(
+                        step = LocalDshInstallStep.INSTALLING_BOT_PLUGIN,
+                        detail = "$BOT_PLUGIN_PACKAGE 插件已安装（v$installedVersion）",
+                        fraction = 1f,
+                    ),
+                )
+                return
+            }
+            lastError = "exit=${res.exitCode}: ${res.output.lines().takeLast(6).joinToString(" | ")}"
+            onLog("使用 $label 安装 $BOT_PLUGIN_PACKAGE 失败：$lastError")
+        }
+        onLog("$BOT_PLUGIN_PACKAGE 插件安装失败（不影响本机 DSH 启动）：$lastError")
+    }
+
+    private fun fetchLatestBotPluginVersion(): String? {
+        val endpoints = listOf(
+            "https://registry.npmjs.org/$BOT_PLUGIN_PACKAGE/latest",
+            "https://registry.npmmirror.com/$BOT_PLUGIN_PACKAGE/latest",
+        )
+        for (url in endpoints) {
+            runCatching {
+                val req = Request.Builder()
+                    .url(url)
+                    .header("User-Agent", "QuayBot-Android/LocalDSH")
+                    .build()
+                httpClient.newCall(req).execute().use { resp ->
+                    if (!resp.isSuccessful) return@use
+                    val body = resp.body?.string().orEmpty()
+                    val ver = Regex(""""version"\s*:\s*"([^"]+)"""").find(body)?.groupValues?.getOrNull(1)?.trim()
+                    if (!ver.isNullOrBlank()) return ver
+                }
+            }
+        }
+        return null
+    }
+
+    internal fun buildBotPluginInstallCommand(
+        dshEntry: String,
+        registry: String,
+        packageSpec: String = "$BOT_PLUGIN_PACKAGE@latest",
+    ): List<String> = listOf(
+        "/usr/local/bin/node",
+        dshEntry,
+        "plugin",
+        "--profile",
+        BOT_PLUGIN_PROFILE,
+        "add",
+        packageSpec,
+        "--registry=$registry",
+    )
+
+    /** 读取 `web` profile 中已安装的 dsh-quay-bot 版本号；未安装返回 null。 */
+    internal fun readInstalledBotPluginVersion(paths: LocalDshPaths): String? = runCatching {
+        val pkg = paths.botPluginPackageJsonHostFile
+        if (!pkg.isFile) return null
+        Regex(""""version"\s*:\s*"([^"]+)"""").find(pkg.readText())
+            ?.groupValues
+            ?.getOrNull(1)
+            ?.trim()
+            ?.takeIf { it.isNotBlank() }
+    }.getOrNull()
 
     private fun readSymlinkTargetOrNull(file: File): String? = runCatching {
         val st = android.system.Os.lstat(file.absolutePath)

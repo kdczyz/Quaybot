@@ -44,7 +44,7 @@ object AndroidMcpHandler {
 
     const val SERVER_NAME = "android"
     const val SERVER_INFO_NAME = "quaybot-android-mcp"
-    const val SERVER_INFO_VERSION = "1.1.0"
+    const val SERVER_INFO_VERSION = "1.2.1"
     const val DEFAULT_PROTOCOL_VERSION = "2025-03-26"
     const val GUEST_PATCH_PATH = "/root/.dsh/quaybot-android-mcp.patch.yml"
 

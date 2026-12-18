@@ -63,7 +63,7 @@ import androidx.compose.ui.unit.sp
 import com.dsh.remote.gateway.BotModeModelSync
 import com.dsh.remote.gateway.LiveSession
 
-private val SheetBg: Color get() = BgBlack
+private val SheetBg: Color get() = SurfaceWhite
 private val CardBg: Color get() = SurfaceWhite
 private val CardBorder: Color get() = BorderLight
 private val InkPrimary: Color get() = TextWhite

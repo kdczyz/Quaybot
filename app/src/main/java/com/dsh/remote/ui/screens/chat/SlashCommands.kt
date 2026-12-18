@@ -510,7 +510,7 @@ internal fun SlashCommandPopup(
     onSelect: (SlashCommandDescriptor) -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    val panelBg = if (isLight) Color(0xFFFFFFFF) else Color(0xFF1F2127)
+    val panelBg = if (isLight) Color(0xFFFFFFFF) else SurfaceWhite
     val panelBorder = if (isLight) Color(0xFFE4E7EC) else Color.White.copy(alpha = 0.09f)
     val sectionColor = if (isLight) Color(0xFF6B7280) else Color(0xFF9CA3AF)
     val activeRowBg = if (isLight) Color(0xFFF3F5F8) else Color.White.copy(alpha = 0.08f)
@@ -713,7 +713,7 @@ internal fun MentionMemberPopup(
     onSelect: (MentionCandidate) -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    val panelBg = if (isLight) Color(0xFFFFFFFF) else Color(0xFF1F2127)
+    val panelBg = if (isLight) Color(0xFFFFFFFF) else SurfaceWhite
     val panelBorder = if (isLight) Color(0xFFE4E7EC) else Color.White.copy(alpha = 0.09f)
     val activeRowBg = if (isLight) Color(0xFFF3F5F8) else Color.White.copy(alpha = 0.08f)
     val titleColor = TextWhite

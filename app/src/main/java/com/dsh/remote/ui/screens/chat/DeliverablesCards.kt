@@ -178,9 +178,9 @@ private fun ChangedFilesCard(
 ) {
     if (indexedFiles.isEmpty()) return
     var expanded by remember(seq) { mutableStateOf(false) }
-    val cardBg = if (light) Color(0xFFF7F8FA) else Color(0xFF1D1F26)
-    val headerBg = if (light) Color(0xFFFFFFFF) else Color(0xFF23262F)
-    val tileBg = if (light) Color(0xFFF2F4F7) else Color(0xFF2B2F3B)
+    val cardBg = if (light) Color(0xFFF7F8FA) else SurfaceWhite
+    val headerBg = if (light) Color(0xFFFFFFFF) else BubbleGray
+    val tileBg = if (light) Color(0xFFF2F4F7) else ChipBg
     val border = if (light) Color(0xFFE3E6ED) else Color(0xFF323644)
     val ink = if (light) Color(0xFF1F2329) else Color(0xFFECEEF4)
     val muted = if (light) Color(0xFF6B7280) else Color(0xFF9CA3AF)
@@ -322,8 +322,8 @@ private fun PresentedFilesList(
     val foldable = files.size > COLLAPSED_DELIVERABLES_COUNT
     val visible = if (foldable && !expanded) files.take(COLLAPSED_DELIVERABLES_COUNT) else files
 
-    val cardBg = if (light) Color(0xFFFFFFFF) else Color(0xFF1F222B)
-    val tileBg = if (light) Color(0xFFF2F4F7) else Color(0xFF2B2F3B)
+    val cardBg = if (light) Color(0xFFFFFFFF) else SurfaceWhite
+    val tileBg = if (light) Color(0xFFF2F4F7) else ChipBg
     val border = if (light) Color(0xFFE3E6ED) else Color(0xFF323644)
     val ink = if (light) Color(0xFF1F2329) else Color(0xFFECEEF4)
     val muted = if (light) Color(0xFF6B7280) else Color(0xFF9CA3AF)
@@ -614,7 +614,7 @@ internal fun DeliverablePreviewSheet(
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = sheetState,
-        containerColor = BgBlack,
+        containerColor = SurfaceWhite,
         contentColor = TextWhite,
     ) {
         Column(
@@ -882,7 +882,7 @@ internal fun ChangesDiffPreviewSheet(
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = sheetState,
-        containerColor = BgBlack,
+        containerColor = SurfaceWhite,
         contentColor = TextWhite,
     ) {
         Column(

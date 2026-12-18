@@ -78,14 +78,14 @@ fun DshCardView(
     }
 
     // 新卡片样式：中性黑白灰 + 14dp 圆角 + 灰底内容块 + 黑主按钮/描边次按钮/文字按钮。
-    val cardBg = if (light) Color(0xFFFFFFFF) else Color(0xFF1B1B1E)
-    val borderCol = if (light) Color(0xFFE2E2E6) else Color(0xFF2E2E33)
+    val cardBg = if (light) Color(0xFFFFFFFF) else SurfaceWhite
+    val borderCol = if (light) Color(0xFFE2E2E6) else BorderLight
     val textCol = if (light) Color(0xFF17171A) else Color(0xFFF5F5F7)
     val secondaryCol = if (light) Color(0xFF8B8B91) else Color(0xFF98989F)
-    val boardCol = if (light) Color(0xFFF2F2F4) else Color(0xFF29292E)
-    val outlineCol = if (light) Color(0xFFD8D8DE) else Color(0xFF3A3A40)
+    val boardCol = if (light) Color(0xFFF2F2F4) else ChipBg
+    val outlineCol = if (light) Color(0xFFD8D8DE) else BorderLight
     val primaryBg = if (light) Color(0xFF17171A) else Color(0xFFF5F5F7)
-    val primaryText = if (light) Color(0xFFFFFFFF) else Color(0xFF17171A)
+    val primaryText = if (light) Color(0xFFFFFFFF) else Color(0xFF0A0A0C)
     val successCol = if (light) Color(0xFF1A7F4B) else Color(0xFF4CC38A)
     val dangerCol = if (light) Color(0xFFB3261E) else Color(0xFFFF8A80)
 
@@ -311,8 +311,8 @@ fun DshTodoList(
     val titleColor = if (light) Color(0xFF1F2937) else Color(0xFFE8E8F0)
     val bodyColor = if (light) Color(0xFF6B7280) else Color(0xFF9BA0AF)
     val accent = if (light) Color(0xFF4F46E5) else Color(0xFF8B93FF)
-    val cardBg = if (light) Color(0xFFF8F9FC) else Color(0xFF1E1F27)
-    val borderColor = if (light) Color(0xFFE2E5EE) else Color(0xFF2E303A)
+    val cardBg = if (light) Color(0xFFF8F9FC) else SurfaceWhite
+    val borderColor = if (light) Color(0xFFE2E5EE) else BorderLight
 
     Surface(
         shape = RoundedCornerShape(12.dp),
@@ -362,14 +362,14 @@ fun DshApprovalCard(
     light: Boolean = true,
 ) {
     var decided by remember(approval.eventId) { mutableStateOf<Pair<String, Boolean>?>(null) }
-    val cardBg = if (light) Color(0xFFFFFFFF) else Color(0xFF1B1B1E)
-    val borderCol = if (light) Color(0xFFE2E2E6) else Color(0xFF2E2E33)
+    val cardBg = if (light) Color(0xFFFFFFFF) else SurfaceWhite
+    val borderCol = if (light) Color(0xFFE2E2E6) else BorderLight
     val textCol = if (light) Color(0xFF17171A) else Color(0xFFF5F5F7)
     val secondaryCol = if (light) Color(0xFF8B8B91) else Color(0xFF98989F)
-    val boardCol = if (light) Color(0xFFF2F2F4) else Color(0xFF29292E)
-    val outlineCol = if (light) Color(0xFFD8D8DE) else Color(0xFF3A3A40)
+    val boardCol = if (light) Color(0xFFF2F2F4) else ChipBg
+    val outlineCol = if (light) Color(0xFFD8D8DE) else BorderLight
     val primaryBg = if (light) Color(0xFF17171A) else Color(0xFFF5F5F7)
-    val primaryText = if (light) Color(0xFFFFFFFF) else Color(0xFF17171A)
+    val primaryText = if (light) Color(0xFFFFFFFF) else Color(0xFF0A0A0C)
     val successCol = if (light) Color(0xFF1A7F4B) else Color(0xFF4CC38A)
     val dangerCol = if (light) Color(0xFFB3261E) else Color(0xFFFF8A80)
 

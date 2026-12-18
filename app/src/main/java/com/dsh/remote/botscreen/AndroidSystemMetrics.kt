@@ -241,6 +241,12 @@ object AndroidSystemMetrics {
         }
     }.getOrNull()
 
+    /** 供通知栏等轻量场景直接读取整机 CPU 占用百分比（0–100）。 */
+    fun readCpuPercent(): Int {
+        val cores = Runtime.getRuntime().availableProcessors().coerceAtLeast(1)
+        return estimateCpuPercent(cores).roundToInt().coerceIn(0, 100)
+    }
+
     /** 通过 /sys/devices/system/cpu/cpuN/cpufreq 的相对频比估算整机负载，避免触碰 SELinux 受限的 /proc/stat。 */
     private fun estimateCpuPercent(cores: Int): Double = runCatching {
         var sumRatio = 0.0

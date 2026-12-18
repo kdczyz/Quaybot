@@ -5,6 +5,9 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.material3.ColorScheme
+import androidx.compose.material3.darkColorScheme
+import androidx.compose.material3.lightColorScheme
 import com.dsh.remote.gateway.DshSettingsSnapshot.UiPreferences
 
 /**
@@ -47,21 +50,84 @@ internal object DshTheme {
         codeBg = Color(0xFFF6F7FA),
     )
 
+    /**
+     * 深色主题：纯黑系（OLED 友好）。
+     *
+     * 层级规则：
+     * - 页面/画布底 [bgBlack] 固定 #000000，让 OLED 像素真正熄灭（省电、不发灰）；
+     * - 卡片/面板/输入栏 [surfaceWhite] 用 #161619 深灰与纯黑底拉开边界；
+     * - 次级填充/气泡/chip [bubbleGray]/[chipBg] 再亮一档，形成「底 < 卡片 < 浮层」三级；
+     * - 边界靠 1dp 的 [borderLight] 细线勾勒，不依赖阴影（纯黑底上阴影看不见）。
+     */
     val DarkPalette = Palette(
         isLight = false,
-        bgBlack = Color(0xFF141519),
-        bubbleGray = Color(0xFF23262E),
-        sessionActiveGray = Color(0xFF343844),
-        bubbleBlue = Color(0xFF1E3252),
-        textWhite = Color(0xFFECEEF4),
-        textGray = Color(0xFF9AA0AE),
+        bgBlack = Color(0xFF000000),
+        bubbleGray = Color(0xFF202024),
+        sessionActiveGray = Color(0xFF2C2C31),
+        bubbleBlue = Color(0xFF12304F),
+        textWhite = Color(0xFFF2F2F5),
+        textGray = Color(0xFF9A9AA5),
         linkBlue = Color(0xFF4C9AFF),
-        surfaceWhite = Color(0xFF1E2026),
-        borderLight = Color(0xFF2F333E),
-        previewGray = Color(0xFF282B34),
-        chipBg = Color(0xFF272A33),
-        codeBg = Color(0xFF181A20),
+        surfaceWhite = Color(0xFF161619),
+        borderLight = Color(0xFF2A2A2F),
+        previewGray = Color(0xFF1E1E22),
+        chipBg = Color(0xFF1F1F23),
+        codeBg = Color(0xFF111113),
     )
+
+    /**
+     * 把调色板映射成 MaterialTheme 的 ColorScheme：
+     * 深色下 background/surface 统一为纯黑（根容器不露灰），surfaceContainer 系为深灰卡片，
+     * 让未显式指定颜色的 Material 组件也落在同一套「纯黑底 + 深灰卡」层级里。
+     * 浅色沿用 Material 默认浅色方案，只注入应用强调色与文字色，避免回归。
+     */
+    fun colorSchemeFor(p: Palette): ColorScheme = if (p.isLight) {
+        lightColorScheme(
+            primary = p.linkBlue,
+            onSurface = p.textWhite,
+            onSurfaceVariant = p.textGray,
+            surface = p.surfaceWhite,
+            surfaceContainer = p.surfaceWhite,
+            surfaceContainerHigh = p.surfaceWhite,
+            surfaceContainerHighest = p.chipBg,
+            surfaceContainerLow = p.surfaceWhite,
+            surfaceContainerLowest = p.surfaceWhite,
+            surfaceVariant = p.chipBg,
+            outline = p.borderLight,
+            outlineVariant = p.borderLight,
+        )
+    } else {
+        darkColorScheme(
+            primary = p.linkBlue,
+            onPrimary = Color.White,
+            onPrimaryContainer = p.textWhite,
+            primaryContainer = p.bubbleBlue,
+            secondary = p.linkBlue,
+            onSecondary = Color.White,
+            secondaryContainer = p.chipBg,
+            onSecondaryContainer = p.textWhite,
+            tertiary = p.linkBlue,
+            background = p.bgBlack,
+            onBackground = p.textWhite,
+            surface = p.bgBlack,
+            onSurface = p.textWhite,
+            surfaceVariant = p.chipBg,
+            onSurfaceVariant = p.textGray,
+            surfaceTint = Color.Transparent,
+            surfaceContainerLowest = p.bgBlack,
+            surfaceContainerLow = p.surfaceWhite,
+            surfaceContainer = p.surfaceWhite,
+            surfaceContainerHigh = p.surfaceWhite,
+            surfaceContainerHighest = p.bubbleGray,
+            outline = p.borderLight,
+            outlineVariant = p.borderLight,
+            error = Color(0xFFFF8A80),
+            onError = Color(0xFF2A0A0A),
+            errorContainer = Color(0xFF3A1E21),
+            onErrorContainer = Color(0xFFFFD6D2),
+            scrim = Color.Black,
+        )
+    }
 
     var palette by mutableStateOf(LightPalette)
         private set

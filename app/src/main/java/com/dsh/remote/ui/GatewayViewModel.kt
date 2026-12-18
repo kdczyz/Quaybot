@@ -55,9 +55,11 @@ import com.dsh.remote.island.IslandPublisher
 import com.dsh.remote.island.IslandSource
 import com.dsh.remote.gateway.extractFragmentPsk
 import com.dsh.remote.localdsh.LocalDshInstaller
+import com.dsh.remote.localdsh.LocalDshDeployManager
 import com.dsh.remote.localdsh.LocalDshMeta
 import com.dsh.remote.localdsh.LocalDshPrefs
 import com.dsh.remote.localdsh.LocalDshRuntime
+import com.dsh.remote.localdsh.LocalDshService
 import com.dsh.remote.localdsh.LocalDshUpdateCheckResult
 import com.dsh.remote.localdsh.LocalDshUpdateSource
 import com.dsh.remote.net.E2eSession
@@ -218,6 +220,9 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
      */
     var localDshPowerSave by mutableStateOf(LocalDshPrefs.isPowerSaveEnabled(app))
         private set
+    /** 点击本机 DSH 常驻通知后弹出的关闭确认弹窗。 */
+    var localDshControlDialogVisible by mutableStateOf(false)
+        private set
 
     /** 本机 DSH 预构建整包自定义加速镜像基址（留空时自动走大陆多镜像源 + GitHub Releases）。 */
     var localDshBundleMirror by mutableStateOf(LocalDshPrefs.getBundleMirrorBase(app))
@@ -233,6 +238,8 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
     var localDshUpdateCheck by mutableStateOf<LocalDshUpdateCheckResult?>(null)
         private set
     private var localDshUpdateJob: Job? = null
+    /** 已自动绑定过的后台部署批次，避免同一批完成结果重复切换主机。 */
+    private var lastBoundLocalDeployGeneration = 0L
 
     /** 手机原生系统通知偏好设置（默认全开，实时持久化）。 */
     var notificationPrefs by mutableStateOf(DshNotificationManager.loadPrefs(app))
@@ -271,6 +278,27 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
         IslandActionReceiver.onDismiss = { islandPublisher?.onDismissed() }
         registerNetworkMonitor(app)
         startAppUpdatePolling()
+        // 后台部署完成（即便部署页面已关闭）后自动绑定并连接本机 DSH。
+        viewModelScope.launch {
+            LocalDshDeployManager.state.collect { st ->
+                if (st.phase != LocalDshDeployManager.Phase.SUCCESS) return@collect
+                if (st.generation == lastBoundLocalDeployGeneration) return@collect
+                val endpoint = st.endpoint ?: return@collect
+                lastBoundLocalDeployGeneration = st.generation
+                val existing = registry.entries.firstOrNull {
+                    it.kind == ConnectionKind.LOCAL && (it.localDshMode.ifBlank { "managed" }) == "managed"
+                }
+                val alive = LocalDshRuntime.currentEndpointIfAlive()
+                if (existing != null && activeLive?.entryId == existing.id && alive?.port == endpoint.port) {
+                    return@collect
+                }
+                addOrConnectLocalDsh(
+                    name = existing?.name?.takeIf { it.isNotBlank() } ?: "本机 DSH",
+                    port = endpoint.port,
+                    mode = "managed",
+                )
+            }
+        }
     }
 
     private fun registerNetworkMonitor(app: Application) {
@@ -498,6 +526,11 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
     private var pendingBotNotificationTarget: Pair<String, String>? = null // botId to roomId
 
     fun handleNotificationIntent(intent: Intent?) {
+        // 点击本机 DSH 常驻通知：弹出可关闭本机 DSH 的确认弹窗。
+        if (intent?.action == LocalDshService.ACTION_OPEN_CONTROL) {
+            localDshControlDialogVisible = true
+            return
+        }
         // 客户端版本更新通知点击：立即弹出更新提示对话框（冷启动时自动拉取最新 Release）。
         if (intent?.action == DshNotificationManager.ACTION_OPEN_APP_UPDATE) {
             DshNotificationManager.cancelAppUpdateNotification(getApplication())
@@ -1152,6 +1185,15 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
             actionMessage = "已停止本机 DSH 服务"
             actionUndo = null
         }
+    }
+
+    fun dismissLocalDshControlDialog() {
+        localDshControlDialogVisible = false
+    }
+
+    fun stopLocalDshFromNotification() {
+        localDshControlDialogVisible = false
+        stopLocalDsh()
     }
 
     /** 清理本机已部署的 DSH 运行环境（释放存储空间，可随时重新一键部署）。 */
@@ -4452,6 +4494,7 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
         if (LocalDshPrefs.shouldStopOnAppExit(LocalDshPrefs.isPowerSaveEnabled(getApplication()))) {
             LocalDshRuntime.stopNow(getApplication())
         }
+        closeHostScreenWs()
         super.onCleared()
     }
 
@@ -5921,6 +5964,7 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
                 }
             }
             selectedMode = ChatMode.BOT
+            closeHostScreenWs()
             clearPendingAttachments()
             startBotModePolling()
             refreshBotMode(autoOpenFirstBot = true)
@@ -7873,6 +7917,160 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
         directScreenUnsubscribe = null
         screenWsStream?.close()
         screenWsStream = null
+    }
+
+    // ---- 物理主屏幕（边桌模式右侧栏顶部：显示 / 横屏 / 接管） ----
+
+    private val hostScreenClientId: String = "android_${java.util.UUID.randomUUID().toString().take(8)}"
+    @Volatile private var hostScreenWsStream: com.dsh.remote.gateway.HostScreenWsStream? = null
+    @Volatile private var hostScreenSurface: android.view.Surface? = null
+
+    var hostScreenInfo by mutableStateOf<BotModeModels.HostScreenInfo?>(null)
+        private set
+    var hostScreenStreamState by mutableStateOf(com.dsh.remote.gateway.HostScreenStreamState())
+        private set
+    var hostScreenToggleBusy by mutableStateOf(false)
+        private set
+    var hostScreenActionError by mutableStateOf<String?>(null)
+        private set
+
+    fun refreshHostScreenState() {
+        val client = botClient() ?: return
+        viewModelScope.launch(Dispatchers.IO) {
+            client.fetchHostScreenState().onSuccess { info ->
+                withContext(Dispatchers.Main) {
+                    hostScreenInfo = info
+                    hostScreenActionError = null
+                }
+            }
+        }
+    }
+
+    fun setHostScreenEnabled(enabled: Boolean) {
+        val client = botClient() ?: return
+        if (hostScreenToggleBusy) return
+        hostScreenToggleBusy = true
+        hostScreenActionError = null
+        viewModelScope.launch(Dispatchers.IO) {
+            client.setHostScreenEnabled(enabled)
+                .onSuccess { info ->
+                    withContext(Dispatchers.Main) {
+                        hostScreenInfo = info
+                        hostScreenToggleBusy = false
+                        if (!info.enabled) {
+                            closeHostScreenWs()
+                        }
+                    }
+                }
+                .onFailure { err ->
+                    withContext(Dispatchers.Main) {
+                        hostScreenToggleBusy = false
+                        hostScreenActionError = err.message ?: if (enabled) "开启屏幕失败" else "关闭屏幕失败"
+                    }
+                }
+        }
+    }
+
+    fun attachHostScreenSurface(surface: android.view.Surface?) {
+        hostScreenSurface = surface
+        hostScreenWsStream?.attachSurface(surface)
+    }
+
+    fun detachHostScreenSurface(surface: android.view.Surface) {
+        if (hostScreenSurface === surface) {
+            hostScreenSurface = null
+        }
+        hostScreenWsStream?.detachSurface(surface)
+    }
+
+    fun openHostScreenWs() {
+        val client = botClient() ?: return
+        val existing = hostScreenWsStream
+        if (existing != null) {
+            if (existing.isUsable()) {
+                hostScreenSurface?.let { existing.attachSurface(it) }
+                return
+            }
+            existing.close()
+            hostScreenWsStream = null
+        }
+        val stream = client.openHostScreenWs(
+            clientId = hostScreenClientId,
+            onStateChange = { next ->
+                viewModelScope.launch(Dispatchers.Main) {
+                    hostScreenStreamState = next
+                }
+            },
+        )
+        hostScreenWsStream = stream
+        hostScreenSurface?.let { stream.attachSurface(it) }
+    }
+
+    fun closeHostScreenWs() {
+        hostScreenWsStream?.close()
+        hostScreenWsStream = null
+        hostScreenStreamState = com.dsh.remote.gateway.HostScreenStreamState()
+    }
+
+    fun takeoverHostScreen(force: Boolean = false) {
+        val stream = hostScreenWsStream
+        if (stream != null) {
+            stream.requestTakeover(force = force)
+            return
+        }
+        val client = botClient() ?: return
+        viewModelScope.launch(Dispatchers.IO) {
+            client.takeoverHostScreen(hostScreenClientId, force = force)
+                .onSuccess { info ->
+                    withContext(Dispatchers.Main) {
+                        hostScreenInfo = info
+                        hostScreenStreamState = hostScreenStreamState.copy(
+                            takenOver = info.holderClientId == hostScreenClientId,
+                            holderLabel = info.holderLabel,
+                            conflictHolderLabel = null,
+                        )
+                    }
+                }
+                .onFailure { err ->
+                    if (err is com.dsh.remote.gateway.BotModeClient.ScreenStatusException && err.statusCode == 409) {
+                        withContext(Dispatchers.Main) {
+                            hostScreenStreamState = hostScreenStreamState.copy(
+                                conflictHolderLabel = err.message ?: "其他端",
+                            )
+                        }
+                    }
+                }
+        }
+    }
+
+    fun releaseHostScreen() {
+        val stream = hostScreenWsStream
+        if (stream != null) {
+            stream.releaseTakeover()
+            return
+        }
+        val client = botClient() ?: return
+        viewModelScope.launch(Dispatchers.IO) {
+            client.releaseHostScreen(hostScreenClientId).onSuccess { info ->
+                withContext(Dispatchers.Main) {
+                    hostScreenInfo = info
+                    hostScreenStreamState = hostScreenStreamState.copy(
+                        takenOver = false,
+                        holderLabel = "",
+                        conflictHolderLabel = null,
+                    )
+                }
+            }
+        }
+    }
+
+    fun dismissHostScreenConflict() {
+        hostScreenWsStream?.dismissConflict()
+        hostScreenStreamState = hostScreenStreamState.copy(conflictHolderLabel = null)
+    }
+
+    fun sendHostScreenInput(input: JsonObject, overwriteMove: Boolean = false) {
+        hostScreenWsStream?.sendInput(input, overwriteMove = overwriteMove)
     }
 
     // ---- Bot 工作区终端（独立 PTY WebSocket，不经过虚拟屏画面流） ----

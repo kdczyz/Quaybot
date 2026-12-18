@@ -275,4 +275,75 @@ class VirtualScreenCameraMathTest {
             ),
         )
     }
+
+    @Test
+    fun `viewport touch maps to remote coordinates across zoom and pan`() {
+        val m1 = VirtualScreenCameraMath.computeMetrics(2400f, 1080f, 1280, 720, 1f, 0f, 0f)
+        // 16:9 画面在 20:9 屏幕里左右各留 240px 黑边：画面中心对应远端屏幕中心
+        val center = VirtualScreenCameraMath.viewportToCursor(m1, 1280, 720, 1200f, 540f)
+        assertEquals(640f, center.x, 0.01f)
+        assertEquals(360f, center.y, 0.01f)
+        val leftTop = VirtualScreenCameraMath.viewportToCursor(m1, 1280, 720, 240f, 0f)
+        assertEquals(0f, leftTop.x, 0.01f)
+        assertEquals(0f, leftTop.y, 0.01f)
+        assertTrue(VirtualScreenCameraMath.isInsideContent(m1, 1200f, 540f))
+        assertFalse(VirtualScreenCameraMath.isInsideContent(m1, 100f, 540f))
+        assertFalse(VirtualScreenCameraMath.isInsideContent(m1, 1200f, -10f))
+
+        // 2x 放大 + 平移后，viewportToCursor 与 cursorToViewport 互为逆运算
+        val m2 = VirtualScreenCameraMath.computeMetrics(2400f, 1080f, 1280, 720, 2f, -300f, 120f)
+        val back = VirtualScreenCameraMath.viewportToCursor(m2, 1280, 720, 1000f, 700f)
+        val viewport = VirtualScreenCameraMath.cursorToViewport(m2, 1280, 720, back.x, back.y)
+        assertEquals(1000f, viewport.x, 0.05f)
+        assertEquals(700f, viewport.y, 0.05f)
+
+        // 画面外的触点被钳制在远端屏幕边缘内
+        val clamped = VirtualScreenCameraMath.viewportToCursor(m1, 1280, 720, 50f, 540f)
+        assertEquals(0f, clamped.x, 0.01f)
+        val clampedEnd = VirtualScreenCameraMath.viewportToCursor(m1, 1280, 720, 2390f, 540f)
+        assertEquals(1279f, clampedEnd.x, 0.01f)
+    }
+
+    @Test
+    fun `virtual pointer sensitivity is half of the original curve`() {
+        // 原曲线 zoom=1 -> 1.45；降速 0.5× 后 0.725
+        assertEquals(0.725f, virtualPointerSensitivity(1f), 0.0001f)
+        // 原曲线 zoom=4 -> 1.45 / 2 = 0.725；降速 0.5× 后 0.3625
+        assertEquals(0.3625f, virtualPointerSensitivity(4f), 0.0001f)
+        // 保留原本「越放大越精准」的曲线
+        assertTrue(virtualPointerSensitivity(2f) < virtualPointerSensitivity(1f))
+    }
+
+    @Test
+    fun `two finger swipe scrolls in touch mode while pinch zooms`() {
+        // 触控模式：并排上下滑（指距基本不变，质心位移大）→ 滚动
+        assertEquals(
+            TwoFingerGestureKind.SCROLL,
+            decideTwoFingerGesture(touchMode = true, takenOver = true, spanDiff = 12f, spanRatio = 0.04f, verticalMove = 24f),
+        )
+        // 触控模式：双指捏合（指距变化占主导）→ 缩放
+        assertEquals(
+            TwoFingerGestureKind.ZOOM,
+            decideTwoFingerGesture(touchMode = true, takenOver = true, spanDiff = 60f, spanRatio = 0.2f, verticalMove = 10f),
+        )
+        // 位移与指距变化都不足时保持待判定
+        assertEquals(
+            TwoFingerGestureKind.PENDING,
+            decideTwoFingerGesture(touchMode = true, takenOver = true, spanDiff = 4f, spanRatio = 0.01f, verticalMove = 8f),
+        )
+        // 未接管仅允许缩放画面
+        assertEquals(
+            TwoFingerGestureKind.ZOOM,
+            decideTwoFingerGesture(touchMode = true, takenOver = false, spanDiff = 0f, spanRatio = 0f, verticalMove = 40f),
+        )
+        // 虚拟指针模式沿用原阈值：指距变化超过 22px 判缩放
+        assertEquals(
+            TwoFingerGestureKind.ZOOM,
+            decideTwoFingerGesture(touchMode = false, takenOver = true, spanDiff = 23f, spanRatio = 0.05f, verticalMove = 40f),
+        )
+        assertEquals(
+            TwoFingerGestureKind.SCROLL,
+            decideTwoFingerGesture(touchMode = false, takenOver = true, spanDiff = 10f, spanRatio = 0.05f, verticalMove = 20f),
+        )
+    }
 }

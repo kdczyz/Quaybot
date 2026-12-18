@@ -277,7 +277,7 @@ private fun ProcessMemberRow(
     light: Boolean,
 ) {
     val mutedText = if (light) Color(0xFF8C93A1) else Color(0xFF8E95A5)
-    val guideColor = if (light) Color(0xFFE5E7EB) else Color(0xFF282C3A)
+    val guideColor = if (light) Color(0xFFE5E7EB) else BorderLight
     val (nodeGlyph, isNodeError, isNodeRunning) = when (member) {
         is GroupMember.Thinking -> Triple(
             AgentTraceGlyph.THINKING_REASONING,
@@ -712,7 +712,7 @@ private fun WebSearchBody(card: DshChatModel.WebSearchCard, fallbackText: String
     val textColor = if (light) Color(0xFF1F2329) else Color(0xFFE8E8F0)
     val muted = if (light) Color(0xFF6B7280) else Color(0xFF9BA0AF)
     val linkColor = if (light) Color(0xFF0A7CFF) else Color(0xFF8B93FF)
-    val sourceBg = if (light) Color(0xFFF6F7FA) else Color(0xFF232633)
+    val sourceBg = if (light) Color(0xFFF6F7FA) else ChipBg
 
     if (card.queries.isNotEmpty()) {
         Text(
@@ -846,7 +846,7 @@ private fun SearchBody(card: DshChatModel.SearchCard, light: Boolean) {
 private fun TerminalBody(card: DshChatModel.TerminalCard, light: Boolean) {
     val textColor = if (light) Color(0xFF1F2329) else Color(0xFFE8E8F0)
     val muted = if (light) Color(0xFF6B7280) else Color(0xFF9BA0AF)
-    val cmdBg = if (light) Color(0xFFF3F4F6) else Color(0xFF12141C)
+    val cmdBg = if (light) Color(0xFFF3F4F6) else CodeBg
     val termSp = DshTheme.terminalFontSizeSp
     val outSp = (termSp - 0.5f).coerceAtLeast(10f)
 

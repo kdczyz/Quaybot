@@ -89,6 +89,12 @@
             android:exported="false"
             android:stopWithTask="false"
             android:foregroundServiceType="remoteMessaging" />
+        <!-- 本机 DSH 后台部署前台服务：关闭部署页面后继续下载安装，并在通知栏显示部署进度 -->
+        <service
+            android:name=".localdsh.LocalDshDeployService"
+            android:exported="false"
+            android:stopWithTask="false"
+            android:foregroundServiceType="remoteMessaging" />
         <!-- 非 Root 手机无障碍控制服务：授权后供本机 DSH 读取屏幕控件树与模拟点击/滑动/输入 -->
         <service
             android:name=".device.QuayAccessibilityService"

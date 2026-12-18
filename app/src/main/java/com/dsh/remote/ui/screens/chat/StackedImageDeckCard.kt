@@ -295,8 +295,8 @@ internal fun TurnStackedImageDeck(
     val swipeThresholdPx = with(density) { 64.dp.toPx() }
     val flyOutPx = with(density) { 280.dp.toPx() }
 
-    val cardBg = if (light) Color(0xFFF6F7FB) else Color(0xFF1D2028)
-    val borderColor = if (light) Color(0xFFE2E6EF) else Color(0xFF333846)
+    val cardBg = if (light) Color(0xFFF6F7FB) else SurfaceWhite
+    val borderColor = if (light) Color(0xFFE2E6EF) else BorderLight
     val mutedText = if (light) Color(0xFF6B7280) else Color(0xFF9CA3AF)
     val dotActive = if (light) Color(0xFF2563EB) else Color(0xFF60A5FA)
     val dotInactive = if (light) Color(0xFFD1D5DB) else Color(0xFF3F4556)
@@ -501,8 +501,8 @@ private fun DeckNavCircleButton(
     light: Boolean,
     onClick: () -> Unit,
 ) {
-    val bg = if (light) Color(0xFFF1F3F8) else Color(0xFF262A35)
-    val border = if (light) Color(0xFFE2E6EF) else Color(0xFF353B4B)
+    val bg = if (light) Color(0xFFF1F3F8) else ChipBg
+    val border = if (light) Color(0xFFE2E6EF) else BorderLight
     val tint = if (light) Color(0xFF374151) else Color(0xFFD1D5DB)
     Surface(
         shape = CircleShape,

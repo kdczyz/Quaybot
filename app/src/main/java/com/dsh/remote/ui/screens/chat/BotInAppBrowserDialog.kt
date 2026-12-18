@@ -326,9 +326,9 @@ private fun BotInAppBrowserHost(
 
     // 柔和偏淡胶囊色调 + 明显悬浮阴影，适配深浅色模式
     val isLight = DshTheme.isLight
-    val pageBg = if (isLight) Color(0xFFF8F9FB) else Color(0xFF0F1117)
-    val capsuleBg = if (isLight) Color(0xFFF1F3F7).copy(alpha = 0.96f) else Color(0xFF252A36).copy(alpha = 0.95f)
-    val capsuleBorder = if (isLight) Color(0x1C0F172A) else Color(0x28FFFFFF)
+    val pageBg = if (isLight) Color(0xFFF8F9FB) else BgBlack
+    val capsuleBg = if (isLight) Color(0xFFF1F3F7).copy(alpha = 0.96f) else BubbleGray.copy(alpha = 0.96f)
+    val capsuleBorder = if (isLight) Color(0x1C0F172A) else BorderLight
     val capsuleShadowColor = if (isLight) Color(0x4A0F172A) else Color(0xA6000000)
     val capsuleText = if (isLight) Color(0xFF1F2937) else Color(0xFFF3F4F6)
     val secondaryText = if (isLight) Color(0xFF6B7280) else Color(0xFF9CA3AF)

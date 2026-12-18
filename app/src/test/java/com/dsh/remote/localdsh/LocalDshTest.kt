@@ -47,6 +47,36 @@ class LocalDshTest {
             File(arm.rootfsDir, "usr/local/lib/node_modules/pnpm/bin/pnpm.cjs"),
             arm.pnpmEntryJsHostFile,
         )
+
+        // BOT 插件安装到本机 DSH 默认启动的 web profile 中
+        assertEquals(File(arm.dshHomeDir, "profiles/web"), arm.dshWebProfileDir)
+        assertEquals(File(arm.dshWebProfileDir, "node_modules/dsh-quay-bot"), arm.botPluginDirHostFile)
+        assertNull(LocalDshInstaller.readInstalledBotPluginVersion(arm))
+        arm.botPluginPackageJsonHostFile.apply {
+            parentFile?.mkdirs()
+            writeText("""{"name":"dsh-quay-bot","version":"1.0.29"}""")
+        }
+        assertEquals("1.0.29", LocalDshInstaller.readInstalledBotPluginVersion(arm))
+    }
+
+    @Test
+    fun `bot plugin install command targets latest npm version in web profile`() {
+        val cmd = LocalDshInstaller.buildBotPluginInstallCommand(
+            dshEntry = "/usr/local/bin/dsh",
+            registry = "https://registry.npmmirror.com",
+        )
+        assertEquals("/usr/local/bin/node", cmd[0])
+        assertEquals("/usr/local/bin/dsh", cmd[1])
+        assertTrue(cmd.containsAll(listOf("plugin", "--profile", "web", "add", "dsh-quay-bot@latest")))
+        assertTrue(cmd.contains("--registry=https://registry.npmmirror.com"))
+        val pinned = LocalDshInstaller.buildBotPluginInstallCommand(
+            dshEntry = "/usr/local/bin/dsh",
+            registry = "https://registry.npmjs.org",
+            packageSpec = "dsh-quay-bot@1.0.29",
+        )
+        assertTrue(pinned.contains("dsh-quay-bot@1.0.29"))
+        assertEquals(4, LocalDshInstallStep.INSTALLING_BOT_PLUGIN.index)
+        assertEquals(5, LocalDshInstallStep.VERIFYING.index)
     }
 
     @Test

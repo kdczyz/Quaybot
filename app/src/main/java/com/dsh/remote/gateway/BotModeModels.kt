@@ -504,6 +504,21 @@ object BotModeModels {
         val error: String = "",
     )
 
+    data class HostScreenInfo(
+        val enabled: Boolean = false,
+        val available: Boolean = false,
+        val running: Boolean = false,
+        val platform: String = "",
+        val viewers: Int = 0,
+        val holderClientId: String = "",
+        val holderLabel: String = "",
+        val activeCodec: String = "",
+        val hw: Boolean = false,
+        val width: Int = 0,
+        val height: Int = 0,
+        val fps: Int = 30,
+    )
+
     data class BotModeSnapshot(
         val supported: Boolean = true,
         val version: Int = 0,
@@ -512,6 +527,7 @@ object BotModeModels {
         val rooms: List<BotRoomInfo> = emptyList(),
         val screens: Map<String, BotScreenStatus> = emptyMap(),
         val screenGateway: BotScreenGatewayInfo = BotScreenGatewayInfo(),
+        val hostScreen: HostScreenInfo? = null,
         val routines: List<BotRoutine> = emptyList(),
         val approvals: List<BotApproval> = emptyList(),
         val questions: List<BotQuestion> = emptyList(),

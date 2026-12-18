@@ -26,13 +26,15 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
-import androidx.compose.material3.darkColorScheme
-import androidx.compose.material3.lightColorScheme
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.core.view.WindowCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.ViewModelProvider
 import com.dsh.remote.SshKeyStore
+import com.dsh.remote.localdsh.LocalDshService
 import com.dsh.remote.notify.DshNotificationManager
 import com.dsh.remote.ssh.KnownHostsStore
 import com.dsh.remote.ui.screens.GatewayApp
@@ -147,7 +149,7 @@ class MainActivity : ComponentActivity() {
             val palette = DshTheme.palette
             // 系统栏图标（时间/电量/手势条）跟着界面深浅色走：深色界面用亮图标，浅色用暗图标。
             LaunchedEffect(palette.isLight) { applySystemBarAppearance(palette.isLight) }
-            val colorScheme = if (palette.isLight) lightColorScheme() else darkColorScheme()
+            val colorScheme = DshTheme.colorSchemeFor(palette)
             MaterialTheme(colorScheme = colorScheme) {
                 val fullscreenOverlayController = remember { FullscreenOverlayController() }
                 // 全局取消灰色点击涟漪反馈：切换主机、按钮、列表等所有可点击组件统一无 ripple。
@@ -162,6 +164,35 @@ class MainActivity : ComponentActivity() {
                             GatewayApp(vm = vm)
                         }
                         fullscreenOverlayController.content?.invoke()
+                    }
+                    if (vm.localDshControlDialogVisible) {
+                        val stats = LocalDshService.latestStats
+                        AlertDialog(
+                            onDismissRequest = { vm.dismissLocalDshControlDialog() },
+                            title = { Text("本机 DSH 正在后台运行") },
+                            text = {
+                                Text(
+                                    buildString {
+                                        if (stats != null) {
+                                            append("主机 ${stats.hostName}\n")
+                                            append("CPU ${stats.cpuPercent}% · 内存 ${stats.memorySummary}\n")
+                                            append("网络 ${stats.networkSummary}\n\n")
+                                        }
+                                        append("是否关闭本机 DSH？关闭后将停止后台进程与前台保活服务。")
+                                    },
+                                )
+                            },
+                            confirmButton = {
+                                TextButton(onClick = { vm.stopLocalDshFromNotification() }) {
+                                    Text("关闭本机 DSH")
+                                }
+                            },
+                            dismissButton = {
+                                TextButton(onClick = { vm.dismissLocalDshControlDialog() }) {
+                                    Text("取消")
+                                }
+                            },
+                        )
                     }
                 }
             }

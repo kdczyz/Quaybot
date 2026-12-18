@@ -556,8 +556,8 @@ fun ChatReplicaScreen(
                     drawRect(color = BgBlack)
                 }
             }
-            // 左右滑动跟手 + 惯性：挂在根容器上，全屏任意位置都能左右滑开/收起侧边栏
-            // （顶栏、输入框、侧边栏区域都行；竖向滑动、点按不受影响）。
+            // 左右滑动跟手 + 惯性：挂在根容器上，主页面任意位置都能左右滑开/收起侧边栏
+            // （顶栏、输入框、侧栏空白区均可；横向滚动内容与可横滑组件优先消费，子层消费即放手；竖向滑动、点按不受影响）。
             // 手势规则对齐主流 Drawer：
             //  · 系统 touchSlop（约 8dp）判方向；横向位移必须明显占优（夹角 < 30°）才接管，否则本次让给列表滚动；
             //  · 越过 slop 时重新记起点（阈值内位移不补发），只跟当前帧增量，首帧不跳变；
@@ -567,7 +567,7 @@ fun ChatReplicaScreen(
             //  · 从左/右栏起手只能回本侧或中间页，想去另一侧必须回中间页后再滑一次。
             .sidebarSwipeGesture(
                 // 屏幕宽/旋转变化时重启手势，避免闭包抓到旧宽度
-                key = sidebarWidthPx,
+                key = sidebarWidthPx to screenWidthPx,
                 // 方向预挂载：先把这一侧的侧栏挂上，并冻结流式刷新和键盘，
                 // 把首次挂载整棵侧栏的开销落在页面静止的帧里
                 onSwipeArmed = { direction ->
@@ -1358,9 +1358,6 @@ internal class LocalChatReplicaDataSource(
 // 侧边栏跟手拖拽 + 展开层（v13：按主流 Drawer 交互规范重构）
 // ─────────────────────────────────────────────────────────────────────────────
 
-/** 方向预挂载阈值：横向位移过这么一点且方向明确，就先挂上对应侧侧栏（页面仍不动）。 */
-private val SidebarSwipeArmSlop = 1.5.dp
-
 /** 方向锁：横向必须明显大于纵向（夹角 < 30°，tan30° ≈ 0.577）。 */
 private const val SidebarDirectionLockTan = 0.577f
 
@@ -1575,33 +1572,32 @@ internal fun resolveSidebarTargetPx(
  * 侧边栏跟手拖拽手势（v13，对齐主流 Drawer 交互）：
  *
  *  1. 按下即取样（VelocityTracker + 累计位移），slop 内页面不动；
- *  2. 横向位移过 [SidebarSwipeArmSlop] 且夹角 < 30° → onSwipeArmed：提前挂载侧栏、冻结流式刷新、收键盘；
- *  3. 系统 touchSlop（约 8dp）判定方向：
+ *  2. 系统 touchSlop（约 8dp）判定方向：
  *     · 横向先到 slop 且 |Δy| < |Δx|·tan30° → 接管手势；
+ *       此时才回调 onSwipeArmed（挂载侧栏、冻结流式刷新、收键盘）并紧接着 onSwipeStarted，
+ *       避免横向子组件/轮播还在判定阶段就被误预挂载；
  *       在锁定帧重新记起点：slop 内累计位移一律不补发，只应用当前事件增量并进入 1:1 跟手，
  *     · 纵向先到 slop，或横向位移角度不够（>30°）→ 本次触摸周期内不再响应侧边栏，
  *       直接放手不消费，交给列表滚动 / 子层横向组件；
- *  4. 接管后每个 delta 都消费并交给 onSwipeDelta 做位移与边界截断；
- *  5. 未接管就被子层消费（横向滚动组件 / 文本框选字）→ 放手；
- *  6. 抬手统一回调 onSwipeFinished：接管过的带 VelocityTracker 速度走弹簧落位，没接管的只收尾。
+ *  3. 接管后每个 delta 都消费并交给 onSwipeDelta 做位移与边界截断；
+ *  4. 未接管就被子层消费（横向滚动组件 / 文本框选字）→ 放手；
+ *  5. 抬手统一回调 onSwipeFinished：接管过的带 VelocityTracker 速度走弹簧落位，没接管的只收尾。
  */
-private fun Modifier.sidebarSwipeGesture(
+internal fun Modifier.sidebarSwipeGesture(
     key: Any?,
     onSwipeArmed: (direction: Int) -> Unit,
     onSwipeStarted: (direction: Int) -> Unit,
     onSwipeDelta: (Float) -> Unit,
     onSwipeFinished: (velocityPx: Float, wasSwiping: Boolean) -> Unit,
 ): Modifier = this.pointerInput(key) {
-    // 起手防抖：取系统 touchSlop 与 6dp 的较小值（约 6–8dp），超过 15–20dp 会有明显死区感
-    val touchSlop = minOf(viewConfiguration.touchSlop, 6.dp.toPx())
-    val armPx = SidebarSwipeArmSlop.toPx()
+    // 与子层横向滚动组件使用同一系统 touchSlop：同一帧越过阈值时子层先消费，根手势自动让位
+    val touchSlop = viewConfiguration.touchSlop
     awaitEachGesture {
         val down = awaitFirstDown(requireUnconsumed = false)
         val tracker = VelocityTracker()
         tracker.addPointerInputChange(down)
         var dxTotal = 0f
         var dyTotal = 0f
-        var armed = false
         var swiping = false
         while (true) {
             val event = awaitPointerEvent(PointerEventPass.Main)
@@ -1623,17 +1619,14 @@ private fun Modifier.sidebarSwipeGesture(
                 dyTotal += delta.y
                 val adx = dxTotal.absoluteValue
                 val ady = dyTotal.absoluteValue
-                // 方向预挂载：夹角 < 30° 才算横向
-                if (!armed && adx >= armPx && ady < adx * SidebarDirectionLockTan) {
-                    armed = true
-                    onSwipeArmed(if (dxTotal > 0f) 1 else -1)
-                }
                 if (adx >= touchSlop || ady >= touchSlop) {
                     if (adx >= touchSlop && ady < adx * SidebarDirectionLockTan) {
                         swiping = true
                         // 解锁时重新记起点：起手判定阈值内累计的位移一律不补发，
                         // 只应用当前事件的最后一帧增量，避免第一帧把整段 slop 位移一次性补上造成跳变。
-                        onSwipeStarted(if (dxTotal > 0f) 1 else -1)
+                        val direction = if (dxTotal > 0f) 1 else -1
+                        onSwipeArmed(direction)
+                        onSwipeStarted(direction)
                         if (delta.x != 0f) onSwipeDelta(delta.x)
                         change.consume()
                     } else {

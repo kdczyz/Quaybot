@@ -120,9 +120,9 @@ private data class SkeletonPalette(
 private fun skeletonPalette(): SkeletonPalette {
     val light = DshTheme.isLight
     return SkeletonPalette(
-        solid = if (light) Color(0xFFDCE0E8) else Color(0xFF2A2E38),
-        soft = if (light) Color(0xFFE7EAF0) else Color(0xFF23262E),
-        user = if (light) Color(0xFFD7E0ED) else Color(0xFF242C3A),
+        solid = if (light) Color(0xFFDCE0E8) else ChipBg,
+        soft = if (light) Color(0xFFE7EAF0) else BubbleGray,
+        user = if (light) Color(0xFFD7E0ED) else BubbleGray,
         // 浅色底上的光必须够白才看得见；深色底上只要薄薄一层提亮。
         beamTint = Color.White,
         beamAlpha = if (light) 0.62f else 0.16f,

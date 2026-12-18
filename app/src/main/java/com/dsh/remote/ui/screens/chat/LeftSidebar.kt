@@ -80,6 +80,8 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TextField
 import androidx.compose.material3.rememberModalBottomSheetState
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.ui.window.Dialog
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -119,6 +121,7 @@ import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.Dp
@@ -148,6 +151,9 @@ internal data class LiquidCapsuleMetrics(
     val panelContentAlpha: Float,
     val borderAlpha: Float,
 )
+
+/** 左侧边栏内容页：会话/BOT 列表、内嵌设置、以及 BOT 模式预留的添加连接器页。 */
+private enum class SidebarPage { LIST, SETTINGS, ADD_CONNECTOR }
 
 private fun lerpF(a: Float, b: Float, t: Float): Float = a + (b - a) * t
 
@@ -608,6 +614,7 @@ internal fun ReplicaLeftSidebar(
     var showRoomEditor by remember { mutableStateOf(false) }
     var editingRoom by remember { mutableStateOf<com.dsh.remote.gateway.BotModeModels.BotRoomInfo?>(null) }
     var actionCardRoom by remember { mutableStateOf<com.dsh.remote.gateway.BotModeModels.BotRoomInfo?>(null) }
+    var addConnectorOpen by remember { mutableStateOf(false) }
 
     val clipboard = LocalClipboardManager.current
 
@@ -656,8 +663,20 @@ internal fun ReplicaLeftSidebar(
     )
 
     val showingSettings = settingsOpen && settingsContent != null
+    LaunchedEffect(isBotMode, showingSettings) {
+        if (!isBotMode || showingSettings) addConnectorOpen = false
+    }
     if (showingSettings && !accountPanelExpanded && LocalOnBackPressedDispatcherOwner.current != null) {
         BackHandler { onCloseSettings() }
+    }
+    if (addConnectorOpen && !showingSettings && !accountPanelExpanded && LocalOnBackPressedDispatcherOwner.current != null) {
+        BackHandler { addConnectorOpen = false }
+    }
+
+    val sidebarPage = when {
+        showingSettings -> SidebarPage.SETTINGS
+        addConnectorOpen && isBotMode -> SidebarPage.ADD_CONNECTOR
+        else -> SidebarPage.LIST
     }
 
     Box(
@@ -667,10 +686,10 @@ internal fun ReplicaLeftSidebar(
     ) {
         // 主内容区：在“会话选择列表”与“内嵌设置界面”之间做平滑滑动+淡入淡出过渡动画
         AnimatedContent(
-            targetState = showingSettings,
+            targetState = sidebarPage,
             modifier = Modifier.fillMaxSize(),
             transitionSpec = {
-                if (targetState) {
+                if (targetState != SidebarPage.LIST) {
                     (slideInHorizontally(
                         animationSpec = tween(durationMillis = 260, easing = FastOutSlowInEasing),
                     ) { fullWidth -> (fullWidth * 0.24f).toInt() } +
@@ -695,12 +714,17 @@ internal fun ReplicaLeftSidebar(
                 }.using(SizeTransform(clip = true))
             },
             label = "leftSidebarSettingsSwitch",
-        ) { inSettings ->
-            if (inSettings && settingsContent != null) {
-                Box(modifier = Modifier.fillMaxSize()) {
-                    settingsContent(onCloseSettings)
+        ) { page ->
+            when {
+                page == SidebarPage.SETTINGS && settingsContent != null -> {
+                    Box(modifier = Modifier.fillMaxSize()) {
+                        settingsContent(onCloseSettings)
+                    }
                 }
-            } else {
+                page == SidebarPage.ADD_CONNECTOR -> {
+                    AddConnectorPage(onBack = { addConnectorOpen = false })
+                }
+                else -> {
                 // 会话列表区（底部预留 62dp 给底部悬浮胶囊行）
                 Column(
                     modifier = Modifier
@@ -1180,6 +1204,7 @@ internal fun ReplicaLeftSidebar(
 
                     // 底部胶囊以悬浮层叠在列表之上，安全区由各列表 contentPadding 保证
                 }
+                }
             }
         }
 
@@ -1245,13 +1270,11 @@ internal fun ReplicaLeftSidebar(
                     onSelectMode(ChatMode.BOT)
                 }
             },
-            onNewSession = {
-                if (selectedMode == ChatMode.BOT) {
-                    editingBot = null
-                    showBotEditor = true
-                } else {
-                    onNewSession()
-                }
+            onNewSession = { onNewSession() },
+            connectorPageOpen = addConnectorOpen && isBotMode,
+            onConnectorsClick = {
+                searchOpen = false
+                addConnectorOpen = true
             },
             onAccountToggle = onAccountToggle,
             onSettingsClick = {
@@ -1565,6 +1588,109 @@ internal fun ReplicaLeftSidebar(
     }
 }
 
+/**
+ * BOT 模式侧栏的「添加连接器」页：先预留入口与页面结构，连接器接入能力后续在此扩展。
+ * 顶部返回按钮回到 BOT 列表，底部继续为液态 Dock 留出空间。
+ */
+@Composable
+private fun AddConnectorPage(onBack: () -> Unit) {
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .padding(start = 18.dp, end = 14.dp, top = 14.dp, bottom = 94.dp),
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(52.dp),
+        ) {
+            Surface(
+                shape = CircleShape,
+                color = SurfaceWhite,
+                border = BorderStroke(1.dp, BorderLight.copy(alpha = 0.75f)),
+                modifier = Modifier
+                    .size(44.dp)
+                    .clip(CircleShape)
+                    .clickable(onClick = onBack),
+            ) {
+                Box(contentAlignment = Alignment.Center) {
+                    Icon(
+                        imageVector = Icons.AutoMirrored.Filled.ArrowBack,
+                        contentDescription = "返回",
+                        tint = TextWhite,
+                        modifier = Modifier.size(20.dp),
+                    )
+                }
+            }
+            Spacer(modifier = Modifier.width(12.dp))
+            Text(
+                text = "添加连接器",
+                fontSize = 20.sp,
+                fontWeight = FontWeight.Bold,
+                color = TextWhite,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+
+        Column(
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.Center,
+            modifier = Modifier
+                .fillMaxWidth()
+                .weight(1f)
+                .padding(horizontal = 8.dp),
+        ) {
+            Box(
+                contentAlignment = Alignment.Center,
+                modifier = Modifier
+                    .size(76.dp)
+                    .clip(RoundedCornerShape(24.dp))
+                    .background(SurfaceWhite)
+                    .border(1.dp, BorderLight.copy(alpha = 0.85f), RoundedCornerShape(24.dp)),
+            ) {
+                SidebarSvgIcon(
+                    resId = R.drawable.ic_sb_connector,
+                    contentDescription = null,
+                    tint = LinkBlue,
+                    modifier = Modifier.size(32.dp),
+                )
+            }
+            Spacer(modifier = Modifier.height(20.dp))
+            Text(
+                text = "连接器即将开放",
+                fontSize = 16.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = TextWhite,
+                textAlign = TextAlign.Center,
+            )
+            Spacer(modifier = Modifier.height(8.dp))
+            Text(
+                text = "添加连接器的能力正在准备中，\n后续可在这里接入外部服务。",
+                fontSize = 13.sp,
+                lineHeight = 21.sp,
+                color = TextGray,
+                textAlign = TextAlign.Center,
+            )
+            Spacer(modifier = Modifier.height(18.dp))
+            Surface(
+                shape = RoundedCornerShape(999.dp),
+                color = LinkBlue.copy(alpha = 0.10f),
+                border = BorderStroke(1.dp, LinkBlue.copy(alpha = 0.24f)),
+            ) {
+                Text(
+                    text = "敬请期待",
+                    fontSize = 11.5.sp,
+                    fontWeight = FontWeight.Medium,
+                    color = LinkBlue,
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 5.dp),
+                )
+            }
+        }
+    }
+}
+
 private fun tweenDurationMs(): Int = 180
 
 @Composable
@@ -1603,6 +1729,8 @@ private fun LiquidAccountDock(
     onSelectStandard: () -> Unit,
     onSelectBot: () -> Unit,
     onNewSession: () -> Unit,
+    connectorPageOpen: Boolean = false,
+    onConnectorsClick: () -> Unit = {},
     onAccountToggle: () -> Unit,
     onSettingsClick: () -> Unit,
     onAccountSelect: (Int) -> Unit,
@@ -1707,20 +1835,33 @@ private fun LiquidAccountDock(
                 )
             }
 
-            // 2. 右侧：新建会话按钮（统一 SVG 线描方框+铅笔图标）
+            // 2. 右侧：标准模式为新建会话；BOT 模式为连接器入口（跳转侧栏添加连接器页）
             Box(
                 contentAlignment = Alignment.Center,
                 modifier = Modifier
                     .size(52.dp)
                     .clip(CircleShape)
-                    .clickable(enabled = !accountPanelExpanded) { onNewSession() },
+                    .clickable(enabled = !accountPanelExpanded) {
+                        if (isBotMode) onConnectorsClick() else onNewSession()
+                    },
             ) {
+                if (isBotMode && connectorPageOpen) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .graphicsLayer {
+                                alpha = (1f - smoothstep(0.0f, 0.25f, progressProvider())).coerceIn(0f, 1f)
+                            }
+                            .background(LinkBlue.copy(alpha = 0.18f), CircleShape)
+                            .border(1.dp, LinkBlue.copy(alpha = 0.5f), CircleShape),
+                    )
+                }
                 SidebarSvgIcon(
-                    resId = R.drawable.ic_sb_compose,
-                    contentDescription = "新建会话",
-                    tint = TextWhite,
+                    resId = if (isBotMode) R.drawable.ic_sb_connector else R.drawable.ic_sb_compose,
+                    contentDescription = if (isBotMode) "连接器" else "新建会话",
+                    tint = if (isBotMode && connectorPageOpen) LinkBlue else TextWhite,
                     modifier = Modifier
-                        .size(20.dp)
+                        .size(if (isBotMode) 21.dp else 20.dp)
                         .graphicsLayer {
                             val fade = smoothstep(0.0f, 0.30f, progressProvider())
                             alpha = 1f - fade

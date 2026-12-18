@@ -363,13 +363,13 @@ private fun MinimalHeroEmblem(
     val shape = RoundedCornerShape(14.dp)
     val bg = when {
         light -> Color(0xFFFFFFFF)
-        else -> Color(0xFF1F232D)
+        else -> SurfaceWhite
     }
     val border = when {
         isError && light -> Color(0xFFFCA5A5).copy(alpha = 0.6f)
         isError && !light -> Color(0xFFEF4444).copy(alpha = 0.38f)
         light -> Color.Black.copy(alpha = 0.055f)
-        else -> Color.White.copy(alpha = 0.09f)
+        else -> BorderLight
     }
     val shadowColor = when {
         isError -> Color(0xFFEF4444).copy(alpha = if (light) 0.16f else 0.28f)
@@ -471,9 +471,9 @@ private fun UnifiedContextPill(
     onPresetClick: () -> Unit,
 ) {
     val shape = RoundedCornerShape(999.dp)
-    val bg = if (light) Color(0xFFFFFFFF) else Color(0xFF1D2029)
-    val border = if (light) Color.Black.copy(alpha = 0.06f) else Color.White.copy(alpha = 0.085f)
-    val divider = if (light) Color(0xFFE6EAF0) else Color.White.copy(alpha = 0.09f)
+    val bg = if (light) Color(0xFFFFFFFF) else SurfaceWhite
+    val border = if (light) Color.Black.copy(alpha = 0.06f) else BorderLight
+    val divider = if (light) Color(0xFFE6EAF0) else BorderLight
     val shadowColor = if (light) Color(0xFF0F172A).copy(alpha = 0.08f) else Color.Black.copy(alpha = 0.34f)
 
     Row(

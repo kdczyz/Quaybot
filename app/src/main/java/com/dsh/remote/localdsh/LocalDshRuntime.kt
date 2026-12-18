@@ -11,6 +11,7 @@ import com.dsh.remote.device.LocalDeviceBridge
 import com.dsh.remote.ssh.RemoteShell
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.sync.Mutex
@@ -111,12 +112,14 @@ object LocalDshRuntime {
                 if (alive != null && LocalDshEnvironment.isTcpOpen("127.0.0.1", alive.port, timeoutMs = 400)) {
                     onDetail("复用已运行的本机 DSH（127.0.0.1:${alive.port}）")
                     _state.value = RuntimeState.Running(alive.port)
-                    LocalDshService.startOrUpdate(appContext, alive.port)
+                    markRunning(appContext, alive.port)
                     return@withLock alive.copy(reused = true)
                 }
             }
 
-            stopLocked(appContext)
+            // 重启过程中先不要撤掉前台服务：否则后台恢复时再 startForegroundService
+            // 可能触发 Android 12+ 的后台启动前台服务限制。
+            stopLocked(appContext, clearDesired = false, stopService = false)
             LocalDshProot.prepareContainerOverlay(paths)
 
             val desiredPort = if (preferredPort in 1024..65535 && !LocalDshEnvironment.isTcpOpen("127.0.0.1", preferredPort, 200)) {
@@ -213,13 +216,22 @@ object LocalDshRuntime {
                     Log.w(TAG, "log reader ended: ${e.message}")
                 } finally {
                     val exitedCode = runCatching { proc.waitFor() }.getOrDefault(-1)
+                    val wasRunning = currentEndpoint != null
                     if (!readyDeferred.isCompleted) {
                         readyDeferred.completeExceptionally(ProcessExitedEarlyException(exitedCode))
                     }
                     if (process === proc) {
                         currentEndpoint = null
                         _state.value = RuntimeState.Stopped
-                        LocalDshService.stop(appContext)
+                        if (wasRunning &&
+                            LocalDshPrefs.isDesiredRunning(appContext) &&
+                            LocalDshEnvironment.isManagedInstalled(LocalDshPaths.from(appContext))
+                        ) {
+                            // 运行中的 DSH 子进程意外退出：保持前台服务，自动拉起一次。
+                            recoverAfterUnexpectedExit(appContext)
+                        } else {
+                            LocalDshService.stop(appContext)
+                        }
                     }
                 }
             }, "local-dsh-log").apply {
@@ -236,13 +248,16 @@ object LocalDshRuntime {
                 appendLog("--- 诊断摘要 ---")
                 summary.lines().forEach { appendLog(it) }
                 _state.value = RuntimeState.Error(summary)
+                // 启动阶段失败不保留期望运行标记，避免 START_STICKY 反复拉起损坏的部署。
+                LocalDshPrefs.setDesiredRunning(appContext, false)
+                LocalDshService.stop(appContext)
                 throw IOException(summary)
             }
 
             if (found != null) {
                 currentEndpoint = found
                 _state.value = RuntimeState.Running(found.port)
-                LocalDshService.startOrUpdate(appContext, found.port)
+                markRunning(appContext, found.port)
                 onDetail("本机 DSH 已就绪（127.0.0.1:${found.port}）")
                 return@withLock found
             }
@@ -271,7 +286,43 @@ object LocalDshRuntime {
         stopLocked(context.applicationContext)
     }
 
-    private fun stopLocked(appContext: Context) {
+    /** 标记用户期望本机 DSH 持续运行，并刷新前台保活服务通知。 */
+    private fun markRunning(appContext: Context, port: Int) {
+        LocalDshPrefs.setDesiredRunning(appContext, true)
+        LocalDshPrefs.setLastPort(appContext, port)
+        LocalDshService.startOrUpdate(appContext, port)
+    }
+
+    /**
+     * DSH 子进程在服务存活期间意外退出时，自动重新拉起一次。
+     * 若部署损坏或启动失败，ensureRunning 会清除期望运行标记并停服，不会无限循环。
+     */
+    private fun recoverAfterUnexpectedExit(appContext: Context) {
+        Thread({
+            if (!LocalDshPrefs.isDesiredRunning(appContext) || isRunning()) return@Thread
+            runCatching {
+                runBlocking {
+                    ensureRunning(
+                        context = appContext,
+                        preferredPort = LocalDshPrefs.getLastPort(appContext),
+                    )
+                }
+            }.onFailure {
+                LocalDshPrefs.setDesiredRunning(appContext, false)
+                LocalDshService.stop(appContext)
+            }
+        }, "local-dsh-recover").apply {
+            isDaemon = true
+            start()
+        }
+    }
+
+    private fun stopLocked(
+        appContext: Context,
+        clearDesired: Boolean = true,
+        stopService: Boolean = true,
+    ) {
+        if (clearDesired) LocalDshPrefs.setDesiredRunning(appContext, false)
         val p = process
         process = null
         currentEndpoint = null
@@ -304,7 +355,7 @@ object LocalDshRuntime {
         DeviceControlOverlay.hideOverlay()
         AndroidBotScreenGateway.stop()
         LocalDeviceBridge.stop()
-        LocalDshService.stop(appContext)
+        if (stopService) LocalDshService.stop(appContext)
     }
 
     private class ProcessExitedEarlyException(val exitCode: Int) : Exception()

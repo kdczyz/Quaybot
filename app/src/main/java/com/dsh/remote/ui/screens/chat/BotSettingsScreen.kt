@@ -24,10 +24,13 @@ import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.Spacer
@@ -39,6 +42,9 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.pager.HorizontalPager
+import androidx.compose.foundation.pager.PageSize
+import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.text.BasicTextField
@@ -82,7 +88,10 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
@@ -91,8 +100,14 @@ import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
@@ -102,6 +117,9 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.dsh.remote.gateway.BotModeModels
 import com.dsh.remote.ui.GatewayViewModel
+import kotlinx.coroutines.flow.drop
+import kotlinx.coroutines.launch
+import kotlin.math.abs
 
 /** BOT 模式独立设置页。普通模式的模型、权限、插件等 DSH 设置不出现在这里。 */
 private enum class BotSettingsPage(val title: String) {
@@ -689,70 +707,23 @@ private fun BotOverviewSettings(
             .padding(horizontal = 14.dp),
         verticalArrangement = Arrangement.spacedBy(16.dp),
     ) {
-        Spacer(Modifier.height(4.dp))
-        BotSettingsCard(title = "选择 BOT") {
-            if (bots.isEmpty()) {
-                Text("暂无 BOT，请返回 BOT 聊天页创建。", color = TextGray, fontSize = 13.sp)
-            } else {
-                bots.forEachIndexed { index, bot ->
-                    if (index > 0) BotRowDivider()
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(12.dp))
-                            .clickable { vm.selectBot(bot.id) }
-                            .padding(vertical = 8.dp, horizontal = 2.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        BotAvatarView(
-                            prefs = bot.effectiveAvatarPrefs(),
-                            stateKey = if (bot.running) "working" else "idle",
-                            animated = false,
-                            modifier = Modifier.size(34.dp).clip(CircleShape),
-                        )
-                        Spacer(Modifier.width(11.dp))
-                        Column(Modifier.weight(1f)) {
-                            Text(bot.name, color = TextWhite, fontSize = 14.sp, fontWeight = FontWeight.Medium, maxLines = 1)
-                            Text(
-                                bot.role.ifBlank { bot.model.displayLabel },
-                                color = TextGray,
-                                fontSize = 11.sp,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                        }
-                        if (bot.id == activeBot?.id) {
-                            Icon(Icons.Filled.Check, null, tint = LinkBlue, modifier = Modifier.size(19.dp))
-                        }
-                    }
-                }
-            }
+        Spacer(Modifier.height(8.dp))
+        if (bots.isEmpty()) {
+            Text(
+                "暂无 BOT，请返回 BOT 聊天页创建。",
+                color = TextGray,
+                fontSize = 13.sp,
+                modifier = Modifier.padding(horizontal = 4.dp, vertical = 8.dp),
+            )
+        } else {
+            BotOverviewSwitcher(
+                bots = bots,
+                activeBotId = activeBot?.id,
+                onSelect = { vm.selectBot(it.id) },
+            )
         }
         if (activeBot != null) {
             BotSettingsCard {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    BotAvatarView(
-                        prefs = activeBot.effectiveAvatarPrefs(),
-                        stateKey = if (activeBot.running) "working" else "idle",
-                        animated = false,
-                        modifier = Modifier.size(46.dp).clip(CircleShape),
-                    )
-                    Spacer(Modifier.width(12.dp))
-                    Column(Modifier.weight(1f)) {
-                        Text(activeBot.name, color = TextWhite, fontSize = 16.sp, fontWeight = FontWeight.Bold, maxLines = 1)
-                        Text(
-                            activeBot.role.ifBlank { "未设置角色" },
-                            color = TextGray,
-                            fontSize = 11.5.sp,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
-                    if (activeBot.running) StatusChip("运行中", StatusGreen, pulsing = true)
-                }
-                Spacer(Modifier.height(12.dp))
-                HorizontalDivider(color = BorderLight.copy(alpha = 0.6f))
-                Spacer(Modifier.height(4.dp))
                 BotInfoRow("名称", activeBot.name)
                 BotInfoRow("角色", activeBot.role.ifBlank { "未设置" })
                 BotInfoRow("模型", activeBot.model.displayLabel)
@@ -790,6 +761,151 @@ private fun BotOverviewSettings(
             }
         }
         Spacer(Modifier.height(PageBottomInset))
+    }
+}
+
+/**
+ * 概览顶部的 BOT 横向拨盘：中间形象放大、两侧露出相邻 BOT，左右滑动吸附切换。
+ * 每次落页切换触发一次轻触感反馈，并与 VM 选中态保持同步。
+ */
+@Composable
+internal fun BotOverviewSwitcher(
+    bots: List<BotModeModels.BotInfo>,
+    activeBotId: String?,
+    onSelect: (BotModeModels.BotInfo) -> Unit,
+    animateAvatars: Boolean = true,
+) {
+    if (bots.isEmpty()) return
+    val haptic = LocalHapticFeedback.current
+    val scope = rememberCoroutineScope()
+    val pagerState = rememberPagerState(
+        initialPage = bots.indexOfFirst { it.id == activeBotId }.coerceAtLeast(0),
+        pageCount = { bots.size },
+    )
+    val latestBots by rememberUpdatedState(bots)
+    val latestActiveBotId by rememberUpdatedState(activeBotId)
+    val latestOnSelect by rememberUpdatedState(onSelect)
+
+    // 滑动/点按落页后切换 BOT；外部刷新导致 activeBot 变化时由下方同步，不会误触发震感。
+    LaunchedEffect(pagerState) {
+        snapshotFlow { pagerState.settledPage }
+            .drop(1)
+            .collect { page ->
+                val bot = latestBots.getOrNull(page) ?: return@collect
+                if (bot.id != latestActiveBotId) {
+                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                    latestOnSelect(bot)
+                }
+            }
+    }
+
+    val botIds = bots.map { it.id }
+    LaunchedEffect(botIds, activeBotId) {
+        val index = bots.indexOfFirst { it.id == activeBotId }
+        if (index >= 0 && index != pagerState.settledPage) {
+            pagerState.scrollToPage(index)
+        }
+    }
+
+    val centeredBot = bots.getOrNull(pagerState.currentPage)
+    BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
+        val pageWidth = (maxWidth / 2f - 32.dp).coerceIn(104.dp, 132.dp).coerceAtMost(maxWidth)
+        val sidePadding = ((maxWidth - pageWidth) / 2f).coerceAtLeast(0.dp)
+        Column(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalAlignment = Alignment.CenterHorizontally,
+        ) {
+            HorizontalPager(
+                state = pagerState,
+                modifier = Modifier.fillMaxWidth().height(164.dp),
+                contentPadding = PaddingValues(horizontal = sidePadding),
+                pageSize = PageSize.Fixed(pageWidth),
+                pageSpacing = 0.dp,
+                userScrollEnabled = bots.size > 1,
+            ) { page ->
+                val bot = bots[page]
+                val isSelected = page == pagerState.settledPage
+                val isCentered = page == pagerState.currentPage
+                val interaction = remember { MutableInteractionSource() }
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .semantics {
+                            contentDescription = if (isSelected) "当前 BOT ${bot.name}" else "切换到 ${bot.name}"
+                            selected = isSelected
+                        }
+                        .clickable(
+                            interactionSource = interaction,
+                            indication = null,
+                        ) {
+                            if (page != pagerState.settledPage) {
+                                scope.launch { pagerState.animateScrollToPage(page) }
+                            }
+                        },
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .graphicsLayer {
+                                val distance = if (page in 0 until pagerState.pageCount) {
+                                    abs(pagerState.getOffsetDistanceInPages(page)).coerceIn(0f, 1f)
+                                } else {
+                                    0f
+                                }
+                                val scale = 1f - 0.42f * distance
+                                scaleX = scale
+                                scaleY = scale
+                                alpha = 1f - 0.60f * distance
+                            },
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        val prefs = remember(bot.id, bot.avatar, bot.color) { bot.effectiveAvatarPrefs() }
+                        val accent = remember(prefs.color) { parseBotColor(prefs.color) }
+                        Box(
+                            modifier = Modifier
+                                .size(132.dp)
+                                .clip(CircleShape)
+                                .background(
+                                    Brush.radialGradient(
+                                        listOf(
+                                            accent.copy(alpha = 0.26f),
+                                            accent.copy(alpha = 0.07f),
+                                            Color.Transparent,
+                                        ),
+                                    ),
+                                ),
+                        )
+                        BotAvatarView(
+                            prefs = prefs,
+                            stateKey = if (bot.running) "working" else "idle",
+                            animated = animateAvatars && isCentered,
+                            modifier = Modifier.size(108.dp).clip(CircleShape),
+                        )
+                    }
+                }
+            }
+            Spacer(Modifier.height(2.dp))
+            AnimatedContent(
+                targetState = centeredBot?.id,
+                transitionSpec = {
+                    fadeIn(tween(durationMillis = 160)) togetherWith fadeOut(tween(durationMillis = 100))
+                },
+                label = "botSwitcherName",
+            ) { id ->
+                Text(
+                    text = bots.firstOrNull { it.id == id }?.name.orEmpty(),
+                    color = TextWhite,
+                    fontSize = 20.sp,
+                    fontWeight = FontWeight.Bold,
+                    letterSpacing = (-0.2).sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    textAlign = TextAlign.Center,
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp),
+                )
+            }
+        }
     }
 }
 

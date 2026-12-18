@@ -70,7 +70,9 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.dsh.remote.device.DevicePermissionManager
 import com.dsh.remote.gateway.GatewayEntry
+import com.dsh.remote.localdsh.LocalDshDeployManager
 import com.dsh.remote.localdsh.LocalDshDetectionResult
 import com.dsh.remote.localdsh.LocalDshEnvironment
 import com.dsh.remote.localdsh.LocalDshInstallProgress
@@ -133,6 +135,8 @@ fun LocalDshSetupDialog(
     var externalTokenInput by remember { mutableStateOf("") }
     var unsupportedReason by remember { mutableStateOf("") }
     var activeJob by remember { mutableStateOf<Job?>(null) }
+    val deployState by LocalDshDeployManager.state.collectAsState()
+    var observedDeployGeneration by remember { mutableStateOf<Long?>(null) }
 
     fun pushLog(line: String) {
         if (logs.size >= 150) logs.removeAt(0)
@@ -177,29 +181,36 @@ fun LocalDshSetupDialog(
     }
 
     fun startInstallAndBind() {
-        activeJob?.cancel()
-        activeJob = scope.launch {
-            try {
-                phase = LocalDshUiPhase.INSTALLING
-                statusTitle = "正在手机本机部署 DSH…"
-                errorMessage = ""
-                val meta = LocalDshInstaller.install(
-                    context = context,
-                    onProgress = { p ->
-                        progress = p
-                        statusDetail = p.detail
-                    },
-                    onLog = { line ->
-                        scope.launch(Dispatchers.Main) { pushLog(line) }
-                    },
-                )
-                startManagedBind(meta.preferredPort, meta.dshVersion)
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
+        val current = LocalDshDeployManager.state.value
+        if (current.isActive) {
+            observedDeployGeneration = current.generation
+            phase = LocalDshUiPhase.INSTALLING
+            statusTitle = "正在手机本机部署 DSH…"
+            statusDetail = current.detail.ifBlank { "正在后台下载并部署本机 DSH…" }
+            progress = current.progress
+            return
+        }
+        errorMessage = ""
+        logs.clear()
+        phase = LocalDshUiPhase.INSTALLING
+        statusTitle = "正在手机本机部署 DSH…"
+        statusDetail = "正在启动后台部署服务…"
+        progress = LocalDshInstallProgress(
+            step = LocalDshInstallStep.CHECKING,
+            detail = "正在启动后台部署服务…",
+            fraction = 0f,
+        )
+        val started = LocalDshDeployManager.start(context)
+        if (!started) {
+            val st = LocalDshDeployManager.state.value
+            if (st.isActive) {
+                observedDeployGeneration = st.generation
+                statusDetail = st.detail
+                progress = st.progress
+            } else if (st.phase == LocalDshDeployManager.Phase.FAILED) {
                 phase = LocalDshUiPhase.ERROR
                 statusTitle = "一键部署未完成"
-                errorMessage = e.message ?: e.javaClass.simpleName
+                errorMessage = st.error ?: "无法启动后台部署服务"
                 pushLog("ERROR: $errorMessage")
                 showLogs = true
             }
@@ -209,6 +220,15 @@ fun LocalDshSetupDialog(
     fun runDetection() {
         activeJob?.cancel()
         activeJob = scope.launch {
+            val activeDeploy = LocalDshDeployManager.state.value
+            if (activeDeploy.isActive) {
+                observedDeployGeneration = activeDeploy.generation
+                phase = LocalDshUiPhase.INSTALLING
+                statusTitle = "正在手机本机部署 DSH…"
+                statusDetail = activeDeploy.detail.ifBlank { "正在后台下载并部署本机 DSH…" }
+                progress = activeDeploy.progress
+                return@launch
+            }
             phase = LocalDshUiPhase.DETECTING
             statusTitle = "正在检查手机本机 DSH 环境…"
             statusDetail = "检测已安装的本机 DSH 与 127.0.0.1 运行中实例"
@@ -262,10 +282,58 @@ fun LocalDshSetupDialog(
 
     LaunchedEffect(Unit) { runDetection() }
 
+    LaunchedEffect(deployState) {
+        val st = deployState
+        if (st.isActive) {
+            observedDeployGeneration = st.generation
+        }
+        if (observedDeployGeneration != st.generation) return@LaunchedEffect
+        when (st.phase) {
+            LocalDshDeployManager.Phase.INSTALLING -> {
+                phase = LocalDshUiPhase.INSTALLING
+                statusTitle = "正在手机本机部署 DSH…"
+                statusDetail = st.detail.ifBlank { "正在后台下载并部署本机 DSH…" }
+                progress = st.progress
+                errorMessage = ""
+                logs.clear()
+                logs.addAll(st.logs)
+            }
+            LocalDshDeployManager.Phase.STARTING -> {
+                phase = LocalDshUiPhase.STARTING_AND_BINDING
+                statusTitle = "正在启动本机 DSH 并绑定连接…"
+                statusDetail = st.detail
+                progress = st.progress
+                logs.clear()
+                logs.addAll(st.logs)
+            }
+            LocalDshDeployManager.Phase.SUCCESS -> {
+                progress = st.progress
+                statusDetail = st.detail
+                logs.clear()
+                logs.addAll(st.logs)
+                onBound()
+            }
+            LocalDshDeployManager.Phase.FAILED -> {
+                phase = LocalDshUiPhase.ERROR
+                statusTitle = "一键部署未完成"
+                errorMessage = st.error ?: "部署失败"
+                progress = st.progress
+                logs.clear()
+                logs.addAll(st.logs)
+                if (logs.isEmpty() && errorMessage.isNotBlank()) logs.add("ERROR: $errorMessage")
+                showLogs = true
+            }
+            LocalDshDeployManager.Phase.CANCELLED -> {
+                phase = LocalDshUiPhase.DETECTING
+                statusDetail = "已取消部署"
+            }
+            LocalDshDeployManager.Phase.IDLE -> Unit
+        }
+    }
+
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     ModalBottomSheet(
         onDismissRequest = {
-            activeJob?.cancel()
             onDismiss()
         },
         sheetState = sheetState,
@@ -320,7 +388,6 @@ fun LocalDshSetupDialog(
                         .size(40.dp)
                         .clip(CircleShape)
                         .clickable {
-                            activeJob?.cancel()
                             onDismiss()
                         },
                 ) {
@@ -361,6 +428,9 @@ fun LocalDshSetupDialog(
                     OutlinedButton(
                         onClick = {
                             activeJob?.cancel()
+                            if (LocalDshDeployManager.state.value.isActive) {
+                                LocalDshDeployManager.cancel(context)
+                            }
                             onDismiss()
                         },
                         shape = RoundedCornerShape(12.dp),
@@ -481,7 +551,7 @@ fun LocalDshSetupDialog(
                     Spacer(Modifier.height(12.dp))
                     OutlinedButton(
                         onClick = {
-                            activeJob?.cancel()
+                            LocalDshDeployManager.cancel(context)
                             onDismiss()
                         },
                         shape = RoundedCornerShape(12.dp),
@@ -589,7 +659,8 @@ private fun InstallStepChecklist(currentStepIndex: Int) {
         1 to "下载并配置 Linux 运行环境 (~30 MB)",
         2 to "下载并安装 Node.js 24 LTS (~58 MB)",
         3 to "安装 @deepseek-ai/dsh 核心包",
-        4 to "自检、启动服务并绑定连接",
+        4 to "下载并安装 dsh-quay-bot 插件（npm 最新版）",
+        5 to "自检、启动服务并绑定连接",
     )
     Column(verticalArrangement = Arrangement.spacedBy(7.dp)) {
         for ((idx, label) in items) {
@@ -853,6 +924,17 @@ fun EditLocalDshDialog(
                     )
                 }
             }
+            Spacer(Modifier.height(4.dp))
+            Text(
+                text = "退出后仍被系统清理？点此开启忽略电池优化与厂商自启动 / 后台锁定",
+                fontSize = 11.sp,
+                lineHeight = 15.sp,
+                color = LinkBlue,
+                modifier = Modifier
+                    .clip(RoundedCornerShape(8.dp))
+                    .clickable { DevicePermissionManager.openAutoStartSettings(context) }
+                    .padding(horizontal = 2.dp, vertical = 4.dp),
+            )
             Spacer(Modifier.height(10.dp))
             // 无损增量更新卡片（不触碰会话/配置/工作区，失败自动回滚）
             val checkInfo = vm.localDshUpdateCheck

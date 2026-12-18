@@ -1,5 +1,6 @@
 package com.dsh.remote.ui.screens.chat
 
+import androidx.compose.ui.graphics.Color
 import com.dsh.remote.gateway.DshSettingsSnapshot
 import com.dsh.remote.gateway.DshSettingsSnapshot.UiPreferences
 import org.junit.Assert.assertEquals
@@ -145,5 +146,32 @@ class ThemeModeTest {
 
         // 复位，避免影响其它用例
         DshTheme.apply(UiPreferences(), systemDark = false)
+    }
+
+    @Test
+    fun `dark palette uses pure black canvas with visible dark gray cards`() {
+        val p = DshTheme.DarkPalette
+        // 页面底必须是纯黑，OLED 对应像素完全熄灭
+        assertEquals(Color(0xFF000000), p.bgBlack)
+        // 卡片是深灰而非纯黑：比底亮一档，但不刺眼
+        assertTrue(p.surfaceWhite.red > p.bgBlack.red)
+        assertTrue(p.surfaceWhite.red in (0x12 / 255f)..(0x30 / 255f))
+        // 层级：底 < 卡片 < chip / 次级填充，边界用描边再勾一层
+        assertTrue(p.chipBg.red > p.surfaceWhite.red)
+        assertTrue(p.bubbleGray.red > p.surfaceWhite.red)
+        assertTrue(p.borderLight.red > p.surfaceWhite.red)
+        // 卡片底与页面底必须明显不同，否则分不清边界
+        assertTrue(p.surfaceWhite.red - p.bgBlack.red >= 0.08f)
+    }
+
+    @Test
+    fun `dark material scheme maps background to pure black and cards to dark gray`() {
+        val p = DshTheme.DarkPalette
+        val scheme = DshTheme.colorSchemeFor(p)
+        assertEquals(p.bgBlack, scheme.background)
+        assertEquals(p.bgBlack, scheme.surface)
+        assertEquals(p.surfaceWhite, scheme.surfaceContainer)
+        assertEquals(p.surfaceWhite, scheme.surfaceContainerHigh)
+        assertEquals(p.borderLight, scheme.outlineVariant)
     }
 }

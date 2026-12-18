@@ -311,8 +311,8 @@ private fun DockStackArea(
     LaunchedEffect(totalKinds) { if (totalKinds <= 1) expanded = false }
 
     val tint = if (isLight) Color(0xFF6B7280) else Color(0xFF9CA3AF)
-    val shellBg = if (isLight) Color(0xFFFDFEFE) else Color(0xFF151923)
-    val shellBorder = if (isLight) Color(0xFFE2E8F0) else Color(0xFF283244)
+    val shellBg = if (isLight) Color(0xFFFDFEFE) else SurfaceWhite
+    val shellBorder = if (isLight) Color(0xFFE2E8F0) else BorderLight
     val primaryText = if (isLight) Color(0xFF1F2937) else Color(0xFFE5E7EB)
     val taskColor = if (isLight) Color(0xFF16A34A) else Color(0xFF4ADE80)
     val commColor = if (isLight) Color(0xFF2563EB) else LinkBlue
@@ -374,7 +374,7 @@ private fun DockStackArea(
                         )
                         CollapsePill(onClick = { expanded = false }, tint = tint)
                     }
-                    HorizontalDivider(thickness = 0.5.dp, color = if (isLight) Color(0xFFEFF2F7) else Color(0xFF222A3A))
+                    HorizontalDivider(thickness = 0.5.dp, color = if (isLight) Color(0xFFEFF2F7) else BorderLight)
                     Column(
                         modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 8.dp),
                         verticalArrangement = Arrangement.spacedBy(8.dp),
@@ -780,7 +780,7 @@ internal fun ReplicaInputBar(
             canSend && isLight -> Color(0xFFBCD9FF)
             canSend && !isLight -> Color(0xFF2E4A75)
             isLight -> Color(0xFFE3E8F0)
-            else -> Color(0xFF2A2E38)
+            else -> ChipBg
         },
         animationSpec = colorSpec,
         label = "sendBg",
@@ -796,14 +796,14 @@ internal fun ReplicaInputBar(
     val cardBorderColor = if (isLight) {
         Color.Black.copy(alpha = 0.05f)
     } else {
-        Color.White.copy(alpha = 0.08f)
+        BorderLight
     }
     val shadowColor = if (isLight) Color(0xFF0F172A).copy(alpha = 0.10f) else Color.Black.copy(alpha = 0.35f)
     val placeholderColor = if (isLight) Color(0xFF9CA3AF) else Color(0xFF6E7685)
     val cursorColor = if (isLight) Color(0xFF2563EB) else LinkBlue
 
     val pillBg = if (isLight) Color(0xFFF5F7FA) else ChipBg
-    val pillBorder = if (isLight) Color.Black.copy(alpha = 0.04f) else Color.White.copy(alpha = 0.06f)
+    val pillBorder = if (isLight) Color.Black.copy(alpha = 0.04f) else BorderLight.copy(alpha = 0.7f)
     val pillTextColor = if (isLight) Color(0xFF374151) else TextWhite
     val pillIconTint = if (isLight) Color(0xFF2563EB) else LinkBlue
 
@@ -1239,8 +1239,8 @@ internal fun ReplicaInputBar(
                         ) {
                             Surface(
                                 shape = RoundedCornerShape(18.dp),
-                                color = if (isLight) Color(0xFFFFFFFF) else Color(0xFF1E2027),
-                                border = BorderStroke(1.dp, if (isLight) Color(0xFFE4E7EC) else Color.White.copy(alpha = 0.09f)),
+                                color = if (isLight) Color(0xFFFFFFFF) else SurfaceWhite,
+                                border = BorderStroke(1.dp, if (isLight) Color(0xFFE4E7EC) else BorderLight),
                                 shadowElevation = if (isLight) 10.dp else 16.dp,
                                 modifier = Modifier.width(200.dp),
                             ) {
@@ -1265,7 +1265,7 @@ internal fun ReplicaInputBar(
                                         tint = menuIconTint,
                                         isLight = isLight,
                                     ) { sendMenuExpanded = false; onCancel() }
-                                    HorizontalDivider(color = if (isLight) Color(0xFFEDEFF3) else Color.White.copy(alpha = 0.08f))
+                                    HorizontalDivider(color = if (isLight) Color(0xFFEDEFF3) else BorderLight)
                                     SendModeMenuItem(
                                         glyph = ComposerSvgGlyph.SEND_FORK,
                                         label = "分叉发送",
@@ -1299,7 +1299,7 @@ private fun PendingAttachmentsRail(
     onRetry: (String) -> Unit,
     onPreview: (PendingComposerAttachment) -> Unit = {},
 ) {
-    val border = if (isLight) Color(0xFFE3E6ED) else Color.White.copy(alpha = 0.08f)
+    val border = if (isLight) Color(0xFFE3E6ED) else BorderLight
     val fileBg = if (isLight) Color(0xFFF3F5F8) else ChipBg
     Row(
         horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -1439,7 +1439,7 @@ private fun StopButton(
     modifier: Modifier = Modifier,
 ) {
     val bg = if (isLight) Color(0xFF1F2329) else Color(0xFFECEEF4)
-    val tint = if (isLight) Color.White else Color(0xFF141519)
+    val tint = if (isLight) Color.White else BgBlack
     ComposerIconButton(
         onClick = onCancel,
         modifier = modifier
@@ -1504,7 +1504,7 @@ private fun AddButton(
     isLight: Boolean,
 ) {
     // 参考展开样式：+ 按钮为白底圆形（细灰描边），深色细加号
-    val btnBg = if (isLight) Color(0xFFFFFFFF) else Color(0xFF2A2E38)
+    val btnBg = if (isLight) Color(0xFFFFFFFF) else ChipBg
     val btnBorder = if (isLight) Color(0xFFECEEF2) else Color(0xFF3A3F4B)
     val iconRotation by animateFloatAsState(
         targetValue = if (menuExpanded) 45f else 0f,
@@ -1534,9 +1534,9 @@ private fun AddButton(
             }
         }
     }
-    val menuBg = if (isLight) Color(0xFFFFFFFF) else Color(0xFF1E2027)
-    val menuBorder = if (isLight) Color(0xFFE4E7EC) else Color.White.copy(alpha = 0.09f)
-    val tileBg = if (isLight) Color(0xFFF5F7FA) else Color(0xFF282B35)
+    val menuBg = if (isLight) Color(0xFFFFFFFF) else SurfaceWhite
+    val menuBorder = if (isLight) Color(0xFFE4E7EC) else BorderLight
+    val tileBg = if (isLight) Color(0xFFF5F7FA) else ChipBg
     val shadowColor = if (isLight) Color(0xFF0F172A).copy(alpha = 0.14f) else Color.Black.copy(alpha = 0.45f)
 
     Box {
@@ -1958,11 +1958,11 @@ private fun RunningCommandsDock(
     var expanded by remember { mutableStateOf(false) }
     LaunchedEffect(commands.isEmpty()) { if (commands.isEmpty()) expanded = false }
 
-    val bg = if (isLight) Color(0xFFFDFEFE) else Color(0xFF151923)
-    val border = if (isLight) Color(0xFFE2E8F0) else Color(0xFF283244)
+    val bg = if (isLight) Color(0xFFFDFEFE) else SurfaceWhite
+    val border = if (isLight) Color(0xFFE2E8F0) else BorderLight
     val primaryText = if (isLight) Color(0xFF1F2937) else Color(0xFFE5E7EB)
     val mutedText = if (isLight) Color(0xFF6B7280) else Color(0xFF9CA3AF)
-    val dividerColor = if (isLight) Color(0xFFEFF2F7) else Color(0xFF222A3A)
+    val dividerColor = if (isLight) Color(0xFFEFF2F7) else BorderLight
     val terminalCount = commands.size
     val front = commands.first()
     val rowInteraction = remember { MutableInteractionSource() }
@@ -2117,11 +2117,11 @@ private fun TodoDockCard(
         todos.firstOrNull { it.status == "in_progress" }
             ?: todos.firstOrNull { it.status != "completed" }
     }
-    val bg = if (isLight) Color(0xFFFDFEFE) else Color(0xFF151923)
-    val border = if (isLight) Color(0xFFE2E8F0) else Color(0xFF283244)
+    val bg = if (isLight) Color(0xFFFDFEFE) else SurfaceWhite
+    val border = if (isLight) Color(0xFFE2E8F0) else BorderLight
     val primaryText = if (isLight) Color(0xFF1F2937) else Color(0xFFE5E7EB)
     val mutedText = if (isLight) Color(0xFF6B7280) else Color(0xFF9CA3AF)
-    val dividerColor = if (isLight) Color(0xFFEFF2F7) else Color(0xFF222A3A)
+    val dividerColor = if (isLight) Color(0xFFEFF2F7) else BorderLight
     val doneGreen = Color(0xFF16A34A)
     val activeBlue = Color(0xFF3B82F6)
     val rowInteraction = remember { MutableInteractionSource() }

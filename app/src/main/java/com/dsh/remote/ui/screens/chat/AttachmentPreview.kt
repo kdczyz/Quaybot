@@ -156,8 +156,8 @@ internal fun AttachmentFileCard(
     modifier: Modifier = Modifier,
     onClick: () -> Unit = {},
 ) {
-    val cardBg = if (light) Color.White.copy(alpha = 0.85f) else Color(0xFF1B1D24)
-    val cardBorder = if (light) Color(0xFFD9E2F0) else Color.White.copy(alpha = 0.1f)
+    val cardBg = if (light) Color.White.copy(alpha = 0.85f) else SurfaceWhite
+    val cardBorder = if (light) Color(0xFFD9E2F0) else BorderLight
     val titleColor = if (light) Color(0xFF1F2329) else Color(0xFFECEEF4)
     val subColor = if (light) Color(0xFF8A93A3) else Color(0xFF8E95A5)
     Surface(
@@ -222,7 +222,7 @@ internal fun AttachmentImageThumb(
     ratio: Float = 1f,
     onClick: () -> Unit = {},
 ) {
-    val placeholder = if (light) Color(0xFFE8EEF7) else Color(0xFF24272F)
+    val placeholder = if (light) Color(0xFFE8EEF7) else ChipBg
     val bmp by produceState<Bitmap?>(null, bytes) {
         value = bytes?.let { withContext(Dispatchers.Default) { AttachmentBitmapCache.decode(it, 640) } }
     }
@@ -272,10 +272,10 @@ private fun ImagePreviewOverlay(payload: AttachmentPreviewPayload, onDismiss: ()
     val topInset = insets.calculateTopPadding()
 
     val light = MaterialTheme.colorScheme.surface.luminance() > 0.5f
-    val backdrop = if (light) Color(0xFFEFF1F4) else Color(0xFF0B0C10)
-    val cardBg = if (light) Color.White else Color(0xFF15171D)
-    val pillBg = if (light) Color.White else Color(0xFF20232B)
-    val pillBorder = if (light) Color(0xFFE2E5EC) else Color.White.copy(alpha = 0.14f)
+    val backdrop = if (light) Color(0xFFEFF1F4) else BgBlack
+    val cardBg = if (light) Color.White else SurfaceWhite
+    val pillBg = if (light) Color.White else BubbleGray
+    val pillBorder = if (light) Color(0xFFE2E5EC) else BorderLight
     val pillTint = if (light) Color(0xFF16181D) else Color(0xFFECEEF4)
     val pillShadow = if (light) 9.dp else 0.dp
 
@@ -530,7 +530,7 @@ internal fun AttachmentPreviewDialog(
     val sheetBg = if (androidx.compose.material3.MaterialTheme.colorScheme.surface.luminance() > 0.5f) {
         Color.White
     } else {
-        Color(0xFF1C1E25)
+        SurfaceWhite
     }
     Dialog(onDismissRequest = onDismiss) {
         Surface(

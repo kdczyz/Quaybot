@@ -238,6 +238,64 @@ object DevicePermissionManager {
         }
     }
 
+    /**
+     * 打开厂商自带的自启动 / 后台运行管理页。
+     *
+     * 不同 OEM（MIUI/HyperOS、EMUI/HarmonyOS、ColorOS、OriginOS、One UI 等）
+     * 会在划掉最近任务卡片时绕过标准前台服务规则直接杀进程，
+     * 必须引导用户把本应用加入自启动 / 后台白名单并锁定最近任务。
+     * 厂商页面不存在时逐级回退到应用详情页。
+     */
+    fun openAutoStartSettings(context: Context) {
+        val pkg = context.packageName
+        val candidates = listOf(
+            Intent().setComponent(
+                ComponentName("com.miui.securitycenter", "com.miui.permcenter.autostart.AutoStartManagementActivity"),
+            ),
+            Intent("miui.intent.action.OP_AUTO_START").apply {
+                addCategory(Intent.CATEGORY_DEFAULT)
+                putExtra("package_name", pkg)
+            },
+            Intent().setComponent(
+                ComponentName("com.huawei.systemmanager", "com.huawei.systemmanager.startupmgr.ui.StartupNormalAppListActivity"),
+            ),
+            Intent().setComponent(
+                ComponentName("com.huawei.systemmanager", "com.huawei.systemmanager.optimize.process.ProtectActivity"),
+            ),
+            Intent().setComponent(
+                ComponentName("com.hihonor.systemmanager", "com.hihonor.systemmanager.startupmgr.ui.StartupNormalAppListActivity"),
+            ),
+            Intent().setComponent(
+                ComponentName("com.coloros.safecenter", "com.coloros.safecenter.permission.startup.StartupAppListActivity"),
+            ),
+            Intent().setComponent(
+                ComponentName("com.oplus.safecenter", "com.oplus.safecenter.permission.startup.StartupAppListActivity"),
+            ),
+            Intent().setComponent(
+                ComponentName("com.coloros.safecenter", "com.coloros.safecenter.startupapp.StartupAppListActivity"),
+            ),
+            Intent().setComponent(
+                ComponentName("com.oneplus.security", "com.oneplus.security.chainlaunch.view.ChainLaunchAppListActivity"),
+            ),
+            Intent().setComponent(
+                ComponentName("com.iqoo.secure", "com.iqoo.secure.safeguard.PurviewTabActivity"),
+            ),
+            Intent().setComponent(
+                ComponentName("com.vivo.permissionmanager", "com.vivo.permissionmanager.activity.BgStartUpManagerActivity"),
+            ),
+            Intent().setComponent(
+                ComponentName("com.samsung.android.lool", "com.samsung.android.lool.activity.BatteryActivity"),
+            ),
+            Intent().setComponent(
+                ComponentName("com.meizu.safe", "com.meizu.safe.security.SecureAppActivity"),
+            ),
+        )
+        for (intent in candidates) {
+            if (launchSettingsIntent(context, intent)) return
+        }
+        openAppDetailsSettings(context)
+    }
+
     fun openOverlaySettings(context: Context) {
         val intent = Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION).apply {
             data = Uri.parse("package:${context.packageName}")

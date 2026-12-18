@@ -58,8 +58,9 @@ private object PixelSliderSnapshot {
     const val BASE_FLOW_SPEED = 0.4f
     const val SHIMMER_INTENSITY = 0.65f
 
-    val DarkTrackBg = Color(0xFF121215)
-    val DarkTrackBorder = Color(0xFF27272E)
+    // 动态读取调色板（getter）：不能在对象初始化时固化，否则先浅色后深色会记住浅色值。
+    val DarkTrackBg: Color get() = SurfaceWhite
+    val DarkTrackBorder: Color get() = BorderLight
     val LightTrackBg = Color(0xFFE7EAEF)
     val LightTrackBorder = Color(0xFFD0D7E2)
 }

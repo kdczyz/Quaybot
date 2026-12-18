@@ -45,7 +45,7 @@ MaterialTheme(colorScheme) + BgBlack/TextWhite/...   // 同一份 palette
 2. 一次重组换肤 —— 秒生效，无需重开 App。
 
 代价：Activity 的 Android 主题不会跟着 `values-night` 换。所以 `themes.xml` / `values-night/themes.xml`
-只负责 Compose 接手之前那一帧的窗口底色（`#F5F6F7` / `#141519`），界面本体全部由 Compose 绘制。
+只负责 Compose 接手之前那一帧的窗口底色（`#F5F6F7` / `#000000`），界面本体全部由 Compose 绘制。
 
 ## 三档语义
 
@@ -56,6 +56,35 @@ MaterialTheme(colorScheme) + BgBlack/TextWhite/...   // 同一份 palette
 | 跟随系统 | `system` | 严格跟着手机深/浅色，切换即时生效（默认档） |
 
 非法值（`null` / 空串 / 脏值 / 大小写差异）一律回落 `system`，不会停在「哪档都不亮」的灰态。
+
+## 深色配色：纯黑系（OLED 省电）
+
+深色不是「深灰底」，而是**纯黑画布 + 深灰卡片**：页面底 #000000 让 OLED 像素完全熄灭，
+卡片/面板用一档深灰衬出来，边界再靠 1dp 描边勾勒（纯黑底上阴影不可见，不能靠阴影分层）。
+
+| 语义令牌 | 深色值 | 用途 |
+| --- | --- | --- |
+| `BgBlack` | `#000000` | 页面/画布底、输入栏外遮罩、终端/浏览器页面底 |
+| `SurfaceWhite` | `#161619` | 卡片、底部弹窗、输入栏外框、菜单、列表项面板 |
+| `BubbleGray` | `#202024` | 次级填充、助手气泡、强调胶囊、激活态底 |
+| `ChipBg` | `#1F1F23` | chip、标签、小色块、按钮底 |
+| `PreviewGray` | `#1E1E22` | 预览占位块 |
+| `CodeBg` | `#111113` | 代码/命令块底（比卡片更深一档） |
+| `BorderLight` | `#2A2A2F` | 卡片与控件描边（分层关键） |
+| `SessionActiveGray` | `#2C2C31` | 会话选中态 |
+| `BubbleBlue` | `#12304F` | 用户气泡/主色容器（低亮度蓝，省电） |
+| `TextWhite` | `#F2F2F5` | 主文字 |
+| `TextGray` | `#9A9AA5` | 次文字 |
+| `LinkBlue` | `#4C9AFF` | 链接/主操作 |
+
+层级关系：`BgBlack < CodeBg < SurfaceWhite < PreviewGray ≈ ChipBg < BubbleGray < SessionActiveGray < BorderLight`。
+
+- MaterialTheme 的 `background` / `surface` 映射到 `BgBlack`，`surfaceContainer*` 映射到 `SurfaceWhite`/`BubbleGray`，
+  `outline` / `outlineVariant` 映射到 `BorderLight`——未显式指定颜色的 Material 组件也落在同一层级里。
+- 组件里不再写死深色值：深色分支统一读上述令牌（`DshTheme.colorSchemeFor` 与自绘颜色共用同一份调色板）。
+- 启动窗口（`values-night/themes.xml`）同步为 `#FF000000`，冷启动首帧也是纯黑。
+- 单测 `ThemeModeTest` 断言：页面底为 `#000000`、卡片为可见的深灰（红通道 0x12–0x30）、
+  `BgBlack < SurfaceWhite < ChipBg/BubbleGray/BorderLight`，且 Material 配色映射一致。
 
 ## 与服务端 `ui-theme` 的关系
 
@@ -74,7 +103,7 @@ MaterialTheme(colorScheme) + BgBlack/TextWhite/...   // 同一份 palette
 3. 设置里选「深色」，手机保持浅色 → 界面固定深色；切系统色不变。
 4. 设置里选「跟随系统」，手机切深色 → 界面跟深。
 5. 杀进程重进 → 仍是上次选择；老版本升级后默认「跟随系统」。
-6. 深色系统下冷启动 → 不会先闪一屏白（窗口底色 `#141519`）。
+6. 深色系统下冷启动 → 不会先闪一屏白（窗口底色纯黑 `#000000`）。
 7. 图表（Mermaid）与公式（KaTeX）随深浅色换主题，不残留深色底。
 
 单测：`app/src/test/java/com/dsh/remote/ui/screens/chat/ThemeModeTest.kt`（12 例，覆盖归一、三档解析、

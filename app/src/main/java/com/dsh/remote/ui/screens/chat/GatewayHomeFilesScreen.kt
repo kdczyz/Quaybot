@@ -264,17 +264,17 @@ private fun homeFilesPalette(isLight: Boolean): HomeFilesPalette = if (isLight) 
     )
 } else {
     HomeFilesPalette(
-        bg = Color(0xFF13151A),
-        cardBg = Color(0xFF1D2028),
-        circleBtnBg = Color(0xFF222630),
-        circleBtnBorder = Color(0x1FFFFFFF),
-        primaryText = Color(0xFFECEEF4),
-        secondaryText = Color(0xFF8E95A5),
-        accentBlue = Color(0xFF4C9AFF),
-        accentBlueSoft = Color(0xFF1B2C47),
-        divider = Color(0xFF262A34),
-        chevron = Color(0xFF646C7C),
-        searchBg = Color(0xFF1D2028),
+        bg = BgBlack,
+        cardBg = SurfaceWhite,
+        circleBtnBg = BubbleGray,
+        circleBtnBorder = BorderLight,
+        primaryText = TextWhite,
+        secondaryText = TextGray,
+        accentBlue = LinkBlue,
+        accentBlueSoft = DshTheme.palette.bubbleBlue,
+        divider = BorderLight,
+        chevron = TextGray,
+        searchBg = SurfaceWhite,
         dangerRed = Color(0xFFF87171),
         dangerSoft = Color(0xFF3A1E21),
         successGreen = Color(0xFF34D399),
@@ -283,7 +283,7 @@ private fun homeFilesPalette(isLight: Boolean): HomeFilesPalette = if (isLight) 
 
 /** 网关远程文件侧边栏页面底色（供侧栏与根背板同步配色，避免主页面圆角边缘漏色）。 */
 internal fun gatewayHomeFilesBackgroundColor(isLight: Boolean): Color =
-    if (isLight) Color(0xFFF6F7F9) else Color(0xFF13151A)
+    if (isLight) Color(0xFFF6F7F9) else BgBlack
 
 /**
  * 侧边栏原地展示的网关远程文件浏览器（点击 BOT 侧栏右上角左一按钮后，侧边栏直接切换为本页）：

@@ -124,7 +124,7 @@ internal fun BotArtifactsSheet(
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = sheetState,
-        containerColor = BgBlack,
+        containerColor = SurfaceWhite,
         contentColor = TextWhite,
     ) {
         Column(
@@ -743,7 +743,7 @@ private fun BotArtifactPreviewSheet(
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = sheetState,
-        containerColor = BgBlack,
+        containerColor = SurfaceWhite,
         contentColor = TextWhite,
     ) {
         Column(

@@ -51,6 +51,11 @@ class LocalDshPaths(
         get() = File(rootfsDir, "usr/local/lib/node_modules/@deepseek-ai/dsh/package.json")
     val dshEntryJsHostFile: File
         get() = File(rootfsDir, "usr/local/lib/node_modules/@deepseek-ai/dsh/lib/bin.js")
+    /** 本机 DSH 默认启动的 `web` profile 目录（对应容器内 `/root/.dsh/profiles/web`）。 */
+    val dshWebProfileDir: File get() = File(dshHomeDir, "profiles/web")
+    /** 安装到 `web` profile 的 BOT 模式插件（`dsh-quay-bot`）目录。 */
+    val botPluginDirHostFile: File get() = File(dshWebProfileDir, "node_modules/dsh-quay-bot")
+    val botPluginPackageJsonHostFile: File get() = File(botPluginDirHostFile, "package.json")
     /** QuayBot 自动生成的 Android MCP overlay patch 文件（对应容器内 `/root/.dsh/quaybot-android-mcp.patch.yml`）。 */
     val androidMcpPatchHostFile: File
         get() = File(dshHomeDir, "quaybot-android-mcp.patch.yml")

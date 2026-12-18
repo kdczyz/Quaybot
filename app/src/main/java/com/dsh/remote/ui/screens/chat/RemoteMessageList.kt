@@ -208,10 +208,21 @@ internal fun RemoteMessageList(
         } else {
             darkColorScheme(
                 primary = LinkBlue,
+                onPrimary = Color.White,
+                background = BgBlack,
+                onBackground = TextWhite,
                 onSurface = TextWhite,
                 onSurfaceVariant = TextGray,
+                // 消息区内的卡片/代码块用深灰卡片面；页面底色统一纯黑。
                 surface = SurfaceWhite,
                 surfaceVariant = ChipBg,
+                surfaceContainerLowest = BgBlack,
+                surfaceContainerLow = SurfaceWhite,
+                surfaceContainer = SurfaceWhite,
+                surfaceContainerHigh = SurfaceWhite,
+                surfaceContainerHighest = BubbleGray,
+                surfaceTint = Color.Transparent,
+                outline = BorderLight,
                 outlineVariant = BorderLight,
             )
         }
@@ -1330,7 +1341,7 @@ private fun AssistantReplyView(
             Spacer(Modifier.height(4.dp))
             Surface(
                 shape = RoundedCornerShape(4.dp),
-                color = if (light) Color(0xFFE6E9EF) else Color(0xFF282B36),
+                color = if (light) Color(0xFFE6E9EF) else BubbleGray,
             ) {
                 Text(
                     "已停止",
@@ -1575,7 +1586,7 @@ private fun DshRetryRow(item: ChatTranscript.ChatItem, light: Boolean) {
     }
     val maxStr = info.maxRetries?.toString() ?: "∞"
     val secs = ((info.delayMs + 999L) / 1000L).coerceAtLeast(1L)
-    val cardBg = if (hasFailure) stateColor.copy(alpha = if (light) 0.04f else 0.06f) else if (light) Color.White else Color(0xFF171A23)
+    val cardBg = if (hasFailure) stateColor.copy(alpha = if (light) 0.04f else 0.06f) else if (light) Color.White else SurfaceWhite
 
     Surface(
         shape = RoundedCornerShape(10.dp),
@@ -1707,7 +1718,7 @@ private fun DshCompactionRow(item: ChatTranscript.ChatItem, light: Boolean) {
                     Modifier
                         .fillMaxWidth()
                         .clip(RoundedCornerShape(8.dp))
-                        .background(if (light) Color(0xFFF6F7FA) else Color(0xFF1E222E))
+                        .background(if (light) Color(0xFFF6F7FA) else ChipBg)
                         .padding(10.dp),
                 ) {
                     MarkdownBody(info.summary.ifBlank { CommandResultText.humanize(info.error) }, streaming = false)
@@ -2232,14 +2243,14 @@ private fun BotScreenHelpSessionCard(
     var phase by remember(help.id) { mutableIntStateOf(0) }
     var finished by remember(help.id) { mutableStateOf<Pair<String, Boolean>?>(null) }
 
-    val cardBg = if (light) Color(0xFFFFFFFF) else Color(0xFF1B1B1E)
-    val borderCol = if (light) Color(0xFFE2E2E6) else Color(0xFF2E2E33)
+    val cardBg = if (light) Color(0xFFFFFFFF) else SurfaceWhite
+    val borderCol = if (light) Color(0xFFE2E2E6) else BorderLight
     val textCol = if (light) Color(0xFF17171A) else Color(0xFFF5F5F7)
     val secondaryCol = if (light) Color(0xFF8B8B91) else Color(0xFF98989F)
-    val boardCol = if (light) Color(0xFFF2F2F4) else Color(0xFF29292E)
-    val outlineCol = if (light) Color(0xFFD8D8DE) else Color(0xFF3A3A40)
+    val boardCol = if (light) Color(0xFFF2F2F4) else ChipBg
+    val outlineCol = if (light) Color(0xFFD8D8DE) else BorderLight
     val primaryBg = if (light) Color(0xFF17171A) else Color(0xFFF5F5F7)
-    val primaryText = if (light) Color(0xFFFFFFFF) else Color(0xFF17171A)
+    val primaryText = if (light) Color(0xFFFFFFFF) else Color(0xFF0A0A0C)
     val successCol = if (light) Color(0xFF1A7F4B) else Color(0xFF4CC38A)
     val dangerCol = if (light) Color(0xFFB3261E) else Color(0xFFFF8A80)
 
@@ -2337,15 +2348,15 @@ private fun BotApprovalSessionCard(
     var decided by remember(approval.id) { mutableStateOf<Pair<String, Boolean>?>(null) }
 
     // 目标样式：中性黑白灰卡片。命令放灰底等宽块；按钮「本次允许 / 始终允许 / 拒绝」；点选后原地显示结果。
-    val cardBg = if (light) Color(0xFFFFFFFF) else Color(0xFF1B1B1E)
-    val borderCol = if (light) Color(0xFFE2E2E6) else Color(0xFF2E2E33)
+    val cardBg = if (light) Color(0xFFFFFFFF) else SurfaceWhite
+    val borderCol = if (light) Color(0xFFE2E2E6) else BorderLight
     val textCol = if (light) Color(0xFF17171A) else Color(0xFFF5F5F7)
     val secondaryCol = if (light) Color(0xFF8B8B91) else Color(0xFF98989F)
-    val boardCol = if (light) Color(0xFFF2F2F4) else Color(0xFF29292E)
-    val outlineCol = if (light) Color(0xFFD8D8DE) else Color(0xFF3A3A40)
-    val hoverCol = if (light) Color(0xFFECECEF) else Color(0xFF2C2C31)
+    val boardCol = if (light) Color(0xFFF2F2F4) else ChipBg
+    val outlineCol = if (light) Color(0xFFD8D8DE) else BorderLight
+    val hoverCol = if (light) Color(0xFFECECEF) else BubbleGray
     val primaryBg = if (light) Color(0xFF17171A) else Color(0xFFF5F5F7)
-    val primaryText = if (light) Color(0xFFFFFFFF) else Color(0xFF17171A)
+    val primaryText = if (light) Color(0xFFFFFFFF) else Color(0xFF0A0A0C)
     val successCol = if (light) Color(0xFF1A7F4B) else Color(0xFF4CC38A)
     val dangerCol = if (light) Color(0xFFB3261E) else Color(0xFFFF8A80)
 
@@ -2502,14 +2513,14 @@ private fun BotQuestionSessionCard(
     val selected = remember(question.id) { mutableStateMapOf<String, List<String>>() }
     val customInputs = remember(question.id) { mutableStateMapOf<String, String>() }
 
-    val cardBg = if (light) Color(0xFFFFFFFF) else Color(0xFF1B1B1E)
-    val borderCol = if (light) Color(0xFFE2E2E6) else Color(0xFF2E2E33)
+    val cardBg = if (light) Color(0xFFFFFFFF) else SurfaceWhite
+    val borderCol = if (light) Color(0xFFE2E2E6) else BorderLight
     val textCol = if (light) Color(0xFF17171A) else Color(0xFFF5F5F7)
     val secondaryCol = if (light) Color(0xFF8B8B91) else Color(0xFF98989F)
-    val boardCol = if (light) Color(0xFFF2F2F4) else Color(0xFF29292E)
-    val outlineCol = if (light) Color(0xFFD8D8DE) else Color(0xFF3A3A40)
+    val boardCol = if (light) Color(0xFFF2F2F4) else ChipBg
+    val outlineCol = if (light) Color(0xFFD8D8DE) else BorderLight
     val primaryBg = if (light) Color(0xFF17171A) else Color(0xFFF5F5F7)
-    val primaryText = if (light) Color(0xFFFFFFFF) else Color(0xFF17171A)
+    val primaryText = if (light) Color(0xFFFFFFFF) else Color(0xFF0A0A0C)
     val successCol = if (light) Color(0xFF1A7F4B) else Color(0xFF4CC38A)
     val dangerCol = if (light) Color(0xFFB3261E) else Color(0xFFFF8A80)
 

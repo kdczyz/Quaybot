@@ -1166,7 +1166,7 @@ fun GatewayApp(vm: GatewayViewModel = viewModel()) {
                 val terminalBg = if (com.dsh.remote.ui.screens.chat.DshTheme.isLight) {
                     Color(0xFFFFFFFF)
                 } else {
-                    Color(0xFF0D1117)
+                    com.dsh.remote.ui.screens.chat.DshTheme.palette.bgBlack
                 }
                 deriveBotSidebarPalette("#000000", com.dsh.remote.ui.screens.chat.DshTheme.isLight).copy(
                     backgroundTop = terminalBg,
@@ -1360,6 +1360,26 @@ fun GatewayApp(vm: GatewayViewModel = viewModel()) {
                         hostRemoteUrl = live.remoteBaseUrl ?: live.hostHeader,
                         sessionCwd = live.sessionCwd,
                         onFetchGatewaySystemStats = fetchGatewayStats,
+                        hostScreenSection = {
+                            com.dsh.remote.ui.screens.chat.HostScreenSidebarCard(
+                                hostInfo = vm.hostScreenInfo ?: botModeState?.hostScreen,
+                                streamState = vm.hostScreenStreamState,
+                                hostKey = live.entryId,
+                                isUsageTabActive = vm.rightSidebarTab == "usage",
+                                toggleBusy = vm.hostScreenToggleBusy,
+                                actionError = vm.hostScreenActionError,
+                                onToggleEnabled = { en -> vm.setHostScreenEnabled(en) },
+                                onRefreshState = { vm.refreshHostScreenState() },
+                                onOpenStream = { vm.openHostScreenWs() },
+                                onCloseStream = { vm.closeHostScreenWs() },
+                                onAttachSurface = { surface -> vm.attachHostScreenSurface(surface) },
+                                onDetachSurface = { surface -> vm.detachHostScreenSurface(surface) },
+                                onTakeover = { force -> vm.takeoverHostScreen(force) },
+                                onRelease = { vm.releaseHostScreen() },
+                                onDismissConflict = { vm.dismissHostScreenConflict() },
+                                onSendInput = { inp, overwriteMove -> vm.sendHostScreenInput(inp, overwriteMove) },
+                            )
+                        },
                     )
                 }
             },

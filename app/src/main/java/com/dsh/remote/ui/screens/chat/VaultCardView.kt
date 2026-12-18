@@ -71,12 +71,12 @@ import kotlinx.coroutines.launch
 private object VaultCardTokens {
     val green: Color get() = if (DshTheme.isLight) Color(0xFF1FA97A) else Color(0xFF2DBE5B)
     val danger: Color get() = Color(0xFFF0375B)
-    fun cardBg(light: Boolean) = if (light) Color(0xFFFFFFFF) else Color(0xFF23262E)
-    fun innerBg(light: Boolean) = if (light) Color(0xFFF3F5F8) else Color(0xFF2C2F38)
-    fun pageBg(light: Boolean) = if (light) Color(0xFFF5F6F7) else Color(0xFF141519)
-    fun title(light: Boolean) = if (light) Color(0xFF1F2329) else Color(0xFFF2F3F5)
-    fun body(light: Boolean) = if (light) Color(0xFF6B7280) else Color(0xFF9AA0AE)
-    fun divider(light: Boolean) = if (light) Color(0xFFE2E5EE) else Color(0xFF3A3E49)
+    fun cardBg(light: Boolean) = if (light) Color(0xFFFFFFFF) else SurfaceWhite
+    fun innerBg(light: Boolean) = if (light) Color(0xFFF3F5F8) else ChipBg
+    fun pageBg(light: Boolean) = if (light) Color(0xFFF5F6F7) else BgBlack
+    fun title(light: Boolean) = if (light) Color(0xFF1F2329) else TextWhite
+    fun body(light: Boolean) = if (light) Color(0xFF6B7280) else TextGray
+    fun divider(light: Boolean) = if (light) Color(0xFFE2E5EE) else BorderLight
     fun iconBg(light: Boolean) = if (light) Color(0xFFE7F6EF) else Color(0xFF2A3D31)
 }
 

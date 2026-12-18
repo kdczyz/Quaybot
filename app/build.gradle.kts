@@ -8,7 +8,7 @@ plugins {
 }
 
 // 版本号单一来源：改这里即可，defaultConfig 与 dist 产物命名同时生效
-val appVersionName = "1.0.1"
+val appVersionName = "1.2.1"
 
 // release 签名：优先读项目根目录 keystore.properties（不入库），缺失时回退 debug 签名。
 // keystore.properties 示例：
@@ -31,7 +31,7 @@ android {
         applicationId = "com.dsh.remote"
         minSdk = 26
         targetSdk = 34
-        versionCode = 101
+        versionCode = 121
         versionName = appVersionName
         // 日志采集版才把它置 true（见 devlog 构建类型），正式/测试包恒为 false。
         buildConfigField("boolean", "DEV_LOG", "false")

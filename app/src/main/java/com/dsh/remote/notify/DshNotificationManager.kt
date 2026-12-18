@@ -113,6 +113,10 @@ object DshNotificationManager {
     const val CHANNEL_KEEP_ALIVE = "dsh_keep_alive"
     /** 产物下载进度与完成通知（低打扰，进度条常驻到落盘结束）。 */
     const val CHANNEL_DOWNLOAD = "dsh_download_progress"
+    /** 本机 DSH 下载、安装与启动部署进度通知（低打扰常驻，完成后收敛）。 */
+    const val CHANNEL_LOCAL_DSH_DEPLOY = "dsh_local_dsh_deploy"
+    /** 本机 DSH 后台运行常驻通知（主机资源监控 + 点击弹窗关闭）。 */
+    const val CHANNEL_LOCAL_DSH_RUNNING = "dsh_local_dsh_running"
     /** 流体云/灵动岛状态（常驻单例，必须可显示级别，否则部分 ROM 不提升为实况）。 */
     const val CHANNEL_ISLAND = "dsh_island"
     /** BOT 模式待处理事项（审批 / 提问 / 申请接管），高优提醒。 */
@@ -229,6 +233,26 @@ object DshNotificationManager {
                 enableVibration(false)
                 setSound(null, null)
             }
+            val localDshDeploy = NotificationChannel(
+                CHANNEL_LOCAL_DSH_DEPLOY,
+                "本机 DSH 部署",
+                NotificationManager.IMPORTANCE_LOW,
+            ).apply {
+                description = "本机 DSH 后台下载、安装与启动部署进度通知"
+                setShowBadge(true)
+                enableVibration(false)
+                setSound(null, null)
+            }
+            val localDshRunning = NotificationChannel(
+                CHANNEL_LOCAL_DSH_RUNNING,
+                "本机 DSH 后台运行",
+                NotificationManager.IMPORTANCE_LOW,
+            ).apply {
+                description = "本机 DSH 后台常驻状态与主机 CPU / 内存 / 网络速率，点击可关闭"
+                setShowBadge(false)
+                enableVibration(false)
+                setSound(null, null)
+            }
             val island = NotificationChannel(
                 CHANNEL_ISLAND,
                 "流体云运行状态",
@@ -258,7 +282,10 @@ object DshNotificationManager {
                 enableVibration(true)
             }
             nm.createNotificationChannels(
-                listOf(interaction, alert, completed, gateway, keepAlive, download, island, bot, appUpdate),
+                listOf(
+                    interaction, alert, completed, gateway, keepAlive, download,
+                    localDshDeploy, localDshRunning, island, bot, appUpdate,
+                ),
             )
         }
         channelsReady.set(true)

@@ -160,11 +160,21 @@ internal fun LazyListScope.devicePermissionsSettingsItems(
                 PermissionActionRow(
                     icon = PermissionIcons.Leaf,
                     title = "忽略电池优化",
-                    subtitle = "加入后台白名单，防止系统 Doze 省电机制冻结本机 DSH 进程与定时任务",
+                    subtitle = "加入系统 Doze 白名单，防止熄屏后冻结本机 DSH 进程与定时任务",
                     granted = snapshot.ignoreBatteryOptimizations,
                     grantedLabel = "已放行",
                     actionLabel = "去开启",
                     onClick = { DevicePermissionManager.openBatteryOptimizationSettings(context) },
+                )
+                PermissionRowDivider()
+                PermissionActionRow(
+                    icon = PermissionIcons.Leaf,
+                    title = "厂商自启动 / 后台锁定",
+                    subtitle = "小米、华为、OPPO、vivo、三星等设备需允许自启动与后台运行，并在最近任务里锁定 QuayBot，否则划掉卡片后系统仍会杀进程",
+                    granted = false,
+                    grantedLabel = "",
+                    actionLabel = "去设置",
+                    onClick = { DevicePermissionManager.openAutoStartSettings(context) },
                 )
             }
         }

@@ -113,7 +113,7 @@ internal fun AssistantActionRow(
         }
     }
 
-    val pillBg = if (light) SurfaceWhite else Color(0xFF1F232C)
+    val pillBg = if (light) SurfaceWhite else SurfaceWhite
     val pillBorder = if (light) BorderLight.copy(alpha = 0.85f) else BorderLight.copy(alpha = 0.72f)
     val fgMuted = if (light) Color(0xFF4B5563) else TextGray.copy(alpha = 0.92f)
     val copiedGreen = Color(0xFF10B981)
@@ -297,8 +297,8 @@ private fun ActionPillButton(
 private fun UsageDetailCard(usage: AssistantTurnUsage, light: Boolean) {
     val title = if (light) Color(0xFF0F172A) else Color(0xFFF5FAFF)
     val muted = if (light) TextGray else TextGray.copy(alpha = 0.85f)
-    val cardBg = if (light) SurfaceWhite else Color(0xFF1B1E27)
-    val chipBg = if (light) ChipBg else Color(0xFF252934)
+    val cardBg = if (light) SurfaceWhite else SurfaceWhite
+    val chipBg = if (light) ChipBg else ChipBg
     val totalVal = if (usage.hasTurnData) usage.turnTokens else usage.sessionTokens
 
     Surface(

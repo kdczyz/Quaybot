@@ -766,6 +766,115 @@ class BotModeClient(private val rpc: DshRpc) {
         return stream
     }
 
+    internal suspend fun fetchHostScreenState(): Result<BotModeModels.HostScreenInfo> = runCatching {
+        val res = rpc.httpCall("GET", "/botmode/api/host-screen/state", accept = "application/json", timeoutMs = 8_000)
+        val text = res.bodyString()
+        if (!res.isSuccessful) {
+            throw IllegalStateException(extractApiError(text) ?: "HTTP ${res.code}")
+        }
+        val root = json.parseToJsonElement(text).jsonObject
+        parseHostScreenInfo(root)
+    }
+
+    internal suspend fun setHostScreenEnabled(enabled: Boolean): Result<BotModeModels.HostScreenInfo> = runCatching {
+        val res = rpc.httpCall(
+            method = "PUT",
+            path = "/botmode/api/host-screen/config",
+            body = buildJsonObject { put("enabled", enabled) }.toString().toByteArray(Charsets.UTF_8),
+            contentType = "application/json",
+            accept = "application/json",
+            timeoutMs = 10_000,
+        )
+        val text = res.bodyString()
+        if (!res.isSuccessful) {
+            throw IllegalStateException(extractApiError(text) ?: "HTTP ${res.code}")
+        }
+        val root = json.parseToJsonElement(text).jsonObject
+        parseHostScreenInfo(root)
+    }
+
+    internal suspend fun takeoverHostScreen(clientId: String, force: Boolean = false): Result<BotModeModels.HostScreenInfo> = runCatching {
+        val res = rpc.httpCall(
+            method = "POST",
+            path = "/botmode/api/host-screen/takeover",
+            body = buildJsonObject {
+                put("clientId", clientId)
+                put("label", android.os.Build.MODEL ?: "Android")
+                put("force", force)
+            }.toString().toByteArray(Charsets.UTF_8),
+            contentType = "application/json",
+            accept = "application/json",
+            timeoutMs = 8_000,
+        )
+        val text = res.bodyString()
+        val root = runCatching { json.parseToJsonElement(text).jsonObject }.getOrNull()
+        if (res.code == 409) {
+            val holderLbl = (root?.get("holder") as? JsonObject)?.str("label") ?: "其他端"
+            throw ScreenStatusException(409, "当前由「$holderLbl」接管中")
+        }
+        if (!res.isSuccessful) {
+            throw IllegalStateException(extractApiError(text) ?: "HTTP ${res.code}")
+        }
+        val stateObj = root?.get("state") as? JsonObject ?: root ?: JsonObject(emptyMap())
+        parseHostScreenInfo(stateObj)
+    }
+
+    internal suspend fun releaseHostScreen(clientId: String): Result<BotModeModels.HostScreenInfo> = runCatching {
+        val res = rpc.httpCall(
+            method = "POST",
+            path = "/botmode/api/host-screen/release",
+            body = buildJsonObject { put("clientId", clientId) }.toString().toByteArray(Charsets.UTF_8),
+            contentType = "application/json",
+            accept = "application/json",
+            timeoutMs = 8_000,
+        )
+        val text = res.bodyString()
+        if (!res.isSuccessful) {
+            throw IllegalStateException(extractApiError(text) ?: "HTTP ${res.code}")
+        }
+        val root = json.parseToJsonElement(text).jsonObject
+        val stateObj = root["state"] as? JsonObject ?: root
+        parseHostScreenInfo(stateObj)
+    }
+
+    internal fun openHostScreenWs(
+        clientId: String,
+        onStateChange: (HostScreenStreamState) -> Unit,
+    ): HostScreenWsStream {
+        val qId = URLEncoder.encode(clientId, "UTF-8")
+        val qLbl = URLEncoder.encode(android.os.Build.MODEL ?: "Android", "UTF-8")
+        val url = rpc.wsUrl("/botmode/api/host-screen/ws?clientId=$qId&label=$qLbl")
+        val stream = HostScreenWsStream(
+            client = rpc.newStreamWsClient(),
+            wsUrl = url,
+            headers = rpc.wsHeaders(),
+            clientId = clientId,
+            onStateChange = onStateChange,
+            e2eSession = rpc.e2eSession,
+        )
+        stream.connect()
+        return stream
+    }
+
+    private fun parseHostScreenInfo(hs: JsonObject): BotModeModels.HostScreenInfo {
+        val holder = hs["holder"] as? JsonObject
+        val stream = hs["stream"] as? JsonObject
+        return BotModeModels.HostScreenInfo(
+            enabled = hs["enabled"]?.jsonPrimitive?.booleanOrNull == true,
+            available = hs["available"]?.jsonPrimitive?.booleanOrNull == true,
+            running = hs["running"]?.jsonPrimitive?.booleanOrNull == true,
+            platform = hs.str("platform").orEmpty(),
+            viewers = hs["viewers"]?.jsonPrimitive?.intOrNull ?: 0,
+            holderClientId = holder?.str("clientId").orEmpty(),
+            holderLabel = holder?.str("label").orEmpty(),
+            activeCodec = stream?.str("activeCodec").orEmpty(),
+            hw = stream?.get("hw")?.jsonPrimitive?.booleanOrNull == true,
+            width = stream?.get("width")?.jsonPrimitive?.intOrNull ?: 0,
+            height = stream?.get("height")?.jsonPrimitive?.intOrNull ?: 0,
+            fps = stream?.get("fps")?.jsonPrimitive?.intOrNull ?: 30,
+        )
+    }
+
     /**
      * 启动一个宿主 PTY 终端会话（`terminal.start`），工作目录由宿主按 Bot 工作区解析。
      * 该会话与虚拟屏完全无关，只通过 `/botmode/api/terminal/ws` 文本流交互。
@@ -2139,6 +2248,7 @@ class BotModeClient(private val rpc: DshRpc) {
         val artifacts = (obj["artifacts"] as? JsonArray).orEmpty().mapNotNull { el ->
             (el as? JsonObject)?.let(::parseArtifact)
         }
+        val hostScreen = (obj["hostScreen"] as? JsonObject)?.let(::parseHostScreenInfo)
         return BotModeModels.BotModeSnapshot(
             supported = true,
             version = obj["version"]?.jsonPrimitive?.intOrNull ?: 0,
@@ -2147,6 +2257,7 @@ class BotModeClient(private val rpc: DshRpc) {
             rooms = rooms,
             screens = screensMap,
             screenGateway = screenGateway,
+            hostScreen = hostScreen,
             routines = routines,
             approvals = approvals,
             questions = questions,
