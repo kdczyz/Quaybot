@@ -129,6 +129,22 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
     private val tester = ConnectionTester()
     private val prefs = app.getSharedPreferences("dsh-remote", android.content.Context.MODE_PRIVATE)
 
+    /**
+     * QuayRemote 中继服务根地址（自托管必需）。默认 quaybot.cc.cd，
+     * 用户可在设置页修改；所有 QuayRemoteClient 构造与设备入口 URL 都读这里。
+     */
+    fun getQuayBaseUrl(): String =
+        com.dsh.remote.quayremote.QuayRemoteModels.normalizeBaseUrl(
+            prefs.getString("quay_remote_base_url", null),
+        )
+
+    fun setQuayBaseUrl(url: String) {
+        prefs.edit().putString(
+            "quay_remote_base_url",
+            com.dsh.remote.quayremote.QuayRemoteModels.normalizeBaseUrl(url),
+        ).apply()
+    }
+
     /** QuayRemote 中转账号会话（响应式快照，供侧栏底部胶囊展示当前登录的 Remote 账号）。 */
     var quayAccountSession by mutableStateOf(quayAccountStore.load())
         private set
@@ -422,8 +438,7 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
      */
     private suspend fun renewAccountTicket(entry: GatewayEntry): String {
         val latest = registry.find(entry.id) ?: entry
-        val isAccountEntry = latest.accountHostId.isNotBlank() ||
-            latest.url.contains("quaybot.cc.cd", ignoreCase = true)
+        val isAccountEntry = latest.accountHostId.isNotBlank()
         if (!isAccountEntry) return ""
         return runCatching {
             val session = com.dsh.remote.quayremote.QuayRemoteAccountStore(getApplication()).load()

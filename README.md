@@ -180,6 +180,8 @@ QuayBot 支持四种互补接入方式，覆盖局域网、家庭宽带、跨公
 | **直连网关（TLS / 内网）** | 内网部署或自建 Caddy / Nginx TLS 反向代理 | 可选（内网或 TLS 反代） | HTTP + WebSocket（`/api/remote.mux`）直连 + Host Fence；启动 token 仅内存兑换 Cookie，绝不落盘 |
 | **本机自托管 DSH** | 身边没有电脑，直接在手机本地运行 Agent 与虚拟浏览器 | **不需要**（纯本机回环） | 本机 PRoot 容器运行 DSH + 内置 `127.0.0.1` 虚拟浏览器 MCP 网关 + 可选省电模式 |
 
+> **自托管 QuayRemote 中继服务**：App 默认连接 `https://quaybot.cc.cd`。若使用开源 `dsh-remote` 自建中继，可在 **设置 → 系统与存储 → 中继服务地址（QuayRemote）** 填写服务根地址（如 `https://remote.example.com`）并保存；修改后重新用中转账号登录即可连接自托管账号下的设备。底层配置存放在 `SharedPreferences("dsh-remote")` 的 `quay_remote_base_url` 键中（默认值即官方地址）；设置页不可用时也可通过代码层 `vm.setQuayBaseUrl(url)` 修改。登录中转账号后，若账号下只有一台设备，App 会自动换取免密票据并直接连接；多设备时展示设备列表手动点选。账号托管模式下扫码与「粘贴启动 URL + token」入口已从添加主机菜单中移除（底层 E2EE 协议保持不变）。
+
 ---
 
 ## 系统架构

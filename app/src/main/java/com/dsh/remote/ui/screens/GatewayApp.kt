@@ -26,8 +26,6 @@ import androidx.compose.material.icons.filled.Key
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Public
-import androidx.compose.material.icons.filled.QrCode2
-import androidx.compose.material.icons.filled.QrCodeScanner
 import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material3.*
@@ -59,9 +57,6 @@ import com.dsh.remote.gateway.buildSshHost
 import com.dsh.remote.gateway.normalizeGatewayUrlAndToken
 import com.dsh.remote.gateway.parseSshHostParts
 import com.dsh.remote.ui.GatewayViewModel
-import com.dsh.remote.ui.qr.QrPayload
-import com.dsh.remote.ui.qr.ReconnectScanError
-import com.dsh.remote.ui.qr.QrScannerDialog
 import com.dsh.remote.ui.screens.chat.BgBlack
 import com.dsh.remote.ui.screens.chat.BorderLight
 import com.dsh.remote.ui.screens.chat.BotAvatarPrefs
@@ -141,14 +136,17 @@ fun GatewayApp(vm: GatewayViewModel = viewModel()) {
     val botAvatarSizeState = rememberBotAvatarSizeState()
     var showAddSsh by remember { mutableStateOf(false) }
     var showAddGateway by remember { mutableStateOf(false) }
-    // 「添加主机」先行二级菜单：SSH 链接 / 网关连接 / QuayRemote / 本机 DSH / 扫码链接
+    // 「添加主机」先行二级菜单：SSH 链接 / QuayRemote / 本机 DSH
     var showAddHostMenu by remember { mutableStateOf(false) }
-    var showAddScan by remember { mutableStateOf(false) }
     var showQuayRemote by remember { mutableStateOf(false) }
     var showLocalDshSetup by remember { mutableStateOf(false) }
     // GitHub 深链回调到达时自动弹出 QuayRemote 登录弹窗去消费票据
     LaunchedEffect(vm.pendingGithubTicket) {
         if (!vm.pendingGithubTicket.isNullOrBlank()) showQuayRemote = true
+    }
+    // 首次启动无任何主机条目时自动弹出账号登录，登录后直接连接账号下设备。
+    LaunchedEffect(Unit) {
+        if (vm.registry.entries.isEmpty()) showQuayRemote = true
     }
     // 账号会话失效自愈：续票失败时 ViewModel 发信号，自动弹出登录框让用户重登
     LaunchedEffect(Unit) {
@@ -158,8 +156,6 @@ fun GatewayApp(vm: GatewayViewModel = viewModel()) {
         }
     }
     var addPrefill by remember { mutableStateOf<AddDevicePrefill?>(null) }
-    /** 主机面板里点二维码按钮的目标主机（Gateway 类型）。 */
-    var qrEntry by remember { mutableStateOf<GatewayEntry?>(null) }
     var showKeyManager by remember { mutableStateOf(false) }
     // 设置页与账号面板的展开状态跨越「加载中 ↔ 已连接」两个界面分支共享：
     // 加载期间点开的页面在连接完成后必须原地保留。
@@ -293,14 +289,6 @@ fun GatewayApp(vm: GatewayViewModel = viewModel()) {
                 showAddHostMenu = false
                 showAddSsh = true
             },
-            onGateway = {
-                showAddHostMenu = false
-                showAddGateway = true
-            },
-            onScan = {
-                showAddHostMenu = false
-                showAddScan = true
-            },
             onQuayRemote = {
                 showAddHostMenu = false
                 showQuayRemote = true
@@ -321,6 +309,7 @@ fun GatewayApp(vm: GatewayViewModel = viewModel()) {
     }
     if (showQuayRemote) {
         QuayRemoteLoginDialog(
+            baseUrl = vm.getQuayBaseUrl(),
             vm = vm,
             onSessionChanged = { vm.refreshQuayAccountSession() },
             onDismiss = {
@@ -330,10 +319,9 @@ fun GatewayApp(vm: GatewayViewModel = viewModel()) {
             onSelectDevice = { host, ticket ->
                 showQuayRemote = false
                 val deviceUrl = com.dsh.remote.quayremote.QuayRemoteModels.buildDeviceUrl(
-                    com.dsh.remote.quayremote.QuayRemoteModels.DEFAULT_BASE_URL, host,
+                    vm.getQuayBaseUrl(), host,
                 )
                 // 账号票据免密连接：直接建条目并用票据完成 E2EE 绑定，无需设备连接密码。
-                // 账号票据免密连接：建条目并带票据直接连接，无需设备连接密码。
                 vm.addGatewayWithAccountTicket(
                     name = host.displayName.ifBlank { host.hostId },
                     url = deviceUrl,
@@ -348,45 +336,6 @@ fun GatewayApp(vm: GatewayViewModel = viewModel()) {
             },
         )
     }
-    if (showAddScan) {
-        val scanContext = androidx.compose.ui.platform.LocalContext.current
-        QrScannerDialog(
-            onResult = { text ->
-                showAddScan = false
-                val payload = QrPayload.parse(text)
-                if (payload == null) {
-                    android.widget.Toast.makeText(
-                        scanContext,
-                        "无法识别该二维码内容，请确认是网关链接或 SSH 串",
-                        android.widget.Toast.LENGTH_SHORT,
-                    ).show()
-                } else if (payload.isConnect) {
-                    // 自托管 connect 链接：带入地址与预填密码，打开表单让用户输入/确认密码
-                    addPrefill = AddDevicePrefill(
-                        kind = payload.kind,
-                        gatewayUrl = payload.gatewayUrl,
-                        connectPassword = payload.connectPassword,
-                        needsPasswordEntry = true,
-                    )
-                } else if (payload.kind == ConnectionKind.GATEWAY && payload.encrypted) {
-                    // 端到端加密链接（#k=）：现已原生支持 E2EE v2，直接预填网关地址与 PSK
-                    addPrefill = AddDevicePrefill(
-                        kind = payload.kind,
-                        gatewayUrl = payload.gatewayUrl,
-                        e2ePsk = payload.token,
-                    )
-                } else {
-                    addPrefill = AddDevicePrefill(
-                        kind = payload.kind,
-                        sshHost = payload.sshHost,
-                        gatewayUrl = payload.gatewayUrl,
-                        gatewayToken = payload.token,
-                    )
-                }
-            },
-            onDismiss = { showAddScan = false },
-        )
-    }
     addPrefill?.let { prefill ->
         AddDeviceDialog(
             vm,
@@ -394,19 +343,6 @@ fun GatewayApp(vm: GatewayViewModel = viewModel()) {
             prefill = prefill,
             onOpenKeyManager = { showKeyManager = true },
         ) { addPrefill = null }
-    }
-    qrEntry?.let { entry ->
-        val entryQrLink = remember(entry) { QrPayload.linkOf(entry.url, entry.launchToken) }
-        val entryHasToken = remember(entry) {
-            normalizeGatewayUrlAndToken(entry.url, entry.launchToken).second.isNotBlank()
-        }
-        QrLinkDialog(
-            title = "主机二维码",
-            subtitle = "${entry.name} · 扫描即可复用同一启动链接",
-            link = entryQrLink.ifBlank { entry.url },
-            note = if (entryHasToken) null else "二维码不含 token，请使用启动链接",
-            onDismiss = { qrEntry = null },
-        )
     }
     if (showKeyManager) KeyManagerDialog(vm) { showKeyManager = false }
     if (showFeedbackDialog) {
@@ -924,7 +860,6 @@ fun GatewayApp(vm: GatewayViewModel = viewModel()) {
                 }
                 override fun onAccountShowQr(index: Int) {
                     accountPanelExpanded = false
-                    qrEntry = vm.registry.entries.getOrNull(index)
                 }
                 override fun onAccountLogin() {
                     accountPanelExpanded = false
@@ -1726,7 +1661,6 @@ fun GatewayApp(vm: GatewayViewModel = viewModel()) {
             }
             override fun onAccountShowQr(index: Int) {
                 accountPanelExpanded = false
-                qrEntry = vm.registry.entries.getOrNull(index)
             }
             override fun onAccountLogin() {
                 accountPanelExpanded = false
@@ -2090,20 +2024,6 @@ private fun AddDeviceDialog(
         mutableStateOf(prefill?.needsPasswordEntry == true || !prefill?.connectPassword.isNullOrBlank())
     }
     var showConnectPassword by remember { mutableStateOf(false) }
-    var showGatewayQr by remember { mutableStateOf(false) }
-    var showGatewayScan by remember { mutableStateOf(false) }
-    var gatewayScanMsg by remember(prefill) {
-        mutableStateOf(
-            when {
-                !prefill?.e2ePsk.isNullOrBlank() -> "已识别端到端加密链接（#k=），将启用 E2EE v2 密文通道"
-                prefill?.needsPasswordEntry == true && prefill.connectPassword.isBlank() ->
-                    "已扫码识别加密隧道地址（无需填写 Token），请在下方输入你在插件中设定的连接密码即可连接"
-                prefill?.needsPasswordEntry == true ->
-                    "已扫码识别加密隧道地址与密码，点击「添加并连接」即可"
-                else -> ""
-            },
-        )
-    }
 
     val inputColors = themedInputColors()
     val fieldShape = RoundedCornerShape(14.dp)
@@ -2117,11 +2037,6 @@ private fun AddDeviceDialog(
     val urlHasEmbeddedToken = remember(gatewayUrl) {
         gatewayUrl.contains("token=", ignoreCase = true)
     }
-    // 当前表单解析出的完整启动链接（URL + token），用于生成二维码
-    val gatewayLaunchLink = remember(parsedGatewayUrl, parsedGatewayToken) {
-        QrPayload.linkOf(parsedGatewayUrl, parsedGatewayToken)
-    }
-
     val composedSshHost = remember(sshUser, sshHost, sshPort) {
         buildSshHost(sshUser, sshHost, sshPort)
     }
@@ -2512,11 +2427,6 @@ private fun AddDeviceDialog(
                             if (pw.isNotBlank()) connectPassword = pw
                             gatewayToken = ""
                             isConnectMode = true
-                            gatewayScanMsg = if (pw.isNotBlank()) {
-                                "已识别加密隧道链接与密码，点击「添加并连接」即可"
-                            } else {
-                                "已识别加密隧道地址（无需填写 Token），请在下方输入连接密码后连接"
-                            }
                         } ?: run { gatewayUrl = raw }
                     } else {
                         gatewayUrl = raw
@@ -2618,110 +2528,6 @@ private fun AddDeviceDialog(
                         )
                     }
                 }
-            }
-
-            Spacer(Modifier.height(10.dp))
-
-            // 二维码：把当前解析出的完整链接渲染出来，或反向扫码回填
-            Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
-                OutlinedButton(
-                    onClick = { showGatewayQr = true },
-                    enabled = parsedGatewayUrl.isNotBlank(),
-                    shape = RoundedCornerShape(12.dp),
-                    border = BorderStroke(1.dp, BorderLight),
-                    modifier = Modifier
-                        .weight(1f)
-                        .height(42.dp),
-                ) {
-                    Icon(
-                        Icons.Filled.QrCode2,
-                        contentDescription = null,
-                        tint = LinkBlue,
-                        modifier = Modifier.size(17.dp),
-                    )
-                    Spacer(Modifier.width(6.dp))
-                    Text("显示二维码", color = TextGray, fontSize = 12.5.sp, fontWeight = FontWeight.Medium)
-                }
-                OutlinedButton(
-                    onClick = { showGatewayScan = true },
-                    shape = RoundedCornerShape(12.dp),
-                    border = BorderStroke(1.dp, BorderLight),
-                    modifier = Modifier
-                        .weight(1f)
-                        .height(42.dp),
-                ) {
-                    Icon(
-                        Icons.Filled.QrCodeScanner,
-                        contentDescription = null,
-                        tint = LinkBlue,
-                        modifier = Modifier.size(17.dp),
-                    )
-                    Spacer(Modifier.width(6.dp))
-                    Text("扫码填入", color = TextGray, fontSize = 12.5.sp, fontWeight = FontWeight.Medium)
-                }
-            }
-            if (gatewayScanMsg.isNotBlank()) {
-                Spacer(Modifier.height(6.dp))
-                Text(
-                    text = gatewayScanMsg,
-                    fontSize = 11.5.sp,
-                    lineHeight = 16.sp,
-                    color = Color(0xFFF59E0B),
-                )
-            }
-
-            if (showGatewayQr) {
-                QrLinkDialog(
-                    title = "启动链接二维码",
-                    subtitle = "扫描后可直接填入网关地址与 Token",
-                    link = gatewayLaunchLink,
-                    note = if (parsedGatewayToken.isBlank()) "二维码不含 token，请使用启动链接" else null,
-                    onDismiss = { showGatewayQr = false },
-                )
-            }
-            if (showGatewayScan) {
-                QrScannerDialog(
-                    onResult = { text ->
-                        showGatewayScan = false
-                        val payload = QrPayload.parse(text)
-                        when {
-                            payload == null ->
-                                gatewayScanMsg = "无法识别该二维码内容，请确认是网关链接或 SSH 串"
-                            payload.isConnect -> {
-                                gatewayUrl = payload.gatewayUrl
-                                connectPassword = payload.connectPassword
-                                gatewayToken = ""
-                                isConnectMode = true
-                                gatewayScanMsg = if (payload.connectPassword.isNotBlank()) {
-                                    "已识别加密隧道链接与密码，确认无误后点「添加并连接」"
-                                } else {
-                                    "已扫码识别加密隧道地址（无需填写 Token），请在下方输入连接密码后连接"
-                                }
-                            }
-                            payload.kind == ConnectionKind.GATEWAY && payload.encrypted -> {
-                                gatewayUrl = payload.gatewayUrl
-                                gatewayToken = ""
-                                connectPassword = ""
-                                e2ePsk = payload.token
-                                gatewayScanMsg = "已识别端到端加密链接（#k=），点击「添加并连接」将启用 E2EE v2 密文隧道"
-                            }
-                            payload.kind == ConnectionKind.GATEWAY -> {
-                                gatewayUrl = payload.gatewayUrl
-                                gatewayToken = payload.token
-                                gatewayScanMsg = "已识别网关启动链接，点击「添加并连接」即可"
-                            }
-                            else -> {
-                                val (u, h, p) = parseSshHostParts(payload.sshHost)
-                                sshUser = u
-                                sshHost = h
-                                sshPort = p
-                                gatewayScanMsg = ""
-                                mode = ConnectionKind.SSH
-                            }
-                        }
-                    },
-                    onDismiss = { showGatewayScan = false },
-                )
             }
         }
 
@@ -2991,31 +2797,8 @@ private fun EditGatewayDialog(vm: GatewayViewModel, entry: GatewayEntry, onDismi
     var connectPassword by remember { mutableStateOf(entry.connectPassword) }
     var showConnectPassword by remember { mutableStateOf(false) }
     var allowInsecureTls by remember { mutableStateOf(entry.allowInsecureTls) }
-    // 扫码重连：只回填连接凭证，绝不覆盖用户正在编辑或原有的设备名。
-    var showScanReconnect by remember { mutableStateOf(false) }
-    var scanMessage by remember { mutableStateOf("") }
     val inputColors = themedInputColors()
     val fieldShape = RoundedCornerShape(14.dp)
-
-    /** 扫码结果 → 编辑表单回填；只更新凭证与地址，绝不触碰设备名。 */
-    fun applyReconnectScan(text: String): String {
-        val (prefill, error) = com.dsh.remote.ui.qr.parseReconnectScan(text)
-        if (prefill == null) {
-            return when (error) {
-                ReconnectScanError.SSH -> "二维码是 SSH 连接串，网关设备请扫网关启动链接（?token=）或自托管连接链接"
-                ReconnectScanError.ENCRYPTED -> "这是端到端加密链接（#k=），只能在浏览器打开；App 重连请扫插件「安卓 App」二维码（?token=）"
-                else -> "无法识别该二维码内容，请确认是网关链接或 SSH 串"
-            }
-        }
-        url = prefill.gatewayUrl
-        token = prefill.launchToken
-        connectPassword = prefill.connectPassword
-        return when {
-            prefill.connectPassword.isNotBlank() -> "已识别自托管连接链接，连接密码已更新；设备名保持不变"
-            prefill.launchToken.isNotBlank() -> "已识别启动链接，Token 已更新；设备名保持不变"
-            else -> "已识别网关地址，请补充 Token 或连接密码；设备名保持不变"
-        }
-    }
 
     StyledDeviceDialogCard(
         title = "编辑 Gateway 设备",
@@ -3075,46 +2858,6 @@ private fun EditGatewayDialog(vm: GatewayViewModel, entry: GatewayEntry, onDismi
             },
             modifier = Modifier.fillMaxWidth(),
         )
-        Spacer(Modifier.height(10.dp))
-        // 扫码重连：扫插件「安卓 App」?token= 链接或 /__dsh/connect 链接，
-        // 只更新 URL / Token / 连接密码，保留下方正在编辑的设备名。
-        OutlinedButton(
-            onClick = { showScanReconnect = true },
-            shape = RoundedCornerShape(12.dp),
-            border = BorderStroke(1.dp, BorderLight),
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(42.dp),
-        ) {
-            Icon(
-                Icons.Filled.QrCodeScanner,
-                contentDescription = null,
-                tint = LinkBlue,
-                modifier = Modifier.size(17.dp),
-            )
-            Spacer(Modifier.width(6.dp))
-            Text("扫码重连", color = TextGray, fontSize = 12.5.sp, fontWeight = FontWeight.Medium)
-        }
-        if (scanMessage.isNotBlank()) {
-            Spacer(Modifier.height(6.dp))
-            Text(
-                text = scanMessage,
-                fontSize = 11.5.sp,
-                lineHeight = 16.sp,
-                color = if (scanMessage.startsWith("无法识别") || scanMessage.startsWith("这是端到端") || scanMessage.startsWith("二维码是 SSH"))
-                    Color(0xFFF59E0B)
-                else Color(0xFF10B981),
-            )
-        }
-        if (showScanReconnect) {
-            QrScannerDialog(
-                onResult = { text ->
-                    showScanReconnect = false
-                    scanMessage = applyReconnectScan(text)
-                },
-                onDismiss = { showScanReconnect = false },
-            )
-        }
         Row(
             verticalAlignment = Alignment.CenterVertically,
             modifier = Modifier.fillMaxWidth().padding(top = 12.dp),
@@ -3392,6 +3135,8 @@ private fun EmbeddedSidebarSettings(
         onUpdateStartupSessionMode = { vm.updateStartupSessionMode(it) },
         onToggleLanBridge = { vm.updateLanBridgeEnabled(it) },
         lanBridgeEnabled = vm.lanBridgeEnabled,
+        quayBaseUrl = vm.getQuayBaseUrl(),
+        onQuayBaseUrlChange = { vm.setQuayBaseUrl(it) },
         onToggleLocalDshPowerSave = { vm.updateLocalDshPowerSave(it) },
         localDshPowerSave = vm.localDshPowerSave,
         onResetKnownHosts = { vm.resetKnownHosts() },

@@ -99,15 +99,39 @@ fun QuayRemoteLoginDialog(
         confirmPassword = ""
     }
 
+    /** 设备列表按在线优先排序，保证「第一台」总是当前可用的设备。 */
+    fun sortHosts(list: List<QuayRemoteModels.Host>): List<QuayRemoteModels.Host> =
+        list.sortedWith(compareByDescending<QuayRemoteModels.Host> { it.online }.thenBy { it.displayName })
+
+    /**
+     * 账号下只有一台设备时免手动选择：直接换短期票据并连接。
+     * 多设备或换票失败时保留设备列表由用户手动点选。
+     */
+    suspend fun autoConnectSingleHost(): Boolean {
+        val target = hosts.singleOrNull() ?: return false
+        ticketingHost = target.hostId
+        message = "正在连接 ${target.displayName}…"
+        val result = client.fetchTicket(sessionCookie, target.hostId)
+        ticketingHost = ""
+        if (result.ok) {
+            message = ""
+            onSelectDevice(target, result.ticket)
+            return true
+        }
+        message = result.error ?: "获取免密票据失败"
+        return false
+    }
+
     suspend fun loadHosts(cookie: String): Boolean {
         busy = true
         message = "正在读取账号设备…"
         val result = client.fetchHosts(cookie)
         busy = false
         if (result.ok) {
-            hosts = result.hosts
+            hosts = sortHosts(result.hosts)
             message = if (result.hosts.isEmpty()) "该账号下暂无设备，请先在网页端添加宿主机。" else ""
             loggedIn = true
+            if (result.hosts.size == 1) autoConnectSingleHost()
             return true
         }
         if (result.error?.contains("会话", ignoreCase = true) == true ||
@@ -223,12 +247,13 @@ fun QuayRemoteLoginDialog(
                 vm?.refreshQuayAccountSession()
                 onSessionChanged()
                 sessionCookie = cookie
-                hosts = result.hosts
+                hosts = sortHosts(result.hosts)
                 password = ""
                 code = ""
                 loggedIn = true
                 message = if (result.hosts.isEmpty()) "该账号下暂无设备，请先在网页端添加宿主机。" else ""
                 busy = false
+                if (result.hosts.size == 1) autoConnectSingleHost()
             } else {
                 acceptLogin(result)
                 busy = false

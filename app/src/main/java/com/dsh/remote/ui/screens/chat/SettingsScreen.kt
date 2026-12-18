@@ -273,6 +273,9 @@ internal fun SettingsScreen(
     onUpdateStartupSessionMode: (String) -> Unit = {},
     onToggleLanBridge: (Boolean) -> Unit = {},
     lanBridgeEnabled: Boolean = false,
+    /** QuayRemote 中继服务根地址（自托管）：传入则显示可编辑输入框。 */
+    quayBaseUrl: String? = null,
+    onQuayBaseUrlChange: ((String) -> Unit)? = null,
     onToggleLocalDshPowerSave: (Boolean) -> Unit = {},
     localDshPowerSave: Boolean = false,
     onResetKnownHosts: () -> Unit = {},
@@ -342,6 +345,7 @@ internal fun SettingsScreen(
     var installPluginInput by remember { mutableStateOf("") }
     var selectedMarketRegistry by remember { mutableStateOf<String?>(null) }
     var confirmUninstallPluginId by remember { mutableStateOf<String?>(null) }
+    var quayBaseUrlInput by remember(quayBaseUrl) { mutableStateOf(quayBaseUrl.orEmpty()) }
 
     var editingTextField by remember { mutableStateOf<Triple<DshSettingsSnapshot.Namespace, SchemaField, String>?>(null) }
     var editingProviderKey by remember { mutableStateOf<String?>(null) }
@@ -2902,6 +2906,38 @@ internal fun SettingsScreen(
                                 checked = lanBridgeEnabled,
                                 onCheckedChange = onToggleLanBridge,
                             )
+                            if (onQuayBaseUrlChange != null) {
+                                HorizontalDivider(Modifier.padding(vertical = 12.dp), color = BorderLight.copy(alpha = 0.6f))
+                                Text("中继服务地址（QuayRemote）", fontSize = 14.sp, fontWeight = FontWeight.Medium, color = TextWhite)
+                                Text(
+                                    "自托管 dsh-remote 时填写服务根地址；留空恢复默认官方地址。修改后重新登录账号生效。",
+                                    fontSize = 11.5.sp, color = TextGray,
+                                )
+                                Spacer(Modifier.height(8.dp))
+                                OutlinedTextField(
+                                    value = quayBaseUrlInput,
+                                    onValueChange = { quayBaseUrlInput = it },
+                                    label = { Text("https://quaybot.cc.cd") },
+                                    singleLine = true,
+                                    modifier = Modifier.fillMaxWidth(),
+                                )
+                                Spacer(Modifier.height(6.dp))
+                                Surface(
+                                    shape = RoundedCornerShape(10.dp),
+                                    color = ChipBg,
+                                    border = BorderStroke(1.dp, BorderLight),
+                                    modifier = Modifier.clip(RoundedCornerShape(10.dp)).clickable {
+                                        onQuayBaseUrlChange(quayBaseUrlInput)
+                                    },
+                                ) {
+                                    Text(
+                                        "保存中继地址",
+                                        fontSize = 13.sp,
+                                        color = LinkBlue,
+                                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                                    )
+                                }
+                            }
                             Row(
                                 horizontalArrangement = Arrangement.spacedBy(10.dp),
                                 modifier = Modifier.padding(top = 10.dp),
