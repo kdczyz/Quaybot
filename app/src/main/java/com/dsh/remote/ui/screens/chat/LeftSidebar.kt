@@ -4,7 +4,6 @@ import androidx.activity.compose.BackHandler
 import androidx.activity.compose.LocalOnBackPressedDispatcherOwner
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.SizeTransform
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.CubicBezierEasing
 import androidx.compose.animation.core.FastOutSlowInEasing
@@ -19,9 +18,6 @@ import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
 import androidx.compose.animation.shrinkHorizontally
 import androidx.compose.animation.shrinkVertically
-import androidx.compose.animation.slideInHorizontally
-import androidx.compose.animation.slideOutHorizontally
-import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.ExperimentalFoundationApi
@@ -688,31 +684,7 @@ internal fun ReplicaLeftSidebar(
         AnimatedContent(
             targetState = sidebarPage,
             modifier = Modifier.fillMaxSize(),
-            transitionSpec = {
-                if (targetState != SidebarPage.LIST) {
-                    (slideInHorizontally(
-                        animationSpec = tween(durationMillis = 260, easing = FastOutSlowInEasing),
-                    ) { fullWidth -> (fullWidth * 0.24f).toInt() } +
-                        fadeIn(tween(durationMillis = 220, easing = FastOutSlowInEasing)))
-                        .togetherWith(
-                            slideOutHorizontally(
-                                animationSpec = tween(durationMillis = 220, easing = FastOutSlowInEasing),
-                            ) { fullWidth -> -(fullWidth * 0.16f).toInt() } +
-                                fadeOut(tween(tweenDurationMs())),
-                        )
-                } else {
-                    (slideInHorizontally(
-                        animationSpec = tween(durationMillis = 260, easing = FastOutSlowInEasing),
-                    ) { fullWidth -> -(fullWidth * 0.24f).toInt() } +
-                        fadeIn(tween(durationMillis = 220, easing = FastOutSlowInEasing)))
-                        .togetherWith(
-                            slideOutHorizontally(
-                                animationSpec = tween(durationMillis = 220, easing = FastOutSlowInEasing),
-                            ) { fullWidth -> (fullWidth * 0.16f).toInt() } +
-                                fadeOut(tween(tweenDurationMs())),
-                        )
-                }.using(SizeTransform(clip = true))
-            },
+            transitionSpec = { sidebarOverlayContentTransform(targetState != SidebarPage.LIST) },
             label = "leftSidebarSettingsSwitch",
         ) { page ->
             when {
@@ -1691,7 +1663,6 @@ private fun AddConnectorPage(onBack: () -> Unit) {
     }
 }
 
-private fun tweenDurationMs(): Int = 180
 
 @Composable
 private fun SidebarSvgIcon(

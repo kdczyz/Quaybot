@@ -16,6 +16,7 @@ import android.text.Editable
 import android.text.InputType
 import android.text.TextWatcher
 import androidx.activity.compose.BackHandler
+import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
@@ -381,6 +382,7 @@ internal fun BotVirtualScreenSidebar(
 ) {
     val sidebarMotion = LocalSidebarMoving.current
     val sidebarPresence = LocalSidebarPresence.current
+    val haptic = LocalHapticFeedback.current
     val scope = rememberCoroutineScope()
     val sidebarIsLight = DshTheme.isLight
     val sidebarAvatarColor = remember(bot?.id, bot?.color, bot?.avatar) {
@@ -716,10 +718,6 @@ internal fun BotVirtualScreenSidebar(
                         val terminalBg = if (sidebarIsLight) Color(0xFFFFFFFF) else BgBlack
                         Brush.verticalGradient(colors = listOf(terminalBg, terminalBg))
                     }
-                    homeFilesOpen && bot != null -> {
-                        val filesBg = gatewayHomeFilesBackgroundColor(sidebarIsLight)
-                        Brush.verticalGradient(colors = listOf(filesBg, filesBg))
-                    }
                     else -> {
                         Brush.verticalGradient(
                             colors = listOf(sidebarPalette.backgroundTop, sidebarPalette.backgroundBottom),
@@ -739,103 +737,115 @@ internal fun BotVirtualScreenSidebar(
                 sendTerminalInput = sendTerminalInput,
                 sendTerminalResize = sendTerminalResize,
             )
-        } else if (homeFilesOpen && bot != null) {
-            GatewayHomeFilesPage(
-                onListHomeFiles = onListHomeFiles,
-                onFetchHomeFilesConfig = onFetchHomeFilesConfig,
-                onSaveHomeFilesConfig = onSaveHomeFilesConfig,
-                onPreviewHomeFile = onPreviewHomeFile,
-                onDownloadHomeFile = onDownloadHomeFile,
-                onDownloadHomeFolderZip = onDownloadHomeFolderZip,
-                downloadTasks = downloadTasks,
-                onOpenDownloaded = onOpenDownloaded,
-                onCancelDownload = onCancelDownload,
-                onOpenDownloadDirectory = onOpenDownloadDirectory,
-                onUploadArtifact = { onPickUploadArtifact(bot.id, null) },
-                onOpenArtifacts = { artifactsSheetOpen = true },
-                onBack = { homeFilesOpen = false },
-            )
         } else {
-        Column(
-            verticalArrangement = Arrangement.spacedBy(14.dp),
-            modifier = Modifier
-                .fillMaxSize()
-                .statusBarsPadding()
-                .navigationBarsPadding()
-                .verticalScroll(rememberScrollState())
-                .padding(start = 10.dp, end = 14.dp, top = 10.dp, bottom = 20.dp),
-        ) {
-            if (bot == null) {
-                BotSidebarEmptyCard(palette = sidebarPalette)
-            } else {
-                val statusDotColor = when {
-                    provisioningActive || screenGateway.starting -> Color(0xFF3B82F6)
-                    !isRunning -> TextGray
-                    isFrozen -> Color(0xFF60A5FA)
-                    screenState == "HUMAN_TAKEOVER" -> Color(0xFFF59E0B)
-                    screenState == "NEED_HUMAN" -> Color(0xFFF59E0B)
-                    else -> Color(0xFF22C55E)
-                }
-                val provPct = screenGateway.vmProvisioning?.percent
-                val statusLabel = when {
-                    provisioningActive && provPct != null -> "准备中 ${"%.0f".format(provPct.coerceIn(0.0, 100.0))}%"
-                    provisioningActive || screenGateway.starting -> "启动底座中…"
-                    !isRunning -> "未启动"
-                    isFrozen -> "已冻结"
-                    screenState == "HUMAN_TAKEOVER" -> "人工接管中"
-                    screenState == "NEED_HUMAN" -> "等待人工接管"
-                    else -> "在线"
-                }
-                BotSidebarProfileHeader(
-                    bot = bot,
-                    palette = sidebarPalette,
-                    statusDotColor = statusDotColor,
-                    statusLabel = statusLabel,
-                    onOpenHomeFiles = { homeFilesOpen = true },
-                    onRefresh = {
-                        onRefreshBotMode()
-                        refreshNonce++
-                    },
-                )
-                BotSidebarVirtualScreenSection(
-                    bot = bot,
-                    palette = sidebarPalette,
-                    screenGateway = screenGateway,
-                    isNativeAndroidBrowser = isNativeAndroidBrowser,
-                    isRunning = isRunning,
-                    isFrozen = isFrozen,
-                    previewBitmap = previewBitmap,
-                    screenWidth = screenWidth,
-                    screenHeight = screenHeight,
-                    pointerX = pointerX,
-                    pointerY = pointerY,
-                    localCursorX = localCursorX,
-                    localCursorY = localCursorY,
-                    actionBusy = actionBusy,
-                    errorMessage = errorMessage,
-                    mirrorProbing = mirrorProbing,
-                    vmSetupBusy = vmSetupBusy,
-                    onStartScreen = { onStartScreen(bot.id) },
-                    onStopScreen = { onStopScreen(bot.id) },
-                    onExpandFullscreen = {
-                        if (isNativeAndroidBrowser) {
-                            if (!isRunning) onStartScreen(bot.id)
-                            fullscreenOpen = true
-                        } else if (isRunning) {
-                            fullscreenOpen = true
+            AnimatedContent(
+                targetState = homeFilesOpen && bot != null,
+                modifier = Modifier.fillMaxSize(),
+                transitionSpec = { sidebarOverlayContentTransform(targetState) },
+                label = "botSidebarHomeFilesOverlay",
+            ) { filesVisible ->
+                if (filesVisible && bot != null) {
+                    GatewayHomeFilesPage(
+                        onListHomeFiles = onListHomeFiles,
+                        onFetchHomeFilesConfig = onFetchHomeFilesConfig,
+                        onSaveHomeFilesConfig = onSaveHomeFilesConfig,
+                        onPreviewHomeFile = onPreviewHomeFile,
+                        onDownloadHomeFile = onDownloadHomeFile,
+                        onDownloadHomeFolderZip = onDownloadHomeFolderZip,
+                        downloadTasks = downloadTasks,
+                        onOpenDownloaded = onOpenDownloaded,
+                        onCancelDownload = onCancelDownload,
+                        onOpenDownloadDirectory = onOpenDownloadDirectory,
+                        onUploadArtifact = { onPickUploadArtifact(bot.id, null) },
+                        onOpenArtifacts = { artifactsSheetOpen = true },
+                        onBack = { homeFilesOpen = false },
+                    )
+                } else {
+                    Column(
+                        verticalArrangement = Arrangement.spacedBy(14.dp),
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .statusBarsPadding()
+                            .navigationBarsPadding()
+                            .verticalScroll(rememberScrollState())
+                            .padding(start = 10.dp, end = 14.dp, top = 10.dp, bottom = 20.dp),
+                    ) {
+                        if (bot == null) {
+                            BotSidebarEmptyCard(palette = sidebarPalette)
+                        } else {
+                            val statusDotColor = when {
+                                provisioningActive || screenGateway.starting -> Color(0xFF3B82F6)
+                                !isRunning -> TextGray
+                                isFrozen -> Color(0xFF60A5FA)
+                                screenState == "HUMAN_TAKEOVER" -> Color(0xFFF59E0B)
+                                screenState == "NEED_HUMAN" -> Color(0xFFF59E0B)
+                                else -> Color(0xFF22C55E)
+                            }
+                            val provPct = screenGateway.vmProvisioning?.percent
+                            val statusLabel = when {
+                                provisioningActive && provPct != null -> "准备中 ${"%.0f".format(provPct.coerceIn(0.0, 100.0))}%"
+                                provisioningActive || screenGateway.starting -> "启动底座中…"
+                                !isRunning -> "未启动"
+                                isFrozen -> "已冻结"
+                                screenState == "HUMAN_TAKEOVER" -> "人工接管中"
+                                screenState == "NEED_HUMAN" -> "等待人工接管"
+                                else -> "在线"
+                            }
+                            BotSidebarProfileHeader(
+                                bot = bot,
+                                palette = sidebarPalette,
+                                statusDotColor = statusDotColor,
+                                statusLabel = statusLabel,
+                                onOpenHomeFiles = {
+                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    homeFilesOpen = true
+                                },
+                                onRefresh = {
+                                    onRefreshBotMode()
+                                    refreshNonce++
+                                },
+                            )
+                            BotSidebarVirtualScreenSection(
+                                bot = bot,
+                                palette = sidebarPalette,
+                                screenGateway = screenGateway,
+                                isNativeAndroidBrowser = isNativeAndroidBrowser,
+                                isRunning = isRunning,
+                                isFrozen = isFrozen,
+                                previewBitmap = previewBitmap,
+                                screenWidth = screenWidth,
+                                screenHeight = screenHeight,
+                                pointerX = pointerX,
+                                pointerY = pointerY,
+                                localCursorX = localCursorX,
+                                localCursorY = localCursorY,
+                                actionBusy = actionBusy,
+                                errorMessage = errorMessage,
+                                mirrorProbing = mirrorProbing,
+                                vmSetupBusy = vmSetupBusy,
+                                onStartScreen = { onStartScreen(bot.id) },
+                                onStopScreen = { onStopScreen(bot.id) },
+                                onExpandFullscreen = {
+                                    if (isNativeAndroidBrowser) {
+                                        if (!isRunning) onStartScreen(bot.id)
+                                        fullscreenOpen = true
+                                    } else if (isRunning) {
+                                        fullscreenOpen = true
+                                    }
+                                },
+                                onProbeMirrors = onProbeMirrors,
+                                onSetupVm = onSetupVm,
+                                onTerminalClick = { terminalOpen = true },
+                            )
+                            BotSidebarHostSection(
+                                palette = sidebarPalette,
+                                stats = gatewayStats,
+                                errorMessage = gatewayStatsError,
+                            )
                         }
-                    },
-                    onProbeMirrors = onProbeMirrors,
-                    onSetupVm = onSetupVm,
-                    onTerminalClick = { terminalOpen = true },
-                )
-                BotSidebarHostSection(
-                    palette = sidebarPalette,
-                    stats = gatewayStats,
-                    errorMessage = gatewayStatsError,
-                )
+                    }
+                }
             }
-        }
         }
     }
 

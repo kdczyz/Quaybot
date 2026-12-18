@@ -102,8 +102,10 @@ import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -286,9 +288,9 @@ internal fun gatewayHomeFilesBackgroundColor(isLight: Boolean): Color =
     if (isLight) Color(0xFFF6F7F9) else BgBlack
 
 /**
- * 侧边栏原地展示的网关远程文件浏览器（点击 BOT 侧栏右上角左一按钮后，侧边栏直接切换为本页）：
+ * 侧边栏原地展示的网关远程文件浏览器（BOT 侧栏右上角按钮 / 标准模式「文件」按钮进入后，侧边栏直接切换为本页）：
  * - 对接 dsh-quay-bot `/botmode/api/home-files/...`（浏览 / 单文件与文件夹 ZIP 远程下载 / 访问权限配置）
- * - 系统返回键与左上角返回按钮统一逐级返回上级目录，到达根目录时直接切回 BOT 资料侧边栏。
+ * - 系统返回键与左上角返回按钮统一逐级返回上级目录，到达根目录时直接切回侧边栏。
  */
 @OptIn(ExperimentalFoundationApi::class, ExperimentalMaterial3Api::class)
 @Composable
@@ -310,9 +312,14 @@ internal fun GatewayHomeFilesPage(
     val isLight = DshTheme.isLight
     val palette = remember(isLight) { homeFilesPalette(isLight) }
     val context = LocalContext.current
+    val haptic = LocalHapticFeedback.current
     val sidebarPresence = LocalSidebarPresence.current
     val currentOnBack by rememberUpdatedState(onBack)
     val currentOnListHomeFiles by rememberUpdatedState(onListHomeFiles)
+
+    fun hapticTap() {
+        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+    }
 
     var currentPath by remember { mutableStateOf("") }
     var items by remember { mutableStateOf<List<BotModeModels.HomeFileEntry>>(emptyList()) }
@@ -366,7 +373,7 @@ internal fun GatewayHomeFilesPage(
         }
     }
 
-    // 仅当右侧边栏处于可见态时拦截系统返回键：逐级返回上级目录，根目录直接切回 BOT 资料侧边栏。
+    // 仅当右侧边栏处于可见态时拦截系统返回键：逐级返回上级目录，根目录直接切回侧边栏。
     BackHandler(enabled = sidebarPresence.rightVisible) {
         navigateUpOrClose()
     }
@@ -462,7 +469,7 @@ internal fun GatewayHomeFilesPage(
         ) {
             HomeFilesCircleButton(
                 icon = Icons.AutoMirrored.Rounded.ArrowBack,
-                contentDescription = if (currentPath.isEmpty()) "返回 Bot 侧栏" else "上一级",
+                contentDescription = if (currentPath.isEmpty()) "返回侧栏" else "上一级",
                 palette = palette,
                 onClick = { navigateUpOrClose() },
             )
@@ -515,6 +522,7 @@ internal fun GatewayHomeFilesPage(
                                 },
                                 onClick = {
                                     plusMenuOpen = false
+                                    hapticTap()
                                     onDownloadHomeFolderZip(currentPath, headerTitle)
                                 },
                             )
@@ -677,7 +685,7 @@ internal fun GatewayHomeFilesPage(
                         if (currentPath.isNotEmpty()) {
                             HorizontalDivider(color = palette.divider, thickness = 0.5.dp)
                             DropdownMenuItem(
-                                text = { Text("返回 Bot 资料页", color = palette.primaryText, fontSize = 14.sp) },
+                                text = { Text("返回侧栏", color = palette.primaryText, fontSize = 14.sp) },
                                 leadingIcon = {
                                     Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = null, tint = palette.secondaryText, modifier = Modifier.size(17.dp))
                                 },
@@ -785,7 +793,10 @@ internal fun GatewayHomeFilesPage(
                     fontWeight = if (isCurrent) FontWeight.Medium else FontWeight.Normal,
                     modifier = Modifier
                         .clip(RoundedCornerShape(6.dp))
-                        .clickable(enabled = !isCurrent) { navigateTo(path) }
+                        .clickable(enabled = !isCurrent) {
+                            hapticTap()
+                            navigateTo(path)
+                        }
                         .padding(horizontal = 2.dp, vertical = 2.dp),
                 )
             }
@@ -933,6 +944,7 @@ internal fun GatewayHomeFilesPage(
                                 downloadTask = task,
                                 palette = palette,
                                 onRowClick = {
+                                    hapticTap()
                                     if (entry.isDir) {
                                         navigateTo(entry.path)
                                     } else {
@@ -940,9 +952,11 @@ internal fun GatewayHomeFilesPage(
                                     }
                                 },
                                 onRowLongClick = {
+                                    hapticTap()
                                     actionSheetEntry = entry
                                 },
                                 onQuickDownload = {
+                                    hapticTap()
                                     if (entry.isDir) {
                                         onDownloadHomeFolderZip(entry.path, entry.name)
                                     } else {
@@ -1227,6 +1241,7 @@ internal fun GatewayHomeFilesPage(
             palette = palette,
             onLoadPreview = { onPreviewHomeFile(previewTarget.path) },
             onDownload = {
+                hapticTap()
                 previewEntry = null
                 onDownloadHomeFile(previewTarget)
             },
@@ -1261,8 +1276,12 @@ private fun HomeFilesCircleButton(
     highlighted: Boolean = false,
     onClick: () -> Unit,
 ) {
+    val haptic = LocalHapticFeedback.current
     Surface(
-        onClick = onClick,
+        onClick = {
+            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+            onClick()
+        },
         shape = CircleShape,
         color = if (highlighted) palette.accentBlueSoft else palette.circleBtnBg,
         border = BorderStroke(0.5.dp, if (highlighted) palette.accentBlue.copy(alpha = 0.35f) else palette.circleBtnBorder),
@@ -1778,12 +1797,16 @@ private fun HomeFileSheetActionItem(
     tint: Color = palette.primaryText,
     onClick: () -> Unit,
 ) {
+    val haptic = LocalHapticFeedback.current
     Row(
         verticalAlignment = Alignment.CenterVertically,
         modifier = Modifier
             .fillMaxWidth()
             .clip(RoundedCornerShape(10.dp))
-            .clickable(onClick = onClick)
+            .clickable {
+                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                onClick()
+            }
             .padding(horizontal = 4.dp, vertical = 13.dp),
     ) {
         Icon(

@@ -1,5 +1,6 @@
 package com.dsh.remote.ui.screens
 
+import androidx.compose.animation.AnimatedContent
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
@@ -92,6 +93,7 @@ import com.dsh.remote.ui.screens.chat.ModelSelectorSheet
 import com.dsh.remote.ui.screens.chat.ReplicaRightSidebar
 import com.dsh.remote.ui.screens.chat.SessionFeedbackDialog
 import com.dsh.remote.ui.screens.chat.SettingsScreen
+import com.dsh.remote.ui.screens.chat.sidebarOverlayContentTransform
 import com.dsh.remote.ui.screens.chat.SurfaceWhite
 import com.dsh.remote.ui.screens.chat.TextGray
 import com.dsh.remote.ui.screens.chat.TextWhite
@@ -1151,6 +1153,13 @@ fun GatewayApp(vm: GatewayViewModel = viewModel()) {
         )
         var botTerminalOpen by remember { mutableStateOf(false) }
         var botHomeFilesOpen by remember { mutableStateOf(false) }
+        var hostHomeFilesOpen by remember(live.entryId) { mutableStateOf(false) }
+        // 标准模式远程文件同样挂在右侧侧栏内；侧栏收起 / 切到 BOT 模式 / 换主机时退出文件页。
+        LaunchedEffect(selectedMode, rightSidebarOpen, live.entryId) {
+            if (selectedMode != ChatMode.HARNESS || !rightSidebarOpen) {
+                hostHomeFilesOpen = false
+            }
+        }
         // BOT 模式右侧边栏展开时，根背板同步使用当前 BOT 的专属配色（与侧边栏同一套色板）。
         // 终端页 / 远程文件页打开时根背板切到对应底色，避免主页面圆角/侧栏边缘漏出 BOT 背板色。
         val botSidebarBackdropPalette = remember(
@@ -1339,49 +1348,78 @@ fun GatewayApp(vm: GatewayViewModel = viewModel()) {
                         obtainNativeBrowser = { bid -> vm.obtainNativeBotBrowser(bid) },
                     )
                 } else {
-                    ReplicaRightSidebar(
-                        events = traceEvents,
-                        items = traceItemsList,
-                        hasMoreHistory = live.transcript.hasMoreHistory,
-                        onLoadOlderHistory = { actions.onLoadOlderHistory() },
-                        turns = usage?.turns ?: (summaries.firstOrNull { it.sessionId == sessionId }?.turns ?: 0),
-                        steps = usage?.steps ?: traceItemsList.size,
-                        speedText = usage?.speedText,
-                        cacheHitText = usage?.cacheHitText,
-                        totalText = usage?.totalText,
-                        usageStats = usage,
-                        activeContextWindow = activeContextWindow,
-                        selectedTab = vm.rightSidebarTab,
-                        onSelectTab = { vm.updateRightSidebarTab(it) },
-                        anchorTurn = chatScrollAnchor.turn,
-                        anchorSeq = chatScrollAnchor.seq,
-                        hostLabel = vm.activeEntryName,
-                        hostHome = live.hostHome,
-                        hostRemoteUrl = live.remoteBaseUrl ?: live.hostHeader,
-                        sessionCwd = live.sessionCwd,
-                        onFetchGatewaySystemStats = fetchGatewayStats,
-                        hostScreenSection = {
-                            com.dsh.remote.ui.screens.chat.HostScreenSidebarCard(
-                                hostInfo = vm.hostScreenInfo ?: botModeState?.hostScreen,
-                                streamState = vm.hostScreenStreamState,
-                                hostKey = live.entryId,
-                                isUsageTabActive = vm.rightSidebarTab == "usage",
-                                toggleBusy = vm.hostScreenToggleBusy,
-                                actionError = vm.hostScreenActionError,
-                                onToggleEnabled = { en -> vm.setHostScreenEnabled(en) },
-                                onRefreshState = { vm.refreshHostScreenState() },
-                                onOpenStream = { vm.openHostScreenWs() },
-                                onCloseStream = { vm.closeHostScreenWs() },
-                                onSetStreamPaused = { paused -> vm.setHostScreenStreamPaused(paused) },
-                                onAttachSurface = { surface -> vm.attachHostScreenSurface(surface) },
-                                onDetachSurface = { surface -> vm.detachHostScreenSurface(surface) },
-                                onTakeover = { force -> vm.takeoverHostScreen(force) },
-                                onRelease = { vm.releaseHostScreen() },
-                                onDismissConflict = { vm.dismissHostScreenConflict() },
-                                onSendInput = { inp, overwriteMove -> vm.sendHostScreenInput(inp, overwriteMove) },
+                    AnimatedContent(
+                        targetState = hostHomeFilesOpen,
+                        transitionSpec = { sidebarOverlayContentTransform(targetState) },
+                        modifier = Modifier.fillMaxSize(),
+                        label = "standardSidebarHomeFilesOverlay",
+                    ) { filesVisible ->
+                        if (filesVisible) {
+                            com.dsh.remote.ui.screens.chat.GatewayHomeFilesPage(
+                                onListHomeFiles = { path -> vm.listGatewayHomeFiles(path) },
+                                onFetchHomeFilesConfig = { vm.fetchGatewayHomeFilesConfig() },
+                                onSaveHomeFilesConfig = { en, allowRoot, paths ->
+                                    vm.saveGatewayHomeFilesConfig(en, allowRoot, paths)
+                                },
+                                onPreviewHomeFile = { path -> vm.previewGatewayHomeFile(path) },
+                                onDownloadHomeFile = { entry -> vm.downloadGatewayHomeFileToLocal(entry) },
+                                onDownloadHomeFolderZip = { path, name ->
+                                    vm.downloadGatewayHomeFolderZipToLocal(path, name)
+                                },
+                                downloadTasks = vm.downloadTasks,
+                                onOpenDownloaded = { key -> vm.openDownloadedFile(key) },
+                                onCancelDownload = { key -> vm.cancelDownloadTask(key) },
+                                onOpenDownloadDirectory = { vm.openDownloadDirectory() },
+                                onBack = { hostHomeFilesOpen = false },
                             )
-                        },
-                    )
+                        } else {
+                            ReplicaRightSidebar(
+                                modifier = Modifier.fillMaxSize(),
+                                events = traceEvents,
+                                items = traceItemsList,
+                                hasMoreHistory = live.transcript.hasMoreHistory,
+                                onLoadOlderHistory = { actions.onLoadOlderHistory() },
+                                turns = usage?.turns ?: (summaries.firstOrNull { it.sessionId == sessionId }?.turns ?: 0),
+                                steps = usage?.steps ?: traceItemsList.size,
+                                speedText = usage?.speedText,
+                                cacheHitText = usage?.cacheHitText,
+                                totalText = usage?.totalText,
+                                usageStats = usage,
+                                activeContextWindow = activeContextWindow,
+                                selectedTab = vm.rightSidebarTab,
+                                onSelectTab = { vm.updateRightSidebarTab(it) },
+                                anchorTurn = chatScrollAnchor.turn,
+                                anchorSeq = chatScrollAnchor.seq,
+                                hostLabel = vm.activeEntryName,
+                                hostHome = live.hostHome,
+                                hostRemoteUrl = live.remoteBaseUrl ?: live.hostHeader,
+                                sessionCwd = live.sessionCwd,
+                                onFetchGatewaySystemStats = fetchGatewayStats,
+                                hostScreenSection = {
+                                    com.dsh.remote.ui.screens.chat.HostScreenSidebarCard(
+                                        hostInfo = vm.hostScreenInfo ?: botModeState?.hostScreen,
+                                        streamState = vm.hostScreenStreamState,
+                                        hostKey = live.entryId,
+                                        isUsageTabActive = vm.rightSidebarTab == "usage",
+                                        toggleBusy = vm.hostScreenToggleBusy,
+                                        actionError = vm.hostScreenActionError,
+                                        onToggleEnabled = { en -> vm.setHostScreenEnabled(en) },
+                                        onRefreshState = { vm.refreshHostScreenState() },
+                                        onOpenStream = { vm.openHostScreenWs() },
+                                        onCloseStream = { vm.closeHostScreenWs() },
+                                        onSetStreamPaused = { paused -> vm.setHostScreenStreamPaused(paused) },
+                                        onAttachSurface = { surface -> vm.attachHostScreenSurface(surface) },
+                                        onDetachSurface = { surface -> vm.detachHostScreenSurface(surface) },
+                                        onTakeover = { force -> vm.takeoverHostScreen(force) },
+                                        onRelease = { vm.releaseHostScreen() },
+                                        onDismissConflict = { vm.dismissHostScreenConflict() },
+                                        onSendInput = { inp, overwriteMove -> vm.sendHostScreenInput(inp, overwriteMove) },
+                                        onOpenHomeFiles = { hostHomeFilesOpen = true },
+                                    )
+                                },
+                            )
+                        }
+                    }
                 }
             },
                 messageContent = { listState, bottomPadding ->

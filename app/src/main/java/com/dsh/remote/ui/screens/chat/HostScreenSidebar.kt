@@ -62,7 +62,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.DesktopWindows
-import androidx.compose.material.icons.filled.Fullscreen
+import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.Keyboard
 import androidx.compose.material.icons.filled.KeyboardHide
 import androidx.compose.material.icons.filled.MoreHoriz
@@ -107,6 +107,7 @@ import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.LocalView
@@ -118,6 +119,7 @@ import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
@@ -172,10 +174,12 @@ internal fun HostScreenSidebarCard(
     onRelease: () -> Unit,
     onDismissConflict: () -> Unit,
     onSendInput: (JsonObject, Boolean) -> Unit,
+    onOpenHomeFiles: () -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     val sidebarMotion = LocalSidebarMoving.current
     val sidebarPresence = LocalSidebarPresence.current
+    val haptic = LocalHapticFeedback.current
     var fullscreenOpen by remember { mutableStateOf(false) }
     var fullscreenInitialLandscape by remember { mutableStateOf(false) }
     val pipActive = HostScreenPipController.isInPip
@@ -471,22 +475,19 @@ internal fun HostScreenSidebarCard(
 
             Spacer(Modifier.height(8.dp))
 
-            // 顶部快捷操作条：屏幕显示（全屏）/ 横屏 / 手机悬浮窗
+            // 顶部快捷操作条：远程文件 / 横屏 / 手机悬浮窗（点击上方预览画面仍可进入全屏）
             Row(
                 horizontalArrangement = Arrangement.spacedBy(7.dp),
                 modifier = Modifier.fillMaxWidth(),
             ) {
                 HostScreenChipButton(
-                    icon = Icons.Filled.Fullscreen,
-                    label = "屏幕",
+                    icon = Icons.Filled.FolderOpen,
+                    label = "文件",
                     active = false,
-                    enabled = enabled,
+                    enabled = true,
                     onClick = {
-                        if (HostScreenPipController.inAppFloatingVisible) {
-                            HostScreenPipController.closeInApp()
-                        }
-                        fullscreenInitialLandscape = false
-                        fullscreenOpen = true
+                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        onOpenHomeFiles()
                     },
                     modifier = Modifier.weight(1f),
                 )
