@@ -135,7 +135,22 @@ class QuayRemoteClient(
                 .build()
             client.newCall(req).execute().use { resp ->
                 val body = resp.body?.string().orEmpty()
-                QuayRemoteModels.parseTicketResponse(body)
+                val parsed = QuayRemoteModels.parseTicketResponse(body)
+                if (!resp.isSuccessful && !parsed.ok) {
+                    // 会话过期 / 无权限：把 HTTP 语义翻成可被上层识别的"登录过期"文案，
+                    // 否则过期会话拿不到票时只剩 "account_session_required" 之类，
+                    // 上层关键词匹配不到就既换不到票、也不弹登录框，卡死在"凭证过期"。
+                    return@use if (resp.code == 401 || resp.code == 403) {
+                        val detail = parsed.error.orEmpty()
+                        QuayRemoteModels.TicketResult(
+                            false, "",
+                            if (detail.isNotBlank()) "登录会话已过期，请重新登录（$detail）" else "登录会话已过期，请重新登录",
+                        )
+                    } else {
+                        QuayRemoteModels.TicketResult(false, "", parsed.error ?: "HTTP ${resp.code}")
+                    }
+                }
+                parsed
             }
         }.getOrElse { e ->
             QuayRemoteModels.TicketResult(false, "", e.message ?: "网络请求失败")

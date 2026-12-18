@@ -456,10 +456,21 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
                 res.ticket
             } else {
                 val err = res.error ?: ""
-                if (err.contains("登录", true) || err.contains("会话", true) ||
-                    err.contains("session", true) || err.contains("401")
-                ) {
-                    android.util.Log.w("DshVM", "account session expired, need relogin: $err")
+                val serverCode = res.code
+                // 会话失效、票据无效都要求重新登录。服务端错误码是英文的，
+                // 不能只靠中文"登录/会话"关键词，否则 invalid_account_ticket /
+                // account_session_required 这类码识别不到，就一直卡在"凭证过期"。
+                val sig = "$err $serverCode"
+                val needRelogin = sig.contains("登录", true) || sig.contains("会话", true) ||
+                    sig.contains("session", true) || sig.contains("401") ||
+                    sig.contains("account_session", true) ||
+                    sig.contains("invalid_ticket", true) ||
+                    sig.contains("invalid_account_ticket", true) ||
+                    sig.contains("ticket_expired", true) ||
+                    sig.contains("ticket", true) ||
+                    sig.contains("unauthorized", true)
+                if (needRelogin) {
+                    android.util.Log.w("DshVM", "account ticket renew need relogin: $err")
                     withContext(Dispatchers.Main) {
                         promptQuayRelogin("账号登录已过期，请重新登录以恢复连接")
                     }
@@ -1415,6 +1426,13 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
                                 is E2eSession.BindResult.AuthRejected -> {
                                     showErrorBanner("连接失败，点击重试")
                                     actionMessage = bindRes.reason
+                                    // 账号票据被拒（无效/过期）时主动弹出登录框，让用户能重新登录换票，
+                                    // 而不是只把"账号票据无效或已过期"文案晾在那里无法恢复。
+                                    if (accountBind) {
+                                        withContext(Dispatchers.Main) {
+                                            promptQuayRelogin(bindRes.reason)
+                                        }
+                                    }
                                     return@launch
                                 }
                                 is E2eSession.BindResult.Failed -> {
@@ -1526,27 +1544,62 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
                             )
                             baseUrl = ep.baseUrl
                             hostHeader = ep.authority
-                            val http = GatewayHttpClient(cookieJar, hostHeader = ep.authority)
-                            showConnectingBanner("正在绑定本机 DSH…")
-                            var exchanged = http.exchangeTokenForCookie(ep.baseUrl, ep.token, ep.authority)
+                            var activeEp = ep
+                            var activeToken = ep.token
+                            var http = GatewayHttpClient(cookieJar, hostHeader = ep.authority)
+                            // 凭证优先用已持久化的 dsh-auth cookie（30 天有效），避免每次冷启动都去消费
+                            // 一次性 launch token；只有 cookie 缺失/失效时才用 token 兑换。
+                            var exchanged = false
+                            if (currentEntry.authCookieJson.isNotBlank()) {
+                                cookieJar.importJson(currentEntry.authCookieJson, ep.authority)
+                                exchanged = cookieJar.hasCookieFor(ep.authority) && http.checkHealth(ep.baseUrl, ep.authority)
+                            }
+                            if (!exchanged) {
+                                showConnectingBanner("正在绑定本机 DSH…")
+                                cookieJar.clear()
+                                exchanged = http.exchangeTokenForCookie(ep.baseUrl, ep.token, ep.authority)
+                            }
+                            // 复用进程场景下 DSH 可能已轮换启动 token，缓存的旧 token 会持续 401。
+                            // 此时强制重启一次拿全新 token 再兑换，避免"一直提示凭证过期"。
+                            if (!exchanged && ep.reused && !forceRestart) {
+                                showConnectingBanner("本机凭证已失效，正在重启网关…")
+                                val fresh = runCatching {
+                                    LocalDshRuntime.ensureRunning(
+                                        context = getApplication(),
+                                        preferredPort = currentEntry.localDshPort,
+                                        forceRestart = true,
+                                    )
+                                }.getOrNull()
+                                if (fresh != null) {
+                                    activeEp = fresh
+                                    activeToken = fresh.token
+                                    baseUrl = fresh.baseUrl
+                                    hostHeader = fresh.authority
+                                    http = GatewayHttpClient(cookieJar, hostHeader = fresh.authority)
+                                    cookieJar.clear()
+                                    exchanged = http.exchangeTokenForCookie(fresh.baseUrl, fresh.token, fresh.authority)
+                                }
+                            }
                             if (!exchanged) {
                                 kotlinx.coroutines.delay(500)
-                                exchanged = http.exchangeTokenForCookie(ep.baseUrl, ep.token, ep.authority)
+                                exchanged = http.exchangeTokenForCookie(activeEp.baseUrl, activeToken, activeEp.authority)
                             }
                             if (!exchanged) {
                                 showErrorBanner("连接失败，点击重试")
-                                actionMessage = "本机 DSH 凭证兑换失败（端口 ${ep.port}）"
+                                actionMessage = "本机 DSH 凭证兑换失败（端口 ${activeEp.port}）"
                                 return@launch
                             }
+                            val exportedCookies = cookieJar.exportJson()
                             val updated = currentEntry.copy(
-                                url = ep.baseUrl,
-                                localDshPort = currentEntry.localDshPort.takeIf { it > 0 } ?: ep.port,
+                                url = activeEp.baseUrl,
+                                localDshPort = currentEntry.localDshPort.takeIf { it > 0 } ?: activeEp.port,
                                 localDshMode = "managed",
                                 launchToken = "",
-                                authCookieJson = "",
+                                // 持久化已兑换的 cookie，冷启动免兑换；不再清空导致每次都重新消费 token。
+                                authCookieJson = exportedCookies.ifBlank { currentEntry.authCookieJson },
                             )
                             if (updated != currentEntry) update(updated)
-                            runtimeLaunchToken = ep.token
+                            runtimeLaunchToken = activeToken
                         }
                     }
                 }
@@ -1622,12 +1675,19 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
                                 if (activeE2e != null) {
                                     val latestPsk = latest.e2ePsk.ifBlank { extractFragmentPsk(latest.url) }
                                     if (activeE2e.credential is E2eSession.E2eCredential.Account) {
-                                        val curTicket = (activeE2e.credential as E2eSession.E2eCredential.Account).ticket
-                                        if (E2eSession.isAccountTicketNearExpiry(curTicket)) {
-                                            val freshTicket = renewAccountTicket(latest)
-                                            if (freshTicket.isNotBlank()) {
-                                                activeE2e.credential = E2eSession.E2eCredential.Account(freshTicket)
+                                        // 账号 ticket 是一次性的：bind 成功即被服务端消费，
+                                        // 即使距离 exp 还早，再用旧票 rebind 也必然 invalid_account_ticket。
+                                        // 所以账号模式每次重连都无条件现场换新票，不能只在"临近过期"时换。
+                                        val freshTicket = renewAccountTicket(latest)
+                                        if (freshTicket.isNotBlank()) {
+                                            activeE2e.credential = E2eSession.E2eCredential.Account(freshTicket)
+                                        } else {
+                                            // 换票失败（多为账号会话过期）：直接弹登录框，别拿旧票去 bind 撞 401。
+                                            connectingStatus = "账号票据已失效，请重新登录"
+                                            viewModelScope.launch(Dispatchers.Main) {
+                                                promptQuayRelogin("账号登录已过期，请重新登录以恢复连接")
                                             }
+                                            return@refreshLink false
                                         }
                                     } else if (latestPsk.isNotBlank()) {
                                         activeE2e.credential = E2eSession.E2eCredential.Psk(latestPsk)
@@ -1638,6 +1698,12 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
                                         is E2eSession.BindResult.Success -> true
                                         is E2eSession.BindResult.AuthRejected -> {
                                             connectingStatus = re.reason
+                                            // 重连时账号票据被拒：连续换票仍失败，弹登录框让用户重登。
+                                            if (activeE2e.credential is E2eSession.E2eCredential.Account) {
+                                                viewModelScope.launch(Dispatchers.Main) {
+                                                    promptQuayRelogin("账号登录已过期，请重新登录以恢复连接")
+                                                }
+                                            }
                                             false
                                         }
                                         else -> {
@@ -1703,9 +1769,25 @@ class GatewayViewModel(app: Application) : AndroidViewModel(app) {
                                         return@refreshLink true
                                     }
                                     cookieJar.clear()
-                                    val okExchange = http.exchangeTokenForCookie(ep.baseUrl, ep.token, ep.authority)
+                                    var okExchange = http.exchangeTokenForCookie(ep.baseUrl, ep.token, ep.authority)
                                     if (okExchange) {
                                         runtimeLaunchToken = ep.token
+                                    }
+                                    // 复用进程但 token 已被轮换 → token 被拒（401）。
+                                    // 强制重启拿新 token，再兑换一次，打破"一直凭证过期"的重连死循环。
+                                    if (!okExchange && ep.reused) {
+                                        val fresh = runCatching {
+                                            LocalDshRuntime.ensureRunning(
+                                                getApplication(), preferredPort = latest.localDshPort, forceRestart = true,
+                                            )
+                                        }.getOrNull()
+                                        if (fresh != null) {
+                                            if (live.hostHeader != fresh.authority) live.hostHeader = fresh.authority
+                                            val http2 = GatewayHttpClient(cookieJar, hostHeader = fresh.authority)
+                                            cookieJar.clear()
+                                            okExchange = http2.exchangeTokenForCookie(fresh.baseUrl, fresh.token, fresh.authority)
+                                            if (okExchange) runtimeLaunchToken = fresh.token
+                                        }
                                     }
                                     okExchange
                                 }

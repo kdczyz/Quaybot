@@ -102,8 +102,7 @@ class E2eReconnectRecoveryTest {
     }
 
     @Test
-    fun bindRetriesOnceWithFreshTicketOn401InvalidAccountTicket() {
-        val serverKp = E2eCrypto.generateEcKeyPair()
+    fun bindRetriesOnceWithFreshTicketOn401InvalidAccountTicket() {        val serverKp = E2eCrypto.generateEcKeyPair()
         val spk = E2eCrypto.spkiB64u(serverKp)
         val nonce = E2eCrypto.b64u(ByteArray(16) { (it + 3).toByte() })
         val sid = E2eCrypto.b64u(ByteArray(16) { 0x33 })
@@ -147,5 +146,59 @@ class E2eReconnectRecoveryTest {
         assertTrue("bind should recover from 401 invalid_account_ticket: $res", res is E2eSession.BindResult.Success)
         assertEquals(1, refreshCalls.get())
         assertEquals(sid, session.current()?.sid)
+    }
+
+    @Test
+    fun oneTimeTicketRejectedBeforeExpiryStillRefreshes() {
+        // 一次性 ticket 被 bind 消费后再用会 401，即使尚未到 exp。
+        // 这是断线重连的核心场景：旧票时间上"未过期"，但服务端已作废。
+        val serverKp = E2eCrypto.generateEcKeyPair()
+        val spk = E2eCrypto.spkiB64u(serverKp)
+        val nonce = E2eCrypto.b64u(ByteArray(16) { (it + 7).toByte() })
+        val sid = E2eCrypto.b64u(ByteArray(16) { 0x44 })
+        val tunnelId = "acct/remote1"
+        val hsBody = """{"v":1,"protoMax":3,"kid":"kid-1","spk":"$spk","nonce":"$nonce","tunnelId":"$tunnelId","e2eStrict":true}"""
+
+        val bindCount = AtomicInteger(0)
+        val bindBodies = CopyOnWriteArrayList<String>()
+        val mockClient = OkHttpClient.Builder()
+            .addInterceptor { chain ->
+                val req = chain.request()
+                when (req.url.encodedPath) {
+                    "/__dsh/handshake" -> jsonResp(req, 200, hsBody)
+                    "/__dsh/bind" -> {
+                        val buf = Buffer()
+                        req.body?.writeTo(buf)
+                        bindBodies.add(buf.readUtf8())
+                        val n = bindCount.incrementAndGet()
+                        // 第一次（旧票）被拒，第二次（新票）成功
+                        if (n == 1) jsonResp(req, 401, """{"error":"invalid_account_ticket"}""")
+                        else jsonResp(req, 200, """{"v":2,"sid":"$sid","tunnelId":"$tunnelId","auth":"account"}""")
+                    }
+                    else -> jsonResp(req, 404, """{"error":"not_found"}""")
+                }
+            }
+            .build()
+
+        val now = System.currentTimeMillis()
+        // 未过期（剩余 10 分钟），时间判断不会触发换票，但服务端已消费过这张票
+        val consumedTicket = makeTicket(now + 600_000L, tunnelId)
+        val renewedTicket = makeTicket(now + 600_000L, tunnelId)
+        val refreshCalls = AtomicInteger(0)
+
+        val session = E2eSession(
+            rawBaseUrl = "https://quaybot.cc.cd",
+            credential = E2eSession.E2eCredential.Account(consumedTicket),
+            credentialRefresher = {
+                refreshCalls.incrementAndGet()
+                E2eSession.E2eCredential.Account(renewedTicket)
+            },
+        )
+
+        val res = session.ensureBound(mockClient)
+        assertTrue("consumed one-time ticket should recover via refresher: $res", res is E2eSession.BindResult.Success)
+        assertEquals(1, refreshCalls.get())
+        assertEquals(sid, session.current()?.sid)
+        assertTrue("second bind must carry the renewed ticket", bindBodies[1].contains(renewedTicket))
     }
 }

@@ -115,8 +115,8 @@ object QuayRemoteModels {
         return LoginResult(true, email, cookie, hosts, null)
     }
 
-    /** `/api/auth/app-ticket` 的票据结果。 */
-    data class TicketResult(val ok: Boolean, val ticket: String, val error: String? = null)
+    /** `/api/auth/app-ticket` 的票据结果。code 保留服务端错误码供上层识别会话失效；error 是展示文案。 */
+    data class TicketResult(val ok: Boolean, val ticket: String, val error: String? = null, val code: String = "")
 
     fun parseTicketResponse(raw: String?): TicketResult {
         if (raw.isNullOrBlank()) return TicketResult(false, "", "响应为空")
@@ -125,8 +125,8 @@ object QuayRemoteModels {
         val ok = obj["ok"]?.jsonPrimitive?.content?.equals("true", ignoreCase = true) == true
         if (!ok) {
             val msg = obj["message"]?.jsonPrimitive?.content?.takeIf { it.isNotBlank() }
-            val err = obj["error"]?.jsonPrimitive?.content?.takeIf { it.isNotBlank() }
-            return TicketResult(false, "", msg ?: err ?: "获取绑定票据失败")
+            val err = obj["error"]?.jsonPrimitive?.content?.takeIf { it.isNotBlank() }.orEmpty()
+            return TicketResult(false, "", msg ?: err.ifBlank { "获取绑定票据失败" }, code = err)
         }
         val ticket = obj["ticket"]?.jsonPrimitive?.content.orEmpty()
         return if (ticket.isNotBlank()) TicketResult(true, ticket, null) else TicketResult(false, "", "票据为空")
