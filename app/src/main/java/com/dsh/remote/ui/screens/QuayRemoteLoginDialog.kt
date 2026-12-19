@@ -78,7 +78,6 @@ fun QuayRemoteLoginDialog(
     var deletingHost by remember { mutableStateOf("") }
     var deleteTarget by remember { mutableStateOf<QuayRemoteModels.Host?>(null) }
     var message by remember { mutableStateOf("") }
-    var githubCode by remember { mutableStateOf("") }
     var changingPassword by remember { mutableStateOf(false) }
 
     val inputColors = androidx.compose.material3.OutlinedTextFieldDefaults.colors(
@@ -440,34 +439,9 @@ fun QuayRemoteLoginDialog(
                 }
                 Spacer(Modifier.height(8.dp))
                 Text(
-                    "在浏览器完成授权后会自动返回 App；若未自动返回，可在回调页面复制 6 位授权码，在下方粘贴登录：",
+                    "在浏览器完成授权后会自动返回 App。",
                     fontSize = 11.sp, lineHeight = 15.sp, color = TextGray,
                 )
-                Spacer(Modifier.height(6.dp))
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
-                    OutlinedTextField(
-                        value = githubCode,
-                        onValueChange = { githubCode = it.filter { c -> c.isDigit() }.take(6) },
-                        label = { Text("授权码（6 位）") },
-                        singleLine = true, shape = fieldShape, colors = inputColors,
-                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                        modifier = Modifier.weight(1f),
-                    )
-                    Button(
-                        enabled = githubCode.length == 6 && !busy,
-                        onClick = {
-                            scope.launch {
-                                busy = true
-                                message = "正在用授权码登录…"
-                                acceptLogin(client.consumeOAuthCode(githubCode))
-                                busy = false
-                            }
-                        },
-                        colors = ButtonDefaults.buttonColors(containerColor = LinkBlue, disabledContainerColor = LinkBlue.copy(alpha = 0.35f)),
-                        shape = RoundedCornerShape(12.dp),
-                        modifier = Modifier.height(56.dp),
-                    ) { Text("登录", color = Color.White, fontSize = 13.sp) }
-                }
             } else {
                 // 已登录：设备列表
                 if (email.isNotBlank()) {

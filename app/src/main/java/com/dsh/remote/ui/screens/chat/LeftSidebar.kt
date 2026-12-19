@@ -547,7 +547,6 @@ internal fun ReplicaLeftSidebar(
     accountSignedIn: Boolean = false,
     onAccountSelect: (Int) -> Unit,
     onAccountEdit: (Int) -> Unit = {},
-    onAccountShowQr: (Int) -> Unit = {},
     /** 展开面板顶栏：打开 QuayRemote 中转账号登录 / 云端设备弹窗。 */
     onAccountLogin: () -> Unit = {},
     /** 展开面板顶栏：退出 QuayRemote 中转账号。 */
@@ -1256,7 +1255,6 @@ internal fun ReplicaLeftSidebar(
             },
             onAccountSelect = onAccountSelect,
             onAccountEdit = onAccountEdit,
-            onAccountShowQr = onAccountShowQr,
             onAccountLogin = onAccountLogin,
             onAddConnection = onAddConnection,
         )
@@ -1706,7 +1704,6 @@ private fun LiquidAccountDock(
     onSettingsClick: () -> Unit,
     onAccountSelect: (Int) -> Unit,
     onAccountEdit: (Int) -> Unit,
-    onAccountShowQr: (Int) -> Unit,
     onAccountLogin: () -> Unit = {},
     onAddConnection: () -> Unit,
 ) {
@@ -1982,22 +1979,6 @@ private fun LiquidAccountDock(
                                 )
                             }
                             Spacer(modifier = Modifier.width(4.dp))
-                            if (account.kind == ConnectionKind.GATEWAY) {
-                                Box(
-                                    contentAlignment = Alignment.Center,
-                                    modifier = Modifier
-                                        .size(28.dp)
-                                        .clip(CircleShape)
-                                        .clickable(enabled = accountPanelExpanded) { onAccountShowQr(index) },
-                                ) {
-                                    SidebarSvgIcon(
-                                        resId = R.drawable.ic_sb_qr,
-                                        contentDescription = "设备二维码",
-                                        tint = TextGray,
-                                        modifier = Modifier.size(15.dp),
-                                    )
-                                }
-                            }
                             Box(
                                 contentAlignment = Alignment.Center,
                                 modifier = Modifier

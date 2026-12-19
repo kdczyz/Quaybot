@@ -736,7 +736,6 @@ fun ChatReplicaScreen(
                 accountSignedIn = state.accountSignedIn,
                 onAccountSelect = { actions.onAccountSelect(it) },
                 onAccountEdit = { actions.onAccountEdit(it) },
-                onAccountShowQr = { actions.onAccountShowQr(it) },
                 onAccountLogin = { actions.onAccountLogin() },
                 onAccountSignOut = { actions.onAccountSignOut() },
                 onAddConnection = { actions.onAddConnection() },

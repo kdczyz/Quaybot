@@ -19,6 +19,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Cloud
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.PhoneAndroid
+import androidx.compose.material.icons.filled.Public
 import androidx.compose.material.icons.filled.Terminal
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
@@ -43,13 +44,14 @@ import com.dsh.remote.ui.screens.chat.TextGray
 import com.dsh.remote.ui.screens.chat.TextWhite
 
 /**
- * 「添加主机」二级菜单：SSH 链接 / QuayRemote 账号 / 本机 DSH。
+ * 「添加主机」二级菜单：SSH 链接 / 网关连接 / QuayRemote 账号 / 本机 DSH。
  * 所有添加入口（主机胶囊、空态按钮、横幅）统一先走这里，再进入对应的表单。
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun AddHostMenu(
     onSsh: () -> Unit,
+    onGateway: () -> Unit,
     onQuayRemote: () -> Unit,
     onLocalDsh: () -> Unit = {},
     onDismiss: () -> Unit,
@@ -113,6 +115,13 @@ fun AddHostMenu(
             )
             Spacer(Modifier.height(8.dp))
             AddHostMenuItem(
+                icon = Icons.Filled.Public,
+                title = "网关连接",
+                subtitle = "粘贴 https://host/?token=… 完整启动链接，远程直连",
+                onClick = onGateway,
+            )
+            Spacer(Modifier.height(8.dp))
+            AddHostMenuItem(
                 icon = Icons.Filled.Cloud,
                 title = "QuayRemote 账号",
                 subtitle = "登录中转账号，自动发现并连接账号下的设备",
@@ -168,4 +177,3 @@ private fun AddHostMenuItem(
         }
     }
 }
-

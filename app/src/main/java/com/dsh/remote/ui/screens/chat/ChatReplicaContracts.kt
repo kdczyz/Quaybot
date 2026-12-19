@@ -70,7 +70,7 @@ data class ReplicaAccount(
     val status: String = "在线",
     /** 远程 DSH 网关服务是否在线，与当前 App 是否已连接到它无关。 */
     val online: Boolean = status == "在线",
-    // 连接类型：主机面板据此只给 GATEWAY 主机显示二维码入口
+    // 连接类型：主机面板据此展示对应连接方式的图标与说明
     val kind: ConnectionKind = ConnectionKind.SSH,
 )
 
@@ -308,8 +308,6 @@ interface ChatReplicaActions {
     fun onAccountCollapse() {}
     fun onAccountSelect(index: Int)
     fun onAccountEdit(index: Int) {}
-    /** 主机面板里的二维码按钮：Gateway 类型主机展示完整启动链接二维码。 */
-    fun onAccountShowQr(index: Int) {}
     /** 展开面板顶栏：打开 QuayRemote 中转账号登录 / 云端设备弹窗。 */
     fun onAccountLogin() {}
     /** 展开面板顶栏：退出 QuayRemote 中转账号。 */

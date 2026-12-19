@@ -155,7 +155,6 @@ fun GatewayApp(vm: GatewayViewModel = viewModel()) {
             android.widget.Toast.makeText(context, msg, android.widget.Toast.LENGTH_LONG).show()
         }
     }
-    var addPrefill by remember { mutableStateOf<AddDevicePrefill?>(null) }
     var showKeyManager by remember { mutableStateOf(false) }
     // 设置页与账号面板的展开状态跨越「加载中 ↔ 已连接」两个界面分支共享：
     // 加载期间点开的页面在连接完成后必须原地保留。
@@ -289,6 +288,10 @@ fun GatewayApp(vm: GatewayViewModel = viewModel()) {
                 showAddHostMenu = false
                 showAddSsh = true
             },
+            onGateway = {
+                showAddHostMenu = false
+                showAddGateway = true
+            },
             onQuayRemote = {
                 showAddHostMenu = false
                 showQuayRemote = true
@@ -335,14 +338,6 @@ fun GatewayApp(vm: GatewayViewModel = viewModel()) {
                 ).show()
             },
         )
-    }
-    addPrefill?.let { prefill ->
-        AddDeviceDialog(
-            vm,
-            initialKind = prefill.kind,
-            prefill = prefill,
-            onOpenKeyManager = { showKeyManager = true },
-        ) { addPrefill = null }
     }
     if (showKeyManager) KeyManagerDialog(vm) { showKeyManager = false }
     if (showFeedbackDialog) {
@@ -857,9 +852,6 @@ fun GatewayApp(vm: GatewayViewModel = viewModel()) {
                 override fun onAccountEdit(index: Int) {
                     accountPanelExpanded = false
                     editingEntry = vm.registry.entries.getOrNull(index)
-                }
-                override fun onAccountShowQr(index: Int) {
-                    accountPanelExpanded = false
                 }
                 override fun onAccountLogin() {
                     accountPanelExpanded = false
@@ -1659,9 +1651,6 @@ fun GatewayApp(vm: GatewayViewModel = viewModel()) {
                 accountPanelExpanded = false
                 editingEntry = vm.registry.entries.getOrNull(index)
             }
-            override fun onAccountShowQr(index: Int) {
-                accountPanelExpanded = false
-            }
             override fun onAccountLogin() {
                 accountPanelExpanded = false
                 showQuayRemote = true
@@ -1961,19 +1950,6 @@ internal fun StyledDeviceDialogCard(
     }
 }
 
-/** 二级菜单 / 扫码链接得到的预填内容，直接落进「添加设备」表单。 */
-private data class AddDevicePrefill(
-    val kind: ConnectionKind,
-    val name: String = "",
-    val sshHost: String = "",
-    val gatewayUrl: String = "",
-    val gatewayToken: String = "",
-    val connectPassword: String = "",
-    val e2ePsk: String = "",
-    /** 扫码得到的是自托管 connect 链接，需要弹出密码输入框让用户确认/修改密码 */
-    val needsPasswordEntry: Boolean = false,
-)
-
 /**
  * 重新设计的统一「添加设备」弹窗：
  * - SSH 隧道：用户名、主机地址（可选端口）、密码或私钥认证 + 可选高级配置
@@ -1984,21 +1960,16 @@ private data class AddDevicePrefill(
 private fun AddDeviceDialog(
     vm: GatewayViewModel,
     initialKind: ConnectionKind = ConnectionKind.SSH,
-    /** 扫码 / 二级菜单带来的预填内容；非空时按其中的类型直接落表。 */
-    prefill: AddDevicePrefill? = null,
     onOpenKeyManager: () -> Unit,
     onDismiss: () -> Unit,
 ) {
-    val (prefillUser, prefillHost, prefillPort) = remember(prefill) {
-        parseSshHostParts(prefill?.sshHost.orEmpty())
-    }
-    var mode by remember(prefill, initialKind) { mutableStateOf(prefill?.kind ?: initialKind) }
-    var name by remember(prefill) { mutableStateOf(prefill?.name.orEmpty()) }
+    var mode by remember(initialKind) { mutableStateOf(initialKind) }
+    var name by remember { mutableStateOf("") }
 
     // SSH 表单状态
-    var sshUser by remember(prefill) { mutableStateOf(prefillUser) }
-    var sshHost by remember(prefill) { mutableStateOf(prefillHost) }
-    var sshPort by remember(prefill) { mutableStateOf(prefillPort) }
+    var sshUser by remember { mutableStateOf("") }
+    var sshHost by remember { mutableStateOf("") }
+    var sshPort by remember { mutableStateOf("") }
     var useKeyAuth by remember { mutableStateOf(false) }
     var sshPassword by remember { mutableStateOf("") }
     var showPassword by remember { mutableStateOf(false) }
@@ -2016,14 +1987,9 @@ private fun AddDeviceDialog(
     var adopt by remember { mutableStateOf(false) }
 
     // Gateway 表单状态
-    var gatewayUrl by remember(prefill) { mutableStateOf(prefill?.gatewayUrl.orEmpty()) }
-    var gatewayToken by remember(prefill) { mutableStateOf(prefill?.gatewayToken.orEmpty()) }
-    var connectPassword by remember(prefill) { mutableStateOf(prefill?.connectPassword.orEmpty()) }
-    var e2ePsk by remember(prefill) { mutableStateOf(prefill?.e2ePsk.orEmpty()) }
-    var isConnectMode by remember(prefill) {
-        mutableStateOf(prefill?.needsPasswordEntry == true || !prefill?.connectPassword.isNullOrBlank())
-    }
-    var showConnectPassword by remember { mutableStateOf(false) }
+    var gatewayUrl by remember { mutableStateOf("") }
+    var gatewayToken by remember { mutableStateOf("") }
+    var e2ePsk by remember { mutableStateOf("") }
 
     val inputColors = themedInputColors()
     val fieldShape = RoundedCornerShape(14.dp)
@@ -2043,10 +2009,9 @@ private fun AddDeviceDialog(
 
     val canSubmit = when (mode) {
         ConnectionKind.SSH -> composedSshHost.isNotBlank() && (sshHost.isNotBlank() || sshUser.contains('@'))
-        // 有连接密码或 E2EE #k= 密钥时不需要 token
+        // 有 E2EE #k= 密钥时不需要 token
         ConnectionKind.GATEWAY -> parsedGatewayUrl.isNotBlank() && (
             effectiveE2ePsk.isNotBlank() ||
-                connectPassword.isNotBlank() ||
                 parsedGatewayToken.isNotBlank() ||
                 gatewayUrl.contains("token=", ignoreCase = true)
             )
@@ -2421,19 +2386,12 @@ private fun AddDeviceDialog(
                         sshHost = h
                         sshPort = p
                         mode = ConnectionKind.SSH
-                    } else if (trimmed.contains("/__dsh/connect")) {
-                        com.dsh.remote.gateway.parseConnectLink(trimmed)?.let { (rootUrl, pw) ->
-                            gatewayUrl = rootUrl
-                            if (pw.isNotBlank()) connectPassword = pw
-                            gatewayToken = ""
-                            isConnectMode = true
-                        } ?: run { gatewayUrl = raw }
                     } else {
                         gatewayUrl = raw
                     }
                 },
-                label = { Text(if (isConnectMode) "远程隧道地址（已自动填入）" else "网关地址 / 完整启动链接") },
-                placeholder = { Text("https://<隧道域名>/__dsh/connect") },
+                label = { Text("网关地址 / 完整启动链接") },
+                placeholder = { Text("https://<隧道域名>/?token=...") },
                 minLines = 2,
                 maxLines = 4,
                 shape = fieldShape,
@@ -2443,48 +2401,19 @@ private fun AddDeviceDialog(
 
             Spacer(Modifier.height(10.dp))
 
-            // 扫码得到无 Token 密码连接模式时隐藏「启动 Token」输入框，避免误以为内容未填全
-            if (!isConnectMode) {
-                OutlinedTextField(
-                    value = gatewayToken,
-                    onValueChange = { gatewayToken = it },
-                    label = {
-                        Text(
-                            if (urlHasEmbeddedToken && gatewayToken.isBlank()) "启动 Token（已从链接自动提取，可选覆盖）"
-                            else "启动 Token（仅直连旧网关时填写）",
-                        )
-                    },
-                    placeholder = { Text("使用远程隧道密码连接时无需填写") },
-                    singleLine = true,
-                    shape = fieldShape,
-                    colors = inputColors,
-                    modifier = Modifier.fillMaxWidth(),
-                )
-
-                Spacer(Modifier.height(10.dp))
-            }
-
-            // 自托管连接密码：与启动 Token 二选一。填了密码就走 E2EE v2 零知识口令绑定。
             OutlinedTextField(
-                value = connectPassword,
-                onValueChange = { connectPassword = it },
-                label = { Text(if (isConnectMode) "连接密码（必填，输入插件中设定的密码）" else "连接密码（推荐，无需 Token）") },
-                placeholder = { Text("输入你在远程模块中设定的连接密码") },
+                value = gatewayToken,
+                onValueChange = { gatewayToken = it },
+                label = {
+                    Text(
+                        if (urlHasEmbeddedToken && gatewayToken.isBlank()) "启动 Token（已从链接自动提取，可选覆盖）"
+                        else "启动 Token",
+                    )
+                },
+                placeholder = { Text("填写网关启动时输出的 Token") },
                 singleLine = true,
                 shape = fieldShape,
                 colors = inputColors,
-                visualTransformation = if (showConnectPassword) VisualTransformation.None else PasswordVisualTransformation(),
-                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
-                trailingIcon = {
-                    IconButton(onClick = { showConnectPassword = !showConnectPassword }) {
-                        Icon(
-                            if (showConnectPassword) Icons.Filled.VisibilityOff else Icons.Filled.Visibility,
-                            contentDescription = if (showConnectPassword) "隐藏密码" else "显示密码",
-                            tint = TextGray,
-                            modifier = Modifier.size(18.dp),
-                        )
-                    }
-                },
                 modifier = Modifier.fillMaxWidth(),
             )
 
@@ -2561,7 +2490,7 @@ private fun AddDeviceDialog(
                             adopt = adopt,
                         )
                     } else {
-                        vm.addGateway(name, gatewayUrl, gatewayToken, connectPassword, effectiveE2ePsk)
+                        vm.addGateway(name, gatewayUrl, gatewayToken, e2ePsk = effectiveE2ePsk)
                     }
                     onDismiss()
                     if (!alreadyConnecting && vm.activeLive != null && vm.activeLive?.entryId != entry.id) {
@@ -2794,8 +2723,6 @@ private fun EditGatewayDialog(vm: GatewayViewModel, entry: GatewayEntry, onDismi
     var name by remember { mutableStateOf(entry.name) }
     var url by remember { mutableStateOf(entry.url) }
     var token by remember { mutableStateOf(entry.launchToken) }
-    var connectPassword by remember { mutableStateOf(entry.connectPassword) }
-    var showConnectPassword by remember { mutableStateOf(false) }
     var allowInsecureTls by remember { mutableStateOf(entry.allowInsecureTls) }
     val inputColors = themedInputColors()
     val fieldShape = RoundedCornerShape(14.dp)
@@ -2835,29 +2762,6 @@ private fun EditGatewayDialog(vm: GatewayViewModel, entry: GatewayEntry, onDismi
             colors = inputColors,
             modifier = Modifier.fillMaxWidth(),
         )
-        Spacer(Modifier.height(10.dp))
-        OutlinedTextField(
-            value = connectPassword,
-            onValueChange = { connectPassword = it },
-            label = { Text("连接密码（自托管，与 Token 二选一）") },
-            placeholder = { Text("扫码自动填入；留空则保持已存凭证") },
-            singleLine = true,
-            shape = fieldShape,
-            colors = inputColors,
-            visualTransformation = if (showConnectPassword) VisualTransformation.None else PasswordVisualTransformation(),
-            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
-            trailingIcon = {
-                IconButton(onClick = { showConnectPassword = !showConnectPassword }) {
-                    Icon(
-                        if (showConnectPassword) Icons.Filled.VisibilityOff else Icons.Filled.Visibility,
-                        contentDescription = if (showConnectPassword) "隐藏密码" else "显示密码",
-                        tint = TextGray,
-                        modifier = Modifier.size(18.dp),
-                    )
-                }
-            },
-            modifier = Modifier.fillMaxWidth(),
-        )
         Row(
             verticalAlignment = Alignment.CenterVertically,
             modifier = Modifier.fillMaxWidth().padding(top = 12.dp),
@@ -2888,7 +2792,6 @@ private fun EditGatewayDialog(vm: GatewayViewModel, entry: GatewayEntry, onDismi
                             name = name.trim().ifBlank { url.trim() },
                             url = url.trim(),
                             launchToken = token.trim(),
-                            connectPassword = connectPassword.trim(),
                             allowInsecureTls = allowInsecureTls,
                         )
                     )
